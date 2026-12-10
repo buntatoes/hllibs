@@ -1,0 +1,208 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Numerical verification tests for hl_linalg.
+
+import "std/test" as t
+import "std/math" as math
+import "lib" as la
+import "f64"
+
+def assert_near(actual: F32, expected: F32, eps: F32, msg: String) -> Void
+  t.assert((actual - expected).fabs() <= eps, msg)
+end
+
+def test_vec2_vec3_vec4_ops() -> Void
+  a2 = la.vec2(3.0, 4.0)
+  b2 = la.vec2(1.0, -2.0)
+  t.assert((a2 + b2).approx_eq(la.vec2(4.0, 2.0), 0.000001), "vec2 +")
+  t.assert((a2 - b2).approx_eq(la.vec2(2.0, 6.0), 0.000001), "vec2 -")
+  t.assert((a2 * 2.0).approx_eq(la.vec2(6.0, 8.0), 0.000001), "vec2 *")
+  assert_near(a2.length(), 5.0, 0.000001, "vec2 length")
+  assert_near(a2.dot(b2), -5.0, 0.000001, "vec2 dot")
+  t.assert(a2.normalize().approx_eq(la.vec2(0.6, 0.8), 0.000001), "vec2 normalize")
+  t.assert(a2.lerp(b2, 0.5).approx_eq(la.vec2(2.0, 1.0), 0.000001), "vec2 lerp")
+
+  x_axis = la.vec3(1.0, 0.0, 0.0)
+  y_axis = la.vec3(0.0, 1.0, 0.0)
+  z_axis = x_axis.cross(y_axis)
+  t.assert(z_axis.approx_eq(la.vec3(0.0, 0.0, 1.0), 0.000001), "vec3 cross x*y=z")
+  t.assert(y_axis.cross(x_axis).approx_eq(la.vec3(0.0, 0.0, -1.0), 0.000001), "vec3 cross anticommutative")
+  assert_near(la.vec3(2.0, 3.0, 6.0).length(), 7.0, 0.000001, "vec3 length 2-3-6=7")
+  assert_near(la.vec3(1.0, 2.0, 3.0).dot(la.vec3(4.0, -5.0, 6.0)), 12.0, 0.000001, "vec3 dot")
+  t.assert(la.vec3(0.0, 0.0, 0.0).normalize().approx_eq(la.vec3(0.0, 0.0, 0.0), 0.000001), "vec3 zero normalize safe")
+  t.assert(la.vec3(1.0, 2.0, 3.0).lerp(la.vec3(5.0, 6.0, 7.0), 0.25).approx_eq(la.vec3(2.0, 3.0, 4.0), 0.000001), "vec3 lerp")
+
+  v4 = la.vec4(1.0, 2.0, 2.0, 4.0)
+  assert_near(v4.length(), 5.0, 0.000001, "vec4 length")
+  assert_near(v4.dot(la.vec4(2.0, 0.0, -1.0, 1.0)), 4.0, 0.000001, "vec4 dot")
+  t.assert(v4.normalize().approx_eq(la.vec4(0.2, 0.4, 0.4, 0.8), 0.000001), "vec4 normalize")
+end
+
+def test_mat4_transforms_and_inverse() -> Void
+  id = la.mat4_identity()
+  p = la.vec4(2.0, 3.0, 4.0, 1.0)
+  t.assert(id.mul_vec4(p).approx_eq(p, 0.000001), "identity mul_vec4")
+
+  # Column-major translation check
+  tr = la.mat4_translate(la.vec3(10.0, -5.0, 2.5))
+  assert_near(tr.at(3, 0), 10.0, 0.000001, "column-major tx at m[12]")
+  assert_near(tr.at(3, 1), -5.0, 0.000001, "column-major ty at m[13]")
+  assert_near(tr.at(3, 2), 2.5, 0.000001, "column-major tz at m[14]")
+  t.assert(tr.transform_point(la.vec3(1.0, 2.0, 3.0)).approx_eq(la.vec3(11.0, -3.0, 5.5), 0.000001), "translate point")
+
+  # Scale + rotate_y
+  sc = la.mat4_scale(la.vec3(2.0, 3.0, 4.0))
+  t.assert(sc.transform_point(la.vec3(1.0, 2.0, 3.0)).approx_eq(la.vec3(2.0, 6.0, 12.0), 0.000001), "scale point")
+
+  half_pi = math.half_pi.to_f32
+  ry = la.mat4_rotate_y(half_pi)
+  # Right-handed +90 deg around +Y maps +Z -> +X, +X -> -Z
+  t.assert(ry.transform_dir(la.vec3(0.0, 0.0, 1.0)).approx_eq(la.vec3(1.0, 0.0, 0.0), 0.00001), "rotate_y +Z -> +X")
+  t.assert(ry.transform_dir(la.vec3(1.0, 0.0, 0.0)).approx_eq(la.vec3(0.0, 0.0, -1.0), 0.00001), "rotate_y +X -> -Z")
+
+  # Combined TRS and inverse
+  trs = tr * ry * sc
+  inv_opt = trs.inverse()
+  t.assert(inv_opt != nil, "trs invertible")
+  if inv_opt != nil
+    prod = trs * inv_opt
+    t.assert(prod.approx_eq(id, 0.00001), "trs * inv == identity")
+    pt = la.vec3(1.5, -2.0, 4.0)
+    roundtrip = inv_opt.transform_point(trs.transform_point(pt))
+    t.assert(roundtrip.approx_eq(pt, 0.0001), "inverse transforms point back")
+  end
+
+  # LookAt + Perspective projection numeric checks
+  view = la.mat4_look_at(la.vec3(0.0, 0.0, 5.0), la.vec3(0.0, 0.0, 0.0), la.vec3(0.0, 1.0, 0.0))
+  origin_cam = view.transform_point(la.vec3(0.0, 0.0, 0.0))
+  t.assert(origin_cam.approx_eq(la.vec3(0.0, 0.0, -5.0), 0.00001), "look_at maps origin to (0,0,-5)")
+
+  proj = la.mat4_perspective(half_pi, 2.0, 1.0, 101.0)
+  near_ndc = proj.transform_point(la.vec3(0.0, 0.0, -1.0))
+  far_ndc = proj.transform_point(la.vec3(0.0, 0.0, -101.0))
+  assert_near(near_ndc.z, -1.0, 0.00001, "perspective near plane -> z=-1")
+  assert_near(far_ndc.z, 1.0, 0.00001, "perspective far plane -> z=+1")
+
+  proj_vk = la.mat4_perspective_vk(half_pi, 1.0, 1.0, 101.0)
+  vk_near = proj_vk.transform_point(la.vec3(0.0, 0.0, -1.0))
+  vk_far = proj_vk.transform_point(la.vec3(0.0, 0.0, -101.0))
+  assert_near(vk_near.z, 0.0, 0.00001, "vk perspective near plane -> z=0")
+  assert_near(vk_far.z, 1.0, 0.00001, "vk perspective far plane -> z=1")
+end
+
+def test_quat_and_slerp() -> Void
+  q0 = la.quat_identity()
+  half_pi = math.half_pi.to_f32
+  q90 = la.quat_from_axis_angle(la.vec3(0.0, 2.0, 0.0), half_pi)
+
+  # Quaternion matches rotate_y matrix
+  t.assert(q90.to_mat4().approx_eq(la.mat4_rotate_y(half_pi), 0.00001), "quat to_mat4 matches rotate_y")
+  t.assert(q90.rotate_vec3(la.vec3(0.0, 0.0, 1.0)).approx_eq(la.vec3(1.0, 0.0, 0.0), 0.00001), "quat rotate_vec3")
+
+  # Composition: 45 deg * 45 deg == 90 deg
+  q45 = la.quat_from_axis_angle(la.vec3(0.0, 1.0, 0.0), half_pi * 0.5)
+  t.assert((q45 * q45).approx_eq(q90, 0.00001), "quat mul composes rotations")
+
+  # Slerp at t=0.5 reaches 45 degrees and stays unit length
+  q_mid = q0.slerp(q90, 0.5)
+  assert_near(q_mid.length(), 1.0, 0.000001, "slerp unit length")
+  t.assert(q_mid.approx_eq(q45, 0.00001), "slerp(0, 90, 0.5) == 45 deg")
+
+  # Shortest-path slerp when target quaternion is negated
+  q90_neg = Quat.new(0.0.to_f32 - q90.x, 0.0.to_f32 - q90.y, 0.0.to_f32 - q90.z, 0.0.to_f32 - q90.w)
+  q_mid_neg = q0.slerp(q90_neg, 0.5)
+  t.assert(q_mid_neg.approx_eq(q45, 0.00001), "slerp takes shortest arc")
+end
+
+def test_aabb_and_f64_helpers() -> Void
+  box_a = la.aabb_new(la.vec3(0.0, 0.0, 0.0), la.vec3(4.0, 4.0, 4.0))
+  box_b = la.aabb_from_center_half_extents(la.vec3(5.0, 2.0, 2.0), la.vec3(2.0, 1.0, 1.0))
+  box_c = la.aabb_new(la.vec3(10.0, 0.0, 0.0), la.vec3(12.0, 2.0, 2.0))
+
+  t.assert(box_a.contains(la.vec3(2.0, 2.0, 2.0)), "aabb contains interior")
+  t.assert(box_a.contains(la.vec3(0.0, 4.0, 4.0)), "aabb contains boundary")
+  t.assert(!box_a.contains(la.vec3(4.1, 2.0, 2.0)), "aabb rejects outside")
+  t.assert(box_a.intersects(box_b), "aabb intersects overlapping")
+  t.assert(!box_a.intersects(box_c), "aabb non-intersecting")
+
+  inner = la.aabb_new(la.vec3(1.0, 1.0, 1.0), la.vec3(2.0, 2.0, 2.0))
+  t.assert(box_a.contains_aabb(inner), "aabb contains_aabb")
+
+  merged = box_a.merge(box_c)
+  t.assert(merged.min.approx_eq(la.vec3(0.0, 0.0, 0.0), 0.000001), "merged min")
+  t.assert(merged.max.approx_eq(la.vec3(12.0, 4.0, 4.0), 0.000001), "merged max")
+
+  tbox = box_a.transform(la.mat4_translate(la.vec3(10.0, 0.0, 0.0)))
+  t.assert(tbox.center().approx_eq(la.vec3(12.0, 2.0, 2.0), 0.00001), "aabb transform center")
+
+  # Double-precision conversion check
+  vd = la.vec3(1.0, 2.0, 3.0).to_f64()
+  assert_near(vd.length().to_f32, 14.0.to_f32.sqrt(), 0.000001, "f64 length")
+
+  # Rotate X/Z, ortho, determinant, transpose, Quat conjugate, Mat4d/Quatd/Aabbd
+  rx = la.mat4_rotate_x(math.half_pi.to_f32)
+  t.assert(rx.transform_dir(la.vec3(0.0, 1.0, 0.0)).approx_eq(la.vec3(0.0, 0.0, 1.0), 0.00001), "rotate_x +Y -> +Z")
+  rz = la.mat4_rotate_z(math.half_pi.to_f32)
+  t.assert(rz.transform_dir(la.vec3(1.0, 0.0, 0.0)).approx_eq(la.vec3(0.0, 1.0, 0.0), 0.00001), "rotate_z +X -> +Y")
+  assert_near(rx.determinant(), 1.0, 0.00001, "rotation det == 1")
+  t.assert((rx * rx.transpose()).approx_eq(la.mat4_identity(), 0.00001), "rotation orthogonal M * M^T == I")
+
+  ortho = la.mat4_ortho(-2.0, 2.0, -1.0, 1.0, 0.0, 10.0)
+  t.assert(ortho.transform_point(la.vec3(2.0, -1.0, -10.0)).approx_eq(la.vec3(1.0, -1.0, 1.0), 0.00001), "ortho corner")
+
+  q = la.quat_from_axis_angle(la.vec3(1.0, 0.0, 0.0), 0.7)
+  t.assert((q * q.conjugate()).approx_eq(la.quat_identity(), 0.00001), "quat * conj == identity")
+
+  qd = f64.quatd_from_axis_angle(Vec3d.new(0.0, 1.0, 0.0), math.half_pi)
+  t.assert(qd.to_mat4().approx_eq(f64.mat4d_rotate_y(math.half_pi), 0.000000000001), "quatd to_mat4 matches mat4d_rotate_y")
+  ad = Aabbd.new(Vec3d.new(0.0, 0.0, 0.0), Vec3d.new(1.0, 1.0, 1.0))
+  t.assert(ad.contains(Vec3d.new(0.5, 0.5, 0.5)), "aabbd contains")
+end
+
+def test_small_scale_inverse_and_small_vector_normalize() -> Void
+  # Small uniform scale Mat4 (det = 1e-12) inverts accurately
+  tiny_scale = la.mat4_scale_xyz(0.0001.to_f32, 0.0001.to_f32, 0.0001.to_f32)
+  tiny_inv = tiny_scale.inverse()
+  t.assert(tiny_inv != nil, "mat4_scale_xyz(1e-4) is invertible")
+  if tiny_inv != nil
+    t.assert((tiny_scale * tiny_inv).approx_eq(la.mat4_identity(), 0.00001), "tiny_scale * tiny_inv == identity")
+    t.assert(tiny_inv.at(0, 0) > 9999.0.to_f32 and tiny_inv.at(0, 0) < 10001.0.to_f32, "tiny_inv scale == 1e4")
+  end
+
+  # Genuinely singular matrices return nil
+  sing_zero = la.mat4_scale_xyz(0.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+  t.assert(sing_zero.inverse() == nil, "singular zero-scale Mat4 returns nil")
+  sing_dep = la.mat4_identity()
+  sing_dep.set_at(1, 0, 2.0.to_f32)
+  sing_dep.set_at(1, 1, 0.0.to_f32)
+  sing_dep.set_at(0, 0, 1.0.to_f32)
+  sing_dep.set_at(0, 1, 0.0.to_f32)
+  t.assert(sing_dep.inverse() == nil, "collinear columns Mat4 returns nil")
+
+  # Tiny non-zero F32 vectors and quaternions normalize accurately (not zeroed below 1e-6)
+  eps_small: F32 = 0.0000001.to_f32
+  eps_tiny: F32 = 0.00000000000000000001.to_f32
+  t.assert(la.vec2(eps_small, 0.0).normalize().approx_eq(la.vec2(1.0, 0.0), 0.00001), "vec2 normalize 1e-7")
+  t.assert(la.vec3(0.0, eps_tiny, 0.0).normalize().approx_eq(la.vec3(0.0, 1.0, 0.0), 0.00001), "vec3 normalize 1e-20")
+  t.assert(la.vec4(0.0, 0.0, eps_small, 0.0).normalize().approx_eq(la.vec4(0.0, 0.0, 1.0, 0.0), 0.00001), "vec4 normalize 1e-7")
+  q_small = Quat.new(0.0.to_f32, 0.0.to_f32, eps_tiny, 0.0.to_f32).normalize()
+  t.assert(q_small.approx_eq(Quat.new(0.0.to_f32, 0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.00001), "quat normalize 1e-20")
+  t.assert(Quat.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32).normalize() == la.quat_identity(), "zero quat normalizes to identity")
+
+  # F64 variants: tiny normalize and Mat4d inverse / singular rejection
+  d_tiny: F64 = 0.00000000000000000001
+  d_ultra: F64 = d_tiny * d_tiny
+  t.assert(Vec2d.new(d_tiny, 0.0).normalize().approx_eq(Vec2d.new(1.0, 0.0), 0.000000000001), "vec2d normalize 1e-20")
+  t.assert(Vec3d.new(0.0, d_ultra, 0.0).normalize().approx_eq(Vec3d.new(0.0, 1.0, 0.0), 0.000000000001), "vec3d normalize 1e-40")
+  t.assert(Vec4d.new(0.0, 0.0, 0.0, d_ultra).normalize().approx_eq(Vec4d.new(0.0, 0.0, 0.0, 1.0), 0.000000000001), "vec4d normalize 1e-40")
+  t.assert((Quatd.new(0.0, d_ultra, 0.0, 0.0).normalize().y - 1.0).fabs() < 0.000000000001, "quatd normalize 1e-40")
+
+  sd = f64.mat4d_scale(Vec3d.new(0.0000000001, 0.0000000001, 0.0000000001))
+  sd_inv = sd.inverse()
+  t.assert(sd_inv != nil, "mat4d_scale(1e-10) invertible")
+  if sd_inv != nil
+    t.assert((sd * sd_inv).approx_eq(f64.mat4d_identity(), 0.000000001), "sd * sd_inv == identity")
+  end
+  t.assert(f64.mat4d_scale(Vec3d.new(0.0, 1.0, 1.0)).inverse() == nil, "singular Mat4d returns nil")
+end

@@ -1,0 +1,1640 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# YAML subset parser, typed value model, accessors, and emitter for H.
+
+import "std/hex" as hex
+import "std/math" as math
+import "std/result" as result
+import "std/str" as str
+
+enum YamlValue
+  ynull
+  ybool(Bool)
+  yint(I64)
+  yfloat(F64)
+  ystr(String)
+  yseq(Array[YamlValue])
+  ymap(Array[YamlEntry])
+end
+
+class YamlEntry
+  key: String
+  val: YamlValue
+
+  def initialize(@key: String, @val: YamlValue)
+  end
+end
+
+def y_null() -> YamlValue
+  YamlValue.ynull
+end
+
+def y_bool(b: Bool) -> YamlValue
+  YamlValue.ybool(b)
+end
+
+def y_int(n: I64) -> YamlValue
+  YamlValue.yint(n)
+end
+
+def y_float(x: F64) -> YamlValue
+  YamlValue.yfloat(x)
+end
+
+def y_str(s: String) -> YamlValue
+  YamlValue.ystr(s)
+end
+
+def y_seq(items: Array[YamlValue]) -> YamlValue
+  YamlValue.yseq(items)
+end
+
+def y_map(entries: Array[YamlEntry]) -> YamlValue
+  YamlValue.ymap(entries)
+end
+
+def is_null(v: YamlValue) -> Bool
+  match v
+  when .ynull
+    true
+  else
+    false
+  end
+end
+
+def as_bool(v: YamlValue) -> Bool?
+  match v
+  when .ybool(b)
+    b
+  else
+    nil
+  end
+end
+
+def as_i64(v: YamlValue) -> I64?
+  match v
+  when .yint(n)
+    n
+  else
+    nil
+  end
+end
+
+def as_f64(v: YamlValue) -> F64?
+  match v
+  when .yfloat(f)
+    f
+  when .yint(n)
+    n.to_f64
+  else
+    nil
+  end
+end
+
+def as_str(v: YamlValue) -> String?
+  match v
+  when .ystr(s)
+    s
+  else
+    nil
+  end
+end
+
+def as_seq(v: YamlValue) -> Array[YamlValue]?
+  match v
+  when .yseq(xs)
+    xs
+  else
+    nil
+  end
+end
+
+def as_map(v: YamlValue) -> Array[YamlEntry]?
+  match v
+  when .ymap(es)
+    es
+  else
+    nil
+  end
+end
+
+def map_get(v: YamlValue, key: String) -> YamlValue?
+  es = as_map(v)
+  if es == nil
+    return nil
+  end
+  i = es.len
+  while i > 0
+    i -= 1
+    if es[i].key == key
+      return es[i].val
+    end
+  end
+  nil
+end
+
+def map_get_str(v: YamlValue, key: String) -> String?
+  val = map_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_str(val)
+end
+
+def map_get_i64(v: YamlValue, key: String) -> I64?
+  val = map_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_i64(val)
+end
+
+def map_get_f64(v: YamlValue, key: String) -> F64?
+  val = map_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_f64(val)
+end
+
+def map_get_bool(v: YamlValue, key: String) -> Bool?
+  val = map_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_bool(val)
+end
+
+def map_get_seq(v: YamlValue, key: String) -> Array[YamlValue]?
+  val = map_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_seq(val)
+end
+
+def map_get_map(v: YamlValue, key: String) -> Array[YamlEntry]?
+  val = map_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_map(val)
+end
+
+def seq_len(v: YamlValue) -> Usize
+  xs = as_seq(v)
+  if xs == nil
+    return 0
+  end
+  xs.len
+end
+
+def seq_get(v: YamlValue, idx: Usize) -> YamlValue?
+  xs = as_seq(v)
+  if xs == nil or idx >= xs.len
+    return nil
+  end
+  xs[idx]
+end
+
+# --- Scalar resolution (YAML 1.2 Core Schema subset) ---
+
+def parse_yaml_int(s: String) -> I64?
+  if s.len == 0
+    return nil
+  end
+  if s.len > 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')
+    acc: U64 = 0
+    i: Usize = 2
+    while i < s.len
+      d = hex.hex_digit_val(s[i])
+      if d < 0
+        return nil
+      end
+      if acc > (0x7FFFFFFFFFFFFFFF - d.to_u64) / 16
+        return nil
+      end
+      acc = acc * 16 + d.to_u64
+      i += 1
+    end
+    return acc.to_i64
+  end
+  if s.len > 2 and s[0] == '0' and s[1] == 'o'
+    acc: U64 = 0
+    i: Usize = 2
+    while i < s.len
+      c = s[i]
+      if c < '0' or c > '7'
+        return nil
+      end
+      d = (c - '0').to_u64
+      if acc > (0x7FFFFFFFFFFFFFFF - d) / 8
+        return nil
+      end
+      acc = acc * 8 + d
+      i += 1
+    end
+    return acc.to_i64
+  end
+  str.parse_i64(s)
+end
+
+def parse_yaml_float(s: String) -> F64?
+  if s.len == 0
+    return nil
+  end
+  if s == ".inf" or s == ".Inf" or s == ".INF" or s == "+.inf" or s == "+.Inf" or s == "+.INF"
+    return math.f64_pos_inf()
+  end
+  if s == "-.inf" or s == "-.Inf" or s == "-.INF"
+    return -math.f64_pos_inf()
+  end
+  if s == ".nan" or s == ".NaN" or s == ".NAN"
+    return math.f64_nan()
+  end
+
+  pos: Usize = 0
+  neg = false
+  if s[pos] == '-'
+    neg = true
+    pos += 1
+  elsif s[pos] == '+'
+    pos += 1
+  end
+  if pos >= s.len
+    return nil
+  end
+
+  int_digits: Usize = 0
+  frac_digits: Usize = 0
+  has_dot = false
+  has_exp = false
+  val: F64 = 0.0
+
+  while pos < s.len and s[pos] >= '0' and s[pos] <= '9'
+    val = val * 10.0 + (s[pos] - '0').to_f64
+    int_digits += 1
+    pos += 1
+  end
+
+  if pos < s.len and s[pos] == '.'
+    has_dot = true
+    pos += 1
+    frac: F64 = 0.0
+    frac_pow: F64 = 1.0
+    while pos < s.len and s[pos] >= '0' and s[pos] <= '9'
+      if frac_pow < 100000000000000000000.0
+        frac = frac * 10.0 + (s[pos] - '0').to_f64
+        frac_pow *= 10.0
+      end
+      frac_digits += 1
+      pos += 1
+    end
+    val += frac / frac_pow
+  end
+
+  if int_digits == 0 and frac_digits == 0
+    return nil
+  end
+
+  if pos < s.len and (s[pos] == 'e' or s[pos] == 'E')
+    has_exp = true
+    pos += 1
+    exp_neg = false
+    if pos < s.len and s[pos] == '-'
+      exp_neg = true
+      pos += 1
+    elsif pos < s.len and s[pos] == '+'
+      pos += 1
+    end
+    if pos >= s.len or s[pos] < '0' or s[pos] > '9'
+      return nil
+    end
+    exp: I64 = 0
+    while pos < s.len and s[pos] >= '0' and s[pos] <= '9'
+      if exp < 10000
+        exp = exp * 10 + (s[pos] - '0').to_i64
+      end
+      pos += 1
+    end
+    if val != 0.0
+      rem = exp
+      while rem > 0
+        chunk = rem
+        if chunk > 300
+          chunk = 300
+        end
+        rem -= chunk
+        pow10: F64 = 1.0
+        base10: F64 = 10.0
+        e = chunk
+        while e > 0
+          if (e & 1) != 0
+            pow10 *= base10
+          end
+          e = e >> 1
+          if e > 0
+            base10 *= base10
+          end
+        end
+        if exp_neg
+          val /= pow10
+          if val == 0.0
+            break
+          end
+        else
+          val *= pow10
+          if !math.is_finite_f64(val)
+            return nil
+          end
+        end
+      end
+    end
+  end
+
+  if pos != s.len or (!has_dot and !has_exp)
+    return nil
+  end
+  if !math.is_finite_f64(val)
+    return nil
+  end
+  if neg
+    val = -val
+  end
+  val
+end
+
+def resolve_plain_scalar(raw: String) -> YamlValue
+  if raw.len == 0 or raw == "null" or raw == "Null" or raw == "NULL" or raw == "~"
+    return YamlValue.ynull
+  end
+  if raw == "true" or raw == "True" or raw == "TRUE"
+    return YamlValue.ybool(true)
+  end
+  if raw == "false" or raw == "False" or raw == "FALSE"
+    return YamlValue.ybool(false)
+  end
+  iv = parse_yaml_int(raw)
+  if iv != nil
+    return YamlValue.yint(iv)
+  end
+  fv = parse_yaml_float(raw)
+  if fv != nil
+    return YamlValue.yfloat(fv)
+  end
+  YamlValue.ystr(raw)
+end
+
+def push_utf8_cp(out: Array[U8], cp: U32) -> Void
+  if cp <= 0x7F
+    out.push(cp.to_u8)
+  elsif cp <= 0x7FF
+    out.push((0xC0 | ((cp >> 6) & 0x1F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  elsif cp <= 0xFFFF
+    out.push((0xE0 | ((cp >> 12) & 0x0F)).to_u8)
+    out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  elsif cp <= 0x10FFFF
+    out.push((0xF0 | ((cp >> 18) & 0x07)).to_u8)
+    out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8)
+    out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  else
+    out.push(0xEF)
+    out.push(0xBF)
+    out.push(0xBD)
+  end
+end
+
+# --- Parser ---
+
+class YamlParser
+  src: String
+  pos: Usize
+  depth: I32
+
+  def initialize(@src: String)
+    @pos = 0
+    @depth = 0
+  end
+
+  def line_at(p: Usize) -> I64
+    ln: I64 = 1
+    i: Usize = 0
+    while i < p and i < @src.len
+      if @src[i] == '\n'
+        ln += 1
+      end
+      i += 1
+    end
+    ln
+  end
+
+  def current_col() -> I64
+    p = @pos
+    while p > 0 and @src[p - 1] != '\n'
+      p -= 1
+    end
+    (@pos - p).to_i64
+  end
+
+  def is_eol_at(p: Usize) -> Bool
+    p >= @src.len or @src[p] == '\n' or @src[p] == '\r'
+  end
+
+  def is_horiz_space(c: U8) -> Bool
+    c == ' ' or c == '\t'
+  end
+
+  def skip_horiz_spaces() -> Void
+    while @pos < @src.len and self.is_horiz_space(@src[@pos])
+      @pos += 1
+    end
+  end
+
+  def consume_eol_bytes() -> Void
+    if @pos < @src.len and @src[@pos] == '\r'
+      @pos += 1
+    end
+    if @pos < @src.len and @src[@pos] == '\n'
+      @pos += 1
+    end
+  end
+
+  def consume_comment_to_eol() -> Void
+    if @pos < @src.len and @src[@pos] == '#'
+      while @pos < @src.len and @src[@pos] != '\n' and @src[@pos] != '\r'
+        @pos += 1
+      end
+    end
+  end
+
+  def consume_eol_or_comment() -> Result[Bool, String]
+    self.skip_horiz_spaces()
+    if @pos < @src.len and @src[@pos] == '#'
+      self.consume_comment_to_eol()
+    end
+    if @pos < @src.len and @src[@pos] != '\n' and @src[@pos] != '\r'
+      return Result[Bool, String].err("yaml: unexpected trailing token on line #{self.line_at(@pos)}")
+    end
+    self.consume_eol_bytes()
+    Result[Bool, String].ok(true)
+  end
+
+  def skip_empty_and_comment_lines() -> Result[Bool, String]
+    while @pos < @src.len
+      line_start = @pos
+      p = line_start
+      while p < @src.len and @src[p] == ' '
+        p += 1
+      end
+      if p < @src.len and @src[p] == '\t'
+        # Check if rest of line is blank or comment; tabs before content are illegal indentation
+        q = p
+        while q < @src.len and (@src[q] == ' ' or @src[q] == '\t')
+          q += 1
+        end
+        if q < @src.len and @src[q] != '\n' and @src[q] != '\r' and @src[q] != '#'
+          return Result[Bool, String].err("yaml: tab character is not allowed in indentation on line #{self.line_at(q)}")
+        end
+        @pos = q
+        self.consume_comment_to_eol()
+        self.consume_eol_bytes()
+        next
+      end
+      if p >= @src.len
+        @pos = p
+        return Result[Bool, String].ok(true)
+      end
+      if @src[p] == '#'
+        @pos = p
+        self.consume_comment_to_eol()
+        self.consume_eol_bytes()
+        next
+      end
+      if @src[p] == '\r' or @src[p] == '\n'
+        @pos = p
+        self.consume_eol_bytes()
+        next
+      end
+      @pos = p
+      return Result[Bool, String].ok(true)
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def is_seq_dash_at(p: Usize) -> Bool
+    if p >= @src.len or @src[p] != '-'
+      return false
+    end
+    if p + 1 >= @src.len
+      return true
+    end
+    nxt = @src[p + 1]
+    nxt == ' ' or nxt == '\t' or nxt == '\r' or nxt == '\n'
+  end
+
+  def is_doc_marker_at(p: Usize, ch: U8) -> Bool
+    if p + 3 > @src.len
+      return false
+    end
+    if @src[p] != ch or @src[p + 1] != ch or @src[p + 2] != ch
+      return false
+    end
+    if p + 3 == @src.len
+      return true
+    end
+    nxt = @src[p + 3]
+    nxt == ' ' or nxt == '\t' or nxt == '\r' or nxt == '\n'
+  end
+
+  def parse_hex_n(count: Usize) -> Result[U32, String]
+    if @pos + count > @src.len
+      return Result[U32, String].err("yaml: truncated hex escape on line #{self.line_at(@pos)}")
+    end
+    cp: U32 = 0
+    k: Usize = 0
+    while k < count
+      d = hex.hex_digit_val(@src[@pos + k])
+      if d < 0
+        return Result[U32, String].err("yaml: invalid hex escape on line #{self.line_at(@pos)}")
+      end
+      cp = cp * 16 + d.to_u32
+      k += 1
+    end
+    @pos += count
+    Result[U32, String].ok(cp)
+  end
+
+  def parse_double_quoted() -> Result[String, String]
+    start_ln = self.line_at(@pos)
+    @pos += 1
+    out = Array[U8].new()
+    while @pos < @src.len
+      c = @src[@pos]
+      @pos += 1
+      if c == '"'
+        return Result[String, String].ok(out.as_slice.to_string)
+      end
+      if c == '\r' or c == '\n'
+        # Multiline line-folding inside double-quoted scalar
+        if c == '\r' and @pos < @src.len and @src[@pos] == '\n'
+          @pos += 1
+        end
+        # Trim trailing spaces before newline
+        while out.len > 0 and (out[out.len - 1] == ' ' or out[out.len - 1] == '\t')
+          _ = out.pop
+        end
+        blank_lines: I64 = 0
+        while @pos < @src.len
+          while @pos < @src.len and (@src[@pos] == ' ' or @src[@pos] == '\t')
+            @pos += 1
+          end
+          if @pos < @src.len and (@src[@pos] == '\r' or @src[@pos] == '\n')
+            if @src[@pos] == '\r'
+              @pos += 1
+            end
+            if @pos < @src.len and @src[@pos] == '\n'
+              @pos += 1
+            end
+            blank_lines += 1
+          else
+            break
+          end
+        end
+        if blank_lines == 0
+          out.push(' ')
+        else
+          bi: I64 = 0
+          while bi < blank_lines
+            out.push('\n')
+            bi += 1
+          end
+        end
+        next
+      end
+      if c == '\\'
+        if @pos >= @src.len
+          return Result[String, String].err("yaml: unterminated escape on line #{start_ln}")
+        end
+        esc = @src[@pos]
+        @pos += 1
+        if esc == '"'
+          out.push('"')
+        elsif esc == '\\'
+          out.push('\\')
+        elsif esc == '/'
+          out.push('/')
+        elsif esc == 'n'
+          out.push('\n')
+        elsif esc == 'r'
+          out.push('\r')
+        elsif esc == 't'
+          out.push('\t')
+        elsif esc == 'b'
+          out.push(8)
+        elsif esc == 'f'
+          out.push(12)
+        elsif esc == 'a'
+          out.push(7)
+        elsif esc == 'v'
+          out.push(11)
+        elsif esc == 'e'
+          out.push(27)
+        elsif esc == '0'
+          out.push(0)
+        elsif esc == ' '
+          out.push(' ')
+        elsif esc == 'x'
+          cp = self.parse_hex_n(2)?
+          push_utf8_cp(out, cp)
+        elsif esc == 'u'
+          cp = self.parse_hex_n(4)?
+          push_utf8_cp(out, cp)
+        elsif esc == 'U'
+          cp = self.parse_hex_n(8)?
+          push_utf8_cp(out, cp)
+        elsif esc == '\r' or esc == '\n'
+          if esc == '\r' and @pos < @src.len and @src[@pos] == '\n'
+            @pos += 1
+          end
+          while @pos < @src.len and (@src[@pos] == ' ' or @src[@pos] == '\t')
+            @pos += 1
+          end
+        else
+          return Result[String, String].err("yaml: unknown escape '\\#{esc}' on line #{self.line_at(@pos)}")
+        end
+      else
+        out.push(c)
+      end
+    end
+    Result[String, String].err("yaml: unterminated double-quoted string starting on line #{start_ln}")
+  end
+
+  def parse_single_quoted() -> Result[String, String]
+    start_ln = self.line_at(@pos)
+    @pos += 1
+    out = Array[U8].new()
+    while @pos < @src.len
+      c = @src[@pos]
+      @pos += 1
+      if c == '\''
+        if @pos < @src.len and @src[@pos] == '\''
+          out.push('\'')
+          @pos += 1
+        else
+          return Result[String, String].ok(out.as_slice.to_string)
+        end
+      elsif c == '\r' or c == '\n'
+        if c == '\r' and @pos < @src.len and @src[@pos] == '\n'
+          @pos += 1
+        end
+        while out.len > 0 and (out[out.len - 1] == ' ' or out[out.len - 1] == '\t')
+          _ = out.pop
+        end
+        blank_lines: I64 = 0
+        while @pos < @src.len
+          while @pos < @src.len and (@src[@pos] == ' ' or @src[@pos] == '\t')
+            @pos += 1
+          end
+          if @pos < @src.len and (@src[@pos] == '\r' or @src[@pos] == '\n')
+            if @src[@pos] == '\r'
+              @pos += 1
+            end
+            if @pos < @src.len and @src[@pos] == '\n'
+              @pos += 1
+            end
+            blank_lines += 1
+          else
+            break
+          end
+        end
+        if blank_lines == 0
+          out.push(' ')
+        else
+          bi: I64 = 0
+          while bi < blank_lines
+            out.push('\n')
+            bi += 1
+          end
+        end
+      else
+        out.push(c)
+      end
+    end
+    Result[String, String].err("yaml: unterminated single-quoted string starting on line #{start_ln}")
+  end
+
+  def looks_like_block_map_entry() -> Bool
+    save = @pos
+    res = false
+    if @pos < @src.len
+      c = @src[@pos]
+      if c == '"'
+        q = self.parse_double_quoted()
+        match q
+        when .ok(_)
+          self.skip_horiz_spaces()
+          if @pos < @src.len and @src[@pos] == ':'
+            res = (@pos + 1 >= @src.len) or self.is_horiz_space(@src[@pos + 1]) or self.is_eol_at(@pos + 1)
+          end
+        when .err(_)
+          res = false
+        end
+      elsif c == '\''
+        q = self.parse_single_quoted()
+        match q
+        when .ok(_)
+          self.skip_horiz_spaces()
+          if @pos < @src.len and @src[@pos] == ':'
+            res = (@pos + 1 >= @src.len) or self.is_horiz_space(@src[@pos + 1]) or self.is_eol_at(@pos + 1)
+          end
+        when .err(_)
+          res = false
+        end
+      elsif c != '[' and c != '{' and c != '|' and c != '>' and !self.is_seq_dash_at(@pos)
+        p = @pos
+        while p < @src.len and @src[p] != '\r' and @src[p] != '\n'
+          if @src[p] == '#' and (p == @pos or self.is_horiz_space(@src[p - 1]))
+            break
+          end
+          if @src[p] == ':'
+            if p + 1 >= @src.len or self.is_horiz_space(@src[p + 1]) or self.is_eol_at(p + 1)
+              res = true
+              break
+            end
+          end
+          p += 1
+        end
+      end
+    end
+    @pos = save
+    res
+  end
+
+  def parse_block_map_key() -> Result[String, String]
+    if @pos >= @src.len
+      return Result[String, String].err("yaml: unexpected EOF expecting mapping key")
+    end
+    c = @src[@pos]
+    key = ""
+    if c == '"'
+      key = self.parse_double_quoted()?
+      self.skip_horiz_spaces()
+    elsif c == '\''
+      key = self.parse_single_quoted()?
+      self.skip_horiz_spaces()
+    else
+      start = @pos
+      while @pos < @src.len and @src[@pos] != '\r' and @src[@pos] != '\n'
+        if @src[@pos] == ':'
+          if @pos + 1 >= @src.len or self.is_horiz_space(@src[@pos + 1]) or self.is_eol_at(@pos + 1)
+            break
+          end
+        end
+        @pos += 1
+      end
+      key = str.trim(@src.slice(start, @pos).to_string)
+    end
+    if @pos >= @src.len or @src[@pos] != ':'
+      return Result[String, String].err("yaml: expected ':' after mapping key on line #{self.line_at(@pos)}")
+    end
+    @pos += 1
+    self.skip_horiz_spaces()
+    Result[String, String].ok(key)
+  end
+
+  def parse_plain_block_scalar() -> String
+    start = @pos
+    end_pos = @pos
+    while @pos < @src.len and @src[@pos] != '\r' and @src[@pos] != '\n'
+      if @src[@pos] == '#' and (@pos == start or self.is_horiz_space(@src[@pos - 1]))
+        break
+      end
+      @pos += 1
+      end_pos = @pos
+    end
+    raw = str.trim(@src.slice(start, end_pos).to_string)
+    raw
+  end
+
+  def parse_block_scalar(parent_indent: I64) -> Result[YamlValue, String]
+    folded = (@src[@pos] == '>')
+    @pos += 1
+    chomp: I32 = 0 # 0 = clip, -1 = strip, 1 = keep
+    explicit_indent: I64 = 0
+    seen_chomp = false
+    seen_indent = false
+    while @pos < @src.len and @src[@pos] != '\r' and @src[@pos] != '\n'
+      ch = @src[@pos]
+      if ch == ' ' or ch == '\t' or ch == '#'
+        break
+      elsif ch == '-' and !seen_chomp
+        chomp = -1
+        seen_chomp = true
+        @pos += 1
+      elsif ch == '+' and !seen_chomp
+        chomp = 1
+        seen_chomp = true
+        @pos += 1
+      elsif ch >= '1' and ch <= '9' and !seen_indent
+        explicit_indent = (ch - '0').to_i64
+        seen_indent = true
+        @pos += 1
+      else
+        return Result[YamlValue, String].err("yaml: invalid block scalar header on line #{self.line_at(@pos)}")
+      end
+    end
+    _ = self.consume_eol_or_comment()?
+
+    block_indent: I64 = 0
+    if explicit_indent > 0
+      if parent_indent < 0
+        block_indent = explicit_indent
+      else
+        block_indent = parent_indent + explicit_indent
+      end
+    end
+
+    lines = Array[String].new()
+    is_blank = Array[Bool].new()
+    more_indented = Array[Bool].new()
+    max_leading_blank_spaces: I64 = -1
+    leading_blank_count: I64 = 0
+    have_indent = (explicit_indent > 0)
+
+    while @pos < @src.len
+      line_start = @pos
+      p = line_start
+      spaces: I64 = 0
+      while p < @src.len and @src[p] == ' '
+        spaces += 1
+        p += 1
+      end
+      blank_here = (p >= @src.len or @src[p] == '\r' or @src[p] == '\n')
+      if !blank_here and @src[p] == '\t' and (!have_indent or spaces < block_indent)
+        return Result[YamlValue, String].err("yaml: tab character is not allowed in indentation on line #{self.line_at(p)}")
+      end
+
+      if !have_indent
+        if blank_here
+          if spaces > max_leading_blank_spaces
+            max_leading_blank_spaces = spaces
+          end
+          leading_blank_count += 1
+          @pos = p
+          self.consume_eol_bytes()
+          next
+        end
+        if spaces <= parent_indent
+          @pos = line_start
+          break
+        end
+        if max_leading_blank_spaces > spaces
+          return Result[YamlValue, String].err("yaml: leading blank line more indented than block scalar on line #{self.line_at(line_start)}")
+        end
+        block_indent = spaces
+        have_indent = true
+        bi: I64 = 0
+        while bi < leading_blank_count
+          lines.push("")
+          is_blank.push(true)
+          more_indented.push(false)
+          bi += 1
+        end
+      end
+
+      if !blank_here and spaces < block_indent
+        @pos = line_start
+        break
+      end
+
+      # Scan to EOL
+      eol = p
+      while eol < @src.len and @src[eol] != '\r' and @src[eol] != '\n'
+        eol += 1
+      end
+
+      if blank_here
+        if spaces > block_indent
+          extra_start = line_start + block_indent.to_usize
+          lines.push(@src.slice(extra_start, p).to_string)
+          is_blank.push(false)
+          more_indented.push(true)
+        else
+          lines.push("")
+          is_blank.push(true)
+          more_indented.push(false)
+        end
+      else
+        content_start = line_start + block_indent.to_usize
+        lines.push(@src.slice(content_start, eol).to_string)
+        is_blank.push(false)
+        more_indented.push(spaces > block_indent)
+      end
+
+      @pos = eol
+      self.consume_eol_bytes()
+    end
+
+    if !have_indent and lines.len == 0
+      if chomp == 1 and leading_blank_count > 0
+        kept = ""
+        ki: I64 = 0
+        while ki < leading_blank_count
+          kept = kept + "\n"
+          ki += 1
+        end
+        return Result[YamlValue, String].ok(YamlValue.ystr(kept))
+      end
+      return Result[YamlValue, String].ok(YamlValue.ystr(""))
+    end
+
+    # Find last non-blank line
+    last_non_blank: I64 = -1
+    idx: I64 = 0
+    while idx < lines.len.to_i64
+      if !is_blank[idx.to_usize]
+        last_non_blank = idx
+      end
+      idx += 1
+    end
+
+    if last_non_blank < 0
+      if chomp == 1
+        kept = ""
+        ki: Usize = 0
+        while ki < lines.len
+          kept = kept + "\n"
+          ki += 1
+        end
+        return Result[YamlValue, String].ok(YamlValue.ystr(kept))
+      end
+      return Result[YamlValue, String].ok(YamlValue.ystr(""))
+    end
+
+    out = Array[U8].new()
+    limit = (last_non_blank + 1).to_usize
+    if !folded
+      li: Usize = 0
+      while li < limit
+        if li > 0
+          out.push('\n')
+        end
+        s = lines[li]
+        si: Usize = 0
+        while si < s.len
+          out.push(s[si])
+          si += 1
+        end
+        li += 1
+      end
+    else
+      li: Usize = 0
+      while li < limit
+        if is_blank[li]
+          # Count consecutive blank lines
+          b_count: Usize = 0
+          while li < limit and is_blank[li]
+            b_count += 1
+            li += 1
+          end
+          prev_more = (li > b_count) and more_indented[li - b_count - 1]
+          next_more = (li < limit) and more_indented[li]
+          n_breaks = b_count
+          if prev_more or next_more
+            n_breaks += 1
+          end
+          nb: Usize = 0
+          while nb < n_breaks
+            out.push('\n')
+            nb += 1
+          end
+        else
+          if li > 0 and !is_blank[li - 1]
+            if more_indented[li] or more_indented[li - 1]
+              out.push('\n')
+            else
+              out.push(' ')
+            end
+          end
+          s = lines[li]
+          si: Usize = 0
+          while si < s.len
+            out.push(s[si])
+            si += 1
+          end
+          li += 1
+        end
+      end
+    end
+
+    if chomp == 0
+      out.push('\n')
+    elsif chomp == 1
+      out.push('\n')
+      ti = limit
+      while ti < lines.len
+        out.push('\n')
+        ti += 1
+      end
+    end
+    Result[YamlValue, String].ok(YamlValue.ystr(out.as_slice.to_string))
+  end
+
+  def skip_flow_ws() -> Result[Bool, String]
+    while @pos < @src.len
+      c = @src[@pos]
+      if c == ' ' or c == '\t' or c == '\r' or c == '\n'
+        @pos += 1
+      elsif c == '#'
+        self.consume_comment_to_eol()
+      else
+        break
+      end
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def parse_flow_plain_scalar(stop_colon: Bool) -> String
+    start = @pos
+    end_pos = @pos
+    while @pos < @src.len
+      c = @src[@pos]
+      if c == ',' or c == ']' or c == 125 or c == '[' or c == 123 or c == '\r' or c == '\n'
+        break
+      end
+      if c == '#' and (@pos == start or self.is_horiz_space(@src[@pos - 1]))
+        break
+      end
+      if stop_colon and c == ':'
+        if @pos + 1 >= @src.len or self.is_horiz_space(@src[@pos + 1]) or @src[@pos + 1] == ',' or @src[@pos + 1] == 125 or @src[@pos + 1] == ']'
+          break
+        end
+      end
+      @pos += 1
+      end_pos = @pos
+    end
+    str.trim(@src.slice(start, end_pos).to_string)
+  end
+
+  def parse_flow_value() -> Result[YamlValue, String]
+    if @depth >= 256
+      return Result[YamlValue, String].err("yaml: maximum nesting depth (256) exceeded")
+    end
+    _ = self.skip_flow_ws()?
+    if @pos >= @src.len
+      return Result[YamlValue, String].err("yaml: unexpected end of flow collection")
+    end
+    c = @src[@pos]
+    if c == '['
+      return self.parse_flow_seq()
+    elsif c == 123
+      return self.parse_flow_map()
+    elsif c == '"'
+      s = self.parse_double_quoted()?
+      return Result[YamlValue, String].ok(YamlValue.ystr(s))
+    elsif c == '\''
+      s = self.parse_single_quoted()?
+      return Result[YamlValue, String].ok(YamlValue.ystr(s))
+    end
+    raw = self.parse_flow_plain_scalar(false)
+    Result[YamlValue, String].ok(resolve_plain_scalar(raw))
+  end
+
+  def parse_flow_seq() -> Result[YamlValue, String]
+    start_ln = self.line_at(@pos)
+    @pos += 1
+    @depth += 1
+    items = Array[YamlValue].new()
+    _ = self.skip_flow_ws()?
+    if @pos < @src.len and @src[@pos] == ']'
+      @pos += 1
+      @depth -= 1
+      return Result[YamlValue, String].ok(YamlValue.yseq(items))
+    end
+    while @pos < @src.len
+      _ = self.skip_flow_ws()?
+      if @pos < @src.len and @src[@pos] == ']'
+        @pos += 1
+        @depth -= 1
+        return Result[YamlValue, String].ok(YamlValue.yseq(items))
+      end
+      if @pos < @src.len and @src[@pos] == ','
+        @depth -= 1
+        return Result[YamlValue, String].err("yaml: unexpected ',' in flow sequence on line #{self.line_at(@pos)}")
+      end
+      val = self.parse_flow_value()?
+      items.push(val)
+      _ = self.skip_flow_ws()?
+      if @pos < @src.len and @src[@pos] == ','
+        @pos += 1
+      elsif @pos < @src.len and @src[@pos] == ']'
+        @pos += 1
+        @depth -= 1
+        return Result[YamlValue, String].ok(YamlValue.yseq(items))
+      else
+        @depth -= 1
+        return Result[YamlValue, String].err("yaml: expected ',' or ']' in flow sequence on line #{self.line_at(@pos)}")
+      end
+    end
+    @depth -= 1
+    Result[YamlValue, String].err("yaml: unterminated flow sequence starting on line #{start_ln}")
+  end
+
+  def parse_flow_map() -> Result[YamlValue, String]
+    start_ln = self.line_at(@pos)
+    @pos += 1
+    @depth += 1
+    entries = Array[YamlEntry].new()
+    _ = self.skip_flow_ws()?
+    if @pos < @src.len and @src[@pos] == 125
+      @pos += 1
+      @depth -= 1
+      return Result[YamlValue, String].ok(YamlValue.ymap(entries))
+    end
+    while @pos < @src.len
+      _ = self.skip_flow_ws()?
+      if @pos < @src.len and @src[@pos] == 125
+        @pos += 1
+        @depth -= 1
+        return Result[YamlValue, String].ok(YamlValue.ymap(entries))
+      end
+      if @pos >= @src.len
+        break
+      end
+      kc = @src[@pos]
+      key = ""
+      if kc == '"'
+        key = self.parse_double_quoted()?
+      elsif kc == '\''
+        key = self.parse_single_quoted()?
+      elsif kc == ',' or kc == ':' or kc == ']' or kc == 125
+        @depth -= 1
+        return Result[YamlValue, String].err("yaml: expected key in flow mapping on line #{self.line_at(@pos)}")
+      else
+        key = self.parse_flow_plain_scalar(true)
+      end
+      _ = self.skip_flow_ws()?
+      if @pos >= @src.len or @src[@pos] != ':'
+        @depth -= 1
+        return Result[YamlValue, String].err("yaml: expected ':' in flow mapping on line #{self.line_at(@pos)}")
+      end
+      @pos += 1
+      _ = self.skip_flow_ws()?
+      val = YamlValue.ynull
+      if @pos < @src.len and @src[@pos] != ',' and @src[@pos] != 125
+        val = self.parse_flow_value()?
+      end
+      entries.push(YamlEntry.new(key, val))
+      _ = self.skip_flow_ws()?
+      if @pos < @src.len and @src[@pos] == ','
+        @pos += 1
+      elsif @pos < @src.len and @src[@pos] == 125
+        @pos += 1
+        @depth -= 1
+        return Result[YamlValue, String].ok(YamlValue.ymap(entries))
+      else
+        @depth -= 1
+        return Result[YamlValue, String].err("yaml: expected ',' or '}' in flow mapping on line #{self.line_at(@pos)}")
+      end
+    end
+    @depth -= 1
+    Result[YamlValue, String].err("yaml: unterminated flow mapping starting on line #{start_ln}")
+  end
+
+  def parse_inline_value(parent_indent: I64) -> Result[YamlValue, String]
+    self.skip_horiz_spaces()
+    if @pos >= @src.len
+      return Result[YamlValue, String].ok(YamlValue.ynull)
+    end
+    c = @src[@pos]
+    if c == '|' or c == '>'
+      return self.parse_block_scalar(parent_indent)
+    elsif c == '['
+      v = self.parse_flow_seq()?
+      _ = self.consume_eol_or_comment()?
+      return Result[YamlValue, String].ok(v)
+    elsif c == 123
+      v = self.parse_flow_map()?
+      _ = self.consume_eol_or_comment()?
+      return Result[YamlValue, String].ok(v)
+    elsif c == '"'
+      s = self.parse_double_quoted()?
+      _ = self.consume_eol_or_comment()?
+      return Result[YamlValue, String].ok(YamlValue.ystr(s))
+    elsif c == '\''
+      s = self.parse_single_quoted()?
+      _ = self.consume_eol_or_comment()?
+      return Result[YamlValue, String].ok(YamlValue.ystr(s))
+    end
+    raw = self.parse_plain_block_scalar()
+    _ = self.consume_eol_or_comment()?
+    Result[YamlValue, String].ok(resolve_plain_scalar(raw))
+  end
+
+  def parse_block_map(map_indent: I64) -> Result[YamlValue, String]
+    if @depth >= 256
+      return Result[YamlValue, String].err("yaml: maximum nesting depth (256) exceeded")
+    end
+    @depth += 1
+    entries = Array[YamlEntry].new()
+    first = true
+    while true
+      if !first
+        _ = self.skip_empty_and_comment_lines()?
+        if @pos >= @src.len or self.is_doc_marker_at(@pos, '.')
+          break
+        end
+        col = self.current_col()
+        if col < map_indent
+          break
+        end
+        if col > map_indent
+          @depth -= 1
+          return Result[YamlValue, String].err("yaml: invalid indentation in mapping on line #{self.line_at(@pos)}")
+        end
+        if !self.looks_like_block_map_entry()
+          @depth -= 1
+          return Result[YamlValue, String].err("yaml: expected mapping key on line #{self.line_at(@pos)}")
+        end
+      end
+      first = false
+
+      key = self.parse_block_map_key()?
+      val = YamlValue.ynull
+      if @pos >= @src.len or @src[@pos] == '#' or self.is_eol_at(@pos)
+        _ = self.consume_eol_or_comment()?
+        _ = self.skip_empty_and_comment_lines()?
+        if @pos < @src.len and !self.is_doc_marker_at(@pos, '.')
+          next_col = self.current_col()
+          if next_col > map_indent
+            val = self.parse_block_value(next_col)?
+          elsif next_col == map_indent and self.is_seq_dash_at(@pos)
+            val = self.parse_block_seq(next_col)?
+          end
+        end
+      else
+        val = self.parse_inline_value(map_indent)?
+      end
+      entries.push(YamlEntry.new(key, val))
+    end
+    @depth -= 1
+    Result[YamlValue, String].ok(YamlValue.ymap(entries))
+  end
+
+  def parse_block_seq(seq_indent: I64) -> Result[YamlValue, String]
+    if @depth >= 256
+      return Result[YamlValue, String].err("yaml: maximum nesting depth (256) exceeded")
+    end
+    @depth += 1
+    items = Array[YamlValue].new()
+    first = true
+    while true
+      if !first
+        _ = self.skip_empty_and_comment_lines()?
+        if @pos >= @src.len or self.is_doc_marker_at(@pos, '.')
+          break
+        end
+        col = self.current_col()
+        if col < seq_indent
+          break
+        end
+        if col > seq_indent
+          @depth -= 1
+          return Result[YamlValue, String].err("yaml: invalid indentation in sequence on line #{self.line_at(@pos)}")
+        end
+        if !self.is_seq_dash_at(@pos)
+          break
+        end
+      end
+      first = false
+
+      @pos += 1
+      self.skip_horiz_spaces()
+
+      item = YamlValue.ynull
+      if @pos >= @src.len or @src[@pos] == '#' or self.is_eol_at(@pos)
+        _ = self.consume_eol_or_comment()?
+        _ = self.skip_empty_and_comment_lines()?
+        if @pos < @src.len and !self.is_doc_marker_at(@pos, '.')
+          next_col = self.current_col()
+          if next_col > seq_indent
+            item = self.parse_block_value(next_col)?
+          end
+        end
+      elsif self.is_seq_dash_at(@pos)
+        item_col = self.current_col()
+        item = self.parse_block_seq(item_col)?
+      elsif self.looks_like_block_map_entry()
+        item_col = self.current_col()
+        item = self.parse_block_map(item_col)?
+      else
+        item = self.parse_inline_value(seq_indent)?
+      end
+      items.push(item)
+    end
+    @depth -= 1
+    Result[YamlValue, String].ok(YamlValue.yseq(items))
+  end
+
+  def parse_block_value(col: I64) -> Result[YamlValue, String]
+    if self.is_seq_dash_at(@pos)
+      return self.parse_block_seq(col)
+    end
+    if self.looks_like_block_map_entry()
+      return self.parse_block_map(col)
+    end
+    self.parse_inline_value(col - 1)
+  end
+
+  def parse_document() -> Result[YamlValue, String]
+    _ = self.skip_empty_and_comment_lines()?
+    if @pos >= @src.len
+      return Result[YamlValue, String].ok(YamlValue.ynull)
+    end
+    if self.is_doc_marker_at(@pos, '-')
+      @pos += 3
+      self.skip_horiz_spaces()
+      if @pos < @src.len and @src[@pos] != '#' and !self.is_eol_at(@pos)
+        v = self.parse_inline_value(-1)?
+        _ = self.skip_empty_and_comment_lines()?
+        if @pos < @src.len and self.is_doc_marker_at(@pos, '.')
+          @pos += 3
+          _ = self.consume_eol_or_comment()?
+        end
+        _ = self.skip_empty_and_comment_lines()?
+        if @pos < @src.len
+          return Result[YamlValue, String].err("yaml: unexpected trailing content on line #{self.line_at(@pos)}")
+        end
+        return Result[YamlValue, String].ok(v)
+      end
+      _ = self.consume_eol_or_comment()?
+      _ = self.skip_empty_and_comment_lines()?
+    end
+    if @pos >= @src.len or self.is_doc_marker_at(@pos, '.')
+      if @pos < @src.len
+        @pos += 3
+        _ = self.consume_eol_or_comment()?
+      end
+      return Result[YamlValue, String].ok(YamlValue.ynull)
+    end
+
+    col = self.current_col()
+    val = self.parse_block_value(col)?
+    _ = self.skip_empty_and_comment_lines()?
+    if @pos < @src.len and self.is_doc_marker_at(@pos, '.')
+      @pos += 3
+      _ = self.consume_eol_or_comment()?
+      _ = self.skip_empty_and_comment_lines()?
+    end
+    if @pos < @src.len
+      return Result[YamlValue, String].err("yaml: unexpected content or invalid indentation on line #{self.line_at(@pos)}")
+    end
+    Result[YamlValue, String].ok(val)
+  end
+end
+
+def parse(src: String) -> Result[YamlValue, String]
+  p = YamlParser.new(src)
+  p.parse_document()
+end
+
+# --- YAML Emitter ---
+
+def push_str(buf: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    buf.push(s[i])
+    i += 1
+  end
+end
+
+def push_indent(buf: Array[U8], spaces: I32) -> Void
+  i: I32 = 0
+  while i < spaces
+    buf.push(' ')
+    i += 1
+  end
+end
+
+def nibble_hex(v: U8) -> U8
+  if v < 10
+    return '0' + v
+  end
+  'a' + (v - 10)
+end
+
+def needs_quotes(s: String, is_key: Bool) -> Bool
+  if s.len == 0
+    return true
+  end
+  if s[0] == ' ' or s[0] == '\t' or s[s.len - 1] == ' ' or s[s.len - 1] == '\t'
+    return true
+  end
+  if s == "~" or s == "null" or s == "Null" or s == "NULL" or \
+     s == "true" or s == "True" or s == "TRUE" or \
+     s == "false" or s == "False" or s == "FALSE"
+    return true
+  end
+  if s.len >= 3 and ((s[0] == '.' and s[1] == '.' and s[2] == '.') or (s[0] == '-' and s[1] == '-' and s[2] == '-'))
+    if s.len == 3 or s[3] == ' ' or s[3] == '\t' or s[3] == '\r' or s[3] == '\n'
+      return true
+    end
+  end
+  if parse_yaml_int(s) != nil or parse_yaml_float(s) != nil
+    return true
+  end
+  first = s[0]
+  if first == '-' or first == '?' or first == ':' or first == ',' or first == '[' or \
+     first == ']' or first == 123 or first == 125 or first == '#' or first == '&' or \
+     first == '*' or first == '!' or first == '|' or first == '>' or first == '\'' or \
+     first == '"' or first == '%' or first == '@' or first == '`'
+    return true
+  end
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c < 0x20 or c == 0x7F or c == '"' or c == '\\'
+      return true
+    end
+    if c == '#' and i > 0 and (s[i - 1] == ' ' or s[i - 1] == '\t')
+      return true
+    end
+    if c == ':'
+      if is_key or i + 1 >= s.len or s[i + 1] == ' ' or s[i + 1] == '\t'
+        return true
+      end
+    end
+    i += 1
+  end
+  false
+end
+
+def emit_double_quoted(buf: Array[U8], s: String) -> Void
+  buf.push('"')
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '"'
+      push_str(buf, "\\\"")
+    elsif c == '\\'
+      push_str(buf, "\\\\")
+    elsif c == '\n'
+      push_str(buf, "\\n")
+    elsif c == '\r'
+      push_str(buf, "\\r")
+    elsif c == '\t'
+      push_str(buf, "\\t")
+    elsif c == 8
+      push_str(buf, "\\b")
+    elsif c == 12
+      push_str(buf, "\\f")
+    elsif c < 0x20 or c == 0x7F
+      push_str(buf, "\\x")
+      buf.push(nibble_hex((c >> 4) & 0x0F))
+      buf.push(nibble_hex(c & 0x0F))
+    else
+      buf.push(c)
+    end
+    i += 1
+  end
+  buf.push('"')
+end
+
+def emit_scalar_str(buf: Array[U8], s: String, is_key: Bool) -> Void
+  if needs_quotes(s, is_key)
+    emit_double_quoted(buf, s)
+  else
+    push_str(buf, s)
+  end
+end
+
+def emit_float(buf: Array[U8], f: F64) -> Void
+  if math.is_nan_f64(f)
+    push_str(buf, ".nan")
+    return
+  end
+  if math.is_inf_f64(f)
+    if (bitcast[U64](f) >> 63) != 0
+      push_str(buf, "-.inf")
+    else
+      push_str(buf, ".inf")
+    end
+    return
+  end
+  s = "#{f}"
+  has_dot_or_exp = false
+  i: Usize = 0
+  while i < s.len
+    if s[i] == '.' or s[i] == 'e' or s[i] == 'E'
+      has_dot_or_exp = true
+      break
+    end
+    i += 1
+  end
+  push_str(buf, s)
+  if !has_dot_or_exp
+    push_str(buf, ".0")
+  end
+end
+
+def is_inline_yaml_val(v: YamlValue) -> Bool
+  match v
+  when .yseq(xs)
+    xs.len == 0
+  when .ymap(es)
+    es.len == 0
+  else
+    true
+  end
+end
+
+def emit_value(buf: Array[U8], v: YamlValue, indent: I32, depth: I32) -> Void
+  if depth > 256
+    push_str(buf, "null")
+    return
+  end
+  match v
+  when .ynull
+    push_str(buf, "null")
+  when .ybool(b)
+    if b
+      push_str(buf, "true")
+    else
+      push_str(buf, "false")
+    end
+  when .yint(n)
+    push_str(buf, "#{n}")
+  when .yfloat(f)
+    emit_float(buf, f)
+  when .ystr(s)
+    emit_scalar_str(buf, s, false)
+  when .yseq(xs)
+    if xs.len == 0
+      push_str(buf, "[]")
+      return
+    end
+    i: Usize = 0
+    while i < xs.len
+      if i > 0
+        buf.push('\n')
+        push_indent(buf, indent)
+      end
+      elem = xs[i]
+      match elem
+      when .ymap(es)
+        if es.len == 0
+          push_str(buf, "- {}")
+        else
+          push_str(buf, "- ")
+          emit_value(buf, elem, indent + 2, depth + 1)
+        end
+      when .yseq(sub_xs)
+        if sub_xs.len == 0
+          push_str(buf, "- []")
+        else
+          buf.push('-')
+          buf.push('\n')
+          push_indent(buf, indent + 2)
+          emit_value(buf, elem, indent + 2, depth + 1)
+        end
+      else
+        push_str(buf, "- ")
+        emit_value(buf, elem, indent + 2, depth + 1)
+      end
+      i += 1
+    end
+  when .ymap(es)
+    if es.len == 0
+      push_str(buf, "{}")
+      return
+    end
+    i: Usize = 0
+    while i < es.len
+      if i > 0
+        buf.push('\n')
+        push_indent(buf, indent)
+      end
+      emit_scalar_str(buf, es[i].key, true)
+      if is_inline_yaml_val(es[i].val)
+        push_str(buf, ": ")
+        emit_value(buf, es[i].val, indent + 2, depth + 1)
+      else
+        buf.push(':')
+        buf.push('\n')
+        push_indent(buf, indent + 2)
+        emit_value(buf, es[i].val, indent + 2, depth + 1)
+      end
+      i += 1
+    end
+  end
+end
+
+def stringify(val: YamlValue) -> String
+  buf = Array[U8].new()
+  emit_value(buf, val, 0, 0)
+  buf.as_slice.to_string
+end

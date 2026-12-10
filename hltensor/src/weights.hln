@@ -1,0 +1,781 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# HuggingFace config.json parser and streaming .safetensors weight loader into QuantPool-packed TransformerWeights.
+
+import "std/fs" as fs
+import "std/path" as path
+import "std/json" as json
+import "std/str" as str
+import "std/result" as result
+import quant
+import safetensors
+import model
+
+const role_ignore: I32 = 0
+const role_embed: I32 = 1
+const role_out_norm: I32 = 2
+const role_lm_head: I32 = 3
+const role_attn_norm: I32 = 4
+const role_ffn_norm: I32 = 5
+const role_wq: I32 = 6
+const role_wk: I32 = 7
+const role_wv: I32 = 8
+const role_wo: I32 = 9
+const role_w1: I32 = 10
+const role_w3: I32 = 11
+const role_w2: I32 = 12
+const role_bq: I32 = 13
+const role_bk: I32 = 14
+const role_bv: I32 = 15
+
+class CheckpointMeta
+  cfg: TransformerConfig
+  arch_name: String
+  tie_word_embeddings: Bool
+  bos_token_id: I64
+  eos_token_ids: Array[Usize]
+
+  def initialize(
+    @cfg: TransformerConfig,
+    @arch_name: String,
+    @tie_word_embeddings: Bool,
+    @bos_token_id: I64,
+    @eos_token_ids: Array[Usize]
+  )
+  end
+end
+
+class TensorRole
+  kind: I32
+  layer_idx: Usize
+
+  def initialize(@kind: I32, @layer_idx: Usize)
+  end
+end
+
+class LayerBuilder
+  attn_norm: Slice[F32]
+  ffn_norm: Slice[F32]
+  wq: LinearStorage
+  wk: LinearStorage
+  wv: LinearStorage
+  wo: LinearStorage
+  w1: LinearStorage
+  w3: LinearStorage
+  w2: LinearStorage
+  bq: Slice[F32]
+  bk: Slice[F32]
+  bv: Slice[F32]
+  has_attn_norm: Bool
+  has_ffn_norm: Bool
+  has_wq: Bool
+  has_wk: Bool
+  has_wv: Bool
+  has_wo: Bool
+  has_w1: Bool
+  has_w3: Bool
+  has_w2: Bool
+
+  def initialize()
+    empty_f0 = Heap.alloc_slice[F32](0)
+    empty_u0 = Heap.alloc_slice[U8](0)
+    @attn_norm = empty_f0
+    @ffn_norm = Heap.alloc_slice[F32](0)
+    @wq = LinearStorage.new(Heap.alloc_slice[F32](0), empty_u0, 0, 0)
+    @wk = LinearStorage.new(Heap.alloc_slice[F32](0), Heap.alloc_slice[U8](0), 0, 0)
+    @wv = LinearStorage.new(Heap.alloc_slice[F32](0), Heap.alloc_slice[U8](0), 0, 0)
+    @wo = LinearStorage.new(Heap.alloc_slice[F32](0), Heap.alloc_slice[U8](0), 0, 0)
+    @w1 = LinearStorage.new(Heap.alloc_slice[F32](0), Heap.alloc_slice[U8](0), 0, 0)
+    @w3 = LinearStorage.new(Heap.alloc_slice[F32](0), Heap.alloc_slice[U8](0), 0, 0)
+    @w2 = LinearStorage.new(Heap.alloc_slice[F32](0), Heap.alloc_slice[U8](0), 0, 0)
+    @bq = Heap.alloc_slice[F32](0)
+    @bk = Heap.alloc_slice[F32](0)
+    @bv = Heap.alloc_slice[F32](0)
+    @has_attn_norm = false
+    @has_ffn_norm = false
+    @has_wq = false
+    @has_wk = false
+    @has_wv = false
+    @has_wo = false
+    @has_w1 = false
+    @has_w3 = false
+    @has_w2 = false
+  end
+
+  def is_complete(layer_idx: Usize) -> Result[Bool, String]
+    if !@has_attn_norm
+      return Result[Bool, String].err("missing layer #{layer_idx} input_layernorm.weight")
+    end
+    if !@has_ffn_norm
+      return Result[Bool, String].err("missing layer #{layer_idx} post_attention_layernorm.weight")
+    end
+    if !@has_wq or !@has_wk or !@has_wv or !@has_wo
+      return Result[Bool, String].err("missing layer #{layer_idx} attention projection weight(s)")
+    end
+    if !@has_w1 or !@has_w3 or !@has_w2
+      return Result[Bool, String].err("missing layer #{layer_idx} MLP projection weight(s)")
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def to_layer_weights() -> TransformerLayerWeights
+    lw = TransformerLayerWeights.new(
+      @attn_norm,
+      @ffn_norm,
+      @wq,
+      @wk,
+      @wv,
+      @wo,
+      @w1,
+      @w3,
+      @w2
+    )
+    if @bq.len > 0 or @bk.len > 0 or @bv.len > 0
+      lw.set_qkv_bias(@bq, @bk, @bv)
+    end
+    lw
+  end
+
+  def free_unused() -> Void
+    if @attn_norm.len > 0
+      Heap.free_slice(@attn_norm)
+    end
+    if @ffn_norm.len > 0
+      Heap.free_slice(@ffn_norm)
+    end
+    @wq.free_mem()
+    @wk.free_mem()
+    @wv.free_mem()
+    @wo.free_mem()
+    @w1.free_mem()
+    @w3.free_mem()
+    @w2.free_mem()
+    if @bq.len > 0
+      Heap.free_slice(@bq)
+    end
+    if @bk.len > 0
+      Heap.free_slice(@bk)
+    end
+    if @bv.len > 0
+      Heap.free_slice(@bv)
+    end
+  end
+end
+
+class TransformerWeights
+  meta: CheckpointMeta
+  embed_tokens: Slice[F32]
+  layers: Array[TransformerLayerWeights]
+  out_norm: Slice[F32]
+  lm_head: LinearStorage
+  quant_mode: I32
+  weight_bytes: I64
+  freed: Bool
+
+  def initialize(
+    @meta: CheckpointMeta,
+    @embed_tokens: Slice[F32],
+    @layers: Array[TransformerLayerWeights],
+    @out_norm: Slice[F32],
+    @lm_head: LinearStorage,
+    @quant_mode: I32,
+    @weight_bytes: I64
+  )
+    @freed = false
+  end
+
+  def cfg() -> TransformerConfig
+    @meta.cfg
+  end
+
+  def free_mem() -> Void
+    if @freed
+      return
+    end
+    @freed = true
+    if @embed_tokens.len > 0
+      Heap.free_slice(@embed_tokens)
+    end
+    i: Usize = 0
+    while i < @layers.len
+      @layers[i].free_mem()
+      i += 1
+    end
+    if @out_norm.len > 0
+      Heap.free_slice(@out_norm)
+    end
+    @lm_head.free_mem()
+  end
+end
+
+def obj_get_num_f64(v: JsonValue, key: String) -> F64?
+  fv = json.obj_get(v, key)
+  if fv == nil
+    return nil
+  end
+  json.as_f64(fv)
+end
+
+def push_unique_eos(out: Array[Usize], id: Usize) -> Void
+  i: Usize = 0
+  while i < out.len
+    if out[i] == id
+      return
+    end
+    i += 1
+  end
+  out.push(id)
+end
+
+def parse_config_json_str(src: String, max_ctx: Usize = 0) -> Result[CheckpointMeta, String]
+  root = json.parse(src)?
+  dim_opt = json.obj_get_i64(root, "hidden_size")
+  hidden_opt = json.obj_get_i64(root, "intermediate_size")
+  layers_opt = json.obj_get_i64(root, "num_hidden_layers")
+  heads_opt = json.obj_get_i64(root, "num_attention_heads")
+  vocab_opt = json.obj_get_i64(root, "vocab_size")
+
+  if dim_opt == nil or dim_opt <= 0
+    return Result[CheckpointMeta, String].err("config.json missing valid 'hidden_size'")
+  end
+  if hidden_opt == nil or hidden_opt <= 0
+    return Result[CheckpointMeta, String].err("config.json missing valid 'intermediate_size'")
+  end
+  if layers_opt == nil or layers_opt <= 0
+    return Result[CheckpointMeta, String].err("config.json missing valid 'num_hidden_layers'")
+  end
+  if heads_opt == nil or heads_opt <= 0
+    return Result[CheckpointMeta, String].err("config.json missing valid 'num_attention_heads'")
+  end
+  if vocab_opt == nil or vocab_opt <= 0
+    return Result[CheckpointMeta, String].err("config.json missing valid 'vocab_size'")
+  end
+
+  dim = dim_opt.to_usize
+  hidden_dim = hidden_opt.to_usize
+  n_layers = layers_opt.to_usize
+  n_heads = heads_opt.to_usize
+  vocab_size = vocab_opt.to_usize
+
+  n_kv_heads = n_heads
+  kv_opt = json.obj_get_i64(root, "num_key_value_heads")
+  if kv_opt != nil and kv_opt > 0
+    n_kv_heads = kv_opt.to_usize
+  end
+
+  explicit_hd: Usize = 0
+  hd_opt = json.obj_get_i64(root, "head_dim")
+  if hd_opt != nil and hd_opt > 0
+    explicit_hd = hd_opt.to_usize
+  end
+  if explicit_hd == 0 and (dim % n_heads) != 0
+    return Result[CheckpointMeta, String].err("hidden_size (#{dim}) not divisible by num_attention_heads (#{n_heads})")
+  end
+
+  model_max_seq: Usize = 2048
+  ms_opt = json.obj_get_i64(root, "max_position_embeddings")
+  if ms_opt != nil and ms_opt > 0
+    model_max_seq = ms_opt.to_usize
+  end
+  max_seq = model_max_seq
+  if max_ctx > 0
+    if max_ctx < max_seq
+      max_seq = max_ctx
+    end
+  elsif max_seq > 4096
+    max_seq = 4096
+  end
+
+  rope_theta = 10000.0
+  rt_opt = obj_get_num_f64(root, "rope_theta")
+  if rt_opt != nil and rt_opt > 0.0
+    rope_theta = rt_opt
+  end
+
+  rms_eps = 0.00001
+  eps_opt = obj_get_num_f64(root, "rms_norm_eps")
+  if eps_opt != nil and eps_opt > 0.0
+    rms_eps = eps_opt
+  end
+
+  tied = false
+  tie_opt = json.obj_get_bool(root, "tie_word_embeddings")
+  if tie_opt != nil
+    tied = tie_opt
+  end
+
+  arch = json.obj_get_str(root, "model_type") ?? "llama"
+  bos_id: I64 = -1
+  bos_opt = json.obj_get_i64(root, "bos_token_id")
+  if bos_opt != nil and bos_opt >= 0
+    bos_id = bos_opt
+  end
+
+  eos_ids = Array[Usize].new()
+  eos_v = json.obj_get(root, "eos_token_id")
+  if eos_v != nil
+    single_eos = json.as_i64(eos_v)
+    if single_eos != nil and single_eos >= 0
+      push_unique_eos(eos_ids, single_eos.to_usize)
+    else
+      earr = json.as_arr(eos_v)
+      if earr != nil
+        ei: Usize = 0
+        while ei < earr.len
+          ev = json.as_i64(earr[ei])
+          if ev != nil and ev >= 0
+            push_unique_eos(eos_ids, ev.to_usize)
+          end
+          ei += 1
+        end
+      end
+    end
+  end
+
+  cfg = TransformerConfig.new(
+    dim,
+    hidden_dim,
+    n_layers,
+    n_heads,
+    n_kv_heads,
+    max_seq,
+    vocab_size,
+    rope_theta,
+    rms_eps,
+    true,
+    explicit_hd
+  )
+
+  Result[CheckpointMeta, String].ok(
+    CheckpointMeta.new(cfg, arch, tied, bos_id, eos_ids)
+  )
+end
+
+def load_config_json(cfg_path: String, max_ctx: Usize = 0) -> Result[CheckpointMeta, String]
+  txt_opt = fs.read_file(cfg_path)
+  if txt_opt == nil
+    return Result[CheckpointMeta, String].err("failed to read config.json: #{cfg_path}")
+  end
+  parse_config_json_str(txt_opt, max_ctx)
+end
+
+def strip_model_prefix(name: String) -> String
+  if str.starts_with(name, "model.")
+    return name.slice(6, name.len).to_string
+  end
+  name
+end
+
+def classify_tensor_role(raw_name: String) -> TensorRole
+  s = strip_model_prefix(raw_name)
+  if s == "embed_tokens.weight" or s == "tok_embeddings.weight"
+    return TensorRole.new(role_embed, 0)
+  elsif s == "norm.weight"
+    return TensorRole.new(role_out_norm, 0)
+  elsif s == "lm_head.weight" or s == "output.weight"
+    return TensorRole.new(role_lm_head, 0)
+  end
+  if !str.starts_with(s, "layers.")
+    return TensorRole.new(role_ignore, 0)
+  end
+  rest = s.slice(7, s.len).to_string
+  dot_idx: I64 = -1
+  i: Usize = 0
+  while i < rest.len
+    if rest[i] == '.'
+      dot_idx = i.to_i64
+      break
+    end
+    i += 1
+  end
+  if dot_idx <= 0
+    return TensorRole.new(role_ignore, 0)
+  end
+  dpos = dot_idx.to_usize
+  idx_opt = str.parse_i64(rest.slice(0, dpos).to_string)
+  if idx_opt == nil or idx_opt < 0
+    return TensorRole.new(role_ignore, 0)
+  end
+  layer_idx = idx_opt.to_usize
+  sub = rest.slice(dpos + 1, rest.len).to_string
+  if sub == "input_layernorm.weight"
+    return TensorRole.new(role_attn_norm, layer_idx)
+  elsif sub == "post_attention_layernorm.weight"
+    return TensorRole.new(role_ffn_norm, layer_idx)
+  elsif sub == "self_attn.q_proj.weight"
+    return TensorRole.new(role_wq, layer_idx)
+  elsif sub == "self_attn.k_proj.weight"
+    return TensorRole.new(role_wk, layer_idx)
+  elsif sub == "self_attn.v_proj.weight"
+    return TensorRole.new(role_wv, layer_idx)
+  elsif sub == "self_attn.o_proj.weight"
+    return TensorRole.new(role_wo, layer_idx)
+  elsif sub == "self_attn.q_proj.bias"
+    return TensorRole.new(role_bq, layer_idx)
+  elsif sub == "self_attn.k_proj.bias"
+    return TensorRole.new(role_bk, layer_idx)
+  elsif sub == "self_attn.v_proj.bias"
+    return TensorRole.new(role_bv, layer_idx)
+  elsif sub == "mlp.gate_proj.weight"
+    return TensorRole.new(role_w1, layer_idx)
+  elsif sub == "mlp.up_proj.weight"
+    return TensorRole.new(role_w3, layer_idx)
+  elsif sub == "mlp.down_proj.weight"
+    return TensorRole.new(role_w2, layer_idx)
+  end
+  TensorRole.new(role_ignore, 0)
+end
+
+def read_tensor_f32(f: File, data_off: I64, total_sz: I64, t: TensorEntry, expected_elems: Usize) -> Result[Slice[F32], String]
+  elem_bytes = safetensors.float_dtype_elem_bytes(t.dtype)
+  if elem_bytes <= 0
+    return Result[Slice[F32], String].err("unsupported dtype '#{t.dtype}' for tensor '#{t.name}'")
+  end
+  blen = t.byte_len()
+  if blen <= 0 or data_off + t.end_off > total_sz
+    return Result[Slice[F32], String].err("tensor '#{t.name}' bounds exceed shard size")
+  end
+  n_elems = (blen / elem_bytes).to_usize
+  if expected_elems > 0 and n_elems != expected_elems
+    return Result[Slice[F32], String].err("tensor '#{t.name}' element count #{n_elems} != expected #{expected_elems}")
+  end
+  raw_sl = Heap.alloc_slice[U8](blen.to_usize)
+  read_res = f.read_exact_at(raw_sl, data_off + t.start_off)
+  match read_res
+  when .err(e)
+    Heap.free_slice(raw_sl)
+    return Result[Slice[F32], String].err(e)
+  when .ok(_)
+  end
+  f32_sl = Heap.alloc_slice[F32](n_elems)
+  safetensors.float_raw_to_f32(t.dtype, raw_sl.ptr, n_elems, f32_sl.ptr)
+  Heap.free_slice(raw_sl)
+  Result[Slice[F32], String].ok(f32_sl)
+end
+
+def build_and_free_temp(f32_sl: Slice[F32], rows: Usize, cols: Usize, mode: I32, qpool: QuantPool) -> LinearStorage
+  mat = model.build_linear_for_mode(f32_sl, rows, cols, mode, qpool)
+  Heap.free_slice(f32_sl)
+  mat
+end
+
+def free_partial_load(
+  embed_tokens: Slice[F32],
+  out_norm: Slice[F32],
+  lm_head: LinearStorage,
+  builders: Array[LayerBuilder]
+) -> Void
+  if embed_tokens.len > 0
+    Heap.free_slice(embed_tokens)
+  end
+  if out_norm.len > 0
+    Heap.free_slice(out_norm)
+  end
+  lm_head.free_mem()
+  bi: Usize = 0
+  while bi < builders.len
+    builders[bi].free_unused()
+    bi += 1
+  end
+end
+
+def load_layer_tensor(
+  lb: LayerBuilder,
+  rk: I32,
+  f: File,
+  data_off: I64,
+  total_sz: I64,
+  t: TensorEntry,
+  cfg: TransformerConfig,
+  quant_mode: I32,
+  qpool: QuantPool
+) -> String?
+  dim = cfg.dim
+  q_dim = cfg.q_dim()
+  kv_dim = cfg.kv_dim()
+  hidden_dim = cfg.hidden_dim
+
+  if rk == role_attn_norm or rk == role_ffn_norm
+    r = read_tensor_f32(f, data_off, total_sz, t, dim)
+    match r
+    when .err(e)
+      return e
+    when .ok(sl)
+      if rk == role_attn_norm
+        if lb.attn_norm.len > 0
+          Heap.free_slice(lb.attn_norm)
+        end
+        lb.attn_norm = sl
+        lb.has_attn_norm = true
+      else
+        if lb.ffn_norm.len > 0
+          Heap.free_slice(lb.ffn_norm)
+        end
+        lb.ffn_norm = sl
+        lb.has_ffn_norm = true
+      end
+      return nil
+    end
+  end
+
+  if rk == role_bq or rk == role_bk or rk == role_bv
+    exp = kv_dim
+    if rk == role_bq
+      exp = q_dim
+    end
+    r = read_tensor_f32(f, data_off, total_sz, t, exp)
+    match r
+    when .err(e)
+      return e
+    when .ok(sl)
+      if rk == role_bq
+        if lb.bq.len > 0
+          Heap.free_slice(lb.bq)
+        end
+        lb.bq = sl
+      elsif rk == role_bk
+        if lb.bk.len > 0
+          Heap.free_slice(lb.bk)
+        end
+        lb.bk = sl
+      else
+        if lb.bv.len > 0
+          Heap.free_slice(lb.bv)
+        end
+        lb.bv = sl
+      end
+      return nil
+    end
+  end
+
+  rows: Usize = dim
+  cols: Usize = dim
+  if rk == role_wq
+    rows = q_dim
+    cols = dim
+  elsif rk == role_wk or rk == role_wv
+    rows = kv_dim
+    cols = dim
+  elsif rk == role_wo
+    rows = dim
+    cols = q_dim
+  elsif rk == role_w1 or rk == role_w3
+    rows = hidden_dim
+    cols = dim
+  elsif rk == role_w2
+    rows = dim
+    cols = hidden_dim
+  else
+    return nil
+  end
+
+  r = read_tensor_f32(f, data_off, total_sz, t, rows * cols)
+  match r
+  when .err(e)
+    return e
+  when .ok(sl)
+    mat = build_and_free_temp(sl, rows, cols, quant_mode, qpool)
+    if rk == role_wq
+      lb.wq.free_mem()
+      lb.wq = mat
+      lb.has_wq = true
+    elsif rk == role_wk
+      lb.wk.free_mem()
+      lb.wk = mat
+      lb.has_wk = true
+    elsif rk == role_wv
+      lb.wv.free_mem()
+      lb.wv = mat
+      lb.has_wv = true
+    elsif rk == role_wo
+      lb.wo.free_mem()
+      lb.wo = mat
+      lb.has_wo = true
+    elsif rk == role_w1
+      lb.w1.free_mem()
+      lb.w1 = mat
+      lb.has_w1 = true
+    elsif rk == role_w3
+      lb.w3.free_mem()
+      lb.w3 = mat
+      lb.has_w3 = true
+    elsif rk == role_w2
+      lb.w2.free_mem()
+      lb.w2 = mat
+      lb.has_w2 = true
+    end
+  end
+  nil
+end
+
+def load_transformer_weights(model_path: String, quant_mode: I32 = quant.gemv_mode_q4k_rep, threads: I32 = 16, max_ctx: Usize = 0) -> Result[TransformerWeights, String]
+  model_dir = model_path
+  if !fs.is_dir(model_path)
+    model_dir = path.dirname(model_path)
+  end
+  cfg_path = path.join(model_dir, "config.json")
+  meta = load_config_json(cfg_path, max_ctx)?
+  shards = safetensors.resolve_safetensors_shards(model_path)?
+
+  cfg = meta.cfg
+  dim = cfg.dim
+  vocab_size = cfg.vocab_size
+
+  nw = safetensors.normalize_threads(threads)
+  qpool = QuantPool.new(nw)
+  defer qpool.shutdown()
+
+  builders = Array[LayerBuilder].new()
+  li: Usize = 0
+  while li < cfg.n_layers
+    builders.push(LayerBuilder.new())
+    li += 1
+  end
+
+  embed_tokens = Heap.alloc_slice[F32](0)
+  out_norm = Heap.alloc_slice[F32](0)
+  lm_head = LinearStorage.new(Heap.alloc_slice[F32](0), Heap.alloc_slice[U8](0), 0, 0)
+  has_embed = false
+  has_out_norm = false
+  has_lm_head = false
+
+  si: Usize = 0
+  while si < shards.len
+    shard_path = shards[si]
+    f_res = fs.open_read(shard_path)
+    match f_res
+    when .err(e)
+      free_partial_load(embed_tokens, out_norm, lm_head, builders)
+      return Result[TransformerWeights, String].err(e)
+    when .ok(f)
+      hdr_res = safetensors.read_safetensors_header_from_file(f)
+      match hdr_res
+      when .err(e)
+        f.close()
+        free_partial_load(embed_tokens, out_norm, lm_head, builders)
+        return Result[TransformerWeights, String].err("#{shard_path}: #{e}")
+      when .ok(hdr)
+        summary = hdr.summary
+        total_sz = summary.file_bytes
+        ti: Usize = 0
+        load_err: String? = nil
+        while ti < summary.tensors.len
+          t = summary.tensors[ti]
+          role = classify_tensor_role(t.name)
+          rk = role.kind
+          rl = role.layer_idx
+          if rk == role_embed
+            r = read_tensor_f32(f, summary.data_offset, total_sz, t, vocab_size * dim)
+            match r
+            when .err(e)
+              load_err = e
+              break
+            when .ok(sl)
+              if embed_tokens.len > 0
+                Heap.free_slice(embed_tokens)
+              end
+              embed_tokens = sl
+              has_embed = true
+            end
+          elsif rk == role_out_norm
+            r = read_tensor_f32(f, summary.data_offset, total_sz, t, dim)
+            match r
+            when .err(e)
+              load_err = e
+              break
+            when .ok(sl)
+              if out_norm.len > 0
+                Heap.free_slice(out_norm)
+              end
+              out_norm = sl
+              has_out_norm = true
+            end
+          elsif rk == role_lm_head
+            r = read_tensor_f32(f, summary.data_offset, total_sz, t, vocab_size * dim)
+            match r
+            when .err(e)
+              load_err = e
+              break
+            when .ok(sl)
+              lm_head.free_mem()
+              lm_head = build_and_free_temp(sl, vocab_size, dim, quant_mode, qpool)
+              has_lm_head = true
+            end
+          elsif rk != role_ignore and rl < cfg.n_layers
+            le = load_layer_tensor(builders[rl], rk, f, summary.data_offset, total_sz, t, cfg, quant_mode, qpool)
+            if le != nil
+              load_err = le
+              break
+            end
+          end
+          ti += 1
+        end
+        Heap.free_slice(hdr.hdr_buf)
+        f.close()
+        if load_err != nil
+          free_partial_load(embed_tokens, out_norm, lm_head, builders)
+          return Result[TransformerWeights, String].err(load_err)
+        end
+      end
+    end
+    si += 1
+  end
+
+  if !has_lm_head and has_embed
+    lm_head = model.build_linear_for_mode(embed_tokens, vocab_size, dim, quant_mode, qpool)
+    has_lm_head = true
+  end
+
+  validation_err: String? = nil
+  if !has_embed
+    validation_err = "checkpoint missing embed_tokens.weight"
+  elsif !has_out_norm
+    validation_err = "checkpoint missing norm.weight"
+  elsif !has_lm_head
+    validation_err = "checkpoint missing lm_head.weight"
+  end
+
+  if validation_err == nil
+    bi: Usize = 0
+    while bi < builders.len
+      chk = builders[bi].is_complete(bi)
+      match chk
+      when .err(e)
+        validation_err = e
+        break
+      when .ok(_)
+      end
+      bi += 1
+    end
+  end
+
+  if validation_err != nil
+    free_partial_load(embed_tokens, out_norm, lm_head, builders)
+    return Result[TransformerWeights, String].err(validation_err)
+  end
+
+  layers = Array[TransformerLayerWeights].new()
+  total_bytes: I64 = (embed_tokens.len * 4 + out_norm.len * 4).to_i64 + lm_head.byte_len()
+  bi: Usize = 0
+  while bi < builders.len
+    lb = builders[bi]
+    lw = lb.to_layer_weights()
+    total_bytes += (lw.attn_norm.len * 4 + lw.ffn_norm.len * 4 + lw.bq.len * 4 + lw.bk.len * 4 + lw.bv.len * 4).to_i64
+    total_bytes += lw.wq.byte_len() + lw.wk.byte_len() + lw.wv.byte_len() + lw.wo.byte_len()
+    total_bytes += lw.w1.byte_len() + lw.w3.byte_len() + lw.w2.byte_len()
+    layers.push(lw)
+    bi += 1
+  end
+
+  Result[TransformerWeights, String].ok(
+    TransformerWeights.new(
+      meta,
+      embed_tokens,
+      layers,
+      out_norm,
+      lm_head,
+      quant_mode,
+      total_bytes
+    )
+  )
+end

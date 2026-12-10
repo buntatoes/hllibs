@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Deterministic unit tests for hlwin (backend routing, cursor mapping,
+# input queue, Wayland wire encoding, and keycode translation).
+
+import "std/test" as t
+import "events"
+import "wayland"
+import "x11"
+import "window"
+
+def test_backend_selection_and_parsing() -> Void
+  t.assert(parse_backend_name("wayland") == DisplayBackend.wayland, "parse wayland")
+  t.assert(parse_backend_name("xwayland") == DisplayBackend.x11, "parse xwayland")
+  t.assert(parse_backend_name("x11") == DisplayBackend.x11, "parse x11")
+  t.assert(parse_backend_name("auto") == DisplayBackend.auto, "parse auto")
+
+  # Auto prefers Wayland when both exist, falls back to X11/XWayland when only DISPLAY is set
+  t.assert(choose_display_backend(DisplayBackend.auto, true, true) == DisplayBackend.wayland, "auto prefers wayland")
+  t.assert(choose_display_backend(DisplayBackend.auto, false, true) == DisplayBackend.x11, "auto falls back to x11")
+  t.assert(choose_display_backend(DisplayBackend.auto, false, false) == DisplayBackend.auto, "auto none when headless")
+  t.assert(choose_display_backend(DisplayBackend.x11, true, true) == DisplayBackend.x11, "explicit x11 overrides wayland")
+  t.assert(choose_display_backend(DisplayBackend.wayland, true, true) == DisplayBackend.wayland, "explicit wayland")
+end
+
+def test_cursor_shapes_and_input_queue() -> Void
+  t.assert_eq(win_cursor_wayland_shape(CursorShape.default), 1.to_u32, "wl default cursor")
+  t.assert_eq(win_cursor_wayland_shape(CursorShape.pointer), 4.to_u32, "wl pointer cursor")
+  t.assert_eq(win_cursor_wayland_shape(CursorShape.text), 9.to_u32, "wl text cursor")
+
+  t.assert_eq(win_cursor_x11_glyph(CursorShape.default), 68.to_u32, "x11 default cursor")
+  t.assert_eq(win_cursor_x11_glyph(CursorShape.pointer), 60.to_u32, "x11 pointer cursor")
+  t.assert_eq(win_cursor_x11_glyph(CursorShape.text), 152.to_u32, "x11 text cursor")
+
+  inp = win_input_empty()
+  win_input_push_char(&inp, 72) # 'H'
+  win_input_push_char(&inp, 33) # '!'
+  win_input_push_char(&inp, 5)  # ignored control byte
+  t.assert_eq(inp.key_char_count, 2.to_usize, "pushed printable chars")
+  t.assert_eq(inp.key_chars[0], 72.to_u8, "first char H")
+  t.assert_eq(inp.key_chars[1], 33.to_u8, "second char !")
+
+  inp.mouse_pressed = true
+  inp.scroll_y = -2
+  win_input_clear_edges(&inp)
+  t.assert(!inp.mouse_pressed, "cleared mouse_pressed")
+  t.assert_eq(inp.scroll_y, 0, "cleared scroll_y")
+  t.assert_eq(inp.key_char_count, 0.to_usize, "cleared key_char_count")
+end
+
+def test_wayland_wire_encoding_and_evdev_keys() -> Void
+  m = wl_msg_init()
+  s = wl_msg_begin(&m, 42, 3)
+  wl_msg_u32(&m, 99)
+  wl_msg_str(&m, "hlgui")
+  wl_msg_end(&m, s, 3)
+
+  # Header (8) + u32 (4) + strlen (4) + "hlgui\0" padded to 8 = 24 bytes
+  t.assert_eq(m.len, 24.to_usize, "wire msg length")
+  t.assert_eq(wl_get_u32(&m.data[0], 0), 42.to_u32, "object id")
+  t.assert_eq(wl_get_u32(&m.data[0], 4), ((24 << 16) | 3).to_u32, "size and opcode")
+  t.assert_eq(wl_get_u32(&m.data[0], 8), 99.to_u32, "u32 arg")
+  t.assert_eq(wl_get_u32(&m.data[0], 12), 6.to_u32, "string len with nul")
+
+  t.assert_eq(wl_evdev_to_ascii(35, false), 104.to_u8, "evdev h")
+  t.assert_eq(wl_evdev_to_ascii(35, true), 72.to_u8, "evdev H")
+  t.assert_eq(wl_evdev_to_ascii(2, true), 33.to_u8, "evdev !")
+  t.assert_eq(wl_evdev_to_ascii(57, false), 32.to_u8, "evdev space")
+end

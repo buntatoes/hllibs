@@ -1,0 +1,524 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Safe SQLite3 driver loaded dynamically at runtime via std/ffi (no -lsqlite3 link flag).
+
+import "std/result"
+import "std/ffi" as ffi
+import "std/sync" as sync
+
+# SQLite3 result codes
+const sqlite_ok: I32 = 0
+const sqlite_row: I32 = 100
+const sqlite_done: I32 = 101
+
+# SQLite3 open flags
+const sqlite_open_readonly: I32 = 1
+const sqlite_open_readwrite: I32 = 2
+const sqlite_open_create: I32 = 4
+
+# SQLite3 column data types
+const sqlite_integer: I32 = 1
+const sqlite_float: I32 = 2
+const sqlite_text: I32 = 3
+const sqlite_blob: I32 = 4
+const sqlite_null: I32 = 5
+
+@[repr(C)]
+struct SqliteApi
+  loaded: Bool
+  lib_handle: Ptr[Void]?
+  fn_open_v2: Ptr[Void]?
+  fn_close_v2: Ptr[Void]?
+  fn_close: Ptr[Void]?
+  fn_errmsg: Ptr[Void]?
+  fn_exec: Ptr[Void]?
+  fn_free: Ptr[Void]?
+  fn_last_insert_rowid: Ptr[Void]?
+  fn_changes: Ptr[Void]?
+  fn_prepare_v2: Ptr[Void]?
+  fn_step: Ptr[Void]?
+  fn_reset: Ptr[Void]?
+  fn_finalize: Ptr[Void]?
+  fn_clear_bindings: Ptr[Void]?
+  fn_bind_int64: Ptr[Void]?
+  fn_bind_double: Ptr[Void]?
+  fn_bind_null: Ptr[Void]?
+  fn_bind_text: Ptr[Void]?
+  fn_bind_blob: Ptr[Void]?
+  fn_column_count: Ptr[Void]?
+  fn_column_type: Ptr[Void]?
+  fn_column_name: Ptr[Void]?
+  fn_column_int64: Ptr[Void]?
+  fn_column_double: Ptr[Void]?
+  fn_column_text: Ptr[Void]?
+  fn_column_blob: Ptr[Void]?
+  fn_column_bytes: Ptr[Void]?
+end
+
+g_sqlite_lock: SpinLock = SpinLock.zero()
+g_sqlite_api: SqliteApi = SqliteApi.zero()
+
+def try_open_sqlite_lib() -> DynLib?
+  if Target.os == "windows"
+    h0 = ffi.open("sqlite3.dll")
+    if h0 != nil
+      return h0
+    end
+    return ffi.open("winsqlite3.dll")
+  elsif Target.os == "macos"
+    h0 = ffi.open("libsqlite3.dylib")
+    if h0 != nil
+      return h0
+    end
+    return ffi.open("/usr/lib/libsqlite3.dylib")
+  end
+  h0 = ffi.open("libsqlite3.so.0")
+  if h0 != nil
+    return h0
+  end
+  h1 = ffi.open("libsqlite3.so")
+  if h1 != nil
+    return h1
+  end
+  h2 = ffi.open("/usr/lib/libsqlite3.so.0")
+  if h2 != nil
+    return h2
+  end
+  ffi.open("/usr/lib/x86_64-linux-gnu/libsqlite3.so.0")
+end
+
+def load_sqlite_sym(lib: DynLib, name: String) -> Result[Ptr[Void], String]
+  p = lib.sym(name)
+  if p == nil
+    return Result[Ptr[Void], String].err("missing SQLite3 symbol '#{name}'")
+  end
+  Result[Ptr[Void], String].ok(p)
+end
+
+def ensure_sqlite_api() -> Result[Bool, String]
+  g_sqlite_lock.lock()
+  defer g_sqlite_lock.unlock()
+
+  if g_sqlite_api.loaded
+    return Result[Bool, String].ok(true)
+  end
+
+  lib_opt = try_open_sqlite_lib()
+  if lib_opt == nil
+    err_detail = ffi.last_error()
+    return Result[Bool, String].err("failed to load libsqlite3 dynamically: #{err_detail}")
+  end
+  lib = lib_opt
+
+  api = SqliteApi.zero()
+  api.lib_handle = lib.handle
+  api.fn_open_v2 = load_sqlite_sym(lib, "sqlite3_open_v2")?
+  api.fn_close_v2 = lib.sym("sqlite3_close_v2")
+  api.fn_close = load_sqlite_sym(lib, "sqlite3_close")?
+  api.fn_errmsg = load_sqlite_sym(lib, "sqlite3_errmsg")?
+  api.fn_exec = load_sqlite_sym(lib, "sqlite3_exec")?
+  api.fn_free = load_sqlite_sym(lib, "sqlite3_free")?
+  api.fn_last_insert_rowid = load_sqlite_sym(lib, "sqlite3_last_insert_rowid")?
+  api.fn_changes = load_sqlite_sym(lib, "sqlite3_changes")?
+  api.fn_prepare_v2 = load_sqlite_sym(lib, "sqlite3_prepare_v2")?
+  api.fn_step = load_sqlite_sym(lib, "sqlite3_step")?
+  api.fn_reset = load_sqlite_sym(lib, "sqlite3_reset")?
+  api.fn_finalize = load_sqlite_sym(lib, "sqlite3_finalize")?
+  api.fn_clear_bindings = load_sqlite_sym(lib, "sqlite3_clear_bindings")?
+  api.fn_bind_int64 = load_sqlite_sym(lib, "sqlite3_bind_int64")?
+  api.fn_bind_double = load_sqlite_sym(lib, "sqlite3_bind_double")?
+  api.fn_bind_null = load_sqlite_sym(lib, "sqlite3_bind_null")?
+  api.fn_bind_text = load_sqlite_sym(lib, "sqlite3_bind_text")?
+  api.fn_bind_blob = load_sqlite_sym(lib, "sqlite3_bind_blob")?
+  api.fn_column_count = load_sqlite_sym(lib, "sqlite3_column_count")?
+  api.fn_column_type = load_sqlite_sym(lib, "sqlite3_column_type")?
+  api.fn_column_name = load_sqlite_sym(lib, "sqlite3_column_name")?
+  api.fn_column_int64 = load_sqlite_sym(lib, "sqlite3_column_int64")?
+  api.fn_column_double = load_sqlite_sym(lib, "sqlite3_column_double")?
+  api.fn_column_text = load_sqlite_sym(lib, "sqlite3_column_text")?
+  api.fn_column_blob = load_sqlite_sym(lib, "sqlite3_column_blob")?
+  api.fn_column_bytes = load_sqlite_sym(lib, "sqlite3_column_bytes")?
+  api.loaded = true
+
+  g_sqlite_api = api
+  Result[Bool, String].ok(true)
+end
+
+@[nogc]
+def sqlite_transient_ptr() -> Ptr[Void]?
+  bitcast[Ptr[Void]?]((-1).to_isize)
+end
+
+def raw_db_errmsg(db_ptr: Ptr[Void]?) -> String
+  if db_ptr == nil or g_sqlite_api.fn_errmsg == nil
+    return "unknown SQLite error"
+  end
+  f = bitcast[@[nogc] Fn(Ptr[Void]) -> Ptr[U8]?](g_sqlite_api.fn_errmsg)
+  msg_p = f(db_ptr)
+  if msg_p == nil
+    return "unknown SQLite error"
+  end
+  String.from_cstr(msg_p)
+end
+
+@[nogc]
+def raw_db_close(db_ptr: Ptr[Void]) -> I32
+  if g_sqlite_api.fn_close_v2 != nil
+    f2 = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_close_v2)
+    return f2(db_ptr)
+  end
+  f1 = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_close)
+  f1(db_ptr)
+end
+
+class SqliteStmt
+  handle: Ptr[Void]?
+  db_handle: Ptr[Void]?
+
+  def initialize(@handle: Ptr[Void]?, @db_handle: Ptr[Void]?)
+  end
+
+  def is_valid() -> Bool
+    @handle != nil
+  end
+
+  def bind_i64(idx: I32, val: I64) -> Result[Bool, String]
+    h = @handle
+    if h == nil
+      return Result[Bool, String].err("statement is finalized")
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], I32, I64) -> I32](g_sqlite_api.fn_bind_int64)
+    rc = f(h, idx, val)
+    if rc != sqlite_ok
+      return Result[Bool, String].err(raw_db_errmsg(@db_handle))
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def bind_f64(idx: I32, val: F64) -> Result[Bool, String]
+    h = @handle
+    if h == nil
+      return Result[Bool, String].err("statement is finalized")
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], I32, F64) -> I32](g_sqlite_api.fn_bind_double)
+    rc = f(h, idx, val)
+    if rc != sqlite_ok
+      return Result[Bool, String].err(raw_db_errmsg(@db_handle))
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def bind_null(idx: I32) -> Result[Bool, String]
+    h = @handle
+    if h == nil
+      return Result[Bool, String].err("statement is finalized")
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], I32) -> I32](g_sqlite_api.fn_bind_null)
+    rc = f(h, idx)
+    if rc != sqlite_ok
+      return Result[Bool, String].err(raw_db_errmsg(@db_handle))
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def bind_text(idx: I32, val: String) -> Result[Bool, String]
+    h = @handle
+    if h == nil
+      return Result[Bool, String].err("statement is finalized")
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], I32, Ptr[U8], I32, Ptr[Void]?) -> I32](g_sqlite_api.fn_bind_text)
+    ptr = "".cstr
+    if val.len > 0
+      ptr = val.cstr
+    end
+    rc = f(h, idx, ptr, val.len.to_i32, sqlite_transient_ptr())
+    if rc != sqlite_ok
+      return Result[Bool, String].err(raw_db_errmsg(@db_handle))
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def bind_blob(idx: I32, data: Slice[U8]) -> Result[Bool, String]
+    h = @handle
+    if h == nil
+      return Result[Bool, String].err("statement is finalized")
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], I32, Ptr[U8], I32, Ptr[Void]?) -> I32](g_sqlite_api.fn_bind_blob)
+    # Keep pointer non-NULL even for zero-length blobs so SQLite binds X'' instead of NULL.
+    ptr = "".cstr
+    if data.len > 0
+      ptr = data.ptr
+    end
+    rc = f(h, idx, ptr, data.len.to_i32, sqlite_transient_ptr())
+    if rc != sqlite_ok
+      return Result[Bool, String].err(raw_db_errmsg(@db_handle))
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def clear_bindings() -> Result[Bool, String]
+    h = @handle
+    if h == nil
+      return Result[Bool, String].err("statement is finalized")
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_clear_bindings)
+    rc = f(h)
+    if rc != sqlite_ok
+      return Result[Bool, String].err(raw_db_errmsg(@db_handle))
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def step() -> Result[Bool, String]
+    h = @handle
+    if h == nil
+      return Result[Bool, String].err("statement is finalized")
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_step)
+    rc = f(h)
+    if rc == sqlite_row
+      return Result[Bool, String].ok(true)
+    end
+    if rc == sqlite_done
+      return Result[Bool, String].ok(false)
+    end
+    Result[Bool, String].err(raw_db_errmsg(@db_handle))
+  end
+
+  def reset() -> Result[Bool, String]
+    h = @handle
+    if h == nil
+      return Result[Bool, String].err("statement is finalized")
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_reset)
+    rc = f(h)
+    if rc != sqlite_ok
+      return Result[Bool, String].err(raw_db_errmsg(@db_handle))
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def col_count() -> I32
+    h = @handle
+    if h == nil
+      return 0
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_column_count)
+    f(h)
+  end
+
+  def col_type(col: I32) -> I32
+    h = @handle
+    if h == nil
+      return sqlite_null
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], I32) -> I32](g_sqlite_api.fn_column_type)
+    f(h, col)
+  end
+
+  def col_is_null(col: I32) -> Bool
+    self.col_type(col) == sqlite_null
+  end
+
+  def col_name(col: I32) -> String
+    h = @handle
+    if h == nil
+      return ""
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], I32) -> Ptr[U8]?](g_sqlite_api.fn_column_name)
+    p = f(h, col)
+    if p == nil
+      return ""
+    end
+    String.from_cstr(p)
+  end
+
+  def col_i64(col: I32) -> I64
+    h = @handle
+    if h == nil
+      return 0
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], I32) -> I64](g_sqlite_api.fn_column_int64)
+    f(h, col)
+  end
+
+  def col_f64(col: I32) -> F64
+    h = @handle
+    if h == nil
+      return 0.0
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], I32) -> F64](g_sqlite_api.fn_column_double)
+    f(h, col)
+  end
+
+  def col_text(col: I32) -> String
+    h = @handle
+    if h == nil
+      return ""
+    end
+    ft = bitcast[@[nogc] Fn(Ptr[Void], I32) -> Ptr[U8]?](g_sqlite_api.fn_column_text)
+    fb = bitcast[@[nogc] Fn(Ptr[Void], I32) -> I32](g_sqlite_api.fn_column_bytes)
+    p = ft(h, col)
+    if p == nil
+      return ""
+    end
+    n = fb(h, col)
+    if n <= 0
+      return ""
+    end
+    String.from_bytes(p, n.to_usize)
+  end
+
+  def col_blob(col: I32) -> Array[U8]
+    out = Array[U8].new()
+    h = @handle
+    if h == nil
+      return out
+    end
+    fblob = bitcast[@[nogc] Fn(Ptr[Void], I32) -> Ptr[U8]?](g_sqlite_api.fn_column_blob)
+    fb = bitcast[@[nogc] Fn(Ptr[Void], I32) -> I32](g_sqlite_api.fn_column_bytes)
+    p = fblob(h, col)
+    if p == nil
+      return out
+    end
+    n = fb(h, col)
+    if n <= 0
+      return out
+    end
+    i: Usize = 0
+    total = n.to_usize
+    while i < total
+      out.push(p[i])
+      i += 1
+    end
+    out
+  end
+
+  def finalize() -> Void
+    h = @handle
+    if h != nil
+      @handle = nil
+      f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_finalize)
+      _ = f(h)
+    end
+  end
+end
+
+class SqliteDb
+  handle: Ptr[Void]?
+
+  def initialize(@handle: Ptr[Void]?)
+  end
+
+  def is_open() -> Bool
+    @handle != nil
+  end
+
+  def errmsg() -> String
+    raw_db_errmsg(@handle)
+  end
+
+  def exec(sql: String) -> Result[Bool, String]
+    h = @handle
+    if h == nil
+      return Result[Bool, String].err("SQLite database is closed")
+    end
+    fexec = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Ptr[Void]?, Ptr[Void]?, Ptr[Ptr[U8]?]) -> I32](g_sqlite_api.fn_exec)
+    ffree = bitcast[@[nogc] Fn(Ptr[Void]?) -> Void](g_sqlite_api.fn_free)
+    err_ptr: Ptr[U8]? = nil
+    rc = fexec(h, sql.cstr, nil, nil, &err_ptr)
+    if rc != sqlite_ok
+      msg = ""
+      if err_ptr != nil
+        msg = String.from_cstr(err_ptr)
+        ffree(bitcast[Ptr[Void]?](err_ptr))
+      else
+        msg = raw_db_errmsg(h)
+      end
+      return Result[Bool, String].err(msg)
+    end
+    if err_ptr != nil
+      ffree(bitcast[Ptr[Void]?](err_ptr))
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def prepare(sql: String) -> Result[SqliteStmt, String]
+    h = @handle
+    if h == nil
+      return Result[SqliteStmt, String].err("SQLite database is closed")
+    end
+    fprep = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32, Ptr[Ptr[Void]?], Ptr[Ptr[U8]?]?) -> I32](g_sqlite_api.fn_prepare_v2)
+    stmt_ptr: Ptr[Void]? = nil
+    rc = fprep(h, sql.cstr, sql.len.to_i32, &stmt_ptr, nil)
+    if rc != sqlite_ok
+      if stmt_ptr != nil
+        ffinal = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_finalize)
+        _ = ffinal(stmt_ptr)
+      end
+      return Result[SqliteStmt, String].err(raw_db_errmsg(h))
+    end
+    if stmt_ptr == nil
+      return Result[SqliteStmt, String].err("SQL string produced no statement")
+    end
+    Result[SqliteStmt, String].ok(SqliteStmt.new(stmt_ptr, h))
+  end
+
+  def begin() -> Result[Bool, String]
+    self.exec("BEGIN")
+  end
+
+  def commit() -> Result[Bool, String]
+    self.exec("COMMIT")
+  end
+
+  def rollback() -> Result[Bool, String]
+    self.exec("ROLLBACK")
+  end
+
+  def last_insert_rowid() -> I64
+    h = @handle
+    if h == nil
+      return 0
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> I64](g_sqlite_api.fn_last_insert_rowid)
+    f(h)
+  end
+
+  def changes() -> I32
+    h = @handle
+    if h == nil
+      return 0
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_changes)
+    f(h)
+  end
+
+  def close() -> Void
+    h = @handle
+    if h != nil
+      @handle = nil
+      _ = raw_db_close(h)
+    end
+  end
+end
+
+def open_flags(path: String, flags: I32) -> Result[SqliteDb, String]
+  _ = ensure_sqlite_api()?
+  fopen = bitcast[@[nogc] Fn(Ptr[U8], Ptr[Ptr[Void]?], I32, Ptr[U8]?) -> I32](g_sqlite_api.fn_open_v2)
+  db_ptr: Ptr[Void]? = nil
+  rc = fopen(path.cstr, &db_ptr, flags, nil)
+  if rc != sqlite_ok or db_ptr == nil
+    msg = raw_db_errmsg(db_ptr)
+    if db_ptr != nil
+      _ = raw_db_close(db_ptr)
+    end
+    return Result[SqliteDb, String].err(msg)
+  end
+  Result[SqliteDb, String].ok(SqliteDb.new(db_ptr))
+end
+
+def open(path: String) -> Result[SqliteDb, String]
+  open_flags(path, sqlite_open_readwrite | sqlite_open_create)
+end

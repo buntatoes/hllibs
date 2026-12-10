@@ -1,0 +1,1071 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# Streaming .safetensors header parser, HLTS pack/unpack round-trip streaming,
+# and per-tensor quantization accuracy evaluation.
+
+import "std/fs" as fs
+import "std/path" as path
+import "std/json" as json
+import "std/result" as result
+import "std/time" as time
+import "std/hash/crc32" as crc32
+import plane
+import quant
+
+const hlts_magic0: U8 = 'H'
+const hlts_magic1: U8 = 'L'
+const hlts_magic2: U8 = 'T'
+const hlts_magic3: U8 = 'S'
+
+const hlts_kind_raw: U8 = 0
+const hlts_kind_hlt1: U8 = 1
+const hlts_kind_q8_0: U8 = 2
+const hlts_kind_q4_0: U8 = 3
+const hlts_kind_q8_k: U8 = 4
+const hlts_kind_q4_k: U8 = 5
+const hlts_kind_q8_k_rep: U8 = 6
+const hlts_kind_q4_k_rep: U8 = 7
+
+const io_chunk_bytes: Usize = 262144
+
+def normalize_threads(threads: I32) -> I32
+  nw = threads
+  if nw <= 0
+    return 16
+  end
+  if nw > 64
+    return 64
+  end
+  nw
+end
+
+class TensorEntry
+  name: String
+  dtype: String
+  start_off: I64
+  end_off: I64
+  shape: Array[Usize]
+
+  def initialize(@name: String, @dtype: String, @start_off: I64, @end_off: I64)
+    @shape = Array[Usize].new()
+  end
+
+  def byte_len() -> I64
+    @end_off - @start_off
+  end
+
+  def n_elems() -> Usize
+    if @shape.len > 0
+      prod: Usize = 1
+      i: Usize = 0
+      while i < @shape.len
+        prod *= @shape[i]
+        i += 1
+      end
+      return prod
+    end
+    eb = float_dtype_elem_bytes(@dtype)
+    if eb > 0
+      return (self.byte_len() / eb).to_usize
+    end
+    0
+  end
+end
+
+class SafetensorsSummary
+  file_bytes: I64
+  header_bytes: U64
+  data_offset: I64
+  tensors: Array[TensorEntry]
+
+  def initialize(@file_bytes: I64, @header_bytes: U64, @data_offset: I64, @tensors: Array[TensorEntry])
+  end
+end
+
+class HeaderReadResult
+  summary: SafetensorsSummary
+  hdr_len_u64: U64
+  hdr_buf: Slice[U8]
+
+  def initialize(@summary: SafetensorsSummary, @hdr_len_u64: U64, @hdr_buf: Slice[U8])
+  end
+end
+
+class PackSafetensorsStats
+  total_tensors: Usize
+  bf16_tensors: Usize
+  quant_tensors: Usize
+  other_tensors: Usize
+  bf16_raw_bytes: I64
+  bf16_packed_bytes: I64
+  quant_raw_bytes: I64
+  quant_packed_bytes: I64
+  other_raw_bytes: I64
+  pack_ns: I64
+  unpack_ns: I64
+  verified: Bool
+  data_crc32: U32
+
+  def initialize(
+    @total_tensors: Usize,
+    @bf16_tensors: Usize,
+    @quant_tensors: Usize,
+    @other_tensors: Usize,
+    @bf16_raw_bytes: I64,
+    @bf16_packed_bytes: I64,
+    @quant_raw_bytes: I64,
+    @quant_packed_bytes: I64,
+    @other_raw_bytes: I64,
+    @pack_ns: I64,
+    @unpack_ns: I64,
+    @verified: Bool,
+    @data_crc32: U32
+  )
+  end
+end
+
+class UnpackSafetensorsStats
+  total_tensors: Usize
+  hlt1_tensors: Usize
+  quant_tensors: Usize
+  raw_tensors: Usize
+  packed_bytes: I64
+  restored_bytes: I64
+  unpack_ns: I64
+  data_crc32: U32
+
+  def initialize(
+    @total_tensors: Usize,
+    @hlt1_tensors: Usize,
+    @quant_tensors: Usize,
+    @raw_tensors: Usize,
+    @packed_bytes: I64,
+    @restored_bytes: I64,
+    @unpack_ns: I64,
+    @data_crc32: U32
+  )
+  end
+end
+
+class TensorQuantEval
+  name: String
+  dtype: String
+  n_elems: Usize
+  q8_cos: F64
+  q8_rmse: F64
+  q8k_cos: F64
+  q8k_rmse: F64
+  q4_cos: F64
+  q4_rmse: F64
+  q4k_cos: F64
+  q4k_rmse: F64
+
+  def initialize(
+    @name: String,
+    @dtype: String,
+    @n_elems: Usize,
+    @q8_cos: F64,
+    @q8_rmse: F64,
+    @q8k_cos: F64,
+    @q8k_rmse: F64,
+    @q4_cos: F64,
+    @q4_rmse: F64,
+    @q4k_cos: F64,
+    @q4k_rmse: F64
+  )
+  end
+end
+
+def parse_safetensors_header_bytes(header_json: String, file_bytes: I64, header_bytes: U64) -> Result[SafetensorsSummary, String]
+  root = json.parse(header_json)?
+  fields_opt = json.as_obj(root)
+  if fields_opt == nil
+    return Result[SafetensorsSummary, String].err("safetensors header is not a JSON object")
+  end
+  fields = fields_opt
+
+  tensors: Array[TensorEntry] = Array[TensorEntry].new()
+  i: Usize = 0
+  while i < fields.len
+    f = fields[i]
+    if f.key != "__metadata__"
+      dtype = json.obj_get_str(f.val, "dtype") ?? "?"
+      offs_v = json.obj_get(f.val, "data_offsets")
+      start_o: I64 = 0
+      end_o: I64 = 0
+      if offs_v != nil
+        arr = json.as_arr(offs_v)
+        if arr != nil and arr.len >= 2
+          start_o = json.as_i64(arr[0]) ?? 0
+          end_o = json.as_i64(arr[1]) ?? 0
+        end
+      end
+      ent = TensorEntry.new(f.key, dtype, start_o, end_o)
+      shape_v = json.obj_get(f.val, "shape")
+      if shape_v != nil
+        sarr = json.as_arr(shape_v)
+        if sarr != nil
+          si: Usize = 0
+          while si < sarr.len
+            dim_v = json.as_i64(sarr[si])
+            if dim_v != nil and dim_v >= 0
+              ent.shape.push(dim_v.to_usize)
+            end
+            si += 1
+          end
+        end
+      end
+      tensors.push(ent)
+    end
+    i += 1
+  end
+
+  data_off = 8 + header_bytes.to_i64
+  Result[SafetensorsSummary, String].ok(SafetensorsSummary.new(file_bytes, header_bytes, data_off, tensors))
+end
+
+def read_header_from_file_opts(f: File, allow_hlts: Bool) -> Result[HeaderReadResult, String]
+  total_sz = f.size()?
+  if total_sz < 8
+    return Result[HeaderReadResult, String].err("file too small for safetensors/HLTS header")
+  end
+
+  len_buf = Heap.alloc_slice[U8](8)
+  defer Heap.free_slice(len_buf)
+  _ = f.read_exact_at(len_buf, 0)?
+  is_hlts = allow_hlts and len_buf[0] == hlts_magic0 and len_buf[1] == hlts_magic1 and len_buf[2] == hlts_magic2 and len_buf[3] == hlts_magic3
+  hdr_off: I64 = 8
+  hdr_len_u64: U64 = 0
+  if is_hlts
+    if total_sz < 12
+      return Result[HeaderReadResult, String].err("file too small for HLTS header")
+    end
+    len_hlts = Heap.alloc_slice[U8](8)
+    defer Heap.free_slice(len_hlts)
+    _ = f.read_exact_at(len_hlts, 4)?
+    hdr_len_u64 = plane.read_u64_le(len_hlts.ptr, 0)
+    hdr_off = 12
+  else
+    hdr_len_u64 = plane.read_u64_le(len_buf.ptr, 0)
+  end
+
+  if hdr_len_u64 == 0 or hdr_len_u64 > 104857600.to_u64
+    return Result[HeaderReadResult, String].err("invalid safetensors/HLTS header length")
+  end
+  if hdr_off + hdr_len_u64.to_i64 > total_sz
+    return Result[HeaderReadResult, String].err("header exceeds file size")
+  end
+
+  hdr_len = hdr_len_u64.to_usize
+  hdr_buf = Heap.alloc_slice[U8](hdr_len)
+  read_res = f.read_exact_at(hdr_buf, hdr_off)
+  match read_res
+  when .err(e)
+    Heap.free_slice(hdr_buf)
+    return Result[HeaderReadResult, String].err(e)
+  when .ok(_)
+    hdr_str = String.from_bytes(hdr_buf.ptr, hdr_len)
+    parsed = parse_safetensors_header_bytes(hdr_str, total_sz, hdr_len_u64)
+    match parsed
+    when .err(e)
+      Heap.free_slice(hdr_buf)
+      return Result[HeaderReadResult, String].err(e)
+    when .ok(summary)
+      if is_hlts
+        summary.data_offset = 12 + hdr_len_u64.to_i64
+      end
+      return Result[HeaderReadResult, String].ok(HeaderReadResult.new(summary, hdr_len_u64, hdr_buf))
+    end
+  end
+end
+
+def read_safetensors_header_from_file(f: File) -> Result[HeaderReadResult, String]
+  read_header_from_file_opts(f, false)
+end
+
+def inspect_safetensors_file(path: String) -> Result[SafetensorsSummary, String]
+  f = fs.open_read(path)?
+  defer f.close()
+  hdr = read_header_from_file_opts(f, true)?
+  Heap.free_slice(hdr.hdr_buf)
+  Result[SafetensorsSummary, String].ok(hdr.summary)
+end
+
+def str_has_suffix(s: String, suf: String) -> Bool
+  if s.len < suf.len
+    return false
+  end
+  off = s.len - suf.len
+  i: Usize = 0
+  while i < suf.len
+    if s[off + i] != suf[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def str_less_lex(a: String, b: String) -> Bool
+  n = a.len
+  if b.len < n
+    n = b.len
+  end
+  i: Usize = 0
+  while i < n
+    if a[i] != b[i]
+      return a[i] < b[i]
+    end
+    i += 1
+  end
+  a.len < b.len
+end
+
+def sort_strings_lex(arr: Array[String]) -> Void
+  i: Usize = 1
+  while i < arr.len
+    key = arr[i]
+    j = i
+    while j > 0 and str_less_lex(key, arr[j - 1])
+      arr[j] = arr[j - 1]
+      j -= 1
+    end
+    arr[j] = key
+    i += 1
+  end
+end
+
+def contains_str(arr: Array[String], v: String) -> Bool
+  i: Usize = 0
+  while i < arr.len
+    if arr[i] == v
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def parse_index_json_shards(index_path: String, base_dir: String) -> Result[Array[String], String]
+  txt_opt = fs.read_file(index_path)
+  if txt_opt == nil
+    return Result[Array[String], String].err("failed to read index file: #{index_path}")
+  end
+  root = json.parse(txt_opt)?
+  wm_v = json.obj_get(root, "weight_map")
+  if wm_v == nil
+    return Result[Array[String], String].err("missing 'weight_map' in #{index_path}")
+  end
+  wm_obj = json.as_obj(wm_v)
+  if wm_obj == nil
+    return Result[Array[String], String].err("'weight_map' is not an object in #{index_path}")
+  end
+  seen = Array[String].new()
+  shards = Array[String].new()
+  i: Usize = 0
+  while i < wm_obj.len
+    f_val = json.as_str(wm_obj[i].val)
+    if f_val != nil
+      if !contains_str(seen, f_val)
+        seen.push(f_val)
+        shards.push(path.join(base_dir, f_val))
+      end
+    end
+    i += 1
+  end
+  if shards.len == 0
+    return Result[Array[String], String].err("no shard filenames found in #{index_path}")
+  end
+  Result[Array[String], String].ok(shards)
+end
+
+def resolve_safetensors_shards(in_path: String) -> Result[Array[String], String]
+  if fs.is_dir(in_path)
+    idx_cand = path.join(in_path, "model.safetensors.index.json")
+    if fs.exists(idx_cand)
+      return parse_index_json_shards(idx_cand, in_path)
+    end
+    names = fs.list_names(in_path)?
+    found = Array[String].new()
+    i: Usize = 0
+    while i < names.len
+      if str_has_suffix(names[i], ".safetensors")
+        found.push(names[i])
+      end
+      i += 1
+    end
+    if found.len == 0
+      return Result[Array[String], String].err("no .safetensors files found in directory: #{in_path}")
+    end
+    sort_strings_lex(found)
+    shards = Array[String].new()
+    i = 0
+    while i < found.len
+      shards.push(path.join(in_path, found[i]))
+      i += 1
+    end
+    return Result[Array[String], String].ok(shards)
+  elsif str_has_suffix(in_path, ".index.json")
+    return parse_index_json_shards(in_path, path.dirname(in_path))
+  end
+  single = Array[String].new()
+  single.push(in_path)
+  Result[Array[String], String].ok(single)
+end
+
+def quant_elem_alignment(qmode: I32) -> Usize
+  if qmode == quant.gemv_mode_q8 or qmode == quant.gemv_mode_q4
+    return quant.quant_block_size
+  end
+  quant.super_block_size
+end
+
+def quant_base_mode(qmode: I32) -> I32
+  if qmode == quant.gemv_mode_q8k_rep
+    return quant.gemv_mode_q8k
+  elsif qmode == quant.gemv_mode_q4k_rep
+    return quant.gemv_mode_q4k
+  end
+  qmode
+end
+
+def quant_byte_len(qmode: I32, n_elems: Usize) -> Usize
+  if qmode == quant.gemv_mode_q8
+    return (n_elems / quant.quant_block_size) * quant.q8_block_bytes
+  elsif qmode == quant.gemv_mode_q4
+    return (n_elems / quant.quant_block_size) * quant.q4_block_bytes
+  elsif qmode == quant.gemv_mode_q8k
+    return (n_elems / quant.super_block_size) * quant.q8k_block_bytes
+  elsif qmode == quant.gemv_mode_q4k
+    return (n_elems / quant.super_block_size) * quant.q4k_block_bytes
+  elsif qmode == quant.gemv_mode_q8k_rep
+    return (n_elems / quant.super_block_size) * quant.rep_q8k_block_bytes
+  elsif qmode == quant.gemv_mode_q4k_rep
+    return (n_elems / quant.super_block_size) * quant.rep_q4k_block_bytes
+  end
+  0
+end
+
+def dequantize_by_mode(qmode: I32, q_ptr: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  if qmode == quant.gemv_mode_q8
+    quant.dequantize_q8(q_ptr, n_elems, dst)
+  elsif qmode == quant.gemv_mode_q4
+    quant.dequantize_q4(q_ptr, n_elems, dst)
+  elsif qmode == quant.gemv_mode_q8k
+    quant.dequantize_q8_k(q_ptr, n_elems, dst)
+  elsif qmode == quant.gemv_mode_q4k
+    quant.dequantize_q4_k(q_ptr, n_elems, dst)
+  elsif qmode == quant.gemv_mode_q8k_rep
+    quant.dequantize_q8k_rep(q_ptr, n_elems, dst)
+  elsif qmode == quant.gemv_mode_q4k_rep
+    quant.dequantize_q4k_rep(q_ptr, n_elems, dst)
+  end
+end
+
+def float_dtype_elem_bytes(dtype: String) -> I64
+  if dtype == "BF16" or dtype == "F16"
+    return 2
+  elsif dtype == "F32"
+    return 4
+  end
+  0
+end
+
+def float_raw_to_f32(dtype: String, raw_ptr: Ptr[U8], n_elems: Usize, f32_ptr: Ptr[F32]) -> Void
+  if dtype == "BF16"
+    plane.bf16_buffer_to_f32(raw_ptr, n_elems, f32_ptr)
+  elsif dtype == "F16"
+    plane.fp16_buffer_to_f32(raw_ptr, n_elems, f32_ptr)
+  else
+    _ = plane.hlt_memcpy(bitcast[Ptr[U8]](f32_ptr), raw_ptr, n_elems * 4)
+  end
+end
+
+def f32_to_float_raw(dtype: String, f32_ptr: Ptr[F32], n_elems: Usize, raw_ptr: Ptr[U8]) -> Void
+  if dtype == "BF16"
+    plane.f32_buffer_to_bf16(f32_ptr, n_elems, raw_ptr)
+  elsif dtype == "F16"
+    plane.f32_buffer_to_fp16(f32_ptr, n_elems, raw_ptr)
+  else
+    _ = plane.hlt_memcpy(raw_ptr, bitcast[Ptr[U8]](f32_ptr), n_elems * 4)
+  end
+end
+
+def copy_file_range_chunked(src_f: File, src_off: I64, dst_f: File?, n_bytes: I64, crc: Crc32) -> Result[Bool, String]
+  chunk_buf = Heap.alloc_slice[U8](io_chunk_bytes)
+  defer Heap.free_slice(chunk_buf)
+  rem = n_bytes
+  cur = src_off
+  while rem > 0
+    step = io_chunk_bytes
+    if rem < io_chunk_bytes.to_i64
+      step = rem.to_usize
+    end
+    sl = chunk_buf.slice(0, step)
+    _ = src_f.read_exact_at(sl, cur)?
+    crc.update(sl)
+    if dst_f != nil
+      _ = dst_f.write_all(sl)?
+    end
+    cur += step.to_i64
+    rem -= step.to_i64
+  end
+  Result[Bool, String].ok(true)
+end
+
+# Stream each tensor in a .safetensors file, pack BF16 tensors with HLT1
+# (or quantize eligible aligned BF16/F16/F32 tensors when quant_mode is in 1..6),
+# optionally verify round-trip decoding per tensor, and optionally write an HLTS archive.
+# HLTS layout:
+#   [0..3]   "HLTS"
+#   [4..11]  orig_header_len (u64 LE)
+#   [12..]   orig_header_json bytes
+#   followed per tensor (in header order) by:
+#     [kind: u8 (0=raw, 1=HLT1, 2=Q8_0, 3=Q4_0, 4=Q8_K, 5=Q4_K, 6=Q8_K_REP, 7=Q4_K_REP)]
+#     + [payload_len: u64 LE] + payload_bytes
+def pack_safetensors_impl(path: String, verify_roundtrip: Bool, out_path: String?, quant_mode: I32, threads: I32) -> Result[PackSafetensorsStats, String]
+  if quant_mode < 0 or quant_mode > quant.gemv_mode_q4k_rep
+    return Result[PackSafetensorsStats, String].err("unsupported quant_mode #{quant_mode}")
+  end
+  f = fs.open_read(path)?
+  defer f.close()
+
+  hdr = read_safetensors_header_from_file(f)?
+  defer Heap.free_slice(hdr.hdr_buf)
+  summary = hdr.summary
+  total_sz = summary.file_bytes
+
+  nw = normalize_threads(threads)
+  pool = PlanePool.new(nw)
+  defer pool.shutdown()
+  qpool = QuantPool.new(nw)
+  defer qpool.shutdown()
+
+  out_file: File? = nil
+  if out_path != nil
+    of = fs.open_create(out_path)?
+    out_file = of
+    magic_hdr = Heap.alloc_slice[U8](12)
+    magic_hdr[0] = hlts_magic0
+    magic_hdr[1] = hlts_magic1
+    magic_hdr[2] = hlts_magic2
+    magic_hdr[3] = hlts_magic3
+    plane.write_u64_le(magic_hdr.ptr, 4, hdr.hdr_len_u64)
+    _ = of.write_all(magic_hdr)?
+    Heap.free_slice(magic_hdr)
+    _ = of.write_all(hdr.hdr_buf)?
+  end
+
+  bf16_cnt: Usize = 0
+  quant_cnt: Usize = 0
+  other_cnt: Usize = 0
+  bf16_raw: I64 = 0
+  bf16_packed: I64 = 0
+  quant_raw: I64 = 0
+  quant_packed: I64 = 0
+  other_raw: I64 = 0
+  total_pack_ns: I64 = 0
+  total_unpack_ns: I64 = 0
+  crc = Crc32.new()
+
+  rec_hdr = Heap.alloc_slice[U8](9)
+  defer Heap.free_slice(rec_hdr)
+
+  q_align = quant_elem_alignment(quant_mode)
+  base_qmode = quant_base_mode(quant_mode)
+  need_repack = quant_mode == quant.gemv_mode_q8k_rep or quant_mode == quant.gemv_mode_q4k_rep
+
+  ti: Usize = 0
+  while ti < summary.tensors.len
+    t = summary.tensors[ti]
+    blen = t.byte_len()
+    if blen < 0 or summary.data_offset + t.end_off > total_sz
+      if out_file != nil
+        out_file.close()
+      end
+      return Result[PackSafetensorsStats, String].err("invalid tensor bounds for #{t.name}")
+    end
+
+    u_len = blen.to_usize
+    elem_b = float_dtype_elem_bytes(t.dtype)
+    use_quant = false
+    n_elems: Usize = 0
+    if quant_mode > 0 and elem_b > 0 and blen > 0
+      n_elems = (blen / elem_b).to_usize
+      if n_elems >= q_align and (n_elems % q_align) == 0
+        use_quant = true
+      end
+    end
+
+    if use_quant
+      quant_cnt += 1
+      quant_raw += blen
+      raw_sl = Heap.alloc_slice[U8](u_len)
+      _ = f.read_exact_at(raw_sl, summary.data_offset + t.start_off)?
+      crc.update(raw_sl)
+
+      f32_sl = Heap.alloc_slice[F32](n_elems)
+      q_bytes = quant_byte_len(quant_mode, n_elems)
+      q_out = Heap.alloc_slice[U8](q_bytes)
+
+      t0 = time.monotonic_ns()
+      float_raw_to_f32(t.dtype, raw_sl.ptr, n_elems, f32_sl.ptr)
+      if need_repack
+        tmp_bytes = quant_byte_len(base_qmode, n_elems)
+        tmp_q = Heap.alloc_slice[U8](tmp_bytes)
+        _ = qpool.quantize(base_qmode, f32_sl.ptr, n_elems, tmp_q.ptr)
+        _ = qpool.repack(quant_mode, tmp_q.ptr, n_elems, q_out.ptr)
+        Heap.free_slice(tmp_q)
+      else
+        _ = qpool.quantize(base_qmode, f32_sl.ptr, n_elems, q_out.ptr)
+      end
+      total_pack_ns += time.monotonic_ns() - t0
+      quant_packed += q_bytes.to_i64
+
+      if verify_roundtrip
+        deq_sl = Heap.alloc_slice[F32](n_elems)
+        u0 = time.monotonic_ns()
+        dequantize_by_mode(quant_mode, q_out.ptr, n_elems, deq_sl.ptr)
+        total_unpack_ns += time.monotonic_ns() - u0
+        m = quant.compare_f32_tensors(f32_sl.ptr, deq_sl.ptr, n_elems)
+        Heap.free_slice(deq_sl)
+        if m.cosine_sim < 0.90 or !(m.rmse >= 0.0)
+          Heap.free_slice(q_out)
+          Heap.free_slice(f32_sl)
+          Heap.free_slice(raw_sl)
+          if out_file != nil
+            out_file.close()
+          end
+          return Result[PackSafetensorsStats, String].err("quant verify failed on #{t.name} (cos=#{m.cosine_sim})")
+        end
+      end
+
+      if out_file != nil
+        rec_hdr[0] = (1 + quant_mode).to_u8
+        plane.write_u64_le(rec_hdr.ptr, 1, q_bytes.to_u64)
+        _ = out_file.write_all(rec_hdr)?
+        if q_bytes > 0
+          _ = out_file.write_all(q_out)?
+        end
+      end
+      Heap.free_slice(q_out)
+      Heap.free_slice(f32_sl)
+      Heap.free_slice(raw_sl)
+    elsif t.dtype == "BF16"
+      bf16_cnt += 1
+      bf16_raw += blen
+      raw_sl = Heap.alloc_slice[U8](u_len)
+      if u_len > 0
+        _ = f.read_exact_at(raw_sl, summary.data_offset + t.start_off)?
+        crc.update(raw_sl)
+      end
+
+      t0 = time.monotonic_ns()
+      packed_sl = pool.bf16_pack_slice(raw_sl)
+      total_pack_ns += time.monotonic_ns() - t0
+      bf16_packed += packed_sl.len.to_i64
+
+      if verify_roundtrip
+        u0 = time.monotonic_ns()
+        dec_res = pool.bf16_unpack_slice(packed_sl)
+        total_unpack_ns += time.monotonic_ns() - u0
+        match dec_res
+        when .err(e)
+          Heap.free_slice(packed_sl)
+          Heap.free_slice(raw_sl)
+          if out_file != nil
+            out_file.close()
+          end
+          return Result[PackSafetensorsStats, String].err("verify failed on #{t.name}: #{e}")
+        when .ok(dec)
+          if dec.len != u_len
+            Heap.free_slice(dec)
+            Heap.free_slice(packed_sl)
+            Heap.free_slice(raw_sl)
+            if out_file != nil
+              out_file.close()
+            end
+            return Result[PackSafetensorsStats, String].err("verify length mismatch on #{t.name}")
+          end
+          if u_len > 0 and plane.hlt_memcmp(dec.ptr, raw_sl.ptr, u_len) != 0
+            Heap.free_slice(dec)
+            Heap.free_slice(packed_sl)
+            Heap.free_slice(raw_sl)
+            if out_file != nil
+              out_file.close()
+            end
+            return Result[PackSafetensorsStats, String].err("verify mismatch on #{t.name}")
+          end
+          Heap.free_slice(dec)
+        end
+      end
+
+      if out_file != nil
+        rec_hdr[0] = hlts_kind_hlt1
+        plane.write_u64_le(rec_hdr.ptr, 1, packed_sl.len.to_u64)
+        _ = out_file.write_all(rec_hdr)?
+        if packed_sl.len > 0
+          _ = out_file.write_all(packed_sl)?
+        end
+      end
+      Heap.free_slice(packed_sl)
+      Heap.free_slice(raw_sl)
+    else
+      other_cnt += 1
+      other_raw += blen
+      if out_file != nil
+        rec_hdr[0] = hlts_kind_raw
+        plane.write_u64_le(rec_hdr.ptr, 1, u_len.to_u64)
+        _ = out_file.write_all(rec_hdr)?
+      end
+      _ = copy_file_range_chunked(f, summary.data_offset + t.start_off, out_file, blen, crc)?
+    end
+    ti += 1
+  end
+
+  if out_file != nil
+    out_file.close()
+  end
+
+  Result[PackSafetensorsStats, String].ok(PackSafetensorsStats.new(
+    summary.tensors.len,
+    bf16_cnt,
+    quant_cnt,
+    other_cnt,
+    bf16_raw,
+    bf16_packed,
+    quant_raw,
+    quant_packed,
+    other_raw,
+    total_pack_ns,
+    total_unpack_ns,
+    verify_roundtrip,
+    crc.finish()
+  ))
+end
+
+def pack_safetensors_file(path: String, verify_roundtrip: Bool, out_path: String?, threads: I32 = 16) -> Result[PackSafetensorsStats, String]
+  pack_safetensors_impl(path, verify_roundtrip, out_path, 0, threads)
+end
+
+def pack_safetensors_quant_file(path: String, verify_roundtrip: Bool, out_path: String?, quant_mode: I32, threads: I32 = 16) -> Result[PackSafetensorsStats, String]
+  pack_safetensors_impl(path, verify_roundtrip, out_path, quant_mode, threads)
+end
+
+# Stream an HLTS archive (lossless HLT1 or quantized Q8/Q4/K-quant records) back into a .safetensors file.
+def unpack_safetensors_file(in_hlt_path: String, out_st_path: String, threads: I32 = 16) -> Result[UnpackSafetensorsStats, String]
+  in_f = fs.open_read(in_hlt_path)?
+  defer in_f.close()
+
+  in_sz = in_f.size()?
+  if in_sz < 12
+    return Result[UnpackSafetensorsStats, String].err("file too small for HLTS header")
+  end
+
+  magic_hdr = Heap.alloc_slice[U8](12)
+  defer Heap.free_slice(magic_hdr)
+  _ = in_f.read_exact_at(magic_hdr, 0)?
+  if magic_hdr[0] != hlts_magic0 or magic_hdr[1] != hlts_magic1 or magic_hdr[2] != hlts_magic2 or magic_hdr[3] != hlts_magic3
+    return Result[UnpackSafetensorsStats, String].err("invalid HLTS magic")
+  end
+
+  hdr_len_u64 = plane.read_u64_le(magic_hdr.ptr, 4)
+  if hdr_len_u64 == 0 or hdr_len_u64 > 104857600.to_u64
+    return Result[UnpackSafetensorsStats, String].err("invalid HLTS header length")
+  end
+  if 12 + hdr_len_u64.to_i64 > in_sz
+    return Result[UnpackSafetensorsStats, String].err("HLTS header exceeds file size")
+  end
+
+  hdr_len = hdr_len_u64.to_usize
+  hdr_buf = Heap.alloc_slice[U8](hdr_len)
+  defer Heap.free_slice(hdr_buf)
+  _ = in_f.read_exact_at(hdr_buf, 12)?
+  hdr_str = String.from_bytes(hdr_buf.ptr, hdr_len)
+  summary = parse_safetensors_header_bytes(hdr_str, 0, hdr_len_u64)?
+
+  out_f = fs.open_create(out_st_path)?
+  defer out_f.close()
+
+  len_buf = Heap.alloc_slice[U8](8)
+  defer Heap.free_slice(len_buf)
+  plane.write_u64_le(len_buf.ptr, 0, hdr_len_u64)
+  _ = out_f.write_all(len_buf)?
+  _ = out_f.write_all(hdr_buf)?
+
+  # Ensure file covers max tensor end offset in case of alignment gaps
+  max_end: I64 = 0
+  ti: Usize = 0
+  while ti < summary.tensors.len
+    if summary.tensors[ti].end_off > max_end
+      max_end = summary.tensors[ti].end_off
+    end
+    ti += 1
+  end
+  if max_end > 0
+    _ = out_f.truncate(summary.data_offset + max_end)?
+  end
+
+  rec_hdr = Heap.alloc_slice[U8](9)
+  defer Heap.free_slice(rec_hdr)
+  chunk_buf = Heap.alloc_slice[U8](io_chunk_bytes)
+  defer Heap.free_slice(chunk_buf)
+
+  nw = normalize_threads(threads)
+  pool = PlanePool.new(nw)
+  defer pool.shutdown()
+
+  cur_off: I64 = 12 + hdr_len_u64.to_i64
+  hlt1_cnt: Usize = 0
+  quant_cnt: Usize = 0
+  raw_cnt: Usize = 0
+  packed_bytes: I64 = 0
+  restored_bytes: I64 = 0
+  total_unpack_ns: I64 = 0
+  crc = Crc32.new()
+
+  ti = 0
+  while ti < summary.tensors.len
+    t = summary.tensors[ti]
+    expected_blen = t.byte_len()
+    if cur_off + 9 > in_sz
+      return Result[UnpackSafetensorsStats, String].err("truncated HLTS tensor record for #{t.name}")
+    end
+    _ = in_f.read_exact_at(rec_hdr, cur_off)?
+    cur_off += 9
+    kind = rec_hdr[0]
+    payload_len_u64 = plane.read_u64_le(rec_hdr.ptr, 1)
+    payload_len_i64 = payload_len_u64.to_i64
+    if payload_len_i64 < 0 or cur_off + payload_len_i64 > in_sz
+      return Result[UnpackSafetensorsStats, String].err("invalid HLTS payload length for #{t.name}")
+    end
+    packed_bytes += payload_len_i64
+
+    dst_off = summary.data_offset + t.start_off
+    if kind == hlts_kind_hlt1
+      hlt1_cnt += 1
+      p_sl = Heap.alloc_slice[U8](payload_len_u64.to_usize)
+      if payload_len_i64 > 0
+        _ = in_f.read_exact_at(p_sl, cur_off)?
+      end
+      u0 = time.monotonic_ns()
+      dec_res = pool.hlt1_unpack_slice(p_sl)
+      total_unpack_ns += time.monotonic_ns() - u0
+      Heap.free_slice(p_sl)
+      match dec_res
+      when .err(e)
+        return Result[UnpackSafetensorsStats, String].err("unpack failed on #{t.name}: #{e}")
+      when .ok(dec)
+        if dec.len.to_i64 != expected_blen
+          Heap.free_slice(dec)
+          return Result[UnpackSafetensorsStats, String].err("unpacked length mismatch on #{t.name}")
+        end
+        crc.update(dec)
+        if dec.len > 0
+          _ = out_f.write_all_at(dec, dst_off)?
+        end
+        restored_bytes += dec.len.to_i64
+        Heap.free_slice(dec)
+      end
+      cur_off += payload_len_i64
+    elsif kind >= hlts_kind_q8_0 and kind <= hlts_kind_q4_k_rep
+      quant_cnt += 1
+      qmode = (kind - 1).to_i32
+      elem_b = float_dtype_elem_bytes(t.dtype)
+      if elem_b <= 0 or expected_blen <= 0 or (expected_blen % elem_b) != 0
+        return Result[UnpackSafetensorsStats, String].err("incompatible target dtype '#{t.dtype}' for quantized record #{t.name}")
+      end
+      n_elems = (expected_blen / elem_b).to_usize
+      exp_q_bytes = quant_byte_len(qmode, n_elems)
+      if payload_len_u64.to_usize != exp_q_bytes
+        return Result[UnpackSafetensorsStats, String].err("quantized payload size mismatch on #{t.name}")
+      end
+      q_sl = Heap.alloc_slice[U8](exp_q_bytes)
+      if payload_len_i64 > 0
+        _ = in_f.read_exact_at(q_sl, cur_off)?
+      end
+      f32_sl = Heap.alloc_slice[F32](n_elems)
+      out_sl = Heap.alloc_slice[U8](expected_blen.to_usize)
+      u0 = time.monotonic_ns()
+      dequantize_by_mode(qmode, q_sl.ptr, n_elems, f32_sl.ptr)
+      f32_to_float_raw(t.dtype, f32_sl.ptr, n_elems, out_sl.ptr)
+      total_unpack_ns += time.monotonic_ns() - u0
+      Heap.free_slice(f32_sl)
+      Heap.free_slice(q_sl)
+      crc.update(out_sl)
+      _ = out_f.write_all_at(out_sl, dst_off)?
+      restored_bytes += expected_blen
+      Heap.free_slice(out_sl)
+      cur_off += payload_len_i64
+    elsif kind == hlts_kind_raw
+      raw_cnt += 1
+      if payload_len_i64 != expected_blen
+        return Result[UnpackSafetensorsStats, String].err("raw payload length mismatch on #{t.name}")
+      end
+      rem = payload_len_i64
+      r_off = cur_off
+      w_off = dst_off
+      while rem > 0
+        step = io_chunk_bytes
+        if rem < io_chunk_bytes.to_i64
+          step = rem.to_usize
+        end
+        sl = chunk_buf.slice(0, step)
+        _ = in_f.read_exact_at(sl, r_off)?
+        crc.update(sl)
+        _ = out_f.write_all_at(sl, w_off)?
+        r_off += step.to_i64
+        w_off += step.to_i64
+        rem -= step.to_i64
+      end
+      restored_bytes += payload_len_i64
+      cur_off += payload_len_i64
+    else
+      return Result[UnpackSafetensorsStats, String].err("unknown HLTS record kind #{kind} on #{t.name}")
+    end
+    ti += 1
+  end
+
+  Result[UnpackSafetensorsStats, String].ok(UnpackSafetensorsStats.new(
+    summary.tensors.len,
+    hlt1_cnt,
+    quant_cnt,
+    raw_cnt,
+    packed_bytes,
+    restored_bytes,
+    total_unpack_ns,
+    crc.finish()
+  ))
+end
+
+const eval_chunk_elems: Usize = 262144  # 1024 super-blocks -> ~3.3 MiB bounded scratch
+
+# Evaluate Q8_0, Q8_K, Q4_0, and Q4_K quantization error metrics on BF16/F16/F32 tensors
+# from a single .safetensors file, *.index.json, or directory in bounded-memory chunks (up to max_tensors; 0 = all).
+def eval_safetensors_file(path: String, max_tensors: Usize, threads: I32 = 16) -> Result[Array[TensorQuantEval], String]
+  shards = resolve_safetensors_shards(path)?
+
+  nw = normalize_threads(threads)
+  qpool = QuantPool.new(nw)
+  defer qpool.shutdown()
+
+  # Allocate fixed chunk scratch buffers once and reuse across all shards/tensors
+  raw_sl = Heap.alloc_slice[U8](eval_chunk_elems * 4)
+  f32_sl = Heap.alloc_slice[F32](eval_chunk_elems)
+  deq = Heap.alloc_slice[F32](eval_chunk_elems)
+  q8 = Heap.alloc_slice[U8]((eval_chunk_elems / quant.quant_block_size) * quant.q8_block_bytes)
+  q8k = Heap.alloc_slice[U8]((eval_chunk_elems / quant.super_block_size) * quant.q8k_block_bytes)
+  q4 = Heap.alloc_slice[U8]((eval_chunk_elems / quant.quant_block_size) * quant.q4_block_bytes)
+  q4k = Heap.alloc_slice[U8]((eval_chunk_elems / quant.super_block_size) * quant.q4k_block_bytes)
+  defer Heap.free_slice(raw_sl)
+  defer Heap.free_slice(f32_sl)
+  defer Heap.free_slice(deq)
+  defer Heap.free_slice(q8)
+  defer Heap.free_slice(q8k)
+  defer Heap.free_slice(q4)
+  defer Heap.free_slice(q4k)
+
+  reports: Array[TensorQuantEval] = Array[TensorQuantEval].new()
+  si: Usize = 0
+  while si < shards.len
+    if max_tensors > 0 and reports.len >= max_tensors
+      break
+    end
+    shard_path = shards[si]
+    f = fs.open_read(shard_path)?
+    hdr_res = read_safetensors_header_from_file(f)
+    match hdr_res
+    when .err(e)
+      f.close()
+      return Result[Array[TensorQuantEval], String].err("#{shard_path}: #{e}")
+    when .ok(hdr)
+      summary = hdr.summary
+      total_sz = summary.file_bytes
+
+      ti: Usize = 0
+      while ti < summary.tensors.len
+        if max_tensors > 0 and reports.len >= max_tensors
+          break
+        end
+        t = summary.tensors[ti]
+        blen = t.byte_len()
+        if blen > 0 and summary.data_offset + t.end_off <= total_sz
+          elem_bytes = float_dtype_elem_bytes(t.dtype)
+          if elem_bytes > 0
+            raw_elems = (blen / elem_bytes).to_usize
+            aligned_elems = (raw_elems / quant.super_block_size) * quant.super_block_size
+            if aligned_elems >= quant.super_block_size
+              acc8 = MetricsAccum.zero()
+              acc8k = MetricsAccum.zero()
+              acc4 = MetricsAccum.zero()
+              acc4k = MetricsAccum.zero()
+
+              done_elems: Usize = 0
+              cur_off = summary.data_offset + t.start_off
+              while done_elems < aligned_elems
+                chunk = aligned_elems - done_elems
+                if chunk > eval_chunk_elems
+                  chunk = eval_chunk_elems
+                end
+                chunk_bytes = chunk * elem_bytes.to_usize
+                raw_view = raw_sl.slice(0, chunk_bytes)
+                read_st = f.read_exact_at(raw_view, cur_off)
+                match read_st
+                when .err(e)
+                  Heap.free_slice(hdr.hdr_buf)
+                  f.close()
+                  return Result[Array[TensorQuantEval], String].err(e)
+                when .ok(_)
+                end
+                float_raw_to_f32(t.dtype, raw_sl.ptr, chunk, f32_sl.ptr)
+
+                _ = qpool.quantize(quant.gemv_mode_q8, f32_sl.ptr, chunk, q8.ptr)
+                quant.dequantize_q8(q8.ptr, chunk, deq.ptr)
+                quant.metrics_accum_update(&acc8, f32_sl.ptr, deq.ptr, chunk)
+
+                _ = qpool.quantize(quant.gemv_mode_q8k, f32_sl.ptr, chunk, q8k.ptr)
+                quant.dequantize_q8_k(q8k.ptr, chunk, deq.ptr)
+                quant.metrics_accum_update(&acc8k, f32_sl.ptr, deq.ptr, chunk)
+
+                _ = qpool.quantize(quant.gemv_mode_q4, f32_sl.ptr, chunk, q4.ptr)
+                quant.dequantize_q4(q4.ptr, chunk, deq.ptr)
+                quant.metrics_accum_update(&acc4, f32_sl.ptr, deq.ptr, chunk)
+
+                _ = qpool.quantize(quant.gemv_mode_q4k, f32_sl.ptr, chunk, q4k.ptr)
+                quant.dequantize_q4_k(q4k.ptr, chunk, deq.ptr)
+                quant.metrics_accum_update(&acc4k, f32_sl.ptr, deq.ptr, chunk)
+
+                cur_off += chunk_bytes.to_i64
+                done_elems += chunk
+              end
+
+              m8 = quant.metrics_accum_finish(&acc8)
+              m8k = quant.metrics_accum_finish(&acc8k)
+              m4 = quant.metrics_accum_finish(&acc4)
+              m4k = quant.metrics_accum_finish(&acc4k)
+
+              reports.push(TensorQuantEval.new(
+                t.name,
+                t.dtype,
+                aligned_elems,
+                m8.cosine_sim,
+                m8.rmse,
+                m8k.cosine_sim,
+                m8k.rmse,
+                m4.cosine_sim,
+                m4.rmse,
+                m4k.cosine_sim,
+                m4k.rmse
+              ))
+            end
+          end
+        end
+        ti += 1
+      end
+      Heap.free_slice(hdr.hdr_buf)
+    end
+    f.close()
+    si += 1
+  end
+  Result[Array[TensorQuantEval], String].ok(reports)
+end

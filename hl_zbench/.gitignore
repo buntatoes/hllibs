@@ -1,0 +1,7 @@
+build/
+*.hlz
+*.bin
+*.o
+*.a
+*.so
+h.lock

@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# RFC 5869 HKDF-SHA256 key derivation (extract, expand, and combined).
+
+import "std/result" as result
+import "hmac" as hmac
+
+const hkdf_sha256_hash_len: Usize = 32
+const hkdf_sha256_max_len: Usize = 255 * 32
+
+@[nogc]
+def hkdf_sha256_extract(salt: Slice[U8], ikm: Slice[U8]) -> StaticArray[U8, 32]
+  if salt.len == 0
+    zeros = StaticArray[U8, 32].zero()
+    return hmac.hmac_sha256(zeros.as_slice, ikm)
+  end
+  hmac.hmac_sha256(salt, ikm)
+end
+
+def hkdf_sha256_expand(prk: Slice[U8], info: Slice[U8], okm_len: Usize) -> Result[Array[U8], String]
+  if okm_len > hkdf_sha256_max_len
+    return Result[Array[U8], String].err("hkdf: requested length #{okm_len} exceeds max #{hkdf_sha256_max_len}")
+  end
+  out = Array[U8].new()
+  if okm_len == 0
+    return Result[Array[U8], String].ok(out)
+  end
+
+  prev_t = StaticArray[U8, 32].zero()
+  ctr: U32 = 1
+  while out.len < okm_len
+    st = hmac.hmac_sha256_init(prk)
+    if ctr > 1
+      st.update(prev_t.as_slice)
+    end
+    st.update(info)
+    ctr_byte: StaticArray[U8, 1] = [(ctr & 0xFF).to_u8]
+    st.update(ctr_byte.as_slice)
+    prev_t = st.finish()
+
+    need = okm_len - out.len
+    take: Usize = 32
+    if need < take
+      take = need
+    end
+    j: Usize = 0
+    while j < take
+      out.push(prev_t[j])
+      j += 1
+    end
+    ctr += 1
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def hkdf_sha256(salt: Slice[U8], ikm: Slice[U8], info: Slice[U8], okm_len: Usize) -> Result[Array[U8], String]
+  prk = hkdf_sha256_extract(salt, ikm)
+  hkdf_sha256_expand(prk.as_slice, info, okm_len)
+end

@@ -1,0 +1,7 @@
+build/
+*.o
+*.a
+*.so
+*.bin
+*.hlt
+.DS_Store

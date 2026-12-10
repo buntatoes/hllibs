@@ -1,0 +1,1088 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# Byte-level BPE & SentencePiece BPE tokenizer loading HuggingFace tokenizer.json.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/map" as map
+import "std/result" as result
+
+const merge_sep_byte: U8 = 1
+
+class AddedToken
+  id: Usize
+  content: String
+  special: Bool
+
+  def initialize(@id: Usize, @content: String, @special: Bool)
+  end
+end
+
+def is_ascii_ws(b: U8) -> Bool
+  b == ' ' or b == '\t' or b == '\n' or b == '\r'
+end
+
+def is_ascii_digit(b: U8) -> Bool
+  b >= '0' and b <= '9'
+end
+
+def is_ascii_alpha(b: U8) -> Bool
+  (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
+end
+
+def to_lower_ascii(b: U8) -> U8
+  if b >= 'A' and b <= 'Z'
+    return b + 32
+  end
+  b
+end
+
+def utf8_seq_len(b: U8) -> Usize
+  if b < 0x80
+    return 1
+  elsif b < 0xE0
+    return 2
+  elsif b < 0xF0
+    return 3
+  end
+  4
+end
+
+def decode_utf8_cp_at(s: String, off: Usize) -> U32
+  if off >= s.len
+    return 0
+  end
+  b0 = s[off].to_u32
+  if b0 < 0x80
+    return b0
+  end
+  if b0 < 0xE0 and off + 1 < s.len
+    b1 = s[off + 1].to_u32
+    return ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+  end
+  if b0 < 0xF0 and off + 2 < s.len
+    b1 = s[off + 1].to_u32
+    b2 = s[off + 2].to_u32
+    return ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+  end
+  if off + 3 < s.len
+    b1 = s[off + 1].to_u32
+    b2 = s[off + 2].to_u32
+    b3 = s[off + 3].to_u32
+    return ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+  end
+  0xFFFD
+end
+
+def push_utf8_cp(out: Array[U8], cp: U32) -> Void
+  if cp <= 0x7F
+    out.push(cp.to_u8)
+  elsif cp <= 0x7FF
+    out.push((0xC0 | ((cp >> 6) & 0x1F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  elsif cp <= 0xFFFF
+    out.push((0xE0 | ((cp >> 12) & 0x0F)).to_u8)
+    out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  elsif cp <= 0x10FFFF
+    out.push((0xF0 | ((cp >> 18) & 0x07)).to_u8)
+    out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8)
+    out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  else
+    out.push(0xEF)
+    out.push(0xBF)
+    out.push(0xBD)
+  end
+end
+
+def cp_to_utf8_str(cp: U32) -> String
+  buf = Array[U8].new()
+  push_utf8_cp(buf, cp)
+  buf.as_slice.to_string
+end
+
+def is_letter_cp(cp: U32) -> Bool
+  if cp < 128
+    return is_ascii_alpha(cp.to_u8)
+  end
+  if cp >= 0xC0 and cp <= 0x2AF
+    return cp != 0xD7 and cp != 0xF7
+  end
+  if cp >= 0x370 and cp <= 0x1FFF
+    return true
+  end
+  if cp >= 0x3040 and cp <= 0x9FFF
+    return true
+  end
+  if cp >= 0xAC00 and cp <= 0xD7AF
+    return true
+  end
+  false
+end
+
+def is_digit_cp(cp: U32) -> Bool
+  cp >= '0'.to_u32 and cp <= '9'.to_u32
+end
+
+def is_ws_cp(cp: U32) -> Bool
+  cp == ' '.to_u32 or cp == '\t'.to_u32 or cp == '\n'.to_u32 or cp == '\r'.to_u32
+end
+
+def merge_key(a: String, b: String) -> String
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < a.len
+    buf.push(a[i])
+    i += 1
+  end
+  buf.push(merge_sep_byte)
+  j: Usize = 0
+  while j < b.len
+    buf.push(b[j])
+    j += 1
+  end
+  buf.as_slice.to_string
+end
+
+def str_eq_at(s: String, off: Usize, pat: String) -> Bool
+  if pat.len == 0 or off + pat.len > s.len
+    return false
+  end
+  i: Usize = 0
+  while i < pat.len
+    if s[off + i] != pat[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def hex_nibble(b: U8) -> I32
+  if b >= '0' and b <= '9'
+    return (b - '0').to_i32
+  elsif b >= 'a' and b <= 'f'
+    return (b - 'a' + 10).to_i32
+  elsif b >= 'A' and b <= 'F'
+    return (b - 'A' + 10).to_i32
+  end
+  -1
+end
+
+def parse_sp_byte_token(tok: String) -> I32
+  if tok.len == 6 and tok[0] == '<' and tok[1] == '0' and tok[2] == 'x' and tok[5] == '>'
+    hi = hex_nibble(tok[3])
+    lo = hex_nibble(tok[4])
+    if hi >= 0 and lo >= 0
+      return (hi << 4) | lo
+    end
+  end
+  -1
+end
+
+def fmt_sp_byte_token(b: U8) -> String
+  hex_chars = "0123456789ABCDEF"
+  hi = ((b >> 4) & 0x0F).to_usize
+  lo = (b & 0x0F).to_usize
+  buf = Array[U8].new()
+  buf.push('<')
+  buf.push('0')
+  buf.push('x')
+  buf.push(hex_chars[hi])
+  buf.push(hex_chars[lo])
+  buf.push('>')
+  buf.as_slice.to_string
+end
+
+def utf8_incomplete_tail(bytes: Array[U8]) -> Usize
+  if bytes.len == 0
+    return 0
+  end
+  n = bytes.len
+  back: Usize = 1
+  while back <= 4 and back <= n
+    b = bytes[n - back]
+    if b < 0x80
+      return 0
+    end
+    if b >= 0xC0
+      need = utf8_seq_len(b)
+      if back < need
+        return back
+      end
+      return 0
+    end
+    back += 1
+  end
+  0
+end
+
+# GPT-2 byte-level / SentencePiece BPE tokenizer.
+class BpeTokenizer
+  vocab_size: Usize
+  tok_to_id: StrIntMap
+  id_to_tok: Array[String]
+  is_special: Array[U8]
+  merge_ranks: StrIntMap
+  added_tokens: Array[AddedToken]
+  byte_to_utf8: Array[String]
+  utf8_to_byte: StrIntMap
+  byte_level: Bool
+  max_digit_run: Usize
+  bos_id: I64
+  eos_id: I64
+  unk_id: I64
+  im_start_id: I64
+  im_end_id: I64
+  eot_id: I64
+
+  def initialize(
+    @vocab_size: Usize,
+    @tok_to_id: StrIntMap,
+    @id_to_tok: Array[String],
+    @is_special: Array[U8],
+    @merge_ranks: StrIntMap,
+    @added_tokens: Array[AddedToken],
+    @byte_level: Bool,
+    @max_digit_run: Usize
+  )
+    @byte_to_utf8 = Array[String].new()
+    @utf8_to_byte = StrIntMap.new()
+    self.init_byte_tables()
+
+    @bos_id = -1
+    @eos_id = -1
+    @unk_id = -1
+    @im_start_id = -1
+    @im_end_id = -1
+    @eot_id = -1
+    self.detect_special_ids()
+  end
+
+  def init_byte_tables() -> Void
+    extra: U32 = 0
+    raw_cps = Array[U32].new()
+    b: U32 = 0
+    while b < 256
+      keep = (b >= 33 and b <= 126) or (b >= 161 and b <= 172) or (b >= 174)
+      if keep
+        raw_cps.push(b)
+      else
+        raw_cps.push(256 + extra)
+        extra += 1
+      end
+      b += 1
+    end
+    i: Usize = 0
+    while i < 256
+      s = cp_to_utf8_str(raw_cps[i])
+      @byte_to_utf8.push(s)
+      @utf8_to_byte.set(s, i.to_i64)
+      i += 1
+    end
+  end
+
+  def lookup_id(tok: String) -> I64
+    v = @tok_to_id.get(tok)
+    if v != nil
+      return v
+    end
+    -1
+  end
+
+  def detect_special_ids() -> Void
+    @bos_id = self.lookup_id("<|begin_of_text|>")
+    if @bos_id < 0
+      @bos_id = self.lookup_id("<s>")
+    end
+    if @bos_id < 0
+      @bos_id = self.lookup_id("<bos>")
+    end
+
+    @eos_id = self.lookup_id("<|im_end|>")
+    if @eos_id < 0
+      @eos_id = self.lookup_id("<|eot_id|>")
+    end
+    if @eos_id < 0
+      @eos_id = self.lookup_id("<|end_of_text|>")
+    end
+    if @eos_id < 0
+      @eos_id = self.lookup_id("<|endoftext|>")
+    end
+    if @eos_id < 0
+      @eos_id = self.lookup_id("</s>")
+    end
+    if @eos_id < 0
+      @eos_id = self.lookup_id("<eos>")
+    end
+
+    @unk_id = self.lookup_id("<unk>")
+    if @unk_id < 0
+      @unk_id = self.lookup_id("<|endoftext|>")
+    end
+
+    @im_start_id = self.lookup_id("<|im_start|>")
+    @im_end_id = self.lookup_id("<|im_end|>")
+    @eot_id = self.lookup_id("<|eot_id|>")
+  end
+
+  def token_str(id: Usize) -> String
+    if id < @id_to_tok.len
+      return @id_to_tok[id]
+    end
+    ""
+  end
+
+  def is_special_id(id: Usize) -> Bool
+    id < @is_special.len and @is_special[id] != 0
+  end
+
+  def match_added_token(s: String, off: Usize) -> AddedToken?
+    i: Usize = 0
+    while i < @added_tokens.len
+      at = @added_tokens[i]
+      if str_eq_at(s, off, at.content)
+        return at
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def contraction_len(s: String, off: Usize) -> Usize
+    if off + 1 >= s.len or s[off] != '\''
+      return 0
+    end
+    c1 = to_lower_ascii(s[off + 1])
+    if c1 == 's' or c1 == 't' or c1 == 'm' or c1 == 'd'
+      return 2
+    end
+    if off + 2 < s.len
+      c2 = to_lower_ascii(s[off + 2])
+      if (c1 == 'r' and c2 == 'e') or (c1 == 'v' and c2 == 'e') or (c1 == 'l' and c2 == 'l')
+        return 3
+      end
+    end
+    0
+  end
+
+  def next_pretoken_end(s: String, start: Usize) -> Usize
+    n = s.len
+    if start >= n
+      return start
+    end
+
+    clen = self.contraction_len(s, start)
+    if clen > 0
+      return start + clen
+    end
+
+    cp0 = decode_utf8_cp_at(s, start)
+    len0 = utf8_seq_len(s[start])
+
+    # Optional single leading space followed by letters, digits, or punctuation.
+    if cp0 == ' '.to_u32 and start + 1 < n
+      cp1 = decode_utf8_cp_at(s, start + 1)
+      if is_letter_cp(cp1)
+        pos = start + 1
+        steps: Usize = 0
+        while pos < n and steps < 128
+          cp = decode_utf8_cp_at(s, pos)
+          if !is_letter_cp(cp)
+            break
+          end
+          adv = utf8_seq_len(s[pos])
+          if pos + adv > n
+            adv = n - pos
+          end
+          pos += adv
+          steps += 1
+        end
+        return pos
+      elsif is_digit_cp(cp1)
+        if @max_digit_run == 1
+          # Single space alone so Qwen-style \p{N} splits digit-by-digit.
+          return start + 1
+        end
+        pos = start + 1
+        digits: Usize = 0
+        while pos < n and digits < @max_digit_run and is_ascii_digit(s[pos])
+          pos += 1
+          digits += 1
+        end
+        return pos
+      elsif !is_ws_cp(cp1)
+        pos = start + 1
+        steps: Usize = 0
+        while pos < n and steps < 64
+          cp = decode_utf8_cp_at(s, pos)
+          if is_ws_cp(cp) or is_letter_cp(cp) or is_digit_cp(cp)
+            break
+          end
+          adv = utf8_seq_len(s[pos])
+          if pos + adv > n
+            adv = n - pos
+          end
+          pos += adv
+          steps += 1
+        end
+        return pos
+      end
+    end
+
+    if is_letter_cp(cp0)
+      pos = start
+      steps: Usize = 0
+      while pos < n and steps < 128
+        cp = decode_utf8_cp_at(s, pos)
+        if !is_letter_cp(cp)
+          break
+        end
+        adv = utf8_seq_len(s[pos])
+        if pos + adv > n
+          adv = n - pos
+        end
+        pos += adv
+        steps += 1
+      end
+      return pos
+    end
+
+    if is_digit_cp(cp0)
+      pos = start
+      digits: Usize = 0
+      while pos < n and digits < @max_digit_run and is_ascii_digit(s[pos])
+        pos += 1
+        digits += 1
+      end
+      return pos
+    end
+
+    if is_ws_cp(cp0)
+      pos = start
+      steps: Usize = 0
+      if cp0 == '\r'.to_u32 and pos + 1 < n and s[pos + 1] == '\n'
+        return pos + 2
+      end
+      if cp0 == '\n'.to_u32 or cp0 == '\r'.to_u32
+        while pos < n and steps < 64 and (s[pos] == '\n' or s[pos] == '\r')
+          pos += 1
+          steps += 1
+        end
+        return pos
+      end
+      while pos < n and steps < 128 and is_ascii_ws(s[pos])
+        if s[pos] == '\n' or s[pos] == '\r'
+          break
+        end
+        # Leave single space before next non-whitespace char as part of next token chunk.
+        if s[pos] == ' ' and pos > start and pos + 1 < n and !is_ascii_ws(s[pos + 1])
+          break
+        end
+        pos += 1
+        steps += 1
+      end
+      if pos == start
+        pos += len0
+      end
+      return pos
+    end
+
+    # Punctuation / symbols run
+    pos = start
+    steps: Usize = 0
+    while pos < n and steps < 64
+      if s[pos] == '\'' and self.contraction_len(s, pos) > 0 and pos > start
+        break
+      end
+      cp = decode_utf8_cp_at(s, pos)
+      if is_ws_cp(cp) or is_letter_cp(cp) or is_digit_cp(cp)
+        break
+      end
+      adv = utf8_seq_len(s[pos])
+      if pos + adv > n
+        adv = n - pos
+      end
+      pos += adv
+      steps += 1
+    end
+    pos
+  end
+
+  def bpe_merge_syms(syms: Array[String]) -> Array[String]
+    cur = syms
+    while cur.len >= 2
+      best_idx: I64 = -1
+      best_rank: I64 = 0x7FFFFFFFFFFFFFFF
+      i: Usize = 0
+      while i + 1 < cur.len
+        key = merge_key(cur[i], cur[i + 1])
+        r = @merge_ranks.get(key)
+        if r != nil and r < best_rank
+          best_rank = r
+          best_idx = i.to_i64
+        end
+        i += 1
+      end
+      if best_idx < 0
+        break
+      end
+      bidx = best_idx.to_usize
+      merged = "#{cur[bidx]}#{cur[bidx + 1]}"
+      nxt = Array[String].new()
+      i = 0
+      while i < cur.len
+        if i == bidx
+          nxt.push(merged)
+          i += 2
+        else
+          nxt.push(cur[i])
+          i += 1
+        end
+      end
+      cur = nxt
+    end
+    cur
+  end
+
+  def emit_piece_ids(piece: String, out_ids: Array[Usize]) -> Void
+    if piece.len == 0
+      return
+    end
+    syms = Array[String].new()
+    if @byte_level
+      i: Usize = 0
+      while i < piece.len
+        syms.push(@byte_to_utf8[piece[i].to_usize])
+        i += 1
+      end
+    else
+      # SentencePiece-style: UTF-8 codepoint symbols (caller already mapped ' ' -> '▁').
+      i: Usize = 0
+      while i < piece.len
+        adv = utf8_seq_len(piece[i])
+        if i + adv > piece.len
+          adv = piece.len - i
+        end
+        syms.push(piece.slice(i, i + adv).to_string)
+        i += adv
+      end
+    end
+
+    merged = self.bpe_merge_syms(syms)
+    i: Usize = 0
+    while i < merged.len
+      tok = merged[i]
+      id_opt = @tok_to_id.get(tok)
+      if id_opt != nil
+        out_ids.push(id_opt.to_usize)
+      elsif !@byte_level
+        # Byte fallback (<0xNN>) or <unk> for each byte
+        j: Usize = 0
+        while j < tok.len
+          bt = fmt_sp_byte_token(tok[j])
+          bid = @tok_to_id.get(bt)
+          if bid != nil
+            out_ids.push(bid.to_usize)
+          elsif @unk_id >= 0
+            out_ids.push(@unk_id.to_usize)
+          end
+          j += 1
+        end
+      elsif @unk_id >= 0
+        out_ids.push(@unk_id.to_usize)
+      end
+      i += 1
+    end
+  end
+
+  def sp_normalize_segment(seg: String) -> String
+    # Replace ' ' with '▁' (U+2581 = 0xE2 0x96 0x81)
+    out = Array[U8].new()
+    i: Usize = 0
+    while i < seg.len
+      b = seg[i]
+      if b == ' '
+        out.push(0xE2)
+        out.push(0x96)
+        out.push(0x81)
+      else
+        out.push(b)
+      end
+      i += 1
+    end
+    out.as_slice.to_string
+  end
+
+  def encode(text: String, add_bos: Bool = false) -> Array[Usize]
+    ids = Array[Usize].new()
+    if add_bos and @bos_id >= 0
+      ids.push(@bos_id.to_usize)
+    end
+    if text.len == 0
+      return ids
+    end
+
+    if !@byte_level
+      # SentencePiece flow with special token splitting first
+      pos: Usize = 0
+      seg_buf = Array[U8].new()
+      at_start = true
+      while pos < text.len
+        m = self.match_added_token(text, pos)
+        if m != nil
+          if seg_buf.len > 0
+            seg_str = seg_buf.as_slice.to_string
+            if at_start and seg_str[0] != ' '
+              seg_str = " #{seg_str}"
+            end
+            self.emit_piece_ids(self.sp_normalize_segment(seg_str), ids)
+            seg_buf = Array[U8].new()
+          end
+          ids.push(m.id)
+          pos += m.content.len
+          at_start = true
+          next
+        end
+        seg_buf.push(text[pos])
+        pos += 1
+      end
+      if seg_buf.len > 0
+        seg_str = seg_buf.as_slice.to_string
+        if at_start and seg_str[0] != ' '
+          seg_str = " #{seg_str}"
+        end
+        self.emit_piece_ids(self.sp_normalize_segment(seg_str), ids)
+      end
+      return ids
+    end
+
+    # ByteLevel pre-tokenization loop (matching special tokens verbatim first)
+    pos: Usize = 0
+    while pos < text.len
+      m = self.match_added_token(text, pos)
+      if m != nil
+        ids.push(m.id)
+        pos += m.content.len
+        next
+      end
+      nxt_end = self.next_pretoken_end(text, pos)
+      # Clamp before any embedded added_token inside [pos, nxt_end)
+      scan = pos + 1
+      while scan < nxt_end
+        if self.match_added_token(text, scan) != nil
+          nxt_end = scan
+          break
+        end
+        scan += 1
+      end
+      if nxt_end <= pos
+        nxt_end = pos + 1
+      end
+      piece = text.slice(pos, nxt_end).to_string
+      self.emit_piece_ids(piece, ids)
+      pos = nxt_end
+    end
+    ids
+  end
+
+  def append_token_bytes(id: Usize, out: Array[U8], skip_special: Bool) -> Void
+    if id >= @id_to_tok.len
+      return
+    end
+    if skip_special and self.is_special_id(id)
+      return
+    end
+    tok = @id_to_tok[id]
+    if tok.len == 0
+      return
+    end
+    if self.is_special_id(id)
+      i: Usize = 0
+      while i < tok.len
+        out.push(tok[i])
+        i += 1
+      end
+      return
+    end
+    if @byte_level
+      i: Usize = 0
+      while i < tok.len
+        adv = utf8_seq_len(tok[i])
+        if i + adv > tok.len
+          adv = tok.len - i
+        end
+        sub = tok.slice(i, i + adv).to_string
+        b_opt = @utf8_to_byte.get(sub)
+        if b_opt != nil
+          out.push(b_opt.to_u8)
+        else
+          j: Usize = 0
+          while j < sub.len
+            out.push(sub[j])
+            j += 1
+          end
+        end
+        i += adv
+      end
+    else
+      sp_byte = parse_sp_byte_token(tok)
+      if sp_byte >= 0
+        out.push(sp_byte.to_u8)
+        return
+      end
+      i: Usize = 0
+      while i < tok.len
+        # ▁ (U+2581 = 0xE2 0x96 0x81) -> ' '
+        if i + 2 < tok.len and tok[i] == 0xE2 and tok[i + 1] == 0x96 and tok[i + 2] == 0x81
+          out.push(' ')
+          i += 3
+        else
+          out.push(tok[i])
+          i += 1
+        end
+      end
+    end
+  end
+
+  def decode(ids: Array[Usize], skip_special: Bool = true) -> String
+    raw = Array[U8].new()
+    i: Usize = 0
+    while i < ids.len
+      self.append_token_bytes(ids[i], raw, skip_special)
+      i += 1
+    end
+    if !@byte_level and skip_special and raw.len > 0 and raw[0] == ' '
+      return raw.as_slice.slice(1, raw.len).to_string
+    end
+    raw.as_slice.to_string
+  end
+
+  def decode_token(id: Usize, skip_special: Bool = true) -> String
+    raw = Array[U8].new()
+    self.append_token_bytes(id, raw, skip_special)
+    raw.as_slice.to_string
+  end
+end
+
+# Streaming UTF-8 decoder holding incomplete byte tails across adjacent BPE tokens.
+class StreamingDecoder
+  tok: BpeTokenizer
+  pending: Array[U8]
+  skip_special: Bool
+
+  def initialize(@tok: BpeTokenizer, @skip_special: Bool = true)
+    @pending = Array[U8].new()
+  end
+
+  def push_token(id: Usize) -> String
+    @tok.append_token_bytes(id, @pending, @skip_special)
+    tail = utf8_incomplete_tail(@pending)
+    emit_len = @pending.len - tail
+    if emit_len == 0
+      return ""
+    end
+    out = @pending.as_slice.slice(0, emit_len).to_string
+    nxt = Array[U8].new()
+    i = emit_len
+    while i < @pending.len
+      nxt.push(@pending[i])
+      i += 1
+    end
+    @pending = nxt
+    out
+  end
+
+  def flush() -> String
+    if @pending.len == 0
+      return ""
+    end
+    out = @pending.as_slice.to_string
+    @pending = Array[U8].new()
+    out
+  end
+end
+
+def sort_added_tokens_desc(arr: Array[AddedToken]) -> Void
+  i: Usize = 1
+  while i < arr.len
+    key = arr[i]
+    j = i
+    while j > 0 and key.content.len > arr[j - 1].content.len
+      arr[j] = arr[j - 1]
+      j -= 1
+    end
+    arr[j] = key
+    i += 1
+  end
+end
+
+def json_contains_type(v: JsonValue, target_type: String) -> Bool
+  t = json.obj_get_str(v, "type")
+  if t != nil and t == target_type
+    return true
+  end
+  pre_arr_v = json.obj_get(v, "pretokenizers")
+  if pre_arr_v != nil
+    arr = json.as_arr(pre_arr_v)
+    if arr != nil
+      i: Usize = 0
+      while i < arr.len
+        if json_contains_type(arr[i], target_type)
+          return true
+        end
+        i += 1
+      end
+    end
+  end
+  dec_arr_v = json.obj_get(v, "decoders")
+  if dec_arr_v != nil
+    arr = json.as_arr(dec_arr_v)
+    if arr != nil
+      i: Usize = 0
+      while i < arr.len
+        if json_contains_type(arr[i], target_type)
+          return true
+        end
+        i += 1
+      end
+    end
+  end
+  false
+end
+
+def detect_digit_run_limit(v: JsonValue) -> Usize
+  pat_v = json.obj_get(v, "pattern")
+  if pat_v != nil
+    reg = json.obj_get_str(pat_v, "Regex")
+    if reg != nil
+      # Match LLaMA-3 style \p{N}{1,3} vs Qwen2 style single-digit \p{N}
+      if str_find_sub(reg, "{1,3}")
+        return 3
+      elsif str_find_sub(reg, "\\p{N}+")
+        return 64
+      elsif str_find_sub(reg, "\\p{N}")
+        return 1
+      end
+    end
+  end
+  pre_arr_v = json.obj_get(v, "pretokenizers")
+  if pre_arr_v != nil
+    arr = json.as_arr(pre_arr_v)
+    if arr != nil
+      i: Usize = 0
+      while i < arr.len
+        sub_lim = detect_digit_run_limit(arr[i])
+        if sub_lim > 0
+          return sub_lim
+        end
+        i += 1
+      end
+    end
+  end
+  0
+end
+
+def str_find_sub(hay: String, needle: String) -> Bool
+  if needle.len == 0
+    return true
+  end
+  if hay.len < needle.len
+    return false
+  end
+  i: Usize = 0
+  while i + needle.len <= hay.len
+    if str_eq_at(hay, i, needle)
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def parse_tokenizer_json_str(src: String) -> Result[BpeTokenizer, String]
+  root = json.parse(src)?
+  model_v = json.obj_get(root, "model")
+  if model_v == nil
+    return Result[BpeTokenizer, String].err("tokenizer.json missing 'model' object")
+  end
+  vocab_v = json.obj_get(model_v, "vocab")
+  if vocab_v == nil
+    return Result[BpeTokenizer, String].err("tokenizer.json missing 'model.vocab'")
+  end
+  vocab_fields = json.as_obj(vocab_v)
+  if vocab_fields == nil
+    return Result[BpeTokenizer, String].err("'model.vocab' is not a JSON object")
+  end
+
+  tok_to_id = StrIntMap.new()
+  max_id: I64 = -1
+  g_marker = cp_to_utf8_str(0x120)
+  has_byte_level_marker = false
+  i: Usize = 0
+  while i < vocab_fields.len
+    vf = vocab_fields[i]
+    id_opt = json.as_i64(vf.val)
+    if id_opt != nil and id_opt >= 0
+      tok_to_id.set(vf.key, id_opt)
+      if id_opt > max_id
+        max_id = id_opt
+      end
+      if vf.key == g_marker or str_eq_at(vf.key, 0, g_marker)
+        has_byte_level_marker = true
+      end
+    end
+    i += 1
+  end
+
+  added_tokens = Array[AddedToken].new()
+  added_v = json.obj_get(root, "added_tokens")
+  if added_v != nil
+    added_arr = json.as_arr(added_v)
+    if added_arr != nil
+      i = 0
+      while i < added_arr.len
+        item = added_arr[i]
+        id_opt = json.obj_get_i64(item, "id")
+        content = json.obj_get_str(item, "content")
+        sp_opt = json.obj_get_bool(item, "special")
+        is_sp = true
+        if sp_opt != nil
+          is_sp = sp_opt
+        end
+        if id_opt != nil and id_opt >= 0 and content != nil
+          tok_to_id.set(content, id_opt)
+          if id_opt > max_id
+            max_id = id_opt
+          end
+          added_tokens.push(AddedToken.new(id_opt.to_usize, content, is_sp))
+        end
+        i += 1
+      end
+    end
+  end
+
+  if max_id < 0
+    return Result[BpeTokenizer, String].err("tokenizer vocab is empty")
+  end
+
+  vocab_sz = (max_id + 1).to_usize
+  id_to_tok = Array[String].new()
+  is_special = Array[U8].new()
+  k: Usize = 0
+  while k < vocab_sz
+    id_to_tok.push("")
+    is_special.push(0)
+    k += 1
+  end
+
+  i = 0
+  while i < vocab_fields.len
+    vf = vocab_fields[i]
+    id_opt = json.as_i64(vf.val)
+    if id_opt != nil and id_opt >= 0
+      id_to_tok[id_opt.to_usize] = vf.key
+    end
+    i += 1
+  end
+  i = 0
+  while i < added_tokens.len
+    at = added_tokens[i]
+    if at.id < vocab_sz
+      id_to_tok[at.id] = at.content
+      if at.special
+        is_special[at.id] = 1
+      end
+    end
+    i += 1
+  end
+  sort_added_tokens_desc(added_tokens)
+
+  merge_ranks = StrIntMap.new()
+  merges_v = json.obj_get(model_v, "merges")
+  if merges_v != nil
+    merges_arr = json.as_arr(merges_v)
+    if merges_arr != nil
+      rank: I64 = 0
+      i = 0
+      while i < merges_arr.len
+        mv = merges_arr[i]
+        mstr = json.as_str(mv)
+        if mstr != nil
+          sp_idx: I64 = -1
+          j: Usize = 0
+          while j < mstr.len
+            if mstr[j] == ' '
+              sp_idx = j.to_i64
+              break
+            end
+            j += 1
+          end
+          if sp_idx >= 0
+            spos = sp_idx.to_usize
+            left = mstr.slice(0, spos).to_string
+            right = mstr.slice(spos + 1, mstr.len).to_string
+            merge_ranks.set(merge_key(left, right), rank)
+            rank += 1
+          end
+        else
+          mpair = json.as_arr(mv)
+          if mpair != nil and mpair.len >= 2
+            l_opt = json.as_str(mpair[0])
+            r_opt = json.as_str(mpair[1])
+            if l_opt != nil and r_opt != nil
+              merge_ranks.set(merge_key(l_opt, r_opt), rank)
+              rank += 1
+            end
+          end
+        end
+        i += 1
+      end
+    end
+  end
+
+  byte_level = has_byte_level_marker
+  max_digit_run: Usize = 64
+  pre_v = json.obj_get(root, "pre_tokenizer")
+  if pre_v != nil
+    if json_contains_type(pre_v, "ByteLevel")
+      byte_level = true
+    elsif json_contains_type(pre_v, "Metaspace")
+      byte_level = false
+    end
+    lim = detect_digit_run_limit(pre_v)
+    if lim > 0
+      max_digit_run = lim
+    end
+  end
+  dec_v = json.obj_get(root, "decoder")
+  if dec_v != nil
+    if json_contains_type(dec_v, "ByteLevel")
+      byte_level = true
+    elsif json_contains_type(dec_v, "Metaspace")
+      byte_level = false
+    end
+  end
+
+  Result[BpeTokenizer, String].ok(
+    BpeTokenizer.new(
+      vocab_sz,
+      tok_to_id,
+      id_to_tok,
+      is_special,
+      merge_ranks,
+      added_tokens,
+      byte_level,
+      max_digit_run
+    )
+  )
+end
+
+def load_tokenizer_json(path: String) -> Result[BpeTokenizer, String]
+  txt_opt = fs.read_file(path)
+  if txt_opt == nil
+    return Result[BpeTokenizer, String].err("failed to read tokenizer file: #{path}")
+  end
+  parse_tokenizer_json_str(txt_opt)
+end

@@ -1,0 +1,355 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# hltensor public H library API (lossless BF16/FP16/FP32 plane transforms,
+# block/super-block quantization, QuantPool GEMV/GEMM, and streaming .safetensors I/O).
+
+import "std/result" as result
+import plane
+import quant
+import safetensors
+import model
+import tokenizer
+import weights
+import sample
+
+const quant_block_size: Usize = quant.quant_block_size
+const q8_block_bytes: Usize = quant.q8_block_bytes
+const q4_block_bytes: Usize = quant.q4_block_bytes
+const super_block_size: Usize = quant.super_block_size
+const q8k_block_bytes: Usize = quant.q8k_block_bytes
+const q4k_block_bytes: Usize = quant.q4k_block_bytes
+const rep_q8k_block_bytes: Usize = quant.rep_q8k_block_bytes
+const rep_q4k_block_bytes: Usize = quant.rep_q4k_block_bytes
+
+const mode_raw: U8 = plane.mode_raw
+const mode_bf16_nib: U8 = plane.mode_bf16_nib
+const mode_bf16_zblk: U8 = plane.mode_bf16_zblk
+const mode_bf16_tans: U8 = plane.mode_bf16_tans
+const mode_fp16_tans: U8 = plane.mode_fp16_tans
+const mode_fp32_tans: U8 = plane.mode_fp32_tans
+
+const gemv_mode_f32: I32 = quant.gemv_mode_f32
+const gemv_mode_q8: I32 = quant.gemv_mode_q8
+const gemv_mode_q4: I32 = quant.gemv_mode_q4
+const gemv_mode_q8k: I32 = quant.gemv_mode_q8k
+const gemv_mode_q4k: I32 = quant.gemv_mode_q4k
+const gemv_mode_q8k_rep: I32 = quant.gemv_mode_q8k_rep
+const gemv_mode_q4k_rep: I32 = quant.gemv_mode_q4k_rep
+
+@[nogc]
+def bf16_to_f32(u: U16) -> F32
+  plane.bf16_to_f32(u)
+end
+
+@[nogc]
+def f32_to_bf16(x: F32) -> U16
+  plane.f32_to_bf16(x)
+end
+
+@[nogc]
+def fp16_to_f32(h: U16) -> F32
+  plane.fp16_to_f32(h)
+end
+
+@[nogc]
+def f32_to_fp16(x: F32) -> U16
+  plane.f32_to_fp16(x)
+end
+
+@[nogc]
+def bf16_buffer_to_f32(src: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  plane.bf16_buffer_to_f32(src, n_elems, dst)
+end
+
+@[nogc]
+def f32_buffer_to_bf16(src: Ptr[F32], n_elems: Usize, dst: Ptr[U8]) -> Void
+  plane.f32_buffer_to_bf16(src, n_elems, dst)
+end
+
+@[nogc]
+def fp16_buffer_to_f32(src: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  plane.fp16_buffer_to_f32(src, n_elems, dst)
+end
+
+@[nogc]
+def f32_buffer_to_fp16(src: Ptr[F32], n_elems: Usize, dst: Ptr[U8]) -> Void
+  plane.f32_buffer_to_fp16(src, n_elems, dst)
+end
+
+@[nogc]
+def bf16_split_forward(src: Ptr[U8], n_elems: Usize, exp_out: Ptr[U8], sm_out: Ptr[U8]) -> Void
+  plane.bf16_split_forward(src, n_elems, exp_out, sm_out)
+end
+
+@[nogc]
+def bf16_split_inverse(exp_in: Ptr[U8], sm_in: Ptr[U8], n_elems: Usize, dst: Ptr[U8]) -> Void
+  plane.bf16_split_inverse(exp_in, sm_in, n_elems, dst)
+end
+
+@[nogc]
+def fp16_split_forward(src: Ptr[U8], n_elems: Usize, hi_out: Ptr[U8], lo_out: Ptr[U8]) -> Void
+  plane.fp16_split_forward(src, n_elems, hi_out, lo_out)
+end
+
+@[nogc]
+def fp16_split_inverse(hi_in: Ptr[U8], lo_in: Ptr[U8], n_elems: Usize, dst: Ptr[U8]) -> Void
+  plane.fp16_split_inverse(hi_in, lo_in, n_elems, dst)
+end
+
+@[nogc]
+def fp32_split_forward(src: Ptr[U8], byte_len: Usize, dst: Ptr[U8]) -> Void
+  plane.fp32_split_forward(src, byte_len, dst)
+end
+
+@[nogc]
+def fp32_split_inverse(src: Ptr[U8], byte_len: Usize, dst: Ptr[U8]) -> Void
+  plane.fp32_split_inverse(src, byte_len, dst)
+end
+
+def bf16_split_forward_mt(src: Ptr[U8], n_elems: Usize, exp_out: Ptr[U8], sm_out: Ptr[U8], threads: I32) -> Void
+  plane.bf16_split_forward_mt(src, n_elems, exp_out, sm_out, threads)
+end
+
+def bf16_split_inverse_mt(exp_in: Ptr[U8], sm_in: Ptr[U8], n_elems: Usize, dst: Ptr[U8], threads: I32) -> Void
+  plane.bf16_split_inverse_mt(exp_in, sm_in, n_elems, dst, threads)
+end
+
+def fp16_split_forward_mt(src: Ptr[U8], n_elems: Usize, hi_out: Ptr[U8], lo_out: Ptr[U8], threads: I32) -> Void
+  plane.fp16_split_forward_mt(src, n_elems, hi_out, lo_out, threads)
+end
+
+def fp16_split_inverse_mt(hi_in: Ptr[U8], lo_in: Ptr[U8], n_elems: Usize, dst: Ptr[U8], threads: I32) -> Void
+  plane.fp16_split_inverse_mt(hi_in, lo_in, n_elems, dst, threads)
+end
+
+def fp32_split_forward_mt(src: Ptr[U8], byte_len: Usize, dst: Ptr[U8], threads: I32) -> Void
+  plane.fp32_split_forward_mt(src, byte_len, dst, threads)
+end
+
+def fp32_split_inverse_mt(src: Ptr[U8], byte_len: Usize, dst: Ptr[U8], threads: I32) -> Void
+  plane.fp32_split_inverse_mt(src, byte_len, dst, threads)
+end
+
+def bf16_pack_slice(src: Slice[U8]) -> Slice[U8]
+  plane.bf16_pack_slice(src)
+end
+
+def bf16_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
+  plane.bf16_unpack_slice(src)
+end
+
+def bf16_pack_slice_mt(src: Slice[U8], threads: I32) -> Slice[U8]
+  plane.bf16_pack_slice_mt(src, threads)
+end
+
+def bf16_unpack_slice_mt(src: Slice[U8], threads: I32) -> Result[Slice[U8], String]
+  plane.bf16_unpack_slice_mt(src, threads)
+end
+
+def fp16_pack_slice(src: Slice[U8]) -> Slice[U8]
+  plane.fp16_pack_slice(src)
+end
+
+def fp16_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
+  plane.fp16_unpack_slice(src)
+end
+
+def fp16_pack_slice_mt(src: Slice[U8], threads: I32) -> Slice[U8]
+  plane.fp16_pack_slice_mt(src, threads)
+end
+
+def fp16_unpack_slice_mt(src: Slice[U8], threads: I32) -> Result[Slice[U8], String]
+  plane.fp16_unpack_slice_mt(src, threads)
+end
+
+def fp32_pack_slice(src: Slice[U8]) -> Slice[U8]
+  plane.fp32_pack_slice(src)
+end
+
+def fp32_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
+  plane.fp32_unpack_slice(src)
+end
+
+def fp32_pack_slice_mt(src: Slice[U8], threads: I32) -> Slice[U8]
+  plane.fp32_pack_slice_mt(src, threads)
+end
+
+def fp32_unpack_slice_mt(src: Slice[U8], threads: I32) -> Result[Slice[U8], String]
+  plane.fp32_unpack_slice_mt(src, threads)
+end
+
+def hlt1_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
+  plane.hlt1_unpack_slice(src)
+end
+
+def hlt1_unpack_slice_mt(src: Slice[U8], threads: I32) -> Result[Slice[U8], String]
+  plane.hlt1_unpack_slice_mt(src, threads)
+end
+
+def bf16_pack(src: Slice[U8]) -> Array[U8]
+  plane.bf16_pack(src)
+end
+
+def bf16_unpack(src: Slice[U8]) -> Result[Array[U8], String]
+  plane.bf16_unpack(src)
+end
+
+@[nogc]
+def quantize_q8(src: Ptr[F32], n_elems: Usize, dst: Ptr[U8]) -> Usize
+  quant.quantize_q8(src, n_elems, dst)
+end
+
+@[nogc]
+def dequantize_q8(src: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  quant.dequantize_q8(src, n_elems, dst)
+end
+
+@[nogc]
+def quantize_q4(src: Ptr[F32], n_elems: Usize, dst: Ptr[U8]) -> Usize
+  quant.quantize_q4(src, n_elems, dst)
+end
+
+@[nogc]
+def dequantize_q4(src: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  quant.dequantize_q4(src, n_elems, dst)
+end
+
+@[nogc]
+def quantize_q8_k(src: Ptr[F32], n_elems: Usize, dst: Ptr[U8]) -> Usize
+  quant.quantize_q8_k(src, n_elems, dst)
+end
+
+@[nogc]
+def dequantize_q8_k(src: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  quant.dequantize_q8_k(src, n_elems, dst)
+end
+
+@[nogc]
+def quantize_q4_k(src: Ptr[F32], n_elems: Usize, dst: Ptr[U8]) -> Usize
+  quant.quantize_q4_k(src, n_elems, dst)
+end
+
+@[nogc]
+def dequantize_q4_k(src: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  quant.dequantize_q4_k(src, n_elems, dst)
+end
+
+@[nogc]
+def repack_q8_k(src_q8k: Ptr[U8], n_elems: Usize, dst_rep: Ptr[U8]) -> Usize
+  quant.repack_q8_k(src_q8k, n_elems, dst_rep)
+end
+
+@[nogc]
+def dequantize_q8k_rep(src_rep: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  quant.dequantize_q8k_rep(src_rep, n_elems, dst)
+end
+
+@[nogc]
+def repack_q4_k(src_q4k: Ptr[U8], n_elems: Usize, dst_rep: Ptr[U8]) -> Usize
+  quant.repack_q4_k(src_q4k, n_elems, dst_rep)
+end
+
+@[nogc]
+def dequantize_q4k_rep(src_rep: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  quant.dequantize_q4k_rep(src_rep, n_elems, dst)
+end
+
+def repack_dispatch(mode: I32, src_q: Ptr[U8], n_elems: Usize, dst_rep: Ptr[U8], threads: I32) -> Usize
+  quant.repack_dispatch(mode, src_q, n_elems, dst_rep, threads)
+end
+
+def quantize_dispatch(mode: I32, src: Ptr[F32], n_elems: Usize, dst: Ptr[U8], threads: I32) -> Usize
+  quant.quantize_dispatch(mode, src, n_elems, dst, threads)
+end
+
+def gemv_dispatch(mode: I32, f32_w: Ptr[F32], q_w: Ptr[U8], x: Ptr[F32], y: Ptr[F32], rows: Usize, cols: Usize, threads: I32) -> Void
+  quant.gemv_dispatch(mode, f32_w, q_w, x, y, rows, cols, threads)
+end
+
+def gemm_dispatch(mode: I32, f32_w: Ptr[F32], q_w: Ptr[U8], x_mat: Ptr[F32], y_mat: Ptr[F32], batch: Usize, rows: Usize, cols: Usize, threads: I32) -> Void
+  quant.gemm_dispatch(mode, f32_w, q_w, x_mat, y_mat, batch, rows, cols, threads)
+end
+
+@[nogc]
+def compare_f32_tensors(ref: Ptr[F32], approx: Ptr[F32], n: Usize) -> QuantMetrics
+  quant.compare_f32_tensors(ref, approx, n)
+end
+
+def inspect_safetensors_file(path: String) -> Result[SafetensorsSummary, String]
+  safetensors.inspect_safetensors_file(path)
+end
+
+def resolve_safetensors_shards(path: String) -> Result[Array[String], String]
+  safetensors.resolve_safetensors_shards(path)
+end
+
+def pack_safetensors_file(path: String, verify_roundtrip: Bool, out_path: String?, threads: I32 = 16) -> Result[PackSafetensorsStats, String]
+  safetensors.pack_safetensors_file(path, verify_roundtrip, out_path, threads)
+end
+
+def pack_safetensors_quant_file(path: String, verify_roundtrip: Bool, out_path: String?, quant_mode: I32, threads: I32 = 16) -> Result[PackSafetensorsStats, String]
+  safetensors.pack_safetensors_quant_file(path, verify_roundtrip, out_path, quant_mode, threads)
+end
+
+def unpack_safetensors_file(in_hlt_path: String, out_st_path: String, threads: I32 = 16) -> Result[UnpackSafetensorsStats, String]
+  safetensors.unpack_safetensors_file(in_hlt_path, out_st_path, threads)
+end
+
+def eval_safetensors_file(path: String, max_tensors: Usize, threads: I32 = 16) -> Result[Array[TensorQuantEval], String]
+  safetensors.eval_safetensors_file(path, max_tensors, threads)
+end
+
+def run_transformer_eval_suite(cfg: TransformerConfig, prefill_toks: Usize, bench_toks: Usize, threads: I32 = 16) -> TransformerEvalSuite
+  model.run_transformer_eval_suite(cfg, prefill_toks, bench_toks, threads)
+end
+
+def load_tokenizer_json(path: String) -> Result[BpeTokenizer, String]
+  tokenizer.load_tokenizer_json(path)
+end
+
+def parse_tokenizer_json_str(src: String) -> Result[BpeTokenizer, String]
+  tokenizer.parse_tokenizer_json_str(src)
+end
+
+def load_config_json(cfg_path: String, max_ctx: Usize = 0) -> Result[CheckpointMeta, String]
+  weights.load_config_json(cfg_path, max_ctx)
+end
+
+def load_transformer_weights(model_path: String, quant_mode: I32 = quant.gemv_mode_q4k_rep, threads: I32 = 16, max_ctx: Usize = 0) -> Result[TransformerWeights, String]
+  weights.load_transformer_weights(model_path, quant_mode, threads, max_ctx)
+end
+
+def new_sampler_config(
+  temperature: F64 = 0.0,
+  top_k: Usize = 40,
+  top_p: F64 = 0.9,
+  min_p: F64 = 0.0,
+  repeat_penalty: F64 = 1.0,
+  repeat_last_n: Usize = 64,
+  seed: U64 = 0
+) -> SamplerConfig
+  SamplerConfig.new(temperature, top_k, top_p, min_p, repeat_penalty, repeat_last_n, seed)
+end
+
+def new_transformer_session(w: TransformerWeights, threads: I32 = 16) -> TransformerSession
+  TransformerSession.new(w, threads)
+end
+
+def format_chat_prompt(arch_name: String, tok: BpeTokenizer, system_prompt: String, user_prompt: String) -> String
+  sample.format_chat_prompt(arch_name, tok, system_prompt, user_prompt)
+end
+
+def format_chat_followup(tok: BpeTokenizer, user_prompt: String) -> String
+  sample.format_chat_followup(tok, user_prompt)
+end
+
+def generate_from_session(
+  sess: TransformerSession,
+  tok: BpeTokenizer,
+  prompt_ids: Array[Usize],
+  max_new_tokens: Usize,
+  sampler: SamplerConfig,
+  stream_stdout: Bool = false
+) -> Result[GenerationResult, String]
+  sample.generate_from_session(sess, tok, prompt_ids, max_new_tokens, sampler, stream_stdout)
+end

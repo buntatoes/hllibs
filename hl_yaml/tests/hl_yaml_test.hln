@@ -1,0 +1,346 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Comprehensive parser, emitter, roundtrip, block-scalar, and error tests for hl_yaml.
+
+import "std/test" as t
+import "std/math" as math
+import "std/result" as result
+import "std/str" as str
+import "lib" as yaml
+
+def yaml_eq(a: YamlValue, b: YamlValue) -> Bool
+  match a
+  when .ynull
+    yaml.is_null(b)
+  when .ybool(ab)
+    bb = yaml.as_bool(b)
+    if bb == nil
+      return false
+    end
+    ab == bb
+  when .yint(ai)
+    match b
+    when .yint(bi)
+      ai == bi
+    else
+      false
+    end
+  when .yfloat(af)
+    match b
+    when .yfloat(bf)
+      if math.is_nan_f64(af) and math.is_nan_f64(bf)
+        return true
+      end
+      if af == bf
+        return true
+      end
+      diff = math.abs_f64(af - bf)
+      diff < 0.000000001
+    else
+      false
+    end
+  when .ystr(as_)
+    bs = yaml.as_str(b)
+    if bs == nil
+      return false
+    end
+    as_ == bs
+  when .yseq(axs)
+    bxs = yaml.as_seq(b)
+    if bxs == nil or axs.len != bxs.len
+      return false
+    end
+    i: Usize = 0
+    while i < axs.len
+      if !yaml_eq(axs[i], bxs[i])
+        return false
+      end
+      i += 1
+    end
+    true
+  when .ymap(aes)
+    bes = yaml.as_map(b)
+    if bes == nil or aes.len != bes.len
+      return false
+    end
+    i: Usize = 0
+    while i < aes.len
+      if aes[i].key != bes[i].key
+        return false
+      end
+      if !yaml_eq(aes[i].val, bes[i].val)
+        return false
+      end
+      i += 1
+    end
+    true
+  end
+end
+
+def test_scalars_comments_and_quotes() -> Void
+  src = "---\n# Top-level config\nnil_tilde: ~\nnil_word: null\nempty_val:\nflag_t: true\nflag_f: FALSE\nint_dec: -42\nint_hex: 0xff\nint_oct: 0o755\nflt_val: 3.5\nflt_sci: 1.25e-2\ninf_val: .inf\nninf_val: -.inf\nnan_val: .nan\nurl: https://example.com/a#frag # trailing comment\ndq: \"hello\\n\\t\\\"\\\\\\x41\\u0042\"\nsq: 'it''s \\n raw'\nquoted_bool: \"true\"\nquoted_num: '42'\n...\n"
+
+  match yaml.parse(src)
+  when .ok(v)
+    t.assert(yaml.is_null(yaml.map_get(v, "nil_tilde") ?? yaml.y_int(1)), "tilde is null")
+    t.assert(yaml.is_null(yaml.map_get(v, "nil_word") ?? yaml.y_int(1)), "null word is null")
+    t.assert(yaml.is_null(yaml.map_get(v, "empty_val") ?? yaml.y_int(1)), "empty value is null")
+    t.assert_eq_bool(yaml.map_get_bool(v, "flag_t") ?? false, true, "true parsed")
+    t.assert_eq_bool(yaml.map_get_bool(v, "flag_f") ?? true, false, "FALSE parsed")
+    t.assert_eq_i64(yaml.map_get_i64(v, "int_dec") ?? 0, -42, "negative int")
+    t.assert_eq_i64(yaml.map_get_i64(v, "int_hex") ?? 0, 255, "hex int 0xff")
+    t.assert_eq_i64(yaml.map_get_i64(v, "int_oct") ?? 0, 493, "octal int 0o755")
+    t.assert(math.abs_f64((yaml.map_get_f64(v, "flt_val") ?? 0.0) - 3.5) < 0.0001, "float 3.5")
+    t.assert(math.abs_f64((yaml.map_get_f64(v, "flt_sci") ?? 0.0) - 0.0125) < 0.00001, "float 1.25e-2")
+    t.assert(math.is_inf_f64(yaml.map_get_f64(v, "inf_val") ?? 0.0), ".inf parsed")
+    t.assert(math.is_inf_f64(yaml.map_get_f64(v, "ninf_val") ?? 0.0), "-.inf parsed")
+    t.assert(math.is_nan_f64(yaml.map_get_f64(v, "nan_val") ?? 0.0), ".nan parsed")
+    t.assert_eq_str(yaml.map_get_str(v, "url") ?? "", "https://example.com/a#frag", "# without leading space preserved")
+    t.assert_eq_str(yaml.map_get_str(v, "dq") ?? "", "hello\n\t\"\\AB", "double quoted escapes")
+    t.assert_eq_str(yaml.map_get_str(v, "sq") ?? "", "it's \\n raw", "single quoted escapes")
+    t.assert_eq_str(yaml.map_get_str(v, "quoted_bool") ?? "", "true", "quoted bool remains string")
+    t.assert_eq_str(yaml.map_get_str(v, "quoted_num") ?? "", "42", "quoted int remains string")
+    t.assert(yaml.as_i64(yaml.map_get(v, "quoted_num") ?? yaml.y_null()) == nil, "quoted int is not yint")
+  when .err(e)
+    t.fail("scalars parse failed: #{e}")
+  end
+end
+
+def test_nested_maps_and_lists_of_maps() -> Void
+  src = "app: worker\nports:\n- 8080\n- 8443\nusers:\n  - name: alice\n    admin: true\n    roles:\n      - owner\n      - dev\n  - name: bob\n    admin: false\n    roles: [viewer, editor]\nmatrix:\n  - - 1\n    - 2\n  - - 3\n    - 4\ninline_map: {k1: \"v,1\", k2: [10, 20], nested: {ok: true}}\n"
+
+  match yaml.parse(src)
+  when .ok(v)
+    t.assert_eq_str(yaml.map_get_str(v, "app") ?? "", "worker", "top scalar app")
+    ports = yaml.map_get(v, "ports") ?? yaml.y_null()
+    t.assert_eq_i64(yaml.seq_len(ports).to_i64, 2, "same-indent sequence len 2")
+    t.assert_eq_i64(yaml.as_i64(yaml.seq_get(ports, 1) ?? yaml.y_null()) ?? 0, 8443, "ports[1] == 8443")
+
+    users = yaml.map_get(v, "users") ?? yaml.y_null()
+    t.assert_eq_i64(yaml.seq_len(users).to_i64, 2, "users len 2")
+    u0 = yaml.seq_get(users, 0) ?? yaml.y_null()
+    t.assert_eq_str(yaml.map_get_str(u0, "name") ?? "", "alice", "users[0].name")
+    t.assert_eq_bool(yaml.map_get_bool(u0, "admin") ?? false, true, "users[0].admin")
+    u0_roles = yaml.map_get(u0, "roles") ?? yaml.y_null()
+    t.assert_eq_str(yaml.as_str(yaml.seq_get(u0_roles, 1) ?? yaml.y_null()) ?? "", "dev", "users[0].roles[1]")
+
+    u1 = yaml.seq_get(users, 1) ?? yaml.y_null()
+    t.assert_eq_str(yaml.map_get_str(u1, "name") ?? "", "bob", "users[1].name")
+    t.assert_eq_bool(yaml.map_get_bool(u1, "admin") ?? true, false, "users[1].admin")
+    u1_roles = yaml.map_get(u1, "roles") ?? yaml.y_null()
+    t.assert_eq_str(yaml.as_str(yaml.seq_get(u1_roles, 0) ?? yaml.y_null()) ?? "", "viewer", "users[1].roles[0]")
+
+    mat = yaml.map_get(v, "matrix") ?? yaml.y_null()
+    row1 = yaml.seq_get(mat, 1) ?? yaml.y_null()
+    t.assert_eq_i64(yaml.as_i64(yaml.seq_get(row1, 0) ?? yaml.y_null()) ?? 0, 3, "matrix[1][0] == 3")
+
+    imap = yaml.map_get(v, "inline_map") ?? yaml.y_null()
+    t.assert_eq_str(yaml.map_get_str(imap, "k1") ?? "", "v,1", "inline map string with comma")
+    nested = yaml.map_get(imap, "nested") ?? yaml.y_null()
+    t.assert_eq_bool(yaml.map_get_bool(nested, "ok") ?? false, true, "inline nested map bool")
+  when .err(e)
+    t.fail("nested parse failed: #{e}")
+  end
+end
+
+def test_block_scalars_literal_and_folded() -> Void
+  src = "lit_clip: |\n  line one\n  line two\n\nlit_strip: |-\n  no trailing\n\nlit_keep: |+\n  keep blanks\n\n\nfold_clip: >\n  first line\n  second line\n\n  next para\n    indented code\nfold_strip: >-\n  folded\n  strip\nlit_indent: |2\n    two leading spaces\nnext_key: 99\n"
+
+  match yaml.parse(src)
+  when .ok(v)
+    t.assert_eq_str(yaml.map_get_str(v, "lit_clip") ?? "", "line one\nline two\n", "| clip")
+    t.assert_eq_str(yaml.map_get_str(v, "lit_strip") ?? "", "no trailing", "|- strip")
+    t.assert_eq_str(yaml.map_get_str(v, "lit_keep") ?? "", "keep blanks\n\n\n", "|+ keep")
+    t.assert_eq_str(
+      yaml.map_get_str(v, "fold_clip") ?? "",
+      "first line second line\nnext para\n  indented code\n",
+      "> folded with para and indented line"
+    )
+    t.assert_eq_str(yaml.map_get_str(v, "fold_strip") ?? "", "folded strip", ">- folded strip")
+    t.assert_eq_str(yaml.map_get_str(v, "lit_indent") ?? "", "  two leading spaces\n", "|2 explicit indent")
+    t.assert_eq_i64(yaml.map_get_i64(v, "next_key") ?? 0, 99, "sibling key after block scalars")
+  when .err(e)
+    t.fail("block scalar parse failed: #{e}")
+  end
+end
+
+def test_stringify_roundtrips() -> Void
+  nested_entries = Array[YamlEntry].new()
+  nested_entries.push(YamlEntry.new("enabled", yaml.y_bool(true)))
+  nested_entries.push(YamlEntry.new("ratio", yaml.y_float(3.0)))
+  nested_entries.push(YamlEntry.new("empty_list", yaml.y_seq(Array[YamlValue].new())))
+  nested_entries.push(YamlEntry.new("empty_obj", yaml.y_map(Array[YamlEntry].new())))
+
+  u1 = Array[YamlEntry].new()
+  u1.push(YamlEntry.new("name", yaml.y_str("alice")))
+  u1.push(YamlEntry.new("note", yaml.y_str("true")))
+  u1.push(YamlEntry.new("tags", yaml.y_seq([yaml.y_str("a: b"), yaml.y_str("123"), yaml.y_str("")])))
+
+  u2 = Array[YamlEntry].new()
+  u2.push(YamlEntry.new("name", yaml.y_str("bob\nline2")))
+  u2.push(YamlEntry.new("score", yaml.y_int(-7)))
+
+  root_entries = Array[YamlEntry].new()
+  root_entries.push(YamlEntry.new("title", yaml.y_str("hl_yaml roundtrip")))
+  root_entries.push(YamlEntry.new("nothing", yaml.y_null()))
+  root_entries.push(YamlEntry.new("cfg", yaml.y_map(nested_entries)))
+  root_entries.push(YamlEntry.new("users", yaml.y_seq([yaml.y_map(u1), yaml.y_map(u2)])))
+  root = yaml.y_map(root_entries)
+
+  emitted = yaml.stringify(root)
+  match yaml.parse(emitted)
+  when .ok(reparsed)
+    t.assert(yaml_eq(root, reparsed), "stringify -> parse structural roundtrip")
+  when .err(e)
+    t.fail("roundtrip reparse failed: #{e}\nemitted:\n#{emitted}")
+  end
+
+  # Empty and whitespace-only documents
+  match yaml.parse("   # just a comment\n\n")
+  when .ok(ev)
+    t.assert(yaml.is_null(ev), "comment-only document is null")
+  when .err(e)
+    t.fail("comment-only failed: #{e}")
+  end
+end
+
+def test_invalid_indentation_and_syntax_errors() -> Void
+  # Misaligned mapping key
+  t.assert(result.is_err(yaml.parse("a: 1\n  b: 2")), "unexpected deeper indentation after scalar rejected")
+  t.assert(result.is_err(yaml.parse("parent:\n  child1: 1\n child2: 2")), "misaligned dedent in nested map rejected")
+  t.assert(result.is_err(yaml.parse("items:\n  - a\n  other: 1")), "map key at indented sequence column rejected")
+  t.assert(result.is_err(yaml.parse("items:\n  - a\n   - b")), "misaligned deeper sequence dash rejected")
+  t.assert(result.is_err(yaml.parse("a: 1\n- b")), "sequence dash at root mapping column rejected")
+
+  # Tabs in indentation
+  t.assert(result.is_err(yaml.parse("\ta: 1")), "leading tab indentation rejected")
+  t.assert(result.is_err(yaml.parse("a:\n\t- 1")), "nested tab indentation rejected")
+
+  # Unterminated quotes & flow collections
+  t.assert(result.is_err(yaml.parse("a: \"unterminated")), "unterminated double-quoted string rejected")
+  t.assert(result.is_err(yaml.parse("a: 'unterminated")), "unterminated single-quoted string rejected")
+  t.assert(result.is_err(yaml.parse("a: [1, 2")), "unterminated flow sequence rejected")
+  t.assert(result.is_err(yaml.parse("a: {x: 1")), "unterminated flow mapping rejected")
+  t.assert(result.is_err(yaml.parse("a: [, 1]")), "leading comma in flow sequence rejected")
+  t.assert(result.is_err(yaml.parse("a: |x\n  hi")), "invalid block scalar header rejected")
+end
+
+def test_crlf_block_comment_and_empty_key() -> Void
+  crlf = "\"\": \"empty-key\"\r\nscript: | # header comment\r\n  echo ok\r\nnums: [-10, -2.5]\r\n"
+  match yaml.parse(crlf)
+  when .ok(v)
+    t.assert_eq_str(yaml.map_get_str(v, "") ?? "", "empty-key", "quoted empty key")
+    t.assert_eq_str(yaml.map_get_str(v, "script") ?? "", "echo ok\n", "CRLF block scalar with header comment")
+    nums = yaml.map_get(v, "nums") ?? yaml.y_null()
+    t.assert_eq_i64(yaml.as_i64(yaml.seq_get(nums, 0) ?? yaml.y_null()) ?? 0, -10, "CRLF flow -10")
+  when .err(e)
+    t.fail("CRLF parse failed: #{e}")
+  end
+end
+
+def test_doc_marker_roundtrip_hex_utf8_and_float_exponents() -> Void
+  # Document marker strings roundtrip cleanly through stringify -> parse
+  markers: Array[String] = ["...", "---", "... tail", "...\ttab", "--- header"]
+  mi: Usize = 0
+  while mi < markers.len
+    sv = yaml.y_str(markers[mi])
+    emitted_s = yaml.stringify(sv)
+    match yaml.parse(emitted_s)
+    when .ok(reparsed_s)
+      t.assert_eq_str(yaml.as_str(reparsed_s) ?? "", markers[mi], "marker scalar roundtrip #{mi}")
+    when .err(e)
+      t.fail("marker scalar roundtrip #{mi} failed: #{e}")
+    end
+    mi += 1
+  end
+
+  marker_map = yaml.y_map([
+    YamlEntry.new("...", yaml.y_str("... next")),
+    YamlEntry.new("---", yaml.y_str("---\titem")),
+    YamlEntry.new("list", yaml.y_seq([yaml.y_str("..."), yaml.y_str("---"), yaml.y_str("... arg")]))
+  ])
+  emitted_m = yaml.stringify(marker_map)
+  match yaml.parse(emitted_m)
+  when .ok(reparsed_m)
+    t.assert(yaml_eq(marker_map, reparsed_m), "marker map/seq roundtrip")
+  when .err(e)
+    t.fail("marker map/seq roundtrip failed: #{e}\nemitted:\n#{emitted_m}")
+  end
+
+  # \xHH encodes Unicode U+0000..U+00FF as UTF-8
+  hex_src = "e_acute: \"\\xE9\"\ny_umlaut: \"\\xFF\"\ndel_ch: \"\\x7F\"\nascii_a: \"\\x41\"\n"
+  match yaml.parse(hex_src)
+  when .ok(hv)
+    s_e = yaml.map_get_str(hv, "e_acute") ?? ""
+    t.assert_eq_i64(s_e.len.to_i64, 2, "\\xE9 UTF-8 length is 2")
+    t.assert(s_e.len == 2 and s_e[0] == 0xC3 and s_e[1] == 0xA9, "\\xE9 UTF-8 bytes C3 A9")
+    s_y = yaml.map_get_str(hv, "y_umlaut") ?? ""
+    t.assert_eq_i64(s_y.len.to_i64, 2, "\\xFF UTF-8 length is 2")
+    t.assert(s_y.len == 2 and s_y[0] == 0xC3 and s_y[1] == 0xBF, "\\xFF UTF-8 bytes C3 BF")
+    s_d = yaml.map_get_str(hv, "del_ch") ?? ""
+    t.assert(s_d.len == 1 and s_d[0] == 0x7F, "\\x7F single byte 7F")
+    t.assert_eq_str(yaml.map_get_str(hv, "ascii_a") ?? "", "A", "\\x41 ASCII A")
+    match yaml.parse(yaml.stringify(hv))
+    when .ok(hv_rt)
+      t.assert(yaml_eq(hv, hv_rt), "\\xHH UTF-8 map roundtrip")
+    when .err(e)
+      t.fail("\\xHH roundtrip failed: #{e}")
+    end
+  when .err(e)
+    t.fail("\\xHH parse failed: #{e}")
+  end
+
+  # Float exponent scaling across > 308 exponents and subnormals, overflow -> nil / ystr
+  f_src = "huge_ok: 0.0001e310\nneg_huge_ok: -0.0001e310\nsubnorm: 1e-310\ntiny_sub: 1e-323\nzero_big_exp: 0.0e400\nunderflow: 1e-1000\noverflow_str: 1e400\noverflow_309: 1e309\n"
+  match yaml.parse(f_src)
+  when .ok(fv)
+    huge = yaml.map_get_f64(fv, "huge_ok")
+    t.assert(huge != nil, "0.0001e310 parsed as yfloat")
+    if huge != nil
+      expected_1e306 = 1000000.0 * 100000000000000000000.0 * 100000000000000000000.0 * 100000000000000000000.0 * 100000000000000000000.0 * 100000000000000000000.0 * 100000000000000000000.0 * 100000000000000000000.0 * 100000000000000000000.0 * 100000000000000000000.0 * 100000000000000000000.0 * 100000000000000000000.0 * 100000000000000000000.0 * 100000000000000000000.0 * 100000000000000000000.0 * 100000000000000000000.0
+      t.assert(math.is_finite_f64(huge) and huge > 0.0, "0.0001e310 is finite positive")
+      rel = math.abs_f64(huge - expected_1e306) / expected_1e306
+      t.assert(rel < 0.000000000001, "0.0001e310 accurate to 1e306")
+      match yaml.parse(yaml.stringify(yaml.y_float(huge)))
+      when .ok(hr)
+        hr_f = yaml.as_f64(hr)
+        t.assert(hr_f != nil and hr_f > 0.0 and math.is_finite_f64(hr_f), "1e306 float roundtrip")
+      when .err(e)
+        t.fail("1e306 float roundtrip err: #{e}")
+      end
+    end
+
+    nhuge = yaml.map_get_f64(fv, "neg_huge_ok")
+    t.assert(nhuge != nil and nhuge < 0.0 and math.is_finite_f64(nhuge), "-0.0001e310 is finite negative")
+
+    subn = yaml.map_get_f64(fv, "subnorm")
+    t.assert(subn != nil and subn > 0.0, "1e-310 parsed as non-zero subnormal")
+    if subn != nil
+      t.assert(subn < 0.000000000000000000000000000001, "1e-310 is subnormal scale")
+      match yaml.parse(yaml.stringify(yaml.y_float(subn)))
+      when .ok(sr)
+        sr_f = yaml.as_f64(sr)
+        t.assert(sr_f != nil and sr_f > 0.0, "1e-310 subnormal roundtrip")
+      when .err(e)
+        t.fail("1e-310 float roundtrip err: #{e}")
+      end
+    end
+
+    tsub = yaml.map_get_f64(fv, "tiny_sub")
+    t.assert(tsub != nil and tsub > 0.0, "1e-323 parsed as non-zero subnormal")
+
+    zbig = yaml.map_get_f64(fv, "zero_big_exp")
+    t.assert(zbig != nil and zbig == 0.0, "0.0e400 parsed as 0.0")
+
+    uf = yaml.map_get_f64(fv, "underflow")
+    t.assert(uf != nil and uf == 0.0, "1e-1000 underflows cleanly to 0.0")
+
+    t.assert(yaml.parse_yaml_float("1e400") == nil, "1e400 overflows -> nil")
+    t.assert(yaml.parse_yaml_float("1e309") == nil, "1e309 overflows -> nil")
+    t.assert_eq_str(yaml.map_get_str(fv, "overflow_str") ?? "", "1e400", "1e400 falls back to ystr")
+    t.assert_eq_str(yaml.map_get_str(fv, "overflow_309") ?? "", "1e309", "1e309 falls back to ystr")
+  when .err(e)
+    t.fail("float exponent parse failed: #{e}")
+  end
+end

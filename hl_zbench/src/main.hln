@@ -1,0 +1,695 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "std/fs" as fs
+import "std/time" as time
+import "std/process" as proc
+import "hltensor" as hlt
+import fmt
+import lib
+import tensor_bench
+
+def print_help() -> Void
+  puts("hl-zbench #{lib.zbench_version} — benchmark suite for hl-zip (hlz) and hltensor")
+  puts("")
+  puts("Usage: hl-zbench [options] [file ...]")
+  puts("")
+  puts("When no files are provided, runs selected suites:")
+  puts("  zip    : text, elf-x86, telemetry, random (hl-zip)")
+  puts("  tensor : bf16-dense, bf16-sparse, fp16-dense, fp32-dense compression,")
+  puts("           Q8_0/Q8_K/Q4_0/Q4_K quantization, GEMV (M=1), and GEMM (hltensor)")
+  puts("")
+  puts("Passing a .safetensors file runs hltensor inspect, pack/unpack, and eval-st.")
+  puts("")
+  puts("Options:")
+  puts("  --suite <mode>        zip | tensor | all (default: all)")
+  puts("  --tensor              Shorthand for --suite tensor")
+  puts("  --zip                 Shorthand for --suite zip")
+  puts("  -L, --levels <list>   Comma-separated levels or 'all' (default: 1,3,5,9)")
+  puts("  -T, --threads <N>     Worker thread count (default: auto)")
+  puts("  -s, --size <MB>       Builtin corpus size in MiB (default: 4)")
+  puts("  -i, --iters <N>       Minimum timed iterations per row (default: 1)")
+  puts("  --shape <RxC>         Tensor GEMV/GEMM matrix shape (e.g. 4096x4096)")
+  puts("  --batch <M>           Tensor GEMM batch tokens (default: 8)")
+  puts("  --filter <mode>       auto | none | bcj | delta1 | delta4")
+  puts("  --scaling             Run thread-scaling sweep (-T1 .. max)")
+  puts("  --vs                  Compare against installed zstd/lz4/gzip/bzip2/xz")
+  puts("  -V, --version         Print version")
+  puts("  -h, --help            Show help")
+end
+
+def print_hlz_row(data: Slice[U8], level: I32, threads: I32, filter_ov: I32, min_iters: I32, label_prefix: String) -> Bool
+  rr = lib.run_bench(data, level, threads, filter_ov, min_iters)
+  match rr
+  when .err(e)
+    proc.eputs("hl-zbench: #{e}")
+    return false
+  when .ok(st)
+    lbl = lib.pad_right(label_prefix, 20)
+    sz_s = lib.pad_left("#{st.comp_len}", 11)
+    pct_s = lib.pad_left(lib.fmt_pct(st.comp_len, st.raw_len), 8)
+    cs_s = lib.pad_left(lib.fmt_mbs(st.raw_len, st.comp_ns, st.comp_iters), 13)
+    ds_s = lib.pad_left(lib.fmt_mbs(st.raw_len, st.dec_ns, st.dec_iters), 13)
+    puts("#{lbl} #{sz_s} #{pct_s} #{cs_s} #{ds_s}   (x#{st.comp_iters}/x#{st.dec_iters})")
+    return true
+  end
+end
+
+def print_tcomp_row(label: String, st: TensorCompStats) -> Void
+  lbl = lib.pad_right(label, 20)
+  sz_s = lib.pad_left("#{st.comp_len}", 11)
+  pct_s = lib.pad_left(lib.fmt_pct(st.comp_len, st.raw_len), 8)
+  cs_s = lib.pad_left(lib.fmt_mbs(st.raw_len, st.comp_ns, st.comp_iters), 13)
+  ds_s = lib.pad_left(lib.fmt_mbs(st.raw_len, st.dec_ns, st.dec_iters), 13)
+  puts("#{lbl} #{sz_s} #{pct_s} #{cs_s} #{ds_s}   (x#{st.comp_iters}/x#{st.dec_iters})")
+end
+
+def bench_external_tool(tool: String, flag: String, raw_path: String, out_path: String, dec_path: String, threads: I32, raw_len: Usize, use_threads: Bool) -> Void
+  tflag = ""
+  if use_threads
+    tflag = " -T#{threads}"
+  end
+  cmd_c = "#{tool} #{flag}#{tflag} -c \"#{raw_path}\" > \"#{out_path}\""
+  t0 = time.monotonic_ns()
+  rc_c = proc.run(cmd_c)
+  t1 = time.monotonic_ns()
+  if rc_c != 0
+    return
+  end
+
+  fo = fs.open_read(out_path)
+  csize: Usize = 0
+  match fo
+  when .err(_)
+    return
+  when .ok(f)
+    szr = f.size()
+    f.close()
+    match szr
+    when .err(_)
+      return
+    when .ok(szv)
+      csize = szv.to_usize
+    end
+  end
+
+  d_tflag = ""
+  if use_threads and tool == "xz"
+    d_tflag = " -T#{threads}"
+  end
+  cmd_d = "#{tool} -d#{d_tflag} -c \"#{out_path}\" > \"#{dec_path}\""
+  t2 = time.monotonic_ns()
+  rc_d = proc.run(cmd_d)
+  t3 = time.monotonic_ns()
+  if rc_d != 0
+    return
+  end
+
+  _ = fs.remove(out_path)
+  _ = fs.remove(dec_path)
+
+  lbl = lib.pad_right("#{tool} #{flag}", 20)
+  sz_s = lib.pad_left("#{csize}", 11)
+  pct_s = lib.pad_left(lib.fmt_pct(csize, raw_len), 8)
+  cs_s = lib.pad_left(lib.fmt_mbs(raw_len, t1 - t0, 1), 13)
+  ds_s = lib.pad_left(lib.fmt_mbs(raw_len, t3 - t2, 1), 13)
+  puts("#{lbl} #{sz_s} #{pct_s} #{cs_s} #{ds_s}   (external CLI)")
+end
+
+def run_vs_tools(buf: BenchBuffer, threads: I32) -> Void
+  pid = proc.pid()
+  raw_p = "/tmp/hlz_zb_in_#{pid}.bin"
+  out_p = "/tmp/hlz_zb_out_#{pid}.bin"
+  dec_p = "/tmp/hlz_zb_dec_#{pid}.bin"
+  if !fs.write_bytes(raw_p, buf.data)
+    return
+  end
+  if proc.look_path("zstd") != nil
+    bench_external_tool("zstd", "-1", raw_p, out_p, dec_p, threads, buf.data.len, true)
+    bench_external_tool("zstd", "-3", raw_p, out_p, dec_p, threads, buf.data.len, true)
+    bench_external_tool("zstd", "-9", raw_p, out_p, dec_p, threads, buf.data.len, true)
+  end
+  if proc.look_path("lz4") != nil
+    bench_external_tool("lz4", "-1", raw_p, out_p, dec_p, threads, buf.data.len, false)
+    bench_external_tool("lz4", "-9", raw_p, out_p, dec_p, threads, buf.data.len, false)
+  end
+  if proc.look_path("gzip") != nil
+    bench_external_tool("gzip", "-1", raw_p, out_p, dec_p, threads, buf.data.len, false)
+    bench_external_tool("gzip", "-6", raw_p, out_p, dec_p, threads, buf.data.len, false)
+  end
+  if proc.look_path("bzip2") != nil
+    bench_external_tool("bzip2", "-9", raw_p, out_p, dec_p, threads, buf.data.len, false)
+  end
+  if proc.look_path("xz") != nil
+    bench_external_tool("xz", "-6", raw_p, out_p, dec_p, threads, buf.data.len, true)
+  end
+  _ = fs.remove(raw_p)
+  _ = fs.remove(out_p)
+  _ = fs.remove(dec_p)
+end
+
+def print_table_header(name: String, raw_len: Usize, threads: I32) -> Void
+  puts("")
+  puts("=== Corpus: #{name} (#{raw_len} bytes, max_threads=#{threads}) ===")
+  puts("Codec                   Size (B)    Ratio    Comp Speed     Dec Speed   Iters")
+  puts("-------------------------------------------------------------------------------")
+end
+
+def parse_shape_arg(spec: String, out_r: Ptr[Usize], out_c: Ptr[Usize]) -> Bool
+  sep: I64 = -1
+  i: Usize = 0
+  while i < spec.len
+    if spec[i] == 'x' or spec[i] == 'X'
+      sep = i.to_i64
+      break
+    end
+    i += 1
+  end
+  if sep <= 0 or sep.to_usize + 1 >= spec.len
+    return false
+  end
+  r_opt = fmt.parse_int_range(spec, 0, sep.to_usize)
+  c_opt = fmt.parse_int_range(spec, sep.to_usize + 1, spec.len)
+  if r_opt == nil or c_opt == nil
+    return false
+  end
+  rv = r_opt
+  cv = c_opt
+  if rv < 32 or cv < 256 or (cv % 256) != 0
+    return false
+  end
+  out_r.* = rv.to_usize
+  out_c.* = cv.to_usize
+  true
+end
+
+def run_safetensors_bench(path: String, threads: I32) -> Bool
+  puts("")
+  puts("=== Safetensors Checkpoint: #{path} (-T#{threads}) ===")
+  insp = hlt.inspect_safetensors_file(path)
+  match insp
+  when .err(e)
+    proc.eputs("hl-zbench: inspect failed: #{e}")
+    return false
+  when .ok(info)
+    puts("  File size     : #{info.file_bytes} B (header #{info.header_bytes} B, tensors #{info.tensors.len})")
+  end
+
+  pid = proc.pid()
+  tmp_hlt = "/tmp/hlz_zb_st_#{pid}.hlt"
+  tmp_out = "/tmp/hlz_zb_st_#{pid}.safetensors"
+  defer fs.remove(tmp_hlt)
+  defer fs.remove(tmp_out)
+
+  match hlt.pack_safetensors_file(path, true, tmp_hlt, threads)
+  when .err(e)
+    proc.eputs("hl-zbench: pack-st failed: #{e}")
+    return false
+  when .ok(ps)
+    ratio: F64 = 100.0
+    if ps.bf16_raw_bytes > 0
+      ratio = (ps.bf16_packed_bytes.to_f64 / ps.bf16_raw_bytes.to_f64) * 100.0
+    end
+    pack_s = lib.fmt_mbs(ps.bf16_raw_bytes.to_usize, ps.pack_ns, 1)
+    ver_s = lib.fmt_mbs(ps.bf16_raw_bytes.to_usize, ps.unpack_ns, 1)
+    puts("  pack-st HLT1  : #{ps.bf16_raw_bytes} B -> #{ps.bf16_packed_bytes} B (#{lib.fmt_fixed2(ratio)}%) | pack #{pack_s} | verify #{ver_s} | #{ps.other_tensors} raw tensor(s)")
+  end
+
+  match hlt.unpack_safetensors_file(tmp_hlt, tmp_out, threads)
+  when .err(e)
+    proc.eputs("hl-zbench: unpack-st failed: #{e}")
+    return false
+  when .ok(us)
+    dec_s = lib.fmt_mbs(us.restored_bytes.to_usize, us.unpack_ns, 1)
+    puts("  unpack-st     : #{us.packed_bytes} B -> #{us.restored_bytes} B | HLT1 decode #{dec_s}")
+  end
+
+  match hlt.eval_safetensors_file(path, 12, threads)
+  when .err(e)
+    proc.eputs("hl-zbench: eval-st failed: #{e}")
+    return false
+  when .ok(reports)
+    if reports.len > 0
+      puts("  Quantization accuracy (first #{reports.len} tensor(s) >= 256 elems):")
+      ri: Usize = 0
+      while ri < reports.len
+        rp = reports[ri]
+        puts("    #{rp.name} [#{rp.dtype}, #{rp.n_elems}]: Q8_0 cos=#{lib.fmt_fixed4(rp.q8_cos)} rmse=#{lib.fmt_fixed4(rp.q8_rmse)} | Q8_K cos=#{lib.fmt_fixed4(rp.q8k_cos)} rmse=#{lib.fmt_fixed4(rp.q8k_rmse)} | Q4_0 cos=#{lib.fmt_fixed4(rp.q4_cos)} rmse=#{lib.fmt_fixed4(rp.q4_rmse)} | Q4_K cos=#{lib.fmt_fixed4(rp.q4k_cos)} rmse=#{lib.fmt_fixed4(rp.q4k_rmse)}")
+        ri += 1
+      end
+    end
+  end
+  true
+end
+
+def run_tensor_suite(sz_bytes: Usize, rows: Usize, cols: Usize, batch: Usize, threads: I32, min_iters: I32, do_scaling: Bool, do_vs: Bool) -> Bool
+  # 1. Lossless tensor compression (hltensor HLT1 vs hlz vs hltensor split + hlz)
+  t_corpora = [
+    lib.make_bf16_dense_corpus(sz_bytes),
+    lib.make_bf16_sparse_corpus(sz_bytes),
+    lib.make_fp16_corpus(sz_bytes),
+    lib.make_fp32_corpus(sz_bytes)
+  ]
+  t_kinds = [0, 0, 1, 2]
+
+  ci: Usize = 0
+  while ci < t_corpora.len
+    buf = t_corpora[ci]
+    dkind = t_kinds[ci].to_i32
+    print_table_header(buf.name, buf.data.len, threads)
+
+    match lib.run_hlt1_bench(buf.data, min_iters, 1, dkind)
+    when .err(e)
+      proc.eputs("hl-zbench: #{e}")
+      return false
+    when .ok(st_h1)
+      print_tcomp_row("hltensor HLT1 -T1", st_h1)
+    end
+    if threads > 1
+      match lib.run_hlt1_bench(buf.data, min_iters, threads, dkind)
+      when .err(e)
+        proc.eputs("hl-zbench: #{e}")
+        return false
+      when .ok(st_hm)
+        print_tcomp_row("hltensor HLT1 -T#{threads}", st_hm)
+      end
+    end
+
+    if !print_hlz_row(buf.data, 1, threads, -1, min_iters, "hlz -1 -T#{threads}")
+      return false
+    end
+    if !print_hlz_row(buf.data, 5, threads, -1, min_iters, "hlz -5 -T#{threads}")
+      return false
+    end
+
+    match lib.run_plane_hlz_bench(buf.data, dkind, 1, threads, min_iters)
+    when .err(e)
+      proc.eputs("hl-zbench: #{e}")
+      return false
+    when .ok(st_p1)
+      print_tcomp_row("split+hlz -1 -T#{threads}", st_p1)
+    end
+    match lib.run_plane_hlz_bench(buf.data, dkind, 5, threads, min_iters)
+    when .err(e)
+      proc.eputs("hl-zbench: #{e}")
+      return false
+    when .ok(st_p5)
+      print_tcomp_row("split+hlz -5 -T#{threads}", st_p5)
+    end
+
+    if do_vs
+      run_vs_tools(buf, threads)
+    end
+
+    if do_scaling and buf.data.len >= 1048576
+      puts("")
+      puts("  [Tensor thread scaling on #{buf.name}]")
+      t_cands = [1, 2, 4, 8, 16, 32]
+      ti: Usize = 0
+      while ti < t_cands.len
+        tc = t_cands[ti].to_i32
+        if tc <= threads
+          match lib.run_hlt1_bench(buf.data, min_iters, tc, dkind)
+          when .ok(st_hc)
+            print_tcomp_row("  HLT1 -T#{tc}", st_hc)
+          when .err(_)
+          end
+          match lib.run_plane_hlz_bench(buf.data, dkind, 1, tc, min_iters)
+          when .ok(st_sc)
+            print_tcomp_row("  split+hlz -1 -T#{tc}", st_sc)
+          when .err(_)
+          end
+        end
+        ti += 1
+      end
+    end
+
+    buf.free_buf()
+    ci += 1
+  end
+
+  # 2. Quantization, Accuracy, GEMV (M=1), and Batched GEMM (M=batch)
+  aligned = rows * cols
+  bf16_bytes = aligned * 2
+  f32_bytes = aligned * 4
+  puts("")
+  puts("=== Tensor Quantization & Matmul (#{rows}x#{cols} = #{aligned} weights | #{f32_bytes} B FP32 / #{bf16_bytes} B BF16 | batch=#{batch} | -T#{threads}) ===")
+  puts("Format     Size (B)    vs BF16   Quant 1T    Quant MT    w_cos    w_rmse    y_cos   GEMV 1T    GEMV MT (BW)          GEMM M=#{batch} (GFLOP/s)")
+  puts("-----------------------------------------------------------------------------------------------------------------------------------------------")
+
+  qrows = lib.run_quant_matrix_suite(rows, cols, batch, threads, min_iters)
+  ri: Usize = 0
+  while ri < qrows.len
+    qr = qrows[ri]
+    nm_s = lib.pad_right(qr.name, 8)
+    sz_s = lib.pad_left("#{qr.packed_bytes}", 10)
+    pct_s = lib.pad_left(lib.fmt_pct(qr.packed_bytes, bf16_bytes), 9)
+    q1_s = lib.pad_left("-", 10)
+    qmt_s = lib.pad_left("-", 10)
+    if qr.quant_1t_ns > 0
+      q1_s = lib.pad_left("#{qr.quant_1t_ns / 1000} us", 10)
+      qmt_s = lib.pad_left("#{qr.quant_mt_ns / 1000} us", 10)
+    end
+    wc_s = lib.pad_left(lib.fmt_fixed4(qr.w_cos), 8)
+    wr_s = lib.pad_left(lib.fmt_fixed4(qr.w_rmse), 8)
+    yc_s = lib.pad_left(lib.fmt_fixed4(qr.y_cos), 8)
+
+    v1_ms = (qr.gemv_1t_ns.to_f64 / qr.gemv_1t_iters.to_f64) / 1000000.0
+    vmt_ms = (qr.gemv_mt_ns.to_f64 / qr.gemv_mt_iters.to_f64) / 1000000.0
+    v1_s = lib.pad_left("#{lib.fmt_fixed2(v1_ms)} ms", 9)
+    bw_s = lib.fmt_gbs(qr.packed_bytes, qr.gemv_mt_ns, qr.gemv_mt_iters)
+    vmt_s = lib.pad_left("#{lib.fmt_fixed2(vmt_ms)} ms (#{bw_s})", 22)
+
+    mm_ms = (qr.gemm_mt_ns.to_f64 / qr.gemm_mt_iters.to_f64) / 1000000.0
+    flops = 2.0 * qr.gemm_batch.to_f64 * aligned.to_f64
+    gflops = (flops / ((qr.gemm_mt_ns.to_f64 / qr.gemm_mt_iters.to_f64) / 1000000000.0)) / 1000000000.0
+    mm_s = lib.pad_left("#{lib.fmt_fixed2(mm_ms)} ms (#{lib.fmt_fixed1((gflops * 10.0 + 0.5).to_i64)} GF/s)", 22)
+
+    puts("#{nm_s} #{sz_s} #{pct_s} #{q1_s} #{qmt_s} #{wc_s} #{wr_s} #{yc_s} #{v1_s} #{vmt_s} #{mm_s}")
+    ri += 1
+  end
+
+  if do_scaling and threads > 1
+    puts("")
+    puts("  [GEMV/GEMM thread scaling on #{rows}x#{cols} (Q8_0, Q4_K, Q4_K_REP)]")
+    t_cands = [1, 2, 4, 8, 16, 32]
+    ti: Usize = 0
+    while ti < t_cands.len
+      tc = t_cands[ti].to_i32
+      if tc <= threads
+        srows = lib.run_quant_matrix_suite(rows, cols, batch, tc, min_iters)
+        # Q8_0 (index 1), Q4_K (index 5), Q4_K_REP (index 6)
+        q8r = srows[1]
+        q4r = srows[5]
+        q4rr = srows[6]
+        q8_ms = (q8r.gemv_mt_ns.to_f64 / q8r.gemv_mt_iters.to_f64) / 1000000.0
+        q8_bw = lib.fmt_gbs(q8r.packed_bytes, q8r.gemv_mt_ns, q8r.gemv_mt_iters)
+        q4_ms = (q4r.gemv_mt_ns.to_f64 / q4r.gemv_mt_iters.to_f64) / 1000000.0
+        q4_bw = lib.fmt_gbs(q4r.packed_bytes, q4r.gemv_mt_ns, q4r.gemv_mt_iters)
+        q4_mm = (q4r.gemm_mt_ns.to_f64 / q4r.gemm_mt_iters.to_f64) / 1000000.0
+        q4r_ms = (q4rr.gemv_mt_ns.to_f64 / q4rr.gemv_mt_iters.to_f64) / 1000000.0
+        q4r_bw = lib.fmt_gbs(q4rr.packed_bytes, q4rr.gemv_mt_ns, q4rr.gemv_mt_iters)
+        q4r_mm = (q4rr.gemm_mt_ns.to_f64 / q4rr.gemm_mt_iters.to_f64) / 1000000.0
+        puts("    -T#{lib.pad_right("#{tc}", 3)} | Q8_0 GEMV #{lib.fmt_fixed2(q8_ms)} ms (#{q8_bw}) | Q4_K GEMV #{lib.fmt_fixed2(q4_ms)} ms (#{q4_bw}) GEMM #{lib.fmt_fixed2(q4_mm)} ms | Q4_K_REP GEMV #{lib.fmt_fixed2(q4r_ms)} ms (#{q4r_bw}) GEMM #{lib.fmt_fixed2(q4r_mm)} ms")
+      end
+      ti += 1
+    end
+  end
+
+  # 3. Cold-DRAM streaming GEMV sweep (>192 MiB working set to bypass L3 cache)
+  q4k_layer_est = (aligned / 256) * 144
+  n_dram_layers: Usize = 16
+  if q4k_layer_est > 0
+    need_layers = (201326592 / q4k_layer_est) + 1
+    if need_layers > n_dram_layers
+      n_dram_layers = need_layers
+    end
+    if n_dram_layers > 64
+      n_dram_layers = 64
+    end
+  end
+  dram_rows = lib.run_dram_gemv_suite(rows, cols, n_dram_layers, threads, 2)
+  puts("")
+  puts("=== Cold-DRAM GEMV Sweep (#{n_dram_layers} distinct layers x #{rows}x#{cols}, L3-bust >192 MiB | -T#{threads}) ===")
+  puts("Format     Layer (B)    Total WS (MiB)   Pass Time    Per-Layer    DRAM BW")
+  puts("-----------------------------------------------------------------------------")
+  di: Usize = 0
+  while di < dram_rows.len
+    dr = dram_rows[di]
+    dnm = lib.pad_right(dr.name, 8)
+    lsz = lib.pad_left("#{dr.layer_bytes}", 10)
+    ws_mib = dr.total_bytes.to_f64 / 1048576.0
+    ws_s = lib.pad_left("#{lib.fmt_fixed2(ws_mib)} MiB", 14)
+    pass_ms = (dr.gemv_mt_ns.to_f64 / dr.gemv_passes.to_f64) / 1000000.0
+    per_ms = pass_ms / dr.n_layers.to_f64
+    bw_s = lib.fmt_gbs(dr.total_bytes, dr.gemv_mt_ns, dr.gemv_passes)
+    puts("#{dnm} #{lsz} #{ws_s} #{lib.pad_left("#{lib.fmt_fixed2(pass_ms)} ms", 11)} #{lib.pad_left("#{lib.fmt_fixed2(per_ms)} ms", 12)} #{lib.pad_left(bw_s, 11)}")
+    di += 1
+  end
+
+  true
+end
+
+def main() -> I32
+  argv = proc.args()
+  threads = lib.detect_cpus()
+  levels_spec = "1,3,5,9"
+  suite = "all"
+  corpus_mb: I32 = 4
+  min_iters: I32 = 1
+  filter_ov: I32 = -1
+  do_scaling = false
+  do_vs = false
+  shape_rows: Usize = 0
+  shape_cols: Usize = 4096
+  gemm_batch: Usize = 8
+  files = Array[String].new()
+
+  i: Usize = 1
+  while i < argv.len
+    a = argv[i]
+    if a == "-h" or a == "--help"
+      print_help()
+      return 0
+    elsif a == "-V" or a == "--version"
+      puts("hl-zbench #{lib.zbench_version}")
+      return 0
+    elsif a == "--scaling"
+      do_scaling = true
+    elsif a == "--vs"
+      do_vs = true
+    elsif a == "--tensor"
+      suite = "tensor"
+    elsif a == "--zip"
+      suite = "zip"
+    elsif a == "--suite"
+      if i + 1 >= argv.len
+        proc.eputs("hl-zbench: missing suite after --suite")
+        return 1
+      end
+      i += 1
+      suite = argv[i]
+      if suite != "zip" and suite != "tensor" and suite != "all"
+        proc.eputs("hl-zbench: unknown suite '#{suite}' (expected zip | tensor | all)")
+        return 1
+      end
+    elsif a == "-L" or a == "--levels"
+      if i + 1 >= argv.len
+        proc.eputs("hl-zbench: missing value after #{a}")
+        return 1
+      end
+      i += 1
+      levels_spec = argv[i]
+    elsif a == "-T" or a == "--threads"
+      if i + 1 >= argv.len
+        proc.eputs("hl-zbench: missing count after #{a}")
+        return 1
+      end
+      i += 1
+      tv = lib.parse_int(argv[i])
+      if tv == nil or tv < 1 or tv > 64
+        proc.eputs("hl-zbench: invalid thread count '#{argv[i]}'")
+        return 1
+      end
+      threads = tv
+    elsif a == "-s" or a == "--size"
+      if i + 1 >= argv.len
+        proc.eputs("hl-zbench: missing MB after #{a}")
+        return 1
+      end
+      i += 1
+      sv = lib.parse_int(argv[i])
+      if sv == nil or sv < 1 or sv > 256
+        proc.eputs("hl-zbench: invalid size '#{argv[i]}' (1..256 MB)")
+        return 1
+      end
+      corpus_mb = sv
+    elsif a == "-i" or a == "--iters"
+      if i + 1 >= argv.len
+        proc.eputs("hl-zbench: missing count after #{a}")
+        return 1
+      end
+      i += 1
+      iv = lib.parse_int(argv[i])
+      if iv == nil or iv < 1 or iv > 1000
+        proc.eputs("hl-zbench: invalid iter count '#{argv[i]}'")
+        return 1
+      end
+      min_iters = iv
+    elsif a == "--shape"
+      if i + 1 >= argv.len
+        proc.eputs("hl-zbench: missing RxC after --shape")
+        return 1
+      end
+      i += 1
+      if !parse_shape_arg(argv[i], &shape_rows, &shape_cols)
+        proc.eputs("hl-zbench: invalid shape '#{argv[i]}' (rows >= 32, cols multiple of 256)")
+        return 1
+      end
+    elsif a == "--batch"
+      if i + 1 >= argv.len
+        proc.eputs("hl-zbench: missing count after --batch")
+        return 1
+      end
+      i += 1
+      bv = lib.parse_int(argv[i])
+      if bv == nil or bv < 1 or bv > 256
+        proc.eputs("hl-zbench: invalid batch '#{argv[i]}' (1..256)")
+        return 1
+      end
+      gemm_batch = bv.to_usize
+    elsif a == "--filter"
+      if i + 1 >= argv.len
+        proc.eputs("hl-zbench: missing filter name")
+        return 1
+      end
+      i += 1
+      fnm = argv[i]
+      if fnm == "auto"
+        filter_ov = -1
+      elsif fnm == "none"
+        filter_ov = 0
+      elsif fnm == "bcj"
+        filter_ov = 1
+      elsif fnm == "delta1"
+        filter_ov = 2
+      elsif fnm == "delta4"
+        filter_ov = 3
+      else
+        proc.eputs("hl-zbench: unknown filter '#{fnm}'")
+        return 1
+      end
+    elsif a.len > 0 and a[0] == '-'
+      proc.eputs("hl-zbench: unknown option '#{a}'")
+      return 1
+    else
+      files.push(a)
+    end
+    i += 1
+  end
+
+  levels_opt = lib.parse_levels_arg(levels_spec)
+  if levels_opt == nil
+    proc.eputs("hl-zbench: invalid levels list '#{levels_spec}'")
+    return 1
+  end
+  levels = levels_opt
+
+  puts("hl-zbench #{lib.zbench_version} | suite=#{suite} | threads=#{threads} | levels=#{levels_spec}")
+
+  if files.len > 0
+    fi: Usize = 0
+    while fi < files.len
+      fpath = files[fi]
+      if fmt.ends_with_str(fpath, ".safetensors")
+        if !run_safetensors_bench(fpath, threads)
+          return 1
+        end
+      else
+        rr = lib.read_corpus_file(fpath)
+        match rr
+        when .err(e)
+          proc.eputs("hl-zbench: #{e}")
+          return 1
+        when .ok(buf)
+          print_table_header(buf.name, buf.data.len, threads)
+          li: Usize = 0
+          while li < levels.len
+            lv = levels[li]
+            if !print_hlz_row(buf.data, lv, threads, filter_ov, min_iters, "hlz -#{lv} -T#{threads}")
+              buf.free_buf()
+              return 1
+            end
+            li += 1
+          end
+          if do_vs
+            run_vs_tools(buf, threads)
+          end
+          if do_scaling and buf.data.len >= 1048576
+            puts("")
+            puts("  [Thread scaling on #{buf.name} at level 1 & 5]")
+            t_cands = [1, 2, 4, 8, 16, 32]
+            ti: Usize = 0
+            while ti < t_cands.len
+              tc = t_cands[ti].to_i32
+              if tc <= threads
+                _ = print_hlz_row(buf.data, 1, tc, filter_ov, min_iters, "  scale -1 -T#{tc}")
+                _ = print_hlz_row(buf.data, 5, tc, filter_ov, min_iters, "  scale -5 -T#{tc}")
+              end
+              ti += 1
+            end
+          end
+          buf.free_buf()
+        end
+      end
+      fi += 1
+    end
+    return 0
+  end
+
+  sz = corpus_mb.to_usize * 1048576
+
+  if suite == "zip" or suite == "all"
+    rnd_sz = sz / 2
+    if rnd_sz < 524288
+      rnd_sz = 524288
+    end
+    corpora = [
+      lib.make_text_corpus(sz),
+      lib.make_elf_corpus(sz),
+      lib.make_telemetry_corpus(sz),
+      lib.make_random_corpus(rnd_sz)
+    ]
+
+    ci: Usize = 0
+    while ci < corpora.len
+      buf = corpora[ci]
+      print_table_header(buf.name, buf.data.len, threads)
+      li: Usize = 0
+      while li < levels.len
+        lv = levels[li]
+        if !print_hlz_row(buf.data, lv, threads, filter_ov, min_iters, "hlz -#{lv} -T#{threads}")
+          buf.free_buf()
+          return 1
+        end
+        li += 1
+      end
+      if do_vs
+        run_vs_tools(buf, threads)
+      end
+      if do_scaling and buf.data.len >= 1048576
+        puts("")
+        puts("  [Thread scaling on #{buf.name} at level 1 & 5]")
+        t_cands = [1, 2, 4, 8, 16, 32]
+        ti: Usize = 0
+        while ti < t_cands.len
+          tc = t_cands[ti].to_i32
+          if tc <= threads
+            _ = print_hlz_row(buf.data, 1, tc, filter_ov, min_iters, "  scale -1 -T#{tc}")
+            _ = print_hlz_row(buf.data, 5, tc, filter_ov, min_iters, "  scale -5 -T#{tc}")
+          end
+          ti += 1
+        end
+      end
+      buf.free_buf()
+      ci += 1
+    end
+  end
+
+  if suite == "tensor" or suite == "all"
+    m_rows = shape_rows
+    if m_rows == 0
+      m_rows = ((corpus_mb.to_usize * 512) / 4) * 4
+      if m_rows < 256
+        m_rows = 256
+      elsif m_rows > 16384
+        m_rows = 16384
+      end
+    end
+    if !run_tensor_suite(sz, m_rows, shape_cols, gemm_batch, threads, min_iters, do_scaling, do_vs)
+      return 1
+    end
+  end
+
+  0
+end

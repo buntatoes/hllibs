@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Physically Based Rendering (Cook-Torrance GGX) material presets with
+# procedural micro-texture style IDs and liquid fluid presets for hlshaders.
+
+import "types" as ty
+
+# tex_style values understood by pbr.frag (see types.TexStyle):
+#   0 = brushed titanium / machined metal
+#   1 = hammered brushed 24k gold
+#   2 = veined dark obsidian marble
+#   3 = woven silk / velvet fabric (warp + weft thread bump + sheen)
+#   4 = polished liquid chrome
+#   5 = matte kiln-fired terracotta
+
+struct PbrMaterial
+  metallic: F32
+  roughness: F32
+  tex_style: F32
+  r: F32
+  g: F32
+  b: F32
+end
+
+@[nogc]
+def pbr_titanium() -> PbrMaterial
+  PbrMaterial.new(0.88.to_f32, 0.24.to_f32, 0.0.to_f32, 0.56.to_f32, 0.78.to_f32, 0.96.to_f32)
+end
+
+@[nogc]
+def pbr_chrome() -> PbrMaterial
+  PbrMaterial.new(0.98.to_f32, 0.06.to_f32, 4.0.to_f32, 0.94.to_f32, 0.96.to_f32, 1.00.to_f32)
+end
+
+@[nogc]
+def pbr_gold() -> PbrMaterial
+  PbrMaterial.new(0.96.to_f32, 0.20.to_f32, 1.0.to_f32, 1.00.to_f32, 0.76.to_f32, 0.28.to_f32)
+end
+
+@[nogc]
+def pbr_obsidian() -> PbrMaterial
+  PbrMaterial.new(0.12.to_f32, 0.14.to_f32, 2.0.to_f32, 0.14.to_f32, 0.17.to_f32, 0.24.to_f32)
+end
+
+@[nogc]
+def pbr_velvet_crimson() -> PbrMaterial
+  PbrMaterial.new(0.06.to_f32, 0.45.to_f32, 3.0.to_f32, 0.78.to_f32, 0.14.to_f32, 0.26.to_f32)
+end
+
+@[nogc]
+def pbr_terracotta() -> PbrMaterial
+  PbrMaterial.new(0.04.to_f32, 0.72.to_f32, 5.0.to_f32, 0.76.to_f32, 0.34.to_f32, 0.22.to_f32)
+end
+
+@[nogc]
+def pbr_preset_by_index(idx: I32) -> PbrMaterial
+  match idx
+  when 0
+    pbr_titanium()
+  when 1
+    pbr_chrome()
+  when 2
+    pbr_gold()
+  when 3
+    pbr_obsidian()
+  when 4
+    pbr_velvet_crimson()
+  else
+    pbr_terracotta()
+  end
+end
+
+@[nogc]
+def pbr_to_push_frame(
+  mat: PbrMaterial,
+  mvp: StaticArray[F32, 16],
+  cam_x: F32,
+  cam_y: F32,
+  cam_z: F32,
+  light_x: F32,
+  light_y: F32,
+  light_z: F32
+) -> ty.PushFrame
+  pf = ty.PushFrame.zero()
+  pf.mvp = mvp
+  pf.p1[0] = cam_x
+  pf.p1[1] = cam_y
+  pf.p1[2] = cam_z
+  pf.p1[3] = 1.0.to_f32
+  pf.p2[0] = light_x
+  pf.p2[1] = light_y
+  pf.p2[2] = light_z
+  pf.p2[3] = 1.0.to_f32
+  pf.p3[0] = mat.metallic
+  pf.p3[1] = mat.roughness
+  pf.p3[2] = mat.tex_style
+  pf.p3[3] = 1.0.to_f32
+  pf.p4[0] = mat.r
+  pf.p4[1] = mat.g
+  pf.p4[2] = mat.b
+  pf.p4[3] = 1.0.to_f32
+  pf
+end
+
+@[nogc]
+def tonemap_default() -> ty.PushTonemap
+  ty.PushTonemap {
+    exposure: 1.0.to_f32,
+    gamma: 2.2.to_f32,
+    vignette: 0.0.to_f32,
+    mode: 0
+  }
+end
+
+struct FluidPreset
+  viscosity: F32
+  metallic: F32
+  roughness: F32
+  r: F32
+  g: F32
+  b: F32
+end
+
+@[nogc]
+def fluid_mercury() -> FluidPreset
+  FluidPreset.new(0.54.to_f32, 0.96.to_f32, 0.07.to_f32, 0.88.to_f32, 0.92.to_f32, 0.98.to_f32)
+end
+
+@[nogc]
+def fluid_ferro_cyan() -> FluidPreset
+  FluidPreset.new(0.46.to_f32, 0.88.to_f32, 0.14.to_f32, 0.20.to_f32, 0.82.to_f32, 1.00.to_f32)
+end
+
+@[nogc]
+def fluid_molten_gold() -> FluidPreset
+  FluidPreset.new(0.60.to_f32, 0.94.to_f32, 0.12.to_f32, 1.00.to_f32, 0.72.to_f32, 0.22.to_f32)
+end
+
+@[nogc]
+def fluid_preset_by_index(idx: I32) -> FluidPreset
+  match idx
+  when 0
+    fluid_mercury()
+  when 1
+    fluid_ferro_cyan()
+  else
+    fluid_molten_gold()
+  end
+end

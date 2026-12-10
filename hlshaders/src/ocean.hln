@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# 3D ocean surface grid generator (unindexed and indexed) for GPU Gerstner wave shaders.
+# Writes standard 9-float (36-byte) types.Vertex3D stride: (px, py, pz, nx, ny, nz, cr, cg, cb).
+
+import "types" as ty
+
+@[nogc]
+def ocean_put_v(buf: Ptr[F32], idx: U32, x: F32, y: F32, z: F32, r: F32, g: F32, b: F32) -> Void
+  o = (idx.to_usize) * 9
+  buf[o] = x
+  buf[o + 1] = y
+  buf[o + 2] = z
+  buf[o + 3] = 0.0.to_f32
+  buf[o + 4] = 1.0.to_f32
+  buf[o + 5] = 0.0.to_f32
+  buf[o + 6] = r
+  buf[o + 7] = g
+  buf[o + 8] = b
+end
+
+@[nogc]
+def ocean_put_vertex3d(out: Ptr[ty.Vertex3D], idx: U32, x: F32, y: F32, z: F32, r: F32, g: F32, b: F32) -> Void
+  out[idx.to_usize] = ty.Vertex3D {
+    px: x, py: y, pz: z,
+    nx: 0.0.to_f32, ny: 1.0.to_f32, nz: 0.0.to_f32,
+    cr: r, cg: g, cb: b
+  }
+end
+
+@[nogc]
+def ocean_build_grid_ex(
+  segs: U32,
+  extent: F32,
+  base_y: F32,
+  r: F32,
+  g: F32,
+  b: F32,
+  out_tri_f32: Ptr[F32],
+  max_tri_verts: U32,
+  out_line_f32: Ptr[F32],
+  max_line_verts: U32,
+  out_tri_count: Ptr[U32],
+  out_line_count: Ptr[U32]
+) -> Void
+  if segs == 0
+    out_tri_count.* = 0
+    out_line_count.* = 0
+    return
+  end
+  tc: U32 = 0
+  lc: U32 = 0
+  s_f = segs.to_f32
+  span = extent * 2.0.to_f32
+
+  iz: U32 = 0
+  while iz < segs
+    z0 = (iz.to_f32 / s_f - 0.5.to_f32) * span
+    z1 = ((iz + 1).to_f32 / s_f - 0.5.to_f32) * span
+    ix: U32 = 0
+    while ix < segs
+      x0 = (ix.to_f32 / s_f - 0.5.to_f32) * span
+      x1 = ((ix + 1).to_f32 / s_f - 0.5.to_f32) * span
+
+      if tc + 6 <= max_tri_verts
+        ocean_put_v(out_tri_f32, tc, x0, base_y, z0, r, g, b)
+        ocean_put_v(out_tri_f32, tc + 1, x0, base_y, z1, r, g, b)
+        ocean_put_v(out_tri_f32, tc + 2, x1, base_y, z1, r, g, b)
+
+        ocean_put_v(out_tri_f32, tc + 3, x0, base_y, z0, r, g, b)
+        ocean_put_v(out_tri_f32, tc + 4, x1, base_y, z1, r, g, b)
+        ocean_put_v(out_tri_f32, tc + 5, x1, base_y, z0, r, g, b)
+        tc += 6
+      end
+
+      if ((ix & 1) == 0 and (iz & 1) == 0) and lc + 4 <= max_line_verts
+        ocean_put_v(out_line_f32, lc, x0, base_y + 0.01.to_f32, z0, 0.45.to_f32, 0.90.to_f32, 1.0.to_f32)
+        ocean_put_v(out_line_f32, lc + 1, x1, base_y + 0.01.to_f32, z0, 0.45.to_f32, 0.90.to_f32, 1.0.to_f32)
+        ocean_put_v(out_line_f32, lc + 2, x0, base_y + 0.01.to_f32, z0, 0.45.to_f32, 0.90.to_f32, 1.0.to_f32)
+        ocean_put_v(out_line_f32, lc + 3, x0, base_y + 0.01.to_f32, z1, 0.45.to_f32, 0.90.to_f32, 1.0.to_f32)
+        lc += 4
+      end
+      ix += 1
+    end
+    iz += 1
+  end
+
+  out_tri_count.* = tc
+  out_line_count.* = lc
+end
+
+@[nogc]
+def ocean_build_grid(
+  out_tri_f32: Ptr[F32],
+  max_tri_verts: U32,
+  out_line_f32: Ptr[F32],
+  max_line_verts: U32,
+  out_tri_count: Ptr[U32],
+  out_line_count: Ptr[U32]
+) -> Void
+  ocean_build_grid_ex(
+    48,
+    3.6.to_f32,
+    0.0.to_f32 - 0.16.to_f32,
+    0.04.to_f32,
+    0.34.to_f32,
+    0.52.to_f32,
+    out_tri_f32,
+    max_tri_verts,
+    out_line_f32,
+    max_line_verts,
+    out_tri_count,
+    out_line_count
+  )
+end
+
+@[nogc]
+def ocean_build_indexed_grid(
+  segs: U32,
+  extent: F32,
+  base_y: F32,
+  r: F32,
+  g: F32,
+  b: F32,
+  out_verts_f32: Ptr[F32],
+  max_verts: U32,
+  out_indices: Ptr[U32],
+  max_indices: U32,
+  out_vert_count: Ptr[U32],
+  out_index_count: Ptr[U32]
+) -> Void
+  if segs == 0
+    out_vert_count.* = 0
+    out_index_count.* = 0
+    return
+  end
+  cols = segs + 1
+  total_verts = cols * cols
+  if max_verts < total_verts
+    out_vert_count.* = 0
+    out_index_count.* = 0
+    return
+  end
+
+  s_f = segs.to_f32
+  span = extent * 2.0.to_f32
+  vc: U32 = 0
+  iz: U32 = 0
+  while iz < cols
+    z = (iz.to_f32 / s_f - 0.5.to_f32) * span
+    ix: U32 = 0
+    while ix < cols
+      x = (ix.to_f32 / s_f - 0.5.to_f32) * span
+      ocean_put_v(out_verts_f32, vc, x, base_y, z, r, g, b)
+      vc += 1
+      ix += 1
+    end
+    iz += 1
+  end
+
+  ic: U32 = 0
+  rz: U32 = 0
+  while rz < segs
+    rx: U32 = 0
+    while rx < segs
+      if ic + 6 <= max_indices
+        i00 = rz * cols + rx
+        i10 = i00 + 1
+        i01 = (rz + 1) * cols + rx
+        i11 = i01 + 1
+        out_indices[ic.to_usize] = i00
+        out_indices[ic.to_usize + 1] = i01
+        out_indices[ic.to_usize + 2] = i11
+        out_indices[ic.to_usize + 3] = i00
+        out_indices[ic.to_usize + 4] = i11
+        out_indices[ic.to_usize + 5] = i10
+        ic += 6
+      end
+      rx += 1
+    end
+    rz += 1
+  end
+
+  out_vert_count.* = vc
+  out_index_count.* = ic
+end

@@ -1,0 +1,1619 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "std/test" as test
+import "std/fs" as fs
+import "std/path" as path
+import "../src/lib" as hlt
+import "../src/plane" as plane
+import "../src/quant" as quant
+import "../src/safetensors" as st
+import "../src/simd_x86" as simd_x86
+import "../src/model" as model
+import "../src/tokenizer" as tok
+import "../src/weights" as weights
+import "../src/sample" as sample
+
+def next_rng(s: Ptr[U64]) -> U64
+  x = s.*
+  x ^= x << 13
+  x ^= x >> 7
+  x ^= x << 17
+  s.* = x
+  x
+end
+
+def test_bf16_split_and_pack_roundtrip() -> Void
+  n_elems: Usize = 4096
+  raw_len = n_elems * 2
+  raw = Heap.alloc_slice[U8](raw_len)
+  exp = Heap.alloc_slice[U8](n_elems)
+  sm = Heap.alloc_slice[U8](n_elems)
+  rebuilt = Heap.alloc_slice[U8](raw_len)
+
+  rng: U64 = 0x9E3779B97F4A7C15.to_u64
+  i: Usize = 0
+  while i < n_elems
+    r = next_rng(&rng)
+    exp_val = (120 + (r % 8)).to_u32
+    sign_val = ((r >> 8) & 1).to_u32
+    mant_val = ((r >> 16) & 0x7F).to_u32
+    v = (sign_val << 15) | (exp_val << 7) | mant_val
+    raw[i * 2] = (v & 0xFF).to_u8
+    raw[i * 2 + 1] = ((v >> 8) & 0xFF).to_u8
+    i += 1
+  end
+
+  plane.bf16_split_forward(raw.ptr, n_elems, exp.ptr, sm.ptr)
+  plane.bf16_split_inverse(exp.ptr, sm.ptr, n_elems, rebuilt.ptr)
+  i = 0
+  while i < raw_len
+    test.assert(rebuilt[i] == raw[i], "bf16_split roundtrip byte")
+    i += 1
+  end
+
+  packed = plane.bf16_pack(raw)
+  test.assert(packed.len < raw_len, "bf16_pack achieves lossless compression on concentrated exponents")
+
+  packed_sl = Heap.alloc_slice[U8](packed.len)
+  i = 0
+  while i < packed.len
+    packed_sl[i] = packed[i]
+    i += 1
+  end
+  unpacked_res = plane.bf16_unpack(packed_sl)
+  match unpacked_res
+  when .ok(unpacked)
+    test.assert(unpacked.len == raw_len, "bf16_unpack exact length")
+    i = 0
+    while i < raw_len
+      test.assert(unpacked[i] == raw[i], "bf16_unpack exact byte")
+      i += 1
+    end
+  when .err(e)
+    test.fail("bf16_unpack failed: #{e}")
+  end
+end
+
+def test_bf16_raw_fallback_and_fp32_transpose() -> Void
+  raw = Heap.alloc_slice[U8](512)
+  rng: U64 = 0x123456789ABCDEF0.to_u64
+  i: Usize = 0
+  while i < raw.len
+    raw[i] = ((next_rng(&rng) >> 24) & 0xFF).to_u8
+    i += 1
+  end
+  packed = plane.bf16_pack(raw)
+  packed_sl = Heap.alloc_slice[U8](packed.len)
+  i = 0
+  while i < packed.len
+    packed_sl[i] = packed[i]
+    i += 1
+  end
+  match plane.bf16_unpack(packed_sl)
+  when .ok(unpacked)
+    test.assert(unpacked.len == raw.len, "raw fallback length")
+    i = 0
+    while i < raw.len
+      test.assert(unpacked[i] == raw[i], "raw fallback byte")
+      i += 1
+    end
+  when .err(e)
+    test.fail("raw fallback failed: #{e}")
+  end
+
+  transposed = Heap.alloc_slice[U8](512)
+  restored = Heap.alloc_slice[U8](512)
+  plane.fp32_split_forward(raw.ptr, 512, transposed.ptr)
+  plane.fp32_split_inverse(transposed.ptr, 512, restored.ptr)
+  i = 0
+  while i < 512
+    test.assert(restored[i] == raw[i], "fp32 transpose roundtrip")
+    i += 1
+  end
+end
+
+def test_quant_q8_q4_dot_gemv_and_metrics() -> Void
+  rows: Usize = 256
+  cols: Usize = 64
+  n = rows * cols
+  w = Heap.alloc_slice[F32](n)
+  x = Heap.alloc_slice[F32](cols)
+  i: Usize = 0
+  while i < n
+    w[i] = (((i % 64).to_i32 - 32).to_f32) * 0.03.to_f32
+    i += 1
+  end
+  i = 0
+  while i < cols
+    x[i] = ((i % 7).to_i32 - 3).to_f32 * 0.25.to_f32
+    i += 1
+  end
+
+  q8 = Heap.alloc_slice[U8]((n / 32) * quant.q8_block_bytes)
+  q4 = Heap.alloc_slice[U8]((n / 32) * quant.q4_block_bytes)
+  b8 = quant.quantize_q8(w.ptr, n, q8.ptr)
+  b4 = quant.quantize_q4(w.ptr, n, q4.ptr)
+  test.assert(b8 == (n / 32) * 36, "q8 packed byte count")
+  test.assert(b4 == (n / 32) * 20, "q4 packed byte count")
+
+  w_deq8 = Heap.alloc_slice[F32](n)
+  w_deq4 = Heap.alloc_slice[F32](n)
+  quant.dequantize_q8(q8.ptr, n, w_deq8.ptr)
+  quant.dequantize_q4(q4.ptr, n, w_deq4.ptr)
+
+  m8 = quant.compare_f32_tensors(w.ptr, w_deq8.ptr, n)
+  m4 = quant.compare_f32_tensors(w.ptr, w_deq4.ptr, n)
+  test.assert(m8.cosine_sim > 0.9999, "q8 cosine similarity > 0.9999")
+  test.assert(m4.cosine_sim > 0.99, "q4 cosine similarity > 0.99")
+
+  y_f32 = Heap.alloc_slice[F32](rows)
+  y_q8 = Heap.alloc_slice[F32](rows)
+  y_q4_1t = Heap.alloc_slice[F32](rows)
+  y_q4_mt = Heap.alloc_slice[F32](rows)
+  quant.gemv_dispatch(0, w.ptr, q8.ptr, x.ptr, y_f32.ptr, rows, cols, 1)
+  quant.gemv_dispatch(1, w.ptr, q8.ptr, x.ptr, y_q8.ptr, rows, cols, 4)
+  quant.gemv_dispatch(2, w.ptr, q4.ptr, x.ptr, y_q4_1t.ptr, rows, cols, 1)
+  quant.gemv_dispatch(2, w.ptr, q4.ptr, x.ptr, y_q4_mt.ptr, rows, cols, 4)
+
+  r: Usize = 0
+  while r < rows
+    test.assert(quant.fabs_f32(y_q4_1t[r] - y_q4_mt[r]) < 0.0001.to_f32, "mt gemv_q4 matches 1t")
+    r += 1
+  end
+  ym8 = quant.compare_f32_tensors(y_f32.ptr, y_q8.ptr, rows)
+  ym4 = quant.compare_f32_tensors(y_f32.ptr, y_q4_mt.ptr, rows)
+  test.assert(ym8.cosine_sim > 0.9999, "gemv_q8 output matches fp32")
+  test.assert(ym4.cosine_sim > 0.99, "gemv_q4 output closely matches fp32")
+end
+
+def test_safetensors_header_and_pack_roundtrip() -> Void
+  hdr = "{\"__metadata__\":{\"format\":\"pt\"},\"model.embed.weight\":{\"dtype\":\"BF16\",\"shape\":[32,64],\"data_offsets\":[0,4096]}}"
+  res = st.parse_safetensors_header_bytes(hdr, 5000, hdr.len.to_u64)
+  match res
+  when .ok(s)
+    test.assert(s.tensors.len == 1, "metadata skipped and 1 tensor parsed")
+    test.assert(s.tensors[0].name == "model.embed.weight", "tensor name")
+    test.assert(s.tensors[0].dtype == "BF16", "tensor dtype")
+    test.assert(s.tensors[0].byte_len() == 4096, "tensor byte len")
+  when .err(e)
+    test.fail("safetensors header parse failed: #{e}")
+  end
+
+  # Write a real temporary .safetensors file and verify pack_safetensors_file end-to-end
+  tmp_in = "/tmp/hltensor_test_model.safetensors"
+  tmp_out = "/tmp/hltensor_test_model.hlt"
+  f_res = fs.open_create(tmp_in)
+  match f_res
+  when .err(e)
+    test.fail("failed to create temp safetensors: #{e}")
+    return
+  when .ok(f)
+    len_buf = Heap.alloc_slice[U8](8)
+    plane.write_u64_le(len_buf.ptr, 0, hdr.len.to_u64)
+    _ = f.write_all(len_buf)
+    _ = f.write_str(hdr)
+
+    w_buf = Heap.alloc_slice[U8](4096)
+    rng: U64 = 0xCAFEBABE12345678.to_u64
+    i: Usize = 0
+    while i < 2048
+      r = next_rng(&rng)
+      exp_v = (122 + (r % 6)).to_u32
+      mant_v = ((r >> 8) & 0x7F).to_u32
+      v = (exp_v << 7) | mant_v
+      w_buf[i * 2] = (v & 0xFF).to_u8
+      w_buf[i * 2 + 1] = ((v >> 8) & 0xFF).to_u8
+      i += 1
+    end
+    _ = f.write_all(w_buf)
+    f.close()
+  end
+
+  pack_res = st.pack_safetensors_file(tmp_in, true, tmp_out)
+  match pack_res
+  when .err(e)
+    test.fail("pack_safetensors_file failed: #{e}")
+  when .ok(stats)
+    test.assert(stats.verified, "safetensors pack verified")
+    test.assert(stats.bf16_tensors == 1, "1 bf16 tensor packed")
+    test.assert(stats.bf16_raw_bytes == 4096, "4096 raw bf16 bytes")
+    test.assert(stats.bf16_packed_bytes < 4096, "bf16 packed smaller than raw")
+  end
+  _ = fs.remove(tmp_in)
+  _ = fs.remove(tmp_out)
+end
+
+def test_bf16_zblk_and_float16_conversions() -> Void
+  # Scalar BF16 / FP16 conversion edge cases
+  test.assert(plane.bf16_to_f32(plane.f32_to_bf16(0.0.to_f32)) == 0.0.to_f32, "bf16 zero")
+  bf_pi = plane.bf16_to_f32(plane.f32_to_bf16(3.14159.to_f32))
+  test.assert(quant.fabs_f32(bf_pi - 3.140625.to_f32) < 0.02.to_f32, "bf16 normal")
+
+  test.assert(plane.fp16_to_f32(plane.f32_to_fp16(0.0.to_f32)) == 0.0.to_f32, "fp16 zero")
+  fp_pi = plane.fp16_to_f32(plane.f32_to_fp16(3.14159.to_f32))
+  test.assert(quant.fabs_f32(fp_pi - 3.140625.to_f32) < 0.005.to_f32, "fp16 normal")
+  sub = plane.fp16_to_f32(plane.f32_to_fp16(0.00001.to_f32))
+  test.assert(sub > 0.0.to_f32 and sub < 0.0001.to_f32, "fp16 subnormal")
+  inf_h = plane.f32_to_fp16(100000.0.to_f32)
+  test.assert(inf_h == 0x7C00, "fp16 overflow to +Inf")
+  test.assert(plane.fp16_to_f32(inf_h) > 65504.0.to_f32, "fp16 +Inf decode")
+
+  # Sparse BF16 tensor with >50% zero 64B blocks + non-block-aligned tail (8200 B)
+  raw_len: Usize = 8200
+  raw = Heap.alloc_slice[U8](raw_len)
+  defer Heap.free_slice(raw)
+  _ = plane.hlt_memset(raw.ptr, 0, raw_len)
+
+  rng: U64 = 0x55AA123499887766.to_u64
+  b: Usize = 0
+  while b < 128
+    if (b % 3) == 0
+      off = b * 64
+      j: Usize = 0
+      while j < 32
+        r = next_rng(&rng)
+        exp_v = (122 + (r % 6)).to_u32
+        mant_v = ((r >> 8) & 0x7F).to_u32
+        v = (exp_v << 7) | mant_v
+        raw[off + j * 2] = (v & 0xFF).to_u8
+        raw[off + j * 2 + 1] = ((v >> 8) & 0xFF).to_u8
+        j += 1
+      end
+    end
+    b += 1
+  end
+  # Populate tail 8 bytes (4 BF16 elements)
+  raw[8192] = 0x80
+  raw[8193] = 0x3F
+  raw[8198] = 0x00
+  raw[8199] = 0xC0
+
+  packed = plane.bf16_pack_slice(raw)
+  defer Heap.free_slice(packed)
+  test.assert(packed[4] == plane.mode_bf16_zblk, "sparse bf16 selects zblk mode")
+  test.assert(packed.len < (raw_len * 60) / 100, "zblk compresses sparse bf16 below 60%")
+
+  match plane.bf16_unpack_slice(packed)
+  when .err(e)
+    test.fail("bf16_zblk unpack failed: #{e}")
+  when .ok(dec)
+    defer Heap.free_slice(dec)
+    test.assert(dec.len == raw_len, "zblk unpacked exact length")
+    test.assert(plane.hlt_memcmp(dec.ptr, raw.ptr, raw_len) == 0, "zblk bit-exact roundtrip")
+  end
+end
+
+def test_quant_k_formats_and_pool() -> Void
+  # Non-multiple-of-4 row count exercises tiled + scalar tail paths
+  rows: Usize = 259
+  cols: Usize = 512
+  n = rows * cols
+  w = Heap.alloc_slice[F32](n)
+  x = Heap.alloc_slice[F32](cols)
+  defer Heap.free_slice(w)
+  defer Heap.free_slice(x)
+
+  rng: U64 = 0x1122334455667788.to_u64
+  i: Usize = 0
+  while i < n
+    r = next_rng(&rng)
+    v = ((((r >> 16) & 0xFFFF).to_i32 - 32768).to_f32) * 0.00003.to_f32
+    w[i] = v
+    i += 1
+  end
+  i = 0
+  while i < cols
+    r = next_rng(&rng)
+    x[i] = ((((r >> 16) & 0xFF).to_i32 - 128).to_f32) * 0.01.to_f32
+    i += 1
+  end
+
+  n_blocks = n / quant.quant_block_size
+  n_sblocks = n / quant.super_block_size
+  q8_1 = Heap.alloc_slice[U8](n_blocks * quant.q8_block_bytes)
+  q8_mt = Heap.alloc_slice[U8](n_blocks * quant.q8_block_bytes)
+  q8k = Heap.alloc_slice[U8](n_sblocks * quant.q8k_block_bytes)
+  q4_1 = Heap.alloc_slice[U8](n_blocks * quant.q4_block_bytes)
+  q4k_1 = Heap.alloc_slice[U8](n_sblocks * quant.q4k_block_bytes)
+  q4k_mt = Heap.alloc_slice[U8](n_sblocks * quant.q4k_block_bytes)
+  defer Heap.free_slice(q8_1)
+  defer Heap.free_slice(q8_mt)
+  defer Heap.free_slice(q8k)
+  defer Heap.free_slice(q4_1)
+  defer Heap.free_slice(q4k_1)
+  defer Heap.free_slice(q4k_mt)
+
+  _ = quant.quantize_q8(w.ptr, n, q8_1.ptr)
+  _ = quant.quantize_dispatch(quant.gemv_mode_q8, w.ptr, n, q8_mt.ptr, 4)
+  test.assert(plane.hlt_memcmp(q8_1.ptr, q8_mt.ptr, q8_1.len) == 0, "mt q8 quant matches 1t")
+
+  _ = quant.quantize_q8_k(w.ptr, n, q8k.ptr)
+  _ = quant.quantize_q4(w.ptr, n, q4_1.ptr)
+  _ = quant.quantize_q4_k(w.ptr, n, q4k_1.ptr)
+  _ = quant.quantize_dispatch(quant.gemv_mode_q4k, w.ptr, n, q4k_mt.ptr, 4)
+  test.assert(plane.hlt_memcmp(q4k_1.ptr, q4k_mt.ptr, q4k_1.len) == 0, "mt q4k quant matches 1t")
+
+  deq = Heap.alloc_slice[F32](n)
+  defer Heap.free_slice(deq)
+  quant.dequantize_q8_k(q8k.ptr, n, deq.ptr)
+  m8k = quant.compare_f32_tensors(w.ptr, deq.ptr, n)
+  test.assert(m8k.cosine_sim > 0.9999, "q8k cosine similarity > 0.9999")
+
+  quant.dequantize_q4_k(q4k_1.ptr, n, deq.ptr)
+  m4k = quant.compare_f32_tensors(w.ptr, deq.ptr, n)
+  test.assert(m4k.cosine_sim > 0.995, "q4k cosine similarity > 0.995")
+
+  # Verify chunked MetricsAccum matches full-tensor compare_f32_tensors
+  acc = MetricsAccum.zero()
+  quant.metrics_accum_update(&acc, w.ptr, deq.ptr, n / 2)
+  quant.metrics_accum_update(&acc, &w.ptr[n / 2], &deq.ptr[n / 2], n - (n / 2))
+  m_chunk = quant.metrics_accum_finish(&acc)
+  test.assert(quant.fabs_f32((m_chunk.rmse - m4k.rmse).to_f32) < 0.00001.to_f32, "chunked MetricsAccum rmse exact")
+  test.assert(quant.fabs_f32((m_chunk.cosine_sim - m4k.cosine_sim).to_f32) < 0.00001.to_f32, "chunked MetricsAccum cos exact")
+
+  # Verify dot_q4k_f32 and dot_q4k_q8k on row 0
+  qx_k = Heap.alloc_slice[U8]((cols / quant.super_block_size) * quant.q8k_block_bytes)
+  defer Heap.free_slice(qx_k)
+  _ = quant.quantize_q8_k(x.ptr, cols, qx_k.ptr)
+  d_q4k_f32 = quant.dot_q4k_f32(q4k_1.ptr, x.ptr, cols)
+  d_q4k_q8k = quant.dot_q4k_q8k(q4k_1.ptr, qx_k.ptr, cols)
+  test.assert(quant.fabs_f32(d_q4k_f32 - d_q4k_q8k) < 0.25.to_f32, "dot_q4k_q8k tracks dot_q4k_f32")
+
+  # Verify QuantPool MT GEMV matches 1T reference across all 5 modes
+  y_f32 = Heap.alloc_slice[F32](rows)
+  y_1t = Heap.alloc_slice[F32](rows)
+  y_mt = Heap.alloc_slice[F32](rows)
+  defer Heap.free_slice(y_f32)
+  defer Heap.free_slice(y_1t)
+  defer Heap.free_slice(y_mt)
+
+  pool = QuantPool.new(4)
+  defer pool.shutdown()
+
+  quant.gemv_dispatch(quant.gemv_mode_f32, w.ptr, q8_1.ptr, x.ptr, y_f32.ptr, rows, cols, 1)
+  pool.gemv(quant.gemv_mode_f32, w.ptr, q8_1.ptr, x.ptr, y_mt.ptr, rows, cols)
+  r: Usize = 0
+  while r < rows
+    test.assert(quant.fabs_f32(y_f32[r] - y_mt[r]) < 0.0001.to_f32, "pool f32 gemv matches 1t")
+    r += 1
+  end
+
+  quant.gemv_dispatch(quant.gemv_mode_q8k, w.ptr, q8k.ptr, x.ptr, y_1t.ptr, rows, cols, 1)
+  pool.gemv(quant.gemv_mode_q8k, w.ptr, q8k.ptr, x.ptr, y_mt.ptr, rows, cols)
+  r = 0
+  while r < rows
+    test.assert(quant.fabs_f32(y_1t[r] - y_mt[r]) < 0.0001.to_f32, "pool q8k gemv matches 1t")
+    r += 1
+  end
+  ym8k = quant.compare_f32_tensors(y_f32.ptr, y_mt.ptr, rows)
+  test.assert(ym8k.cosine_sim > 0.9999, "pool q8k output matches f32")
+
+  quant.gemv_dispatch(quant.gemv_mode_q4k, w.ptr, q4k_1.ptr, x.ptr, y_1t.ptr, rows, cols, 1)
+  pool.gemv(quant.gemv_mode_q4k, w.ptr, q4k_1.ptr, x.ptr, y_mt.ptr, rows, cols)
+  r = 0
+  while r < rows
+    test.assert(quant.fabs_f32(y_1t[r] - y_mt[r]) < 0.0001.to_f32, "pool q4k gemv matches 1t")
+    r += 1
+  end
+  ym4k = quant.compare_f32_tensors(y_f32.ptr, y_mt.ptr, rows)
+  test.assert(ym4k.cosine_sim > 0.99, "pool q4k output matches f32")
+end
+
+def test_safetensors_unpack_and_streaming_eval() -> Void
+  # Multi-tensor checkpoint with BF16, F16, and F32 + 16-byte alignment gap
+  hdr = "{\"w_bf16\":{\"dtype\":\"BF16\",\"shape\":[512],\"data_offsets\":[0,1024]},\"w_f16\":{\"dtype\":\"F16\",\"shape\":[512],\"data_offsets\":[1040,2064]},\"w_f32\":{\"dtype\":\"F32\",\"shape\":[512],\"data_offsets\":[2064,4112]}}"
+  tmp_in = "/tmp/hltensor_multi_in.safetensors"
+  tmp_hlt = "/tmp/hltensor_multi.hlt"
+  tmp_out = "/tmp/hltensor_multi_out.safetensors"
+
+  total_data: Usize = 4112
+  raw_data = Heap.alloc_slice[U8](total_data)
+  defer Heap.free_slice(raw_data)
+  _ = plane.hlt_memset(raw_data.ptr, 0, total_data)
+
+  rng: U64 = 0xDEADBEEF12345678.to_u64
+  i: Usize = 0
+  while i < 512
+    r = next_rng(&rng)
+    val = ((((r >> 16) & 0x3FF).to_i32 - 512).to_f32) * 0.002.to_f32
+    bf = plane.f32_to_bf16(val)
+    fp = plane.f32_to_fp16(val * 0.5.to_f32)
+    plane.write_u16_le(raw_data.ptr, i * 2, bf)
+    plane.write_u16_le(raw_data.ptr, 1040 + i * 2, fp)
+    quant.write_f32_le(raw_data.ptr, 2064 + i * 4, val)
+    i += 1
+  end
+
+  match fs.open_create(tmp_in)
+  when .err(e)
+    test.fail("open_create failed: #{e}")
+    return
+  when .ok(f)
+    len_buf = Heap.alloc_slice[U8](8)
+    plane.write_u64_le(len_buf.ptr, 0, hdr.len.to_u64)
+    _ = f.write_all(len_buf)
+    _ = f.write_str(hdr)
+    _ = f.write_all(raw_data)
+    Heap.free_slice(len_buf)
+    f.close()
+  end
+
+  match st.pack_safetensors_file(tmp_in, true, tmp_hlt)
+  when .err(e)
+    test.fail("pack multi failed: #{e}")
+    _ = fs.remove(tmp_in)
+    return
+  when .ok(ps)
+    test.assert(ps.total_tensors == 3, "3 tensors packed")
+    test.assert(ps.bf16_tensors == 1, "1 bf16 tensor")
+    test.assert(ps.other_tensors == 2, "2 non-bf16 tensors")
+
+    match st.unpack_safetensors_file(tmp_hlt, tmp_out)
+    when .err(e)
+      test.fail("unpack multi failed: #{e}")
+    when .ok(us)
+      test.assert(us.total_tensors == 3, "3 tensors unpacked")
+      test.assert(us.hlt1_tensors == 1, "1 hlt1 tensor")
+      test.assert(us.raw_tensors == 2, "2 raw tensors")
+      test.assert(us.data_crc32 == ps.data_crc32, "pack/unpack CRC32 match")
+    end
+  end
+
+  # Verify exact byte-for-byte identity between input and unpacked .safetensors
+  orig_opt = fs.read_file(tmp_in)
+  rest_opt = fs.read_file(tmp_out)
+  if orig_opt != nil and rest_opt != nil
+    b_orig: String = orig_opt
+    b_rest: String = rest_opt
+    test.assert(b_orig.len == b_rest.len, "unpacked safetensors byte length identical")
+    k: Usize = 0
+    while k < b_orig.len
+      test.assert(b_orig[k] == b_rest[k], "unpacked safetensors bytes identical")
+      k += 1
+    end
+  else
+    test.fail("failed to read original or unpacked safetensors")
+  end
+
+  match st.eval_safetensors_file(tmp_in, 0)
+  when .err(e)
+    test.fail("eval_safetensors_file failed: #{e}")
+  when .ok(reports)
+    test.assert(reports.len == 3, "3 tensor eval reports")
+    test.assert(reports[0].q8_cos > 0.9999 and reports[0].q4k_cos > 0.99, "bf16 eval accuracy")
+    test.assert(reports[1].q8_cos > 0.9999 and reports[1].q4k_cos > 0.99, "f16 eval accuracy")
+    test.assert(reports[2].q8_cos > 0.9999 and reports[2].q4k_cos > 0.99, "f32 eval accuracy")
+  end
+
+  _ = fs.remove(tmp_in)
+  _ = fs.remove(tmp_hlt)
+  _ = fs.remove(tmp_out)
+end
+
+def test_safetensors_mt_large_tensor_roundtrip() -> Void
+  # Large BF16 matrix (>= 32768 elems triggers PlanePool MT tANS) + tiny BF16 norm vector
+  n_big: Usize = 131072
+  big_bytes: Usize = n_big * 2
+  n_small: Usize = 512
+  small_bytes: Usize = n_small * 2
+  hdr = "{\"mlp\":{\"dtype\":\"BF16\",\"shape\":[512,256],\"data_offsets\":[0,262144]},\"norm\":{\"dtype\":\"BF16\",\"shape\":[512],\"data_offsets\":[262144,263168]}}"
+  tmp_in = "/tmp/hltensor_mt_st_in.safetensors"
+  tmp_hlt1 = "/tmp/hltensor_mt_st_1.hlt"
+  tmp_hlt4 = "/tmp/hltensor_mt_st_4.hlt"
+  tmp_out = "/tmp/hltensor_mt_st_out.safetensors"
+
+  raw_data = Heap.alloc_slice[U8](big_bytes + small_bytes)
+  defer Heap.free_slice(raw_data)
+  rng: U64 = 0x5566778899AABBCC.to_u64
+  i: Usize = 0
+  while i < n_big + n_small
+    r = next_rng(&rng)
+    val = ((((r >> 16) & 0x3FF).to_i32 - 512).to_f32) * 0.002.to_f32
+    plane.write_u16_le(raw_data.ptr, i * 2, plane.f32_to_bf16(val))
+    i += 1
+  end
+
+  match fs.open_create(tmp_in)
+  when .err(e)
+    test.fail("open_create large failed: #{e}")
+    return
+  when .ok(f)
+    len_buf = Heap.alloc_slice[U8](8)
+    plane.write_u64_le(len_buf.ptr, 0, hdr.len.to_u64)
+    _ = f.write_all(len_buf)
+    _ = f.write_str(hdr)
+    _ = f.write_all(raw_data)
+    Heap.free_slice(len_buf)
+    f.close()
+  end
+
+  match st.pack_safetensors_file(tmp_in, true, tmp_hlt1, 1)
+  when .err(e)
+    test.fail("pack_safetensors_file 1T failed: #{e}")
+    _ = fs.remove(tmp_in)
+    return
+  when .ok(ps1)
+    test.assert(ps1.bf16_packed_bytes < ps1.bf16_raw_bytes, "1T pack compresses large BF16 tensor")
+    match st.pack_safetensors_file(tmp_in, true, tmp_hlt4, 4)
+    when .err(e)
+      test.fail("pack_safetensors_file 4T failed: #{e}")
+    when .ok(ps4)
+      test.assert(ps4.bf16_packed_bytes < ps4.bf16_raw_bytes, "4T pack compresses large BF16 tensor")
+      test.assert(ps4.data_crc32 == ps1.data_crc32, "4T vs 1T input CRC32 match")
+      match st.unpack_safetensors_file(tmp_hlt4, tmp_out, 4)
+      when .err(e)
+        test.fail("unpack_safetensors_file 4T failed: #{e}")
+      when .ok(us4)
+        test.assert(us4.hlt1_tensors == 2 and us4.data_crc32 == ps4.data_crc32, "4T unpack CRC32 match")
+      end
+    end
+  end
+
+  orig_opt = fs.read_file(tmp_in)
+  rest_opt = fs.read_file(tmp_out)
+  if orig_opt != nil and rest_opt != nil
+    b_orig: String = orig_opt
+    b_rest: String = rest_opt
+    all_eq = b_orig.len == b_rest.len
+    if all_eq
+      bi: Usize = 0
+      while bi < b_orig.len
+        if b_orig[bi] != b_rest[bi]
+          all_eq = false
+          break
+        end
+        bi += 1
+      end
+    end
+    test.assert(all_eq, "MT safetensors roundtrip byte-exact")
+  else
+    test.fail("failed reading MT safetensors outputs")
+  end
+
+  match st.eval_safetensors_file(tmp_in, 0, 4)
+  when .err(e)
+    test.fail("eval_safetensors_file 4T failed: #{e}")
+  when .ok(reports)
+    test.assert(reports.len == 2 and reports[0].q8k_cos > 0.9999 and reports[0].q4k_cos > 0.99, "MT eval_safetensors_file accuracy")
+  end
+
+  _ = fs.remove(tmp_in)
+  _ = fs.remove(tmp_hlt1)
+  _ = fs.remove(tmp_hlt4)
+  _ = fs.remove(tmp_out)
+end
+
+def test_lib_fp16_split_and_gemm_batching() -> Void
+  # Verify library entry point wrappers + FP16 plane split + F32->BF16/FP16 bulk buffers
+  n: Usize = 512
+  src_f = Heap.alloc_slice[F32](n)
+  bf_bytes = Heap.alloc_slice[U8](n * 2)
+  fp_bytes = Heap.alloc_slice[U8](n * 2)
+  fp_hi = Heap.alloc_slice[U8](n)
+  fp_lo = Heap.alloc_slice[U8](n)
+  fp_rebuilt = Heap.alloc_slice[U8](n * 2)
+  dec_f = Heap.alloc_slice[F32](n)
+  defer Heap.free_slice(src_f)
+  defer Heap.free_slice(bf_bytes)
+  defer Heap.free_slice(fp_bytes)
+  defer Heap.free_slice(fp_hi)
+  defer Heap.free_slice(fp_lo)
+  defer Heap.free_slice(fp_rebuilt)
+  defer Heap.free_slice(dec_f)
+
+  rng: U64 = 0x7172737475767778.to_u64
+  i: Usize = 0
+  while i < n
+    r = next_rng(&rng)
+    src_f[i] = ((((r >> 16) & 0x3FF).to_i32 - 512).to_f32) * 0.004.to_f32
+    i += 1
+  end
+
+  hlt.f32_buffer_to_bf16(src_f.ptr, n, bf_bytes.ptr)
+  hlt.bf16_buffer_to_f32(bf_bytes.ptr, n, dec_f.ptr)
+  m_bf = hlt.compare_f32_tensors(src_f.ptr, dec_f.ptr, n)
+  test.assert(m_bf.cosine_sim > 0.9999, "lib f32<->bf16 roundtrip")
+
+  hlt.f32_buffer_to_fp16(src_f.ptr, n, fp_bytes.ptr)
+  hlt.fp16_split_forward(fp_bytes.ptr, n, fp_hi.ptr, fp_lo.ptr)
+  hlt.fp16_split_inverse(fp_hi.ptr, fp_lo.ptr, n, fp_rebuilt.ptr)
+  test.assert(plane.hlt_memcmp(fp_bytes.ptr, fp_rebuilt.ptr, n * 2) == 0, "fp16_split roundtrip bit-exact")
+
+  # Verify 4-token-tiled GEMM (batch=6: 4-token tile + 2-token tail) matches per-token GEMV
+  batch: Usize = 6
+  rows: Usize = 131
+  cols: Usize = 256
+  wn = rows * cols
+  w = Heap.alloc_slice[F32](wn)
+  x_mat = Heap.alloc_slice[F32](batch * cols)
+  y_gemm = Heap.alloc_slice[F32](batch * rows)
+  y_gemv = Heap.alloc_slice[F32](rows)
+  defer Heap.free_slice(w)
+  defer Heap.free_slice(x_mat)
+  defer Heap.free_slice(y_gemm)
+  defer Heap.free_slice(y_gemv)
+
+  i = 0
+  while i < wn
+    r = next_rng(&rng)
+    w[i] = ((((r >> 16) & 0xFFF).to_i32 - 2048).to_f32) * 0.0005.to_f32
+    i += 1
+  end
+  i = 0
+  while i < batch * cols
+    r = next_rng(&rng)
+    x_mat[i] = ((((r >> 16) & 0xFF).to_i32 - 128).to_f32) * 0.01.to_f32
+    i += 1
+  end
+
+  q8 = Heap.alloc_slice[U8]((wn / 32) * hlt.q8_block_bytes)
+  q4 = Heap.alloc_slice[U8]((wn / 32) * hlt.q4_block_bytes)
+  q8k = Heap.alloc_slice[U8]((wn / 256) * hlt.q8k_block_bytes)
+  q4k = Heap.alloc_slice[U8]((wn / 256) * hlt.q4k_block_bytes)
+  defer Heap.free_slice(q8)
+  defer Heap.free_slice(q4)
+  defer Heap.free_slice(q8k)
+  defer Heap.free_slice(q4k)
+
+  _ = hlt.quantize_dispatch(hlt.gemv_mode_q8, w.ptr, wn, q8.ptr, 4)
+  _ = hlt.quantize_dispatch(hlt.gemv_mode_q4, w.ptr, wn, q4.ptr, 4)
+  _ = hlt.quantize_dispatch(hlt.gemv_mode_q8k, w.ptr, wn, q8k.ptr, 4)
+  _ = hlt.quantize_dispatch(hlt.gemv_mode_q4k, w.ptr, wn, q4k.ptr, 4)
+
+  pool = QuantPool.new(4)
+  defer pool.shutdown()
+
+  modes = [hlt.gemv_mode_f32, hlt.gemv_mode_q8, hlt.gemv_mode_q4, hlt.gemv_mode_q8k, hlt.gemv_mode_q4k]
+  q_ptrs = [q8.ptr, q8.ptr, q4.ptr, q8k.ptr, q4k.ptr]
+  mi: Usize = 0
+  while mi < modes.len
+    md = modes[mi]
+    qp = q_ptrs[mi]
+    pool.gemm(md, w.ptr, qp, x_mat.ptr, y_gemm.ptr, batch, rows, cols)
+    m: Usize = 0
+    while m < batch
+      pool.gemv(md, w.ptr, qp, &x_mat[m * cols], y_gemv.ptr, rows, cols)
+      r_idx: Usize = 0
+      while r_idx < rows
+        diff = quant.fabs_f32(y_gemm[m * rows + r_idx] - y_gemv[r_idx])
+        test.assert(diff < 0.001.to_f32, "gemm batch row matches gemv")
+        r_idx += 1
+      end
+      m += 1
+    end
+    mi += 1
+  end
+end
+
+def test_plane_pool_multithread_parity() -> Void
+  # Large odd-count BF16 buffer triggering MT dense nib (with escapes) and MT sparse zblk
+  n_elems: Usize = 131075
+  raw_len = n_elems * 2
+  dense = Heap.alloc_slice[U8](raw_len)
+  sparse = Heap.alloc_slice[U8](raw_len)
+  exp_st = Heap.alloc_slice[U8](n_elems)
+  sm_st = Heap.alloc_slice[U8](n_elems)
+  exp_mt = Heap.alloc_slice[U8](n_elems)
+  sm_mt = Heap.alloc_slice[U8](n_elems)
+  rebuilt = Heap.alloc_slice[U8](raw_len)
+  defer Heap.free_slice(dense)
+  defer Heap.free_slice(sparse)
+  defer Heap.free_slice(exp_st)
+  defer Heap.free_slice(sm_st)
+  defer Heap.free_slice(exp_mt)
+  defer Heap.free_slice(sm_mt)
+  defer Heap.free_slice(rebuilt)
+
+  rng: U64 = 0x1122334455667788.to_u64
+  i: Usize = 0
+  while i < n_elems
+    r = next_rng(&rng)
+    # Include frequent exponents and rare escape exponents (>15 distinct exponents)
+    e = ((120 + (r & 0x1F).to_u32) & 0xFF)
+    m = (r >> 8).to_u32 & 0x7F
+    s = ((r >> 16) & 1).to_u32
+    val = ((s << 15) | (e << 7) | m).to_u16
+    plane.write_u16_le(dense.ptr, i * 2, val)
+    if (i % 128) < 24
+      plane.write_u16_le(sparse.ptr, i * 2, val)
+    else
+      plane.write_u16_le(sparse.ptr, i * 2, 0.to_u16)
+    end
+    i += 1
+  end
+
+  pool = PlanePool.new(4)
+  defer pool.shutdown()
+
+  hlt.bf16_split_forward(dense.ptr, n_elems, exp_st.ptr, sm_st.ptr)
+  pool.bf16_split_forward(dense.ptr, n_elems, exp_mt.ptr, sm_mt.ptr)
+  test.assert(plane.hlt_memcmp(exp_st.ptr, exp_mt.ptr, n_elems) == 0, "PlanePool bf16 split exp parity")
+  test.assert(plane.hlt_memcmp(sm_st.ptr, sm_mt.ptr, n_elems) == 0, "PlanePool bf16 split sm parity")
+  pool.bf16_split_inverse(exp_mt.ptr, sm_mt.ptr, n_elems, rebuilt.ptr)
+  test.assert(plane.hlt_memcmp(dense.ptr, rebuilt.ptr, raw_len) == 0, "PlanePool bf16 split inverse roundtrip")
+
+  hlt.fp16_split_forward(dense.ptr, n_elems, exp_st.ptr, sm_st.ptr)
+  hlt.fp16_split_forward_mt(dense.ptr, n_elems, exp_mt.ptr, sm_mt.ptr, 4)
+  test.assert(plane.hlt_memcmp(exp_st.ptr, exp_mt.ptr, n_elems) == 0, "fp16_split_forward_mt parity")
+  hlt.fp16_split_inverse_mt(exp_mt.ptr, sm_mt.ptr, n_elems, rebuilt.ptr, 4)
+  test.assert(plane.hlt_memcmp(dense.ptr, rebuilt.ptr, raw_len) == 0, "fp16_split_inverse_mt roundtrip")
+
+  # FP32 transpose with non-4-multiple trailing bytes
+  fp32_len: Usize = 262147
+  fp32_in = Heap.alloc_slice[U8](fp32_len)
+  fp32_st = Heap.alloc_slice[U8](fp32_len)
+  fp32_mt = Heap.alloc_slice[U8](fp32_len)
+  defer Heap.free_slice(fp32_in)
+  defer Heap.free_slice(fp32_st)
+  defer Heap.free_slice(fp32_mt)
+  i = 0
+  while i < fp32_len
+    fp32_in[i] = ((i * 37 + 11) & 0xFF).to_u8
+    i += 1
+  end
+  hlt.fp32_split_forward(fp32_in.ptr, fp32_len, fp32_st.ptr)
+  pool.fp32_split_forward(fp32_in.ptr, fp32_len, fp32_mt.ptr)
+  test.assert(plane.hlt_memcmp(fp32_st.ptr, fp32_mt.ptr, fp32_len) == 0, "PlanePool fp32 split parity")
+  pool.fp32_split_inverse(fp32_mt.ptr, fp32_len, fp32_st.ptr)
+  test.assert(plane.hlt_memcmp(fp32_in.ptr, fp32_st.ptr, fp32_len) == 0, "PlanePool fp32 inverse roundtrip")
+
+  # HLT1 dense and sparse MT/ST cross-pack/unpack parity (covers nib, zblk, and tANS modes)
+  pd_st = hlt.bf16_pack_slice(dense)
+  pd_mt = hlt.bf16_pack_slice_mt(dense, 4)
+  defer Heap.free_slice(pd_st)
+  defer Heap.free_slice(pd_mt)
+  test.assert(pd_mt.len < raw_len, "HLT1 MT dense compresses smaller than raw")
+
+  match hlt.bf16_unpack_slice(pd_mt)
+  when .err(e)
+    test.fail("HLT1 ST unpack of MT dense failed: #{e}")
+  when .ok(dec0)
+    defer Heap.free_slice(dec0)
+    test.assert(dec0.len == raw_len and plane.hlt_memcmp(dec0.ptr, dense.ptr, raw_len) == 0, "HLT1 ST unpack of MT dense exact")
+  end
+
+  match hlt.bf16_unpack_slice_mt(pd_st, 4)
+  when .err(e)
+    test.fail("HLT1 MT unpack of ST dense failed: #{e}")
+  when .ok(dec1)
+    defer Heap.free_slice(dec1)
+    test.assert(dec1.len == raw_len and plane.hlt_memcmp(dec1.ptr, dense.ptr, raw_len) == 0, "HLT1 MT unpack of ST dense exact")
+  end
+
+  match hlt.bf16_unpack_slice_mt(pd_mt, 4)
+  when .err(e)
+    test.fail("HLT1 MT dense unpack failed: #{e}")
+  when .ok(dec)
+    defer Heap.free_slice(dec)
+    test.assert(dec.len == raw_len and plane.hlt_memcmp(dec.ptr, dense.ptr, raw_len) == 0, "HLT1 MT dense unpack exact")
+  end
+
+  ps_st = hlt.bf16_pack_slice(sparse)
+  ps_mt = hlt.bf16_pack_slice_mt(sparse, 4)
+  defer Heap.free_slice(ps_st)
+  defer Heap.free_slice(ps_mt)
+  test.assert(ps_mt.len < raw_len / 2, "HLT1 MT sparse compresses < 50%")
+
+  match hlt.bf16_unpack_slice_mt(ps_st, 4)
+  when .err(e)
+    test.fail("HLT1 MT unpack of ST sparse failed: #{e}")
+  when .ok(dec_s1)
+    defer Heap.free_slice(dec_s1)
+    test.assert(dec_s1.len == raw_len and plane.hlt_memcmp(dec_s1.ptr, sparse.ptr, raw_len) == 0, "HLT1 MT sparse cross-unpack exact")
+  end
+
+  match hlt.bf16_unpack_slice_mt(ps_mt, 4)
+  when .err(e)
+    test.fail("HLT1 MT sparse unpack failed: #{e}")
+  when .ok(dec)
+    defer Heap.free_slice(dec)
+    test.assert(dec.len == raw_len and plane.hlt_memcmp(dec.ptr, sparse.ptr, raw_len) == 0, "HLT1 MT sparse unpack exact")
+  end
+
+  # Single-exponent constant submode roundtrip (MT pack + MT/ST unpack)
+  const_bf = Heap.alloc_slice[U8](raw_len)
+  defer Heap.free_slice(const_bf)
+  ci: Usize = 0
+  while ci < n_elems
+    plane.write_u16_le(const_bf.ptr, ci * 2, ((126 << 7) | (ci.to_u32 & 0x7F)).to_u16)
+    ci += 1
+  end
+  pc_mt = hlt.bf16_pack_slice_mt(const_bf, 4)
+  defer Heap.free_slice(pc_mt)
+  test.assert(pc_mt[4] == hlt.mode_bf16_tans and pc_mt.len == 15 + n_elems, "HLT1 const-exp tANS compact layout")
+  match hlt.bf16_unpack_slice_mt(pc_mt, 4)
+  when .err(e)
+    test.fail("HLT1 const-exp MT unpack failed: #{e}")
+  when .ok(dec_c)
+    defer Heap.free_slice(dec_c)
+    test.assert(dec_c.len == raw_len and plane.hlt_memcmp(dec_c.ptr, const_bf.ptr, raw_len) == 0, "HLT1 const-exp MT unpack exact")
+  end
+end
+
+def test_simd_tier_equivalence() -> Void
+  rows: Usize = 11
+  cols: Usize = 512
+  batch: Usize = 4
+  wn = rows * cols
+  w = Heap.alloc_slice[F32](wn)
+  xm = Heap.alloc_slice[F32](batch * cols)
+  q8 = Heap.alloc_slice[U8]((wn / 32) * quant.q8_block_bytes)
+  q4 = Heap.alloc_slice[U8]((wn / 32) * quant.q4_block_bytes)
+  q8k = Heap.alloc_slice[U8]((wn / 256) * quant.q8k_block_bytes)
+  q4k = Heap.alloc_slice[U8]((wn / 256) * quant.q4k_block_bytes)
+  qx_k = Heap.alloc_slice[U8]((cols / 256) * quant.q8k_block_bytes)
+  yv_ref = Heap.alloc_slice[F32](rows)
+  yv_cur = Heap.alloc_slice[F32](rows)
+  ym_ref = Heap.alloc_slice[F32](batch * rows)
+  ym_cur = Heap.alloc_slice[F32](batch * rows)
+  defer Heap.free_slice(w)
+  defer Heap.free_slice(xm)
+  defer Heap.free_slice(q8)
+  defer Heap.free_slice(q4)
+  defer Heap.free_slice(q8k)
+  defer Heap.free_slice(q4k)
+  defer Heap.free_slice(qx_k)
+  defer Heap.free_slice(yv_ref)
+  defer Heap.free_slice(yv_cur)
+  defer Heap.free_slice(ym_ref)
+  defer Heap.free_slice(ym_cur)
+
+  rng: U64 = 0xCAFEBABE12345678.to_u64
+  i: Usize = 0
+  while i < wn
+    r = next_rng(&rng)
+    w[i] = ((((r >> 16) & 0xFFF).to_i32 - 2048).to_f32) * 0.0005.to_f32
+    i += 1
+  end
+  i = 0
+  while i < xm.len
+    r = next_rng(&rng)
+    xm[i] = ((((r >> 16) & 0xFF).to_i32 - 128).to_f32) * 0.01.to_f32
+    i += 1
+  end
+
+  _ = quant.quantize_q8(w.ptr, wn, q8.ptr)
+  _ = quant.quantize_q4(w.ptr, wn, q4.ptr)
+  _ = quant.quantize_q8_k(w.ptr, wn, q8k.ptr)
+  _ = quant.quantize_q4_k(w.ptr, wn, q4k.ptr)
+  _ = quant.quantize_q8_k(xm.ptr, cols, qx_k.ptr)
+
+  simd_x86.set_simd_tier_override(-1)
+  max_tier = simd_x86.simd_tier()
+  defer simd_x86.set_simd_tier_override(-1)
+
+  pool = QuantPool.new(1)
+  defer pool.shutdown()
+
+  modes = [quant.gemv_mode_q8, quant.gemv_mode_q4, quant.gemv_mode_q8k, quant.gemv_mode_q4k]
+  qptrs = [q8.ptr, q4.ptr, q8k.ptr, q4k.ptr]
+  mi: Usize = 0
+  while mi < modes.len
+    md = modes[mi]
+    qp = qptrs[mi]
+    simd_x86.set_simd_tier_override(0)
+    pool.gemv(md, w.ptr, qp, xm.ptr, yv_ref.ptr, rows, cols)
+    pool.gemm(md, w.ptr, qp, xm.ptr, ym_ref.ptr, batch, rows, cols)
+    d8k_ref = quant.dot_q8k_q8k(q8k.ptr, qx_k.ptr, cols)
+    d4k_ref = quant.dot_q4k_q8k(q4k.ptr, qx_k.ptr, cols)
+
+    tier: I32 = 1
+    while tier <= max_tier
+      simd_x86.set_simd_tier_override(tier)
+      pool.gemv(md, w.ptr, qp, xm.ptr, yv_cur.ptr, rows, cols)
+      pool.gemm(md, w.ptr, qp, xm.ptr, ym_cur.ptr, batch, rows, cols)
+      r: Usize = 0
+      while r < rows
+        test.assert(quant.fabs_f32(yv_ref[r] - yv_cur[r]) < 0.0005.to_f32, "simd tier gemv parity")
+        b: Usize = 0
+        while b < batch
+          idx = b * rows + r
+          test.assert(quant.fabs_f32(ym_ref[idx] - ym_cur[idx]) < 0.0005.to_f32, "simd tier gemm parity")
+          b += 1
+        end
+        r += 1
+      end
+      d8k_cur = quant.dot_q8k_q8k(q8k.ptr, qx_k.ptr, cols)
+      d4k_cur = quant.dot_q4k_q8k(q4k.ptr, qx_k.ptr, cols)
+      test.assert(quant.fabs_f32(d8k_ref - d8k_cur) < 0.0005.to_f32, "simd tier dot_q8k parity")
+      test.assert(quant.fabs_f32(d4k_ref - d4k_cur) < 0.0005.to_f32, "simd tier dot_q4k parity")
+      tier += 1
+    end
+    mi += 1
+  end
+end
+
+def test_repack_q4k_q8k_and_gemm8() -> Void
+  rows: Usize = 11
+  cols: Usize = 512
+  batch: Usize = 10
+  wn = rows * cols
+  w = Heap.alloc_slice[F32](wn)
+  xm = Heap.alloc_slice[F32](batch * cols)
+  q8k = Heap.alloc_slice[U8]((wn / 256) * quant.q8k_block_bytes)
+  q4k = Heap.alloc_slice[U8]((wn / 256) * quant.q4k_block_bytes)
+  rep_q8k_st = Heap.alloc_slice[U8]((wn / 256) * quant.rep_q8k_block_bytes)
+  rep_q8k_mt = Heap.alloc_slice[U8]((wn / 256) * quant.rep_q8k_block_bytes)
+  rep_q4k_st = Heap.alloc_slice[U8]((wn / 256) * quant.rep_q4k_block_bytes)
+  rep_q4k_mt = Heap.alloc_slice[U8]((wn / 256) * quant.rep_q4k_block_bytes)
+  dq_orig = Heap.alloc_slice[F32](wn)
+  dq_rep = Heap.alloc_slice[F32](wn)
+  yv_ref = Heap.alloc_slice[F32](rows)
+  yv_rep = Heap.alloc_slice[F32](rows)
+  ym_ref = Heap.alloc_slice[F32](batch * rows)
+  ym_rep = Heap.alloc_slice[F32](batch * rows)
+  defer Heap.free_slice(w)
+  defer Heap.free_slice(xm)
+  defer Heap.free_slice(q8k)
+  defer Heap.free_slice(q4k)
+  defer Heap.free_slice(rep_q8k_st)
+  defer Heap.free_slice(rep_q8k_mt)
+  defer Heap.free_slice(rep_q4k_st)
+  defer Heap.free_slice(rep_q4k_mt)
+  defer Heap.free_slice(dq_orig)
+  defer Heap.free_slice(dq_rep)
+  defer Heap.free_slice(yv_ref)
+  defer Heap.free_slice(yv_rep)
+  defer Heap.free_slice(ym_ref)
+  defer Heap.free_slice(ym_rep)
+
+  rng: U64 = 0xDEADBEEF00112233.to_u64
+  i: Usize = 0
+  while i < wn
+    r = next_rng(&rng)
+    w[i] = ((((r >> 16) & 0xFFF).to_i32 - 2048).to_f32) * 0.0005.to_f32
+    i += 1
+  end
+  i = 0
+  while i < xm.len
+    r = next_rng(&rng)
+    xm[i] = ((((r >> 16) & 0xFF).to_i32 - 128).to_f32) * 0.01.to_f32
+    i += 1
+  end
+
+  _ = hlt.quantize_q8_k(w.ptr, wn, q8k.ptr)
+  _ = hlt.quantize_q4_k(w.ptr, wn, q4k.ptr)
+
+  n_rep8_st = hlt.repack_q8_k(q8k.ptr, wn, rep_q8k_st.ptr)
+  n_rep4_st = hlt.repack_q4_k(q4k.ptr, wn, rep_q4k_st.ptr)
+  test.assert(n_rep8_st == rep_q8k_st.len, "repack_q8_k byte count")
+  test.assert(n_rep4_st == rep_q4k_st.len, "repack_q4_k byte count")
+
+  pool = QuantPool.new(4)
+  defer pool.shutdown()
+  n_rep8_mt = pool.repack(hlt.gemv_mode_q8k_rep, q8k.ptr, wn, rep_q8k_mt.ptr)
+  n_rep4_mt = pool.repack(hlt.gemv_mode_q4k_rep, q4k.ptr, wn, rep_q4k_mt.ptr)
+  test.assert(n_rep8_mt == rep_q8k_st.len and plane.hlt_memcmp(rep_q8k_st.ptr, rep_q8k_mt.ptr, rep_q8k_st.len) == 0, "MT repack_q8_k bit parity")
+  test.assert(n_rep4_mt == rep_q4k_st.len and plane.hlt_memcmp(rep_q4k_st.ptr, rep_q4k_mt.ptr, rep_q4k_st.len) == 0, "MT repack_q4_k bit parity")
+
+  hlt.dequantize_q8_k(q8k.ptr, wn, dq_orig.ptr)
+  hlt.dequantize_q8k_rep(rep_q8k_st.ptr, wn, dq_rep.ptr)
+  i = 0
+  while i < wn
+    test.assert(quant.fabs_f32(dq_orig[i] - dq_rep[i]) < 0.00001.to_f32, "dequantize_q8k_rep exact match")
+    i += 1
+  end
+
+  hlt.dequantize_q4_k(q4k.ptr, wn, dq_orig.ptr)
+  hlt.dequantize_q4k_rep(rep_q4k_st.ptr, wn, dq_rep.ptr)
+  i = 0
+  while i < wn
+    test.assert(quant.fabs_f32(dq_orig[i] - dq_rep[i]) < 0.00001.to_f32, "dequantize_q4k_rep exact match")
+    i += 1
+  end
+
+  simd_x86.set_simd_tier_override(-1)
+  max_tier = simd_x86.simd_tier()
+  defer simd_x86.set_simd_tier_override(-1)
+
+  # Q8_K vs Q8_K_REP across tiers and multi-threaded pool (M = 10 exercises 8-token tile + 2-token tail)
+  pool.gemv(hlt.gemv_mode_q8k, w.ptr, q8k.ptr, xm.ptr, yv_ref.ptr, rows, cols)
+  pool.gemm(hlt.gemv_mode_q8k, w.ptr, q8k.ptr, xm.ptr, ym_ref.ptr, batch, rows, cols)
+  tier: I32 = 0
+  while tier <= max_tier
+    simd_x86.set_simd_tier_override(tier)
+    pool.gemv(hlt.gemv_mode_q8k_rep, w.ptr, rep_q8k_st.ptr, xm.ptr, yv_rep.ptr, rows, cols)
+    pool.gemm(hlt.gemv_mode_q8k_rep, w.ptr, rep_q8k_st.ptr, xm.ptr, ym_rep.ptr, batch, rows, cols)
+    r: Usize = 0
+    while r < rows
+      test.assert(quant.fabs_f32(yv_ref[r] - yv_rep[r]) < 0.0005.to_f32, "q8k_rep gemv matches q8k")
+      b: Usize = 0
+      while b < batch
+        idx = b * rows + r
+        test.assert(quant.fabs_f32(ym_ref[idx] - ym_rep[idx]) < 0.0005.to_f32, "q8k_rep gemm8 matches q8k")
+        b += 1
+      end
+      r += 1
+    end
+    tier += 1
+  end
+
+  # Q4_K vs Q4_K_REP across tiers and multi-threaded pool (M = 10 exercises 8-token tile + 2-token tail)
+  simd_x86.set_simd_tier_override(-1)
+  pool.gemv(hlt.gemv_mode_q4k, w.ptr, q4k.ptr, xm.ptr, yv_ref.ptr, rows, cols)
+  pool.gemm(hlt.gemv_mode_q4k, w.ptr, q4k.ptr, xm.ptr, ym_ref.ptr, batch, rows, cols)
+  tier = 0
+  while tier <= max_tier
+    simd_x86.set_simd_tier_override(tier)
+    pool.gemv(hlt.gemv_mode_q4k_rep, w.ptr, rep_q4k_st.ptr, xm.ptr, yv_rep.ptr, rows, cols)
+    pool.gemm(hlt.gemv_mode_q4k_rep, w.ptr, rep_q4k_st.ptr, xm.ptr, ym_rep.ptr, batch, rows, cols)
+    r = 0
+    while r < rows
+      test.assert(quant.fabs_f32(yv_ref[r] - yv_rep[r]) < 0.0005.to_f32, "q4k_rep gemv matches q4k")
+      b = 0
+      while b < batch
+        idx = b * rows + r
+        test.assert(quant.fabs_f32(ym_ref[idx] - ym_rep[idx]) < 0.0005.to_f32, "q4k_rep gemm8 matches q4k")
+        b += 1
+      end
+      r += 1
+    end
+    tier += 1
+  end
+end
+
+def test_fp16_fp32_tans_pack_and_mt_parity() -> Void
+  n_elems: Usize = 65541
+  fp16_bytes = n_elems * 2 + 1
+  fp32_bytes = n_elems * 4 + 3
+  f16_in = Heap.alloc_slice[U8](fp16_bytes)
+  f32_in = Heap.alloc_slice[U8](fp32_bytes)
+  f32_promoted = Heap.alloc_slice[U8](n_elems * 4)
+  defer Heap.free_slice(f16_in)
+  defer Heap.free_slice(f32_in)
+  defer Heap.free_slice(f32_promoted)
+
+  rng: U64 = 0x13572468AABBCCDD.to_u64
+  i: Usize = 0
+  while i < n_elems
+    r = next_rng(&rng)
+    v = ((((r >> 16) & 0x3FF).to_i32 - 512).to_f32) * 0.002.to_f32
+    plane.write_u16_le(f16_in.ptr, i * 2, plane.f32_to_fp16(v))
+    quant.write_f32_le(f32_in.ptr, i * 4, v)
+    bf_bits = plane.f32_to_bf16(v).to_u32 << 16
+    quant.write_f32_le(f32_promoted.ptr, i * 4, bitcast[F32](bf_bits))
+    i += 1
+  end
+  f16_in[fp16_bytes - 1] = 0xAB
+  f32_in[fp32_bytes - 3] = 0x11
+  f32_in[fp32_bytes - 2] = 0x22
+  f32_in[fp32_bytes - 1] = 0x33
+
+  p16_st = hlt.fp16_pack_slice(f16_in)
+  p16_mt = hlt.fp16_pack_slice_mt(f16_in, 4)
+  defer Heap.free_slice(p16_st)
+  defer Heap.free_slice(p16_mt)
+  test.assert(p16_mt.len < fp16_bytes and p16_mt[4] == hlt.mode_fp16_tans, "FP16 HLT1 compresses smaller than raw")
+
+  match hlt.fp16_unpack_slice(p16_mt)
+  when .err(e)
+    test.fail("FP16 ST unpack of MT failed: #{e}")
+  when .ok(d16_a)
+    defer Heap.free_slice(d16_a)
+    test.assert(d16_a.len == fp16_bytes and plane.hlt_memcmp(d16_a.ptr, f16_in.ptr, fp16_bytes) == 0, "FP16 ST unpack of MT exact")
+  end
+  match hlt.fp16_unpack_slice_mt(p16_st, 4)
+  when .err(e)
+    test.fail("FP16 MT unpack of ST failed: #{e}")
+  when .ok(d16_b)
+    defer Heap.free_slice(d16_b)
+    test.assert(d16_b.len == fp16_bytes and plane.hlt_memcmp(d16_b.ptr, f16_in.ptr, fp16_bytes) == 0, "FP16 MT unpack of ST exact")
+  end
+
+  p32_st = hlt.fp32_pack_slice(f32_in)
+  p32_mt = hlt.fp32_pack_slice_mt(f32_in, 4)
+  defer Heap.free_slice(p32_st)
+  defer Heap.free_slice(p32_mt)
+  test.assert(p32_mt.len < fp32_bytes and p32_mt[4] == hlt.mode_fp32_tans, "FP32 HLT1 compresses smaller than raw")
+
+  match hlt.hlt1_unpack_slice(p32_mt)
+  when .err(e)
+    test.fail("FP32 ST unpack of MT failed: #{e}")
+  when .ok(d32_a)
+    defer Heap.free_slice(d32_a)
+    test.assert(d32_a.len == fp32_bytes and plane.hlt_memcmp(d32_a.ptr, f32_in.ptr, fp32_bytes) == 0, "FP32 ST unpack of MT exact")
+  end
+  match hlt.fp32_unpack_slice_mt(p32_st, 4)
+  when .err(e)
+    test.fail("FP32 MT unpack of ST failed: #{e}")
+  when .ok(d32_b)
+    defer Heap.free_slice(d32_b)
+    test.assert(d32_b.len == fp32_bytes and plane.hlt_memcmp(d32_b.ptr, f32_in.ptr, fp32_bytes) == 0, "FP32 MT unpack of ST exact")
+  end
+
+  # BF16-promoted FP32 has constant zero lower 2 planes -> collapses to sub_const (< 45%)
+  pprom = hlt.fp32_pack_slice_mt(f32_promoted, 4)
+  defer Heap.free_slice(pprom)
+  test.assert(pprom.len < (f32_promoted.len * 45) / 100, "FP32 promoted from BF16 collapses constant zero planes")
+  match hlt.fp32_unpack_slice_mt(pprom, 4)
+  when .err(e)
+    test.fail("FP32 promoted unpack failed: #{e}")
+  when .ok(dprom)
+    defer Heap.free_slice(dprom)
+    test.assert(dprom.len == f32_promoted.len and plane.hlt_memcmp(dprom.ptr, f32_promoted.ptr, f32_promoted.len) == 0, "FP32 promoted roundtrip exact")
+  end
+end
+
+def test_safetensors_quant_pack_and_multishard() -> Void
+  n_mat: Usize = 4096
+  n_norm: Usize = 64
+  mat_bytes: Usize = n_mat * 2
+  norm_bytes: Usize = n_norm * 2
+  dir_path = "/tmp/hltensor_multishard_test"
+  _ = fs.mkdir(dir_path)
+  s1_path = "#{dir_path}/model-00001-of-00002.safetensors"
+  s2_path = "#{dir_path}/model-00002-of-00002.safetensors"
+  idx_path = "#{dir_path}/model.safetensors.index.json"
+  hlt_q4_path = "#{dir_path}/shard1_q4krep.hlt"
+  out_st_path = "#{dir_path}/shard1_restored.safetensors"
+
+  hdr1 = "{\"w0\":{\"dtype\":\"BF16\",\"shape\":[64,64],\"data_offsets\":[0,8192]},\"n0\":{\"dtype\":\"BF16\",\"shape\":[64],\"data_offsets\":[8192,8320]}}"
+  hdr2 = "{\"w1\":{\"dtype\":\"BF16\",\"shape\":[64,64],\"data_offsets\":[0,8192]}}"
+
+  raw1 = Heap.alloc_slice[U8](mat_bytes + norm_bytes)
+  raw2 = Heap.alloc_slice[U8](mat_bytes)
+  defer Heap.free_slice(raw1)
+  defer Heap.free_slice(raw2)
+
+  rng: U64 = 0x24681357ACEF9988.to_u64
+  i: Usize = 0
+  while i < n_mat + n_norm
+    r = next_rng(&rng)
+    v = ((((r >> 12) & 0x3FF).to_i32 - 512).to_f32) * 0.002.to_f32
+    plane.write_u16_le(raw1.ptr, i * 2, plane.f32_to_bf16(v))
+    if i < n_mat
+      r2 = next_rng(&rng)
+      v2 = ((((r2 >> 12) & 0x3FF).to_i32 - 512).to_f32) * 0.002.to_f32
+      plane.write_u16_le(raw2.ptr, i * 2, plane.f32_to_bf16(v2))
+    end
+    i += 1
+  end
+
+  match fs.open_create(s1_path)
+  when .err(e)
+    test.fail("open shard1 failed: #{e}")
+    return
+  when .ok(f1)
+    lb1 = Heap.alloc_slice[U8](8)
+    plane.write_u64_le(lb1.ptr, 0, hdr1.len.to_u64)
+    _ = f1.write_all(lb1)
+    _ = f1.write_str(hdr1)
+    _ = f1.write_all(raw1)
+    Heap.free_slice(lb1)
+    f1.close()
+  end
+
+  match fs.open_create(s2_path)
+  when .err(e)
+    test.fail("open shard2 failed: #{e}")
+    return
+  when .ok(f2)
+    lb2 = Heap.alloc_slice[U8](8)
+    plane.write_u64_le(lb2.ptr, 0, hdr2.len.to_u64)
+    _ = f2.write_all(lb2)
+    _ = f2.write_str(hdr2)
+    _ = f2.write_all(raw2)
+    Heap.free_slice(lb2)
+    f2.close()
+  end
+
+  idx_json = "{\"metadata\":{\"total_size\":16512},\"weight_map\":{\"w0\":\"model-00001-of-00002.safetensors\",\"n0\":\"model-00001-of-00002.safetensors\",\"w1\":\"model-00002-of-00002.safetensors\"}}"
+  test.assert(fs.write_file(idx_path, idx_json), "write index.json ok")
+
+  match st.resolve_safetensors_shards(dir_path)
+  when .err(e)
+    test.fail("resolve directory failed: #{e}")
+  when .ok(shards)
+    test.assert(shards.len == 2, "index.json resolves 2 unique shards")
+  end
+
+  match st.eval_safetensors_file(dir_path, 0, 4)
+  when .err(e)
+    test.fail("multi-shard eval failed: #{e}")
+  when .ok(reps)
+    test.assert(reps.len == 2, "multi-shard eval finds both large matrices")
+    test.assert(reps[0].q4k_cos > 0.99 and reps[1].q4k_cos > 0.99, "multi-shard q4k cosine sim high")
+  end
+
+  match st.pack_safetensors_quant_file(s1_path, true, hlt_q4_path, hlt.gemv_mode_q4k_rep, 4)
+  when .err(e)
+    test.fail("pack_safetensors_quant_file failed: #{e}")
+  when .ok(ps)
+    test.assert(ps.quant_tensors == 1 and ps.bf16_tensors == 1, "quantized big matrix + lossless small norm")
+    test.assert(ps.quant_packed_bytes < ps.quant_raw_bytes, "Q4_K_REP shard archive smaller than BF16")
+    match st.inspect_safetensors_file(hlt_q4_path)
+    when .err(e)
+      test.fail("inspect HLTS archive failed: #{e}")
+    when .ok(sum)
+      test.assert(sum.tensors.len == 2, "inspect on .hlt sees both tensor headers")
+    end
+    match st.unpack_safetensors_file(hlt_q4_path, out_st_path, 4)
+    when .err(e)
+      test.fail("unpack quantized HLTS failed: #{e}")
+    when .ok(us)
+      test.assert(us.quant_tensors == 1 and us.hlt1_tensors == 1, "unpacked 1 quant + 1 HLT1 tensor")
+      test.assert(us.restored_bytes == (mat_bytes + norm_bytes).to_i64, "restored exact original BF16 byte count")
+    end
+  end
+
+  _ = fs.remove(hlt_q4_path)
+  _ = fs.remove(out_st_path)
+  _ = fs.remove(idx_path)
+  _ = fs.remove(s1_path)
+  _ = fs.remove(s2_path)
+  _ = fs.rmdir(dir_path)
+end
+
+def test_transformer_layer_f32_vs_quant_parity() -> Void
+  cfg = TransformerConfig.new(512, 1024, 2, 8, 2, 16, 512)
+  suite = model.run_transformer_eval_suite(cfg, 4, 2, 4)
+  test.assert(suite.f32_report.top1_token < 512, "F32 reference produced valid vocab token")
+  test.assert(suite.f32_report.weight_bytes > suite.q8kr_report.weight_bytes, "Q8_K_REP weights smaller than F32")
+  test.assert(suite.q8kr_report.weight_bytes > suite.q4kr_report.weight_bytes, "Q4_K_REP weights smaller than Q8_K_REP")
+  test.assert(suite.q8kr_report.hidden_cos_vs_f32 > 0.9995, "Q8_K_REP hidden state cosine > 0.9995")
+  test.assert(suite.q8kr_report.logits_cos_vs_f32 > 0.9995, "Q8_K_REP logits cosine > 0.9995")
+  test.assert(suite.q8kr_report.logits_rmse_vs_f32 < 0.03, "Q8_K_REP logits RMSE < 0.03")
+  test.assert(suite.q4kr_report.hidden_cos_vs_f32 > 0.97, "Q4_K_REP hidden state cosine > 0.97")
+  test.assert(suite.q4kr_report.logits_cos_vs_f32 > 0.96, "Q4_K_REP logits cosine > 0.96")
+  test.assert(suite.q4kr_report.logits_rmse_vs_f32 < 0.25, "Q4_K_REP logits RMSE < 0.25")
+  test.assert(suite.q4kr_report.decode_ms_per_tok > 0.0 and suite.q4kr_report.tok_per_sec > 0.0, "positive decode timing")
+end
+
+def test_bpe_tokenizer_bytelevel_and_special() -> Void
+  # GPT-2 byte-level symbols: 'Ġ' = U+0120 (\u0120 in JSON), 'Ã' = U+00C3, '©' = U+00A9 (UTF-8 for 'é')
+  tok_json = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"\\u0120\":4,\"w\":5,\"r\":6,\"d\":7,\"!\":8,\"he\":9,\"hel\":10,\"hell\":11,\"hello\":12,\"\\u0120w\":13,\"\\u0120wo\":14,\"\\u0120wor\":15,\"\\u0120worl\":16,\"\\u0120world\":17,\"\\u00c3\":18,\"\\u00a9\":19},\"merges\":[\"h e\",[\"he\",\"l\"],[\"hel\",\"l\"],[\"hell\",\"o\"],\"\\u0120 w\",\"\\u0120w o\",\"\\u0120wo r\",\"\\u0120wor l\",\"\\u0120worl d\"]},\"added_tokens\":[{\"id\":20,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":21,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\"}}"
+
+  parsed = tok.parse_tokenizer_json_str(tok_json)
+  match parsed
+  when .err(e)
+    test.fail("parse_tokenizer_json_str failed: #{e}")
+    return
+  when .ok(tk)
+    test.assert(tk.byte_level, "detected ByteLevel BPE")
+    test.assert(tk.vocab_size == 22, "vocab_size includes added tokens")
+    test.assert(tk.im_start_id == 20 and tk.im_end_id == 21, "detected ChatML special IDs")
+
+    ids = tk.encode("hello world!", false)
+    test.assert(ids.len == 3, "merged hello + Gworld + ! into 3 tokens")
+    test.assert(ids[0] == 12 and ids[1] == 17 and ids[2] == 8, "exact merged token IDs")
+    test.assert(tk.decode(ids, true) == "hello world!", "roundtrip decode matches input")
+
+    sp_ids = tk.encode("<|im_start|>hello<|im_end|>", false)
+    test.assert(sp_ids.len == 3 and sp_ids[0] == 20 and sp_ids[1] == 12 and sp_ids[2] == 21, "special tokens kept atomic")
+    test.assert(tk.decode(sp_ids, true) == "hello", "skip_special=true omits special tokens")
+    test.assert(tk.decode(sp_ids, false) == "<|im_start|>hello<|im_end|>", "skip_special=false keeps special tokens")
+
+    # Verify StreamingDecoder buffers incomplete UTF-8 byte prefixes until final continuation byte arrives
+    sdec = StreamingDecoder.new(tk, true)
+    part1 = sdec.push_token(18)
+    part2 = sdec.push_token(19)
+    test.assert(part1 == "", "leading UTF-8 byte held back until complete sequence")
+    # UTF-8 for 'é' (U+00E9) is bytes 0xC3, 0xA9
+    test.assert(part2.len == 2 and part2[0] == 0xC3 and part2[1] == 0xA9, "streaming decoder emits complete UTF-8 scalar")
+  end
+end
+
+def test_sampler_determinism_and_top_kp() -> Void
+  vlen: Usize = 64
+  logits = Heap.alloc_slice[F32](vlen)
+  defer Heap.free_slice(logits)
+  i: Usize = 0
+  while i < vlen
+    logits[i] = (-5.0).to_f32
+    i += 1
+  end
+  logits[7] = 9.0.to_f32
+  logits[19] = 8.4.to_f32
+  logits[31] = 8.1.to_f32
+
+  empty_hist = Array[Usize].new()
+  greedy_cfg = SamplerConfig.new(0.0, 40, 0.9, 0.0, 1.0, 16, 42)
+  picked = sample.sample_next_token(logits.ptr, vlen, greedy_cfg, empty_hist, RngState.new(42))
+  test.assert(picked == 7, "greedy argmax picks token 7")
+
+  # Repeat penalty suppresses already-emitted token 7 cleanly
+  hist = Array[Usize].new()
+  hist.push(7)
+  pen_cfg = SamplerConfig.new(0.0, 40, 0.9, 0.0, 2.0, 16, 42)
+  picked_pen = sample.sample_next_token(logits.ptr, vlen, pen_cfg, hist, RngState.new(42))
+  test.assert(picked_pen == 19, "repeat penalty demotes token 7 below token 19")
+
+  # Reset logits[7] after in-place penalty mutation and verify stochastic Top-K determinism
+  logits[7] = 9.0.to_f32
+  logits[19] = 8.4.to_f32
+  logits[31] = 8.1.to_f32
+  stoch_cfg = SamplerConfig.new(0.8, 3, 0.95, 0.0, 1.0, 16, 12345)
+  rng1 = RngState.new(12345)
+  rng2 = RngState.new(12345)
+  seq1 = Array[Usize].new()
+  seq2 = Array[Usize].new()
+  k: Usize = 0
+  while k < 12
+    a = sample.sample_next_token(logits.ptr, vlen, stoch_cfg, empty_hist, rng1)
+    b = sample.sample_next_token(logits.ptr, vlen, stoch_cfg, empty_hist, rng2)
+    test.assert(a == b, "seeded top-k/top-p sampling is deterministic")
+    test.assert(a == 7 or a == 19 or a == 31, "top-k=3 restricts sampling strictly to top-3 logits")
+    seq1.push(a)
+    seq2.push(b)
+    k += 1
+  end
+end
+
+def write_bf16_matrix_tensor(
+  entries: Array[String],
+  raw_chunks: Array[Slice[U8]],
+  offset_acc: Ptr[Usize],
+  name: String,
+  rows: Usize,
+  cols: Usize,
+  rng: Ptr[U64],
+  gain: F64,
+  is_norm_or_bias: Bool,
+  base_val: F32
+) -> Void
+  n_elems = rows * cols
+  n_bytes = n_elems * 2
+  raw = Heap.alloc_slice[U8](n_bytes)
+  f32_tmp = Heap.alloc_slice[F32](n_elems)
+  if is_norm_or_bias
+    model.fill_scaled_norm_weights(f32_tmp, rng, base_val)
+  else
+    model.fill_scaled_proj_f32(f32_tmp, rows, cols, rng, gain)
+  end
+  plane.f32_buffer_to_bf16(f32_tmp.ptr, n_elems, raw.ptr)
+  Heap.free_slice(f32_tmp)
+
+  s_off = offset_acc.*
+  e_off = s_off + n_bytes
+  offset_acc.* = e_off
+  raw_chunks.push(raw)
+  shape_str = "[#{rows},#{cols}]"
+  if rows == 1 and gain == 0.0
+    shape_str = "[#{cols}]"
+  end
+  entries.push("\"#{name}\":{\"dtype\":\"BF16\",\"shape\":#{shape_str},\"data_offsets\":[#{s_off},#{e_off}]}")
+end
+
+def test_checkpoint_load_and_end_to_end_generate() -> Void
+  # Synthetic HuggingFace directory: 2 layers, dim=256, hidden=512, 4 heads, 2 kv_heads, vocab=256, tied embeddings + QKV bias
+  tmp_root = fs.temp_dir()
+  dir_path = path.join(tmp_root, "hltensor_ckpt_e2e_test")
+  cfg_path = path.join(dir_path, "config.json")
+  tok_path = path.join(dir_path, "tokenizer.json")
+  st_path = path.join(dir_path, "model.safetensors")
+
+  _ = fs.mkdir_all(dir_path)
+
+  dim: Usize = 256
+  hidden: Usize = 512
+  n_layers: Usize = 2
+  n_heads: Usize = 4
+  n_kv: Usize = 2
+  kv_dim: Usize = (n_kv * (dim / n_heads))
+  vocab: Usize = 256
+
+  cfg_json = "{\"model_type\":\"qwen2\",\"hidden_size\":256,\"intermediate_size\":512,\"num_hidden_layers\":2,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"max_position_embeddings\":1024,\"vocab_size\":256,\"rope_theta\":1000000,\"rms_norm_eps\":0.000001,\"tie_word_embeddings\":true,\"eos_token_id\":[254,255]}"
+  test.assert(fs.write_file(cfg_path, cfg_json), "write config.json")
+
+  # Build 256-entry tokenizer matching byte chars + Qwen special tokens at 254/255
+  vocab_pairs = Array[String].new()
+  tid: Usize = 0
+  while tid < 254
+    b: U8 = 'a' + (tid % 26).to_u8
+    if tid < 26
+      k_s = Array[U8].new()
+      k_s.push(b)
+      vocab_pairs.push("\"#{k_s.as_slice.to_string}\":#{tid}")
+    elsif tid < 52
+      k_s = Array[U8].new()
+      k_s.push('A' + ((tid - 26) % 26).to_u8)
+      vocab_pairs.push("\"#{k_s.as_slice.to_string}\":#{tid}")
+    else
+      vocab_pairs.push("\"tok_#{tid}\":#{tid}")
+    end
+    tid += 1
+  end
+  # Ensure space symbol 'Ġ' mapped at ID 60 so plain prompts encode cleanly
+  vocab_pairs[60] = "\"\\u0120\":60"
+  # Join vocab JSON fields cleanly
+  vbuf = Array[U8].new()
+  vbuf.push('{')
+  vi: Usize = 0
+  while vi < vocab_pairs.len
+    if vi > 0
+      vbuf.push(',')
+    end
+    vp = vocab_pairs[vi]
+    pj: Usize = 0
+    while pj < vp.len
+      vbuf.push(vp[pj])
+      pj += 1
+    end
+    vi += 1
+  end
+  vbuf.push('}')
+  tok_json = "{\"model\":{\"type\":\"BPE\",\"vocab\":#{vbuf.as_slice.to_string},\"merges\":[]},\"added_tokens\":[{\"id\":254,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":255,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\"}}"
+  test.assert(fs.write_file(tok_path, tok_json), "write tokenizer.json")
+
+  # Generate deterministic BF16 safetensors file (omits lm_head.weight to test tie_word_embeddings=true)
+  entries = Array[String].new()
+  chunks = Array[Slice[U8]].new()
+  off_acc: Usize = 0
+  rng: U64 = 0x243F6A8885A308D3.to_u64
+
+  write_bf16_matrix_tensor(entries, chunks, &off_acc, "model.embed_tokens.weight", vocab, dim, &rng, 0.5, false, 0.0.to_f32)
+  li: Usize = 0
+  while li < n_layers
+    p = "model.layers.#{li}"
+    write_bf16_matrix_tensor(entries, chunks, &off_acc, "#{p}.input_layernorm.weight", 1, dim, &rng, 0.0, true, 1.0.to_f32)
+    write_bf16_matrix_tensor(entries, chunks, &off_acc, "#{p}.post_attention_layernorm.weight", 1, dim, &rng, 0.0, true, 1.0.to_f32)
+    write_bf16_matrix_tensor(entries, chunks, &off_acc, "#{p}.self_attn.q_proj.weight", dim, dim, &rng, 1.0, false, 0.0.to_f32)
+    write_bf16_matrix_tensor(entries, chunks, &off_acc, "#{p}.self_attn.k_proj.weight", kv_dim, dim, &rng, 1.0, false, 0.0.to_f32)
+    write_bf16_matrix_tensor(entries, chunks, &off_acc, "#{p}.self_attn.v_proj.weight", kv_dim, dim, &rng, 1.0, false, 0.0.to_f32)
+    write_bf16_matrix_tensor(entries, chunks, &off_acc, "#{p}.self_attn.o_proj.weight", dim, dim, &rng, 1.0, false, 0.0.to_f32)
+    write_bf16_matrix_tensor(entries, chunks, &off_acc, "#{p}.self_attn.q_proj.bias", 1, dim, &rng, 0.0, true, 0.01.to_f32)
+    write_bf16_matrix_tensor(entries, chunks, &off_acc, "#{p}.self_attn.k_proj.bias", 1, kv_dim, &rng, 0.0, true, 0.01.to_f32)
+    write_bf16_matrix_tensor(entries, chunks, &off_acc, "#{p}.self_attn.v_proj.bias", 1, kv_dim, &rng, 0.0, true, 0.01.to_f32)
+    write_bf16_matrix_tensor(entries, chunks, &off_acc, "#{p}.mlp.gate_proj.weight", hidden, dim, &rng, 1.0, false, 0.0.to_f32)
+    write_bf16_matrix_tensor(entries, chunks, &off_acc, "#{p}.mlp.up_proj.weight", hidden, dim, &rng, 1.0, false, 0.0.to_f32)
+    write_bf16_matrix_tensor(entries, chunks, &off_acc, "#{p}.mlp.down_proj.weight", dim, hidden, &rng, 1.0, false, 0.0.to_f32)
+    li += 1
+  end
+  write_bf16_matrix_tensor(entries, chunks, &off_acc, "model.norm.weight", 1, dim, &rng, 0.0, true, 1.0.to_f32)
+
+  hbuf = Array[U8].new()
+  hbuf.push('{')
+  hi: Usize = 0
+  while hi < entries.len
+    if hi > 0
+      hbuf.push(',')
+    end
+    es = entries[hi]
+    ej: Usize = 0
+    while ej < es.len
+      hbuf.push(es[ej])
+      ej += 1
+    end
+    hi += 1
+  end
+  hbuf.push('}')
+  hdr_json = hbuf.as_slice.to_string
+
+  match fs.open_create(st_path)
+  when .err(e)
+    test.fail("open_create model.safetensors failed: #{e}")
+  when .ok(sf)
+    lb = Heap.alloc_slice[U8](8)
+    plane.write_u64_le(lb.ptr, 0, hdr_json.len.to_u64)
+    _ = sf.write_all(lb)
+    _ = sf.write_str(hdr_json)
+    Heap.free_slice(lb)
+    ci: Usize = 0
+    while ci < chunks.len
+      _ = sf.write_all(chunks[ci])
+      ci += 1
+    end
+    sf.close()
+  end
+  ci: Usize = 0
+  while ci < chunks.len
+    Heap.free_slice(chunks[ci])
+    ci += 1
+  end
+
+  # Verify shape parsing in safetensors inspection
+  match st.inspect_safetensors_file(st_path)
+  when .err(e)
+    test.fail("inspect failed: #{e}")
+  when .ok(sum)
+    test.assert(sum.tensors.len == 26, "expected 26 tensors in synthetic Qwen2 checkpoint")
+    test.assert(sum.tensors[0].shape.len == 2 and sum.tensors[0].shape[0] == 256 and sum.tensors[0].shape[1] == 256, "embed shape [256,256] parsed")
+  end
+
+  # Load tokenizer + weights across F32, Q8_K_REP, and Q4_K_REP
+  loaded_tok_res = hlt.load_tokenizer_json(tok_path)
+  wf32_res = hlt.load_transformer_weights(dir_path, hlt.gemv_mode_f32, 4, 32)
+  wq8_res = hlt.load_transformer_weights(dir_path, hlt.gemv_mode_q8k_rep, 4, 32)
+  wq4_res = hlt.load_transformer_weights(dir_path, hlt.gemv_mode_q4k_rep, 4, 32)
+
+  match loaded_tok_res
+  when .err(e)
+    test.fail("load tokenizer failed: #{e}")
+  when .ok(ltok)
+    match wf32_res
+    when .err(e)
+      test.fail("load F32 weights failed: #{e}")
+    when .ok(wf32)
+      defer wf32.free_mem()
+      test.assert(wf32.cfg().max_seq == 32, "max_ctx override honored (32 vs 1024)")
+      test.assert(wf32.cfg().rope_neox, "HF checkpoints default to split-half NeoX RoPE")
+      test.assert(wf32.layers[0].bq.len == 256, "loaded optional QKV attention biases")
+
+      match wq8_res
+      when .err(e)
+        test.fail("load Q8_K_REP weights failed: #{e}")
+      when .ok(wq8)
+        defer wq8.free_mem()
+        match wq4_res
+        when .err(e)
+          test.fail("load Q4_K_REP weights failed: #{e}")
+        when .ok(wq4)
+          defer wq4.free_mem()
+          test.assert(wq4.weight_bytes < wq8.weight_bytes and wq8.weight_bytes < wf32.weight_bytes, "quantized model size ordering Q4_K_REP < Q8_K_REP < F32")
+
+          s_f32 = hlt.new_transformer_session(wf32, 4)
+          defer s_f32.free_mem()
+          s_q8 = hlt.new_transformer_session(wq8, 4)
+          defer s_q8.free_mem()
+          s_q4 = hlt.new_transformer_session(wq4, 4)
+          defer s_q4.free_mem()
+
+          pids = ltok.encode("abc def", false)
+          greedy = hlt.new_sampler_config(0.0, 40, 0.9, 0.0, 1.0, 16, 1)
+
+          # Check prefill logits parity on identical token sequence across F32, Q8_K_REP, and Q4_K_REP
+          _ = s_f32.prefill(pids)
+          _ = s_q8.prefill(pids)
+          _ = s_q4.prefill(pids)
+          pm8 = hlt.compare_f32_tensors(s_f32.logits.ptr, s_q8.logits.ptr, vocab)
+          pm4 = hlt.compare_f32_tensors(s_f32.logits.ptr, s_q4.logits.ptr, vocab)
+          test.assert(pm8.cosine_sim > 0.998, "Q8_K_REP prefill logits cosine > 0.998 vs F32")
+          test.assert(pm4.cosine_sim > 0.94, "Q4_K_REP prefill logits cosine > 0.94 vs F32")
+
+          s_f32.reset()
+          s_q8.reset()
+          s_q4.reset()
+
+          rf32 = hlt.generate_from_session(s_f32, ltok, pids, 5, greedy, false)
+          rq8 = hlt.generate_from_session(s_q8, ltok, pids, 5, greedy, false)
+          rq4 = hlt.generate_from_session(s_q4, ltok, pids, 5, greedy, false)
+
+          match rf32
+          when .err(e)
+            test.fail("F32 generate failed: #{e}")
+          when .ok(g32)
+            match rq8
+            when .err(e)
+              test.fail("Q8_K_REP generate failed: #{e}")
+            when .ok(g8)
+              test.assert(g32.token_ids.len == 5 and g8.token_ids.len == 5, "generated 5 tokens cleanly")
+              lm = hlt.compare_f32_tensors(s_f32.logits.ptr, s_q8.logits.ptr, vocab)
+              test.assert(lm.cosine_sim > 0.998, "Q8_K_REP end-to-end final logits cosine > 0.998 vs F32")
+              ti: Usize = 0
+              while ti < 5
+                test.assert(g32.token_ids[ti] == g8.token_ids[ti], "Q8_K_REP greedy token #{ti} matches F32 reference")
+                ti += 1
+              end
+
+              # Verify session.reset() + re-generation reproduces exact same sequence + pos tracking
+              s_q8.reset()
+              test.assert(s_q8.pos == 0, "session.reset resets KV position")
+              match hlt.generate_from_session(s_q8, ltok, pids, 5, greedy, false)
+              when .err(e)
+                test.fail("Q8 reset generate failed: #{e}")
+              when .ok(g8_again)
+                ti = 0
+                while ti < 5
+                  test.assert(g8_again.token_ids[ti] == g8.token_ids[ti], "reset reproduces exact greedy sequence")
+                  ti += 1
+                end
+              end
+            end
+            match rq4
+            when .err(e)
+              test.fail("Q4_K_REP generate failed: #{e}")
+            when .ok(g4)
+              test.assert(g4.token_ids.len == 5, "Q4_K_REP generated 5 tokens")
+            end
+          end
+        end
+      end
+    end
+  end
+
+  _ = fs.remove(st_path)
+  _ = fs.remove(tok_path)
+  _ = fs.remove(cfg_path)
+  _ = fs.rmdir(dir_path)
+end

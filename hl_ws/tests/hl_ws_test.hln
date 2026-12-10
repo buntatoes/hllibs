@@ -1,0 +1,290 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit and TCP loopback integration tests for hl_ws (RFC 6455).
+
+import "std/test" as t
+import "std/result" as result
+import "std/net" as net
+import "std/thread" as thread
+import "lib" as ws
+
+def test_rfc6455_accept_key_and_base64() -> Void
+  # RFC 6455 Section 1.3 test vector
+  got = ws.compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+  t.assert_eq_str(got, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "RFC 6455 Sec-WebSocket-Accept vector")
+
+  # Trimmed whitespace resilience
+  t.assert_eq_str(ws.compute_accept_key("  dGhlIHNhbXBsZSBub25jZQ== \r\n"), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "accept key trims whitespace")
+
+  # Base64 round-trip
+  raw: Array[U8] = [0x01, 0x02, 0xFF, 0x00, 0xAB]
+  enc = ws.base64_encode(raw.as_slice)
+  dec_r = ws.base64_decode(enc)
+  t.assert(result.is_ok(dec_r), "base64_decode ok")
+  match dec_r
+  when .ok(dec)
+    t.assert_eq(dec.len.to_i64, 5, "base64 decoded len")
+    t.assert_eq(dec[2].to_i64, 0xFF, "base64 byte 2")
+    t.assert_eq(dec[3].to_i64, 0x00, "base64 byte 3 NUL")
+  when .err(e)
+    t.fail("base64_decode err: #{e}")
+  end
+end
+
+def test_frame_header_pack_unpack_125_126_65536_and_mask() -> Void
+  mk: StaticArray[U8, 4] = [0x37, 0xFA, 0x21, 0x3D]
+  buf = StaticArray[U8, 16].zero()
+  hdr = WsFrameHeader.zero()
+
+  # 1. 7-bit length (125, unmasked -> 2 bytes)
+  n125 = ws.pack_frame_header(true, WsOpcode.text, false, mk, 125, buf.as_slice)
+  t.assert_eq(n125, 2, "125 unmasked header is 2 bytes")
+  u125 = ws.unpack_frame_header(buf.as_slice.slice(0, n125.to_usize), &hdr)
+  t.assert_eq(u125, 2, "unpack 125 header len")
+  t.assert(hdr.fin and hdr.opcode == WsOpcode.text and !hdr.masked and hdr.payload_len == 125, "125 header fields")
+
+  # 2. 16-bit extended length (126, masked -> 8 bytes)
+  n126 = ws.pack_frame_header(false, WsOpcode.bin, true, mk, 126, buf.as_slice)
+  t.assert_eq(n126, 8, "126 masked header is 8 bytes")
+  u126 = ws.unpack_frame_header(buf.as_slice.slice(0, n126.to_usize), &hdr)
+  t.assert_eq(u126, 8, "unpack 126 header len")
+  t.assert(!hdr.fin and hdr.opcode == WsOpcode.bin and hdr.masked and hdr.payload_len == 126, "126 header fields")
+  t.assert(hdr.mask_key[0] == 0x37 and hdr.mask_key[3] == 0x3D, "126 mask key unpacked")
+
+  # 3. 64-bit extended length (65536, masked -> 14 bytes)
+  n64 = ws.pack_frame_header(true, WsOpcode.bin, true, mk, 65536, buf.as_slice)
+  t.assert_eq(n64, 14, "65536 masked header is 14 bytes")
+  u64 = ws.unpack_frame_header(buf.as_slice.slice(0, n64.to_usize), &hdr)
+  t.assert_eq(u64, 14, "unpack 65536 header len")
+  t.assert(hdr.fin and hdr.opcode == WsOpcode.bin and hdr.masked and hdr.payload_len == 65536, "65536 header fields")
+
+  # 4. XOR masking & unmasking roundtrip
+  msg = "Hello RFC 6455 masking!"
+  work = Array[U8].new()
+  i: Usize = 0
+  while i < msg.len
+    work.push(msg[i])
+    i += 1
+  end
+  ws.apply_mask(work.as_slice, mk, 0)
+  t.assert(work.as_slice.to_string != msg, "masked bytes differ from plaintext")
+  ws.apply_mask(work.as_slice, mk, 0)
+  t.assert_eq_str(work.as_slice.to_string, msg, "double XOR mask restores plaintext")
+
+  # 5. Encode + decode frame roundtrip
+  fr_r = ws.encode_frame(true, WsOpcode.text, msg.slice(0, msg.len), true, mk)
+  t.assert(result.is_ok(fr_r), "encode_frame ok")
+  match fr_r
+  when .ok(wire)
+    dec_r = ws.decode_frame(wire.as_slice)
+    t.assert(result.is_ok(dec_r), "decode_frame ok")
+    match dec_r
+    when .ok(f)
+      t.assert(f.fin and f.opcode == WsOpcode.text and f.masked, "decoded frame metadata")
+      t.assert_eq_str(f.as_text(), msg, "decoded frame text")
+    when .err(e)
+      t.fail("decode_frame err: #{e}")
+    end
+  when .err(e)
+    t.fail("encode_frame err: #{e}")
+  end
+
+  # 6. Protocol violation checks (non-minimal 126 encoding, fragmented ping, reserved opcode, 1-byte close)
+  non_min: Array[U8] = [0x81, 126, 0, 50]
+  t.assert(ws.unpack_frame_header(non_min.as_slice, &hdr) < 0, "reject non-minimal length 50 encoded as 126")
+  frag_ping: Array[U8] = [0x09, 0x00]
+  t.assert(ws.unpack_frame_header(frag_ping.as_slice, &hdr) < 0, "reject fragmented control frame")
+  bad_op: Array[U8] = [0x85, 0x00]
+  t.assert(ws.unpack_frame_header(bad_op.as_slice, &hdr) < 0, "reject reserved opcode 5")
+  bad_close_1: Array[U8] = [0x88, 0x01, 0x00]
+  t.assert(ws.unpack_frame_header(bad_close_1.as_slice, &hdr) < 0, "reject 1-byte close header")
+  t.assert(result.is_err(ws.decode_frame(bad_close_1.as_slice)), "decode_frame rejects 1-byte close frame")
+  t.assert(ws.pack_frame_header(true, WsOpcode.close, false, mk, 1, buf.as_slice) < 0, "pack_frame_header rejects 1-byte close")
+  empty_close: Array[U8] = [0x88, 0x00]
+  t.assert(result.is_ok(ws.decode_frame(empty_close.as_slice)), "decode_frame accepts 0-byte close frame")
+end
+
+def test_upgrade_handshake_parse_and_url() -> Void
+  req_str = ws.format_upgrade_request("127.0.0.1:9000", "/chat?room=1", "dGhlIHNhbXBsZSBub25jZQ==", "chat")
+  pr = ws.parse_upgrade_request(req_str)
+  t.assert(result.is_ok(pr), "parse_upgrade_request ok")
+  match pr
+  when .ok(req)
+    t.assert_eq_str(req.path, "/chat?room=1", "upgrade request path")
+    t.assert_eq_str(req.sec_key, "dGhlIHNhbXBsZSBub25jZQ==", "upgrade sec_key")
+    t.assert_eq_str(req.protocol, "chat", "upgrade protocol")
+    resp_str = ws.format_upgrade_response(ws.compute_accept_key(req.sec_key), "chat")
+    t.assert(result.is_ok(ws.parse_upgrade_response(resp_str, req.sec_key)), "parse_upgrade_response verifies accept key")
+    t.assert(result.is_err(ws.parse_upgrade_response(resp_str, "AAAAAAAAAAAAAAAAAAAAAA==")), "reject mismatched Sec-WebSocket-Accept")
+    acc = ws.compute_accept_key(req.sec_key)
+    resp_bare_101 = "HTTP/1.1 101\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: #{acc}\r\n\r\n"
+    t.assert(result.is_ok(ws.parse_upgrade_response(resp_bare_101, req.sec_key)), "accept HTTP/1.1 101 with empty reason")
+    resp_1010 = "HTTP/1.1 1010 Custom\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: #{acc}\r\n\r\n"
+    t.assert(result.is_err(ws.parse_upgrade_response(resp_1010, req.sec_key)), "reject HTTP/1.1 1010 prefix")
+    resp_101x = "HTTP/1.0 101x Bad\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: #{acc}\r\n\r\n"
+    t.assert(result.is_err(ws.parse_upgrade_response(resp_101x, req.sec_key)), "reject HTTP/1.0 101x prefix")
+  when .err(e)
+    t.fail("parse_upgrade_request err: #{e}")
+  end
+
+  ur = ws.parse_ws_url("ws://127.0.0.1:8123/stream?v=2")
+  t.assert(result.is_ok(ur), "parse_ws_url ok")
+  match ur
+  when .ok(u)
+    t.assert_eq_str(u.host, "127.0.0.1", "ws url host")
+    t.assert_eq(u.port.to_i64, 8123, "ws url port")
+    t.assert_eq_str(u.request_target(), "/stream?v=2", "ws url request_target")
+  when .err(e)
+    t.fail("parse_ws_url err: #{e}")
+  end
+  t.assert(result.is_err(ws.parse_ws_url("http://127.0.0.1/ws")), "reject non-ws URL")
+end
+
+def test_tcp_loopback_handshake_text_binary_ping_fragment_and_close() -> Void
+  ln_r = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(ln_r), "tcp_listen for ws loopback")
+  match ln_r
+  when .ok(srv)
+    defer srv.close()
+    port = srv.local_port()
+
+    server_th = thread.spawn(fn() -> Void do
+      acc_r = srv.accept()
+      match acc_r
+      when .ok(peer)
+        _ = peer.set_timeout_ms(5000)
+        ws_r = ws.accept_conn(peer)
+        match ws_r
+        when .ok(sconn)
+          defer sconn.close()
+          # Serve frames until close
+          while true
+            fr_r = sconn.recv_frame()
+            match fr_r
+            when .ok(f)
+              if f.opcode == WsOpcode.text
+                _ = sconn.send_text("echo:" + f.as_text())
+              elsif f.opcode == WsOpcode.bin
+                _ = sconn.send_binary(f.payload.as_slice)
+              elsif f.opcode == WsOpcode.ping
+                _ = sconn.send_pong(f.payload.as_slice)
+              elsif f.opcode == WsOpcode.close
+                code = f.close_code() ?? 1000
+                _ = sconn.send_close(code, f.close_reason())
+                break
+              end
+            when .err(_)
+              break
+            end
+          end
+        when .err(_)
+          peer.close()
+        end
+      when .err(_)
+      end
+    end)
+
+    cli_r = ws.connect_url("ws://127.0.0.1:#{port}/ws", 5000)
+    t.assert(result.is_ok(cli_r), "ws.connect_url succeeded")
+    match cli_r
+    when .ok(c)
+      defer c.close()
+
+      # 1. Text message exchange
+      t.assert(result.is_ok(c.send_text("hello-ws")), "client send_text")
+      r_txt = c.recv_frame()
+      t.assert(result.is_ok(r_txt), "client recv text echo")
+      match r_txt
+      when .ok(ft)
+        t.assert(ft.opcode == WsOpcode.text, "echo opcode == text")
+        t.assert_eq_str(ft.as_text(), "echo:hello-ws", "echo text payload")
+      when .err(e)
+        t.fail("recv text err: #{e}")
+      end
+
+      # 2. Fragmented text message with an interleaved ping mid-fragment
+      p1 = "frag-part1-"
+      p2 = "frag-part2"
+      t.assert(result.is_ok(c.send_frame(WsOpcode.text, p1.slice(0, p1.len), false)), "send fragment 1")
+      mid_ping = "mid-ping"
+      t.assert(result.is_ok(c.send_ping(mid_ping.slice(0, mid_ping.len))), "send ping mid-fragment")
+      t.assert(result.is_ok(c.send_frame(WsOpcode.cont, p2.slice(0, p2.len), true)), "send fragment 2")
+
+      # Server auto-replied pong to mid-fragment ping before echoing reassembled text
+      r_mid_pong = c.recv_frame()
+      t.assert(result.is_ok(r_mid_pong), "client recv mid-fragment pong")
+      match r_mid_pong
+      when .ok(fmp)
+        t.assert(fmp.opcode == WsOpcode.pong, "mid-fragment pong opcode")
+        t.assert_eq_str(fmp.as_text(), "mid-ping", "mid-fragment pong payload")
+      when .err(e)
+        t.fail("recv mid-fragment pong err: #{e}")
+      end
+
+      r_frag = c.recv_frame()
+      t.assert(result.is_ok(r_frag), "recv reassembled fragment echo")
+      match r_frag
+      when .ok(ff)
+        t.assert(ff.opcode == WsOpcode.text and ff.fin, "reassembled opcode & fin")
+        t.assert_eq_str(ff.as_text(), "echo:frag-part1-frag-part2", "reassembled fragment payload")
+      when .err(e)
+        t.fail("recv frag err: #{e}")
+      end
+
+      # 3. Binary payload (with NUL, 0xFF, and > 125 bytes to exercise 16-bit framing over TCP)
+      bin_data = Array[U8].new()
+      bi: Usize = 0
+      while bi < 300
+        bin_data.push((bi & 0xFF).to_u8)
+        bi += 1
+      end
+      t.assert(result.is_ok(c.send_binary(bin_data.as_slice)), "client send_binary 300 bytes")
+      r_bin = c.recv_frame()
+      t.assert(result.is_ok(r_bin), "client recv binary echo")
+      match r_bin
+      when .ok(fb)
+        t.assert(fb.opcode == WsOpcode.bin, "binary opcode")
+        t.assert_eq(fb.payload.len.to_i64, 300, "binary len == 300")
+        t.assert_eq(fb.payload[0].to_i64, 0, "binary byte 0")
+        t.assert_eq(fb.payload[255].to_i64, 255, "binary byte 255")
+        t.assert_eq(fb.payload[299].to_i64, 43, "binary byte 299")
+      when .err(e)
+        t.fail("recv bin err: #{e}")
+      end
+
+      # 4. Ping -> Pong exchange
+      ping_msg = "ping-42"
+      t.assert(result.is_ok(c.send_ping(ping_msg.slice(0, ping_msg.len))), "client send_ping")
+      r_pong = c.recv_frame()
+      t.assert(result.is_ok(r_pong), "client recv pong")
+      match r_pong
+      when .ok(fp)
+        t.assert(fp.opcode == WsOpcode.pong, "pong opcode")
+        t.assert_eq_str(fp.as_text(), "ping-42", "pong payload echoed")
+      when .err(e)
+        t.fail("recv pong err: #{e}")
+      end
+
+      # 5. Close handshake (code 1000 + reason)
+      t.assert(result.is_ok(c.send_close(1000, "bye")), "client send_close")
+      r_cls = c.recv_frame()
+      t.assert(result.is_ok(r_cls), "client recv close ack")
+      match r_cls
+      when .ok(fc)
+        t.assert(fc.opcode == WsOpcode.close, "close opcode")
+        cc = fc.close_code()
+        t.assert(cc != nil and cc == 1000, "close code 1000")
+        t.assert_eq_str(fc.close_reason(), "bye", "close reason")
+      when .err(e)
+        t.fail("recv close err: #{e}")
+      end
+    when .err(e)
+      t.fail("ws.connect_url err: #{e}")
+    end
+
+    t.assert(server_th.join(), "server thread joined cleanly")
+  when .err(e)
+    t.fail("tcp_listen err: #{e}")
+  end
+end

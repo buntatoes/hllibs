@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Binary PPM (P6) RGB image encoder and decoder.
+
+import "std/result"
+import "image"
+
+@[nogc]
+def is_ppm_ws(b: U8) -> Bool
+  b == ' ' or b == '\t' or b == '\n' or b == '\r'
+end
+
+def skip_ppm_ws_and_comments(data: Slice[U8], start: Usize) -> Usize
+  pos = start
+  while pos < data.len
+    b = data[pos]
+    if is_ppm_ws(b)
+      pos += 1
+    elsif b == '#'
+      while pos < data.len and data[pos] != '\n' and data[pos] != '\r'
+        pos += 1
+      end
+    else
+      break
+    end
+  end
+  pos
+end
+
+def read_ppm_uint(data: Slice[U8], start: Usize, out_pos: Ptr[Usize]) -> Result[U32, String]
+  pos = skip_ppm_ws_and_comments(data, start)
+  if pos >= data.len or data[pos] < '0' or data[pos] > '9'
+    return Result[U32, String].err("expected integer in PPM header")
+  end
+  val: U64 = 0
+  while pos < data.len and data[pos] >= '0' and data[pos] <= '9'
+    val = val * 10 + (data[pos] - '0').to_u64
+    if val > 0xFFFFFFFF
+      return Result[U32, String].err("PPM header integer overflow")
+    end
+    pos += 1
+  end
+  out_pos.* = pos
+  Result[U32, String].ok(val.to_u32)
+end
+
+def decode(data: Slice[U8]) -> Result[Image, String]
+  if data.len < 3 or data[0] != 'P' or data[1] != '6'
+    return Result[Image, String].err("invalid PPM magic (expected P6)")
+  end
+  if !is_ppm_ws(data[2]) and data[2] != '#'
+    return Result[Image, String].err("invalid PPM header separator after P6")
+  end
+
+  pos: Usize = 2
+  w = read_ppm_uint(data, pos, &pos)?
+  h = read_ppm_uint(data, pos, &pos)?
+  maxval = read_ppm_uint(data, pos, &pos)?
+
+  if w == 0 or h == 0
+    return Result[Image, String].err("PPM width and height must be non-zero")
+  end
+  if maxval == 0 or maxval > 65535
+    return Result[Image, String].err("unsupported PPM maxval")
+  end
+  # Exactly one whitespace byte separates maxval from raw raster data.
+  if pos >= data.len or !is_ppm_ws(data[pos])
+    return Result[Image, String].err("missing whitespace separator before PPM pixel data")
+  end
+  pos += 1
+
+  _ = image.check_image_dims(w, h)?
+  npx = (w.to_u64 * h.to_u64).to_usize
+  sample_bytes: Usize = 1
+  if maxval > 255
+    sample_bytes = 2
+  end
+  need_bytes = npx.to_u64 * 3 * sample_bytes.to_u64
+  if data.len.to_u64 - pos.to_u64 < need_bytes
+    return Result[Image, String].err("truncated PPM pixel payload")
+  end
+
+  pixels = Array[U8].new()
+  i: Usize = 0
+  if sample_bytes == 1
+    while i < npx
+      r = data[pos].to_u32
+      g = data[pos + 1].to_u32
+      b = data[pos + 2].to_u32
+      if r > maxval or g > maxval or b > maxval
+        return Result[Image, String].err("ppm sample exceeds maxval")
+      end
+      if maxval == 255
+        pixels.push(r.to_u8)
+        pixels.push(g.to_u8)
+        pixels.push(b.to_u8)
+      else
+        pixels.push(((r * 255) / maxval).to_u8)
+        pixels.push(((g * 255) / maxval).to_u8)
+        pixels.push(((b * 255) / maxval).to_u8)
+      end
+      pixels.push(255)
+      pos += 3
+      i += 1
+    end
+  else
+    while i < npx
+      r16 = (data[pos].to_u32 << 8) | data[pos + 1].to_u32
+      g16 = (data[pos + 2].to_u32 << 8) | data[pos + 3].to_u32
+      b16 = (data[pos + 4].to_u32 << 8) | data[pos + 5].to_u32
+      if r16 > maxval or g16 > maxval or b16 > maxval
+        return Result[Image, String].err("ppm sample exceeds maxval")
+      end
+      pixels.push(((r16 * 255) / maxval).to_u8)
+      pixels.push(((g16 * 255) / maxval).to_u8)
+      pixels.push(((b16 * 255) / maxval).to_u8)
+      pixels.push(255)
+      pos += 6
+      i += 1
+    end
+  end
+
+  Result[Image, String].ok(Image.new(w, h, pixels))
+end
+
+def encode(img: Image) -> Result[Array[U8], String]
+  if !img.is_valid()
+    return Result[Array[U8], String].err("invalid image for PPM encode")
+  end
+  hdr = "P6\n#{img.width} #{img.height}\n255\n"
+  out = Array[U8].new()
+  hi: Usize = 0
+  while hi < hdr.len
+    out.push(hdr[hi])
+    hi += 1
+  end
+  i: Usize = 0
+  while i + 3 < img.pixels.len
+    out.push(img.pixels[i])
+    out.push(img.pixels[i + 1])
+    out.push(img.pixels[i + 2])
+    i += 4
+  end
+  Result[Array[U8], String].ok(out)
+end

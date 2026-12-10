@@ -1,0 +1,2264 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# Block and super-block quantization (Q8_0, Q4_0, Q8_K, Q4_K),
+# error metrics (RMSE, cosine similarity, max abs error),
+# and 4-row register-tiled integer-dot / F32 GEMV kernels.
+
+import "std/thread" as thread
+import "std/sync" as sync
+import plane
+import simd_x86
+import simd_arm64
+
+const quant_block_size: Usize = 32
+const q8_block_bytes: Usize = 36   # 4-byte F32 scale + 32 I8 weights
+const q4_block_bytes: Usize = 20   # 4-byte F32 scale + 16 packed nibble bytes
+
+const super_block_size: Usize = 256
+const q8k_block_bytes: Usize = 292 # 4-byte F32 scale + 256 I8 weights + 16 I16 sub-block sums
+const q4k_block_bytes: Usize = 144 # 2B FP16 d + 2B FP16 dmin + 12B packed 6-bit scales/mins + 128B nibbles
+const rep_q8k_block_bytes: Usize = 260 # 4-byte F32 scale + 256 U8 shifted weights (w ^ 0x80)
+const rep_q4k_block_bytes: Usize = 144 # 2B F16 d + 2B F16 dmin + 12B packed 6-bit scales/mins + 128B repacked nibbles
+
+const gemv_mode_f32: I32 = 0
+const gemv_mode_q8: I32 = 1
+const gemv_mode_q4: I32 = 2
+const gemv_mode_q8k: I32 = 3
+const gemv_mode_q4k: I32 = 4
+const gemv_mode_q8k_rep: I32 = 5
+const gemv_mode_q4k_rep: I32 = 6
+
+@[nogc]
+def fabs_f32(x: F32) -> F32
+  bitcast[F32](bitcast[U32](x) & 0x7FFFFFFF.to_u32)
+end
+
+@[nogc]
+def sqrt_f64(x: F64) -> F64
+  if x <= 0.0
+    return 0.0
+  end
+  bits = bitcast[U64](x)
+  guess_bits = (bits >> 1) + 0x1FF8000000000000.to_u64
+  y = bitcast[F64](guess_bits)
+  k: I32 = 0
+  while k < 6
+    y = 0.5 * (y + (x / y))
+    k += 1
+  end
+  y
+end
+
+@[nogc]
+def round_i32(x: F32) -> I32
+  if x >= 0.0.to_f32
+    return (x + 0.5.to_f32).to_i32
+  end
+  (x - 0.5.to_f32).to_i32
+end
+
+@[nogc]
+def clamp_i32_local(x: I32, lo: I32, hi: I32) -> I32
+  if x < lo
+    return lo
+  end
+  if x > hi
+    return hi
+  end
+  x
+end
+
+@[nogc]
+def write_f32_le(p: Ptr[U8], off: Usize, v: F32) -> Void
+  plane.write_u32_le(p, off, bitcast[U32](v))
+end
+
+@[nogc]
+def read_f32_le(p: Ptr[U8], off: Usize) -> F32
+  bitcast[F32](plane.read_u32_le(p, off))
+end
+
+@[nogc]
+def write_i16_le(p: Ptr[U8], off: Usize, v: I16) -> Void
+  plane.write_u16_le(p, off, v.to_u16)
+end
+
+@[nogc]
+def read_i16_le(p: Ptr[U8], off: Usize) -> I16
+  plane.read_u16_le(p, off).to_i16
+end
+
+@[nogc]
+def write_u48_le(p: Ptr[U8], off: Usize, v: U64) -> Void
+  plane.write_u32_le(p, off, (v & 0xFFFFFFFF.to_u64).to_u32)
+  plane.write_u16_le(p, off + 4, ((v >> 32) & 0xFFFF.to_u64).to_u16)
+end
+
+@[nogc]
+def read_u48_le(p: Ptr[U8], off: Usize) -> U64
+  lo = plane.read_u32_le(p, off).to_u64
+  hi = plane.read_u16_le(p, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+struct QuantMetrics
+  rmse: F64
+  cosine_sim: F64
+  max_abs_err: F64
+end
+
+struct MetricsAccum
+  count: Usize
+  sum_sq_err: F64
+  sum_dot: F64
+  sum_aa: F64
+  sum_bb: F64
+  max_err: F64
+end
+
+@[nogc]
+def metrics_accum_update(acc: Ptr[MetricsAccum], ref: Ptr[F32], approx: Ptr[F32], n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    a = ref[i].to_f64
+    b = approx[i].to_f64
+    d = a - b
+    ad = bitcast[F64](bitcast[U64](d) & 0x7FFFFFFFFFFFFFFF.to_u64)
+    if ad > acc.max_err
+      acc.max_err = ad
+    end
+    acc.sum_sq_err += d * d
+    acc.sum_dot += a * b
+    acc.sum_aa += a * a
+    acc.sum_bb += b * b
+    i += 1
+  end
+  acc.count += n
+end
+
+@[nogc]
+def metrics_accum_finish(acc: Ptr[MetricsAccum]) -> QuantMetrics
+  if acc.count == 0
+    return QuantMetrics.new(0.0, 1.0, 0.0)
+  end
+  rmse = sqrt_f64(acc.sum_sq_err / acc.count.to_f64)
+  denom = sqrt_f64(acc.sum_aa) * sqrt_f64(acc.sum_bb)
+  cos: F64 = 1.0
+  if denom > 0.0
+    cos = acc.sum_dot / denom
+  end
+  QuantMetrics.new(rmse, cos, acc.max_err)
+end
+
+@[nogc]
+def compare_f32_tensors(ref: Ptr[F32], approx: Ptr[F32], n: Usize) -> QuantMetrics
+  acc = MetricsAccum.zero()
+  metrics_accum_update(&acc, ref, approx, n)
+  metrics_accum_finish(&acc)
+end
+
+@[nogc]
+def block_amax_f32(src: Ptr[F32], off: Usize, len: Usize) -> F32
+  m0: F32 = 0.0.to_f32
+  m1: F32 = 0.0.to_f32
+  m2: F32 = 0.0.to_f32
+  m3: F32 = 0.0.to_f32
+  j: Usize = 0
+  while j + 3 < len
+    a0 = fabs_f32(src[off + j])
+    a1 = fabs_f32(src[off + j + 1])
+    a2 = fabs_f32(src[off + j + 2])
+    a3 = fabs_f32(src[off + j + 3])
+    if a0 > m0
+      m0 = a0
+    end
+    if a1 > m1
+      m1 = a1
+    end
+    if a2 > m2
+      m2 = a2
+    end
+    if a3 > m3
+      m3 = a3
+    end
+    j += 4
+  end
+  while j < len
+    a = fabs_f32(src[off + j])
+    if a > m0
+      m0 = a
+    end
+    j += 1
+  end
+  if m1 > m0
+    m0 = m1
+  end
+  if m3 > m2
+    m2 = m3
+  end
+  if m2 > m0
+    m0 = m2
+  end
+  m0
+end
+
+# Quantize Q8_0 blocks [b_start, b_end) (32 elements / 36 bytes per block).
+@[nogc]
+def quantize_q8_range(src: Ptr[F32], b_start: Usize, b_end: Usize, dst: Ptr[U8]) -> Void
+  b = b_start
+  while b < b_end
+    in_off = b * quant_block_size
+    out_off = b * q8_block_bytes
+
+    amax = block_amax_f32(src, in_off, quant_block_size)
+    scale = amax / 127.0.to_f32
+    inv_scale: F32 = 0.0.to_f32
+    if scale > 0.0.to_f32
+      inv_scale = 1.0.to_f32 / scale
+    end
+    write_f32_le(dst, out_off, scale)
+
+    j: Usize = 0
+    while j < quant_block_size
+      q = clamp_i32_local(round_i32(src[in_off + j] * inv_scale), -127, 127)
+      dst[out_off + 4 + j] = (q.to_i8).to_u8
+      j += 1
+    end
+    b += 1
+  end
+end
+
+# Quantize n_elems (multiple of 32) F32 values into packed Q8_0 blocks (36 bytes / block).
+@[nogc]
+def quantize_q8(src: Ptr[F32], n_elems: Usize, dst: Ptr[U8]) -> Usize
+  n_blocks = n_elems / quant_block_size
+  quantize_q8_range(src, 0, n_blocks, dst)
+  n_blocks * q8_block_bytes
+end
+
+@[nogc]
+def dequantize_q8(src: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  n_blocks = n_elems / quant_block_size
+  b: Usize = 0
+  while b < n_blocks
+    in_off = b * q8_block_bytes
+    out_off = b * quant_block_size
+    scale = read_f32_le(src, in_off)
+    j: Usize = 0
+    while j < quant_block_size
+      q = (src[in_off + 4 + j].to_i8).to_f32
+      dst[out_off + j] = q * scale
+      j += 1
+    end
+    b += 1
+  end
+end
+
+# Direct packed Q8_0 x F32 dot product using 4 independent accumulators.
+@[nogc]
+def dot_q8_f32(q_weights: Ptr[U8], x: Ptr[F32], n_elems: Usize) -> F32
+  n_blocks = n_elems / quant_block_size
+  total: F32 = 0.0.to_f32
+  b: Usize = 0
+  while b < n_blocks
+    w_off = b * q8_block_bytes
+    x_off = b * quant_block_size
+    scale = read_f32_le(q_weights, w_off)
+    a0: F32 = 0.0.to_f32
+    a1: F32 = 0.0.to_f32
+    a2: F32 = 0.0.to_f32
+    a3: F32 = 0.0.to_f32
+    j: Usize = 0
+    while j < quant_block_size
+      a0 += (q_weights[w_off + 4 + j].to_i8).to_f32 * x[x_off + j]
+      a1 += (q_weights[w_off + 4 + j + 1].to_i8).to_f32 * x[x_off + j + 1]
+      a2 += (q_weights[w_off + 4 + j + 2].to_i8).to_f32 * x[x_off + j + 2]
+      a3 += (q_weights[w_off + 4 + j + 3].to_i8).to_f32 * x[x_off + j + 3]
+      j += 4
+    end
+    total += ((a0 + a1) + (a2 + a3)) * scale
+    b += 1
+  end
+  total
+end
+
+# Integer-domain Q8_0 x Q8_0 dot product.
+@[nogc]
+def dot_q8_q8(q_w: Ptr[U8], q_x: Ptr[U8], n_elems: Usize) -> F32
+  n_blocks = n_elems / quant_block_size
+  total: F32 = 0.0.to_f32
+  b: Usize = 0
+  while b < n_blocks
+    w_off = b * q8_block_bytes
+    x_off = b * q8_block_bytes
+    sw = read_f32_le(q_w, w_off)
+    sx = read_f32_le(q_x, x_off)
+    s0: I32 = 0
+    s1: I32 = 0
+    s2: I32 = 0
+    s3: I32 = 0
+    j: Usize = 0
+    while j < quant_block_size
+      s0 += (q_w[w_off + 4 + j].to_i8).to_i32 * (q_x[x_off + 4 + j].to_i8).to_i32
+      s1 += (q_w[w_off + 4 + j + 1].to_i8).to_i32 * (q_x[x_off + 4 + j + 1].to_i8).to_i32
+      s2 += (q_w[w_off + 4 + j + 2].to_i8).to_i32 * (q_x[x_off + 4 + j + 2].to_i8).to_i32
+      s3 += (q_w[w_off + 4 + j + 3].to_i8).to_i32 * (q_x[x_off + 4 + j + 3].to_i8).to_i32
+      j += 4
+    end
+    total += ((s0 + s1) + (s2 + s3)).to_f32 * (sw * sx)
+    b += 1
+  end
+  total
+end
+
+# Quantize Q4_0 blocks [b_start, b_end) (32 elements / 20 bytes per block).
+@[nogc]
+def quantize_q4_range(src: Ptr[F32], b_start: Usize, b_end: Usize, dst: Ptr[U8]) -> Void
+  b = b_start
+  while b < b_end
+    in_off = b * quant_block_size
+    out_off = b * q4_block_bytes
+
+    amax = block_amax_f32(src, in_off, quant_block_size)
+    scale = amax / 7.0.to_f32
+    inv_scale: F32 = 0.0.to_f32
+    if scale > 0.0.to_f32
+      inv_scale = 1.0.to_f32 / scale
+    end
+    write_f32_le(dst, out_off, scale)
+
+    j: Usize = 0
+    while j < 16
+      q0 = clamp_i32_local(round_i32(src[in_off + j] * inv_scale), -8, 7) + 8
+      q1 = clamp_i32_local(round_i32(src[in_off + j + 16] * inv_scale), -8, 7) + 8
+      dst[out_off + 4 + j] = ((q0 & 0x0F) | ((q1 & 0x0F) << 4)).to_u8
+      j += 1
+    end
+    b += 1
+  end
+end
+
+# Quantize n_elems (multiple of 32) F32 values into packed Q4_0 blocks (20 bytes / block).
+# Symmetric 4-bit signed values in [-8, 7] biased by +8 to store [0..15] nibbles:
+#   byte[4 + j] = lo_nibble(weight[j]) | (hi_nibble(weight[j + 16]) << 4)
+@[nogc]
+def quantize_q4(src: Ptr[F32], n_elems: Usize, dst: Ptr[U8]) -> Usize
+  n_blocks = n_elems / quant_block_size
+  quantize_q4_range(src, 0, n_blocks, dst)
+  n_blocks * q4_block_bytes
+end
+
+@[nogc]
+def dequantize_q4(src: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  n_blocks = n_elems / quant_block_size
+  b: Usize = 0
+  while b < n_blocks
+    in_off = b * q4_block_bytes
+    out_off = b * quant_block_size
+    scale = read_f32_le(src, in_off)
+    j: Usize = 0
+    while j < 16
+      packed = src[in_off + 4 + j].to_i32
+      q0 = (packed & 0x0F) - 8
+      q1 = ((packed >> 4) & 0x0F) - 8
+      dst[out_off + j] = q0.to_f32 * scale
+      dst[out_off + j + 16] = q1.to_f32 * scale
+      j += 1
+    end
+    b += 1
+  end
+end
+
+# Direct packed Q4_0 x F32 dot product using 4 independent accumulators.
+@[nogc]
+def dot_q4_f32(q_weights: Ptr[U8], x: Ptr[F32], n_elems: Usize) -> F32
+  n_blocks = n_elems / quant_block_size
+  total: F32 = 0.0.to_f32
+  b: Usize = 0
+  while b < n_blocks
+    w_off = b * q4_block_bytes
+    x_off = b * quant_block_size
+    scale = read_f32_le(q_weights, w_off)
+    a0: F32 = 0.0.to_f32
+    a1: F32 = 0.0.to_f32
+    a2: F32 = 0.0.to_f32
+    a3: F32 = 0.0.to_f32
+    j: Usize = 0
+    while j < 16
+      p0 = q_weights[w_off + 4 + j].to_i32
+      p1 = q_weights[w_off + 4 + j + 1].to_i32
+      a0 += ((p0 & 0x0F) - 8).to_f32 * x[x_off + j]
+      a1 += (((p0 >> 4) & 0x0F) - 8).to_f32 * x[x_off + j + 16]
+      a2 += ((p1 & 0x0F) - 8).to_f32 * x[x_off + j + 1]
+      a3 += (((p1 >> 4) & 0x0F) - 8).to_f32 * x[x_off + j + 17]
+      j += 2
+    end
+    total += ((a0 + a1) + (a2 + a3)) * scale
+    b += 1
+  end
+  total
+end
+
+# Integer-domain Q4_0 x Q8_0 dot product.
+@[nogc]
+def dot_q4_q8(q_w: Ptr[U8], q_x: Ptr[U8], n_elems: Usize) -> F32
+  n_blocks = n_elems / quant_block_size
+  total: F32 = 0.0.to_f32
+  b: Usize = 0
+  while b < n_blocks
+    w_off = b * q4_block_bytes
+    x_off = b * q8_block_bytes
+    sw = read_f32_le(q_w, w_off)
+    sx = read_f32_le(q_x, x_off)
+    s0: I32 = 0
+    s1: I32 = 0
+    s2: I32 = 0
+    s3: I32 = 0
+    j: Usize = 0
+    while j < 16
+      p0 = q_w[w_off + 4 + j].to_i32
+      p1 = q_w[w_off + 4 + j + 1].to_i32
+      s0 += ((p0 & 0x0F) - 8) * (q_x[x_off + 4 + j].to_i8).to_i32
+      s1 += (((p0 >> 4) & 0x0F) - 8) * (q_x[x_off + 4 + j + 16].to_i8).to_i32
+      s2 += ((p1 & 0x0F) - 8) * (q_x[x_off + 4 + j + 1].to_i8).to_i32
+      s3 += (((p1 >> 4) & 0x0F) - 8) * (q_x[x_off + 4 + j + 17].to_i8).to_i32
+      j += 2
+    end
+    total += ((s0 + s1) + (s2 + s3)).to_f32 * (sw * sx)
+    b += 1
+  end
+  total
+end
+
+# Quantize Q8_K super-blocks [b_start, b_end) (256 elements / 292 bytes per super-block).
+@[nogc]
+def quantize_q8k_range(src: Ptr[F32], b_start: Usize, b_end: Usize, dst: Ptr[U8]) -> Void
+  b = b_start
+  while b < b_end
+    in_off = b * super_block_size
+    out_off = b * q8k_block_bytes
+
+    amax = block_amax_f32(src, in_off, super_block_size)
+    scale = amax / 127.0.to_f32
+    inv_scale: F32 = 0.0.to_f32
+    if scale > 0.0.to_f32
+      inv_scale = 1.0.to_f32 / scale
+    end
+    write_f32_le(dst, out_off, scale)
+
+    g: Usize = 0
+    while g < 16
+      g_off = g * 16
+      bsum: I32 = 0
+      k: Usize = 0
+      while k < 16
+        q = clamp_i32_local(round_i32(src[in_off + g_off + k] * inv_scale), -127, 127)
+        dst[out_off + 4 + g_off + k] = (q.to_i8).to_u8
+        bsum += q
+        k += 1
+      end
+      write_i16_le(dst, out_off + 260 + g * 2, bsum.to_i16)
+      g += 1
+    end
+    b += 1
+  end
+end
+
+# Quantize n_elems (multiple of 256) F32 values into packed Q8_K super-blocks (292 bytes / 256 weights).
+@[nogc]
+def quantize_q8_k(src: Ptr[F32], n_elems: Usize, dst: Ptr[U8]) -> Usize
+  n_blocks = n_elems / super_block_size
+  quantize_q8k_range(src, 0, n_blocks, dst)
+  n_blocks * q8k_block_bytes
+end
+
+@[nogc]
+def dequantize_q8_k(src: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  n_blocks = n_elems / super_block_size
+  b: Usize = 0
+  while b < n_blocks
+    in_off = b * q8k_block_bytes
+    out_off = b * super_block_size
+    scale = read_f32_le(src, in_off)
+    j: Usize = 0
+    while j < super_block_size
+      dst[out_off + j] = (src[in_off + 4 + j].to_i8).to_f32 * scale
+      j += 1
+    end
+    b += 1
+  end
+end
+
+@[nogc]
+def dot_q8k_q8k(q_w: Ptr[U8], q_x: Ptr[U8], n_elems: Usize) -> F32
+  n_blocks = n_elems / super_block_size
+  fast_res: F32 = 0.0.to_f32
+  if simd_x86.try_dot_q8k_q8k(q_w, q_x, n_blocks, &fast_res)
+    return fast_res
+  end
+  if simd_arm64.try_dot_q8k_q8k(q_w, q_x, n_blocks, &fast_res)
+    return fast_res
+  end
+  total: F32 = 0.0.to_f32
+  b: Usize = 0
+  while b < n_blocks
+    w_off = b * q8k_block_bytes
+    x_off = b * q8k_block_bytes
+    sw = read_f32_le(q_w, w_off)
+    sx = read_f32_le(q_x, x_off)
+    s0: I32 = 0
+    s1: I32 = 0
+    s2: I32 = 0
+    s3: I32 = 0
+    j: Usize = 0
+    while j < super_block_size
+      s0 += (q_w[w_off + 4 + j].to_i8).to_i32 * (q_x[x_off + 4 + j].to_i8).to_i32
+      s1 += (q_w[w_off + 4 + j + 1].to_i8).to_i32 * (q_x[x_off + 4 + j + 1].to_i8).to_i32
+      s2 += (q_w[w_off + 4 + j + 2].to_i8).to_i32 * (q_x[x_off + 4 + j + 2].to_i8).to_i32
+      s3 += (q_w[w_off + 4 + j + 3].to_i8).to_i32 * (q_x[x_off + 4 + j + 3].to_i8).to_i32
+      j += 4
+    end
+    total += ((s0 + s1) + (s2 + s3)).to_f32 * (sw * sx)
+    b += 1
+  end
+  total
+end
+
+# Quantize Q4_K super-blocks [b_start, b_end) (256 elements / 144 bytes per super-block = 4.5 bpw).
+# Layout per 256-element super-block (8 sub-blocks of 32 weights):
+#   [0..1]   d (FP16)
+#   [2..3]   dmin (FP16)
+#   [4..9]   8 x 6-bit sub-block scales (48-bit LE)
+#   [10..15] 8 x 6-bit sub-block mins (48-bit LE)
+#   [16..143] 128 bytes of 4-bit unsigned quants (4 pairs of 32-weight sub-blocks)
+@[nogc]
+def quantize_q4k_range(src: Ptr[F32], b_start: Usize, b_end: Usize, dst: Ptr[U8]) -> Void
+  sub_scales = StaticArray[F32, 8].zero()
+  sub_mins = StaticArray[F32, 8].zero()
+  sc_q = StaticArray[I32, 8].zero()
+  m_q = StaticArray[I32, 8].zero()
+
+  b = b_start
+  while b < b_end
+    in_off = b * super_block_size
+    out_off = b * q4k_block_bytes
+
+    max_sc: F32 = 0.0.to_f32
+    max_mn: F32 = 0.0.to_f32
+    sb: Usize = 0
+    while sb < 8
+      sb_off = in_off + sb * 32
+      lo_v: F32 = 0.0.to_f32
+      hi_v: F32 = 0.0.to_f32
+      k: Usize = 0
+      while k < 32
+        v = src[sb_off + k]
+        if v < lo_v
+          lo_v = v
+        end
+        if v > hi_v
+          hi_v = v
+        end
+        k += 1
+      end
+      s_val = (hi_v - lo_v) / 15.0.to_f32
+      m_val = 0.0.to_f32 - lo_v
+      sub_scales[sb] = s_val
+      sub_mins[sb] = m_val
+      if s_val > max_sc
+        max_sc = s_val
+      end
+      if m_val > max_mn
+        max_mn = m_val
+      end
+      sb += 1
+    end
+
+    d_raw = max_sc / 63.0.to_f32
+    dmin_raw = max_mn / 63.0.to_f32
+    d_h = plane.f32_to_fp16(d_raw)
+    dmin_h = plane.f32_to_fp16(dmin_raw)
+    d_f = plane.fp16_to_f32(d_h)
+    dmin_f = plane.fp16_to_f32(dmin_h)
+    plane.write_u16_le(dst, out_off, d_h)
+    plane.write_u16_le(dst, out_off + 2, dmin_h)
+
+    inv_d: F32 = 0.0.to_f32
+    if d_f > 0.0.to_f32
+      inv_d = 1.0.to_f32 / d_f
+    end
+    inv_dmin: F32 = 0.0.to_f32
+    if dmin_f > 0.0.to_f32
+      inv_dmin = 1.0.to_f32 / dmin_f
+    end
+
+    s_bits: U64 = 0
+    m_bits: U64 = 0
+    sb = 0
+    while sb < 8
+      sq = clamp_i32_local(round_i32(sub_scales[sb] * inv_d), 0, 63)
+      mq = clamp_i32_local(round_i32(sub_mins[sb] * inv_dmin), 0, 63)
+      sc_q[sb] = sq
+      m_q[sb] = mq
+      shift = (sb * 6).to_u64
+      s_bits = s_bits | (sq.to_u64 << shift)
+      m_bits = m_bits | (mq.to_u64 << shift)
+      sb += 1
+    end
+    write_u48_le(dst, out_off + 4, s_bits)
+    write_u48_le(dst, out_off + 10, m_bits)
+
+    g: Usize = 0
+    while g < 4
+      sb0 = g * 2
+      sb1 = sb0 + 1
+      eff_s0 = d_f * sc_q[sb0].to_f32
+      eff_m0 = dmin_f * m_q[sb0].to_f32
+      eff_s1 = d_f * sc_q[sb1].to_f32
+      eff_m1 = dmin_f * m_q[sb1].to_f32
+      inv_s0: F32 = 0.0.to_f32
+      if eff_s0 > 0.0.to_f32
+        inv_s0 = 1.0.to_f32 / eff_s0
+      end
+      inv_s1: F32 = 0.0.to_f32
+      if eff_s1 > 0.0.to_f32
+        inv_s1 = 1.0.to_f32 / eff_s1
+      end
+      off0 = in_off + sb0 * 32
+      off1 = in_off + sb1 * 32
+      q_off = out_off + 16 + g * 32
+      j: Usize = 0
+      while j < 32
+        q0 = clamp_i32_local(round_i32((src[off0 + j] + eff_m0) * inv_s0), 0, 15)
+        q1 = clamp_i32_local(round_i32((src[off1 + j] + eff_m1) * inv_s1), 0, 15)
+        dst[q_off + j] = ((q0 & 0x0F) | ((q1 & 0x0F) << 4)).to_u8
+        j += 1
+      end
+      g += 1
+    end
+    b += 1
+  end
+end
+
+@[nogc]
+def quantize_q4_k(src: Ptr[F32], n_elems: Usize, dst: Ptr[U8]) -> Usize
+  n_blocks = n_elems / super_block_size
+  quantize_q4k_range(src, 0, n_blocks, dst)
+  n_blocks * q4k_block_bytes
+end
+
+@[nogc]
+def dequantize_q4_k(src: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  n_blocks = n_elems / super_block_size
+  b: Usize = 0
+  while b < n_blocks
+    in_off = b * q4k_block_bytes
+    out_off = b * super_block_size
+    d_f = plane.fp16_to_f32(plane.read_u16_le(src, in_off))
+    dmin_f = plane.fp16_to_f32(plane.read_u16_le(src, in_off + 2))
+    s_bits = read_u48_le(src, in_off + 4)
+    m_bits = read_u48_le(src, in_off + 10)
+
+    g: Usize = 0
+    while g < 4
+      sb0 = g * 2
+      sb1 = sb0 + 1
+      sc0 = ((s_bits >> (sb0 * 6).to_u64) & 0x3F).to_i32
+      sc1 = ((s_bits >> (sb1 * 6).to_u64) & 0x3F).to_i32
+      mn0 = ((m_bits >> (sb0 * 6).to_u64) & 0x3F).to_i32
+      mn1 = ((m_bits >> (sb1 * 6).to_u64) & 0x3F).to_i32
+      eff_s0 = d_f * sc0.to_f32
+      eff_m0 = dmin_f * mn0.to_f32
+      eff_s1 = d_f * sc1.to_f32
+      eff_m1 = dmin_f * mn1.to_f32
+      q_off = in_off + 16 + g * 32
+      d_off0 = out_off + sb0 * 32
+      d_off1 = out_off + sb1 * 32
+      j: Usize = 0
+      while j < 32
+        packed = src[q_off + j].to_i32
+        dst[d_off0 + j] = (packed & 0x0F).to_f32 * eff_s0 - eff_m0
+        dst[d_off1 + j] = ((packed >> 4) & 0x0F).to_f32 * eff_s1 - eff_m1
+        j += 1
+      end
+      g += 1
+    end
+    b += 1
+  end
+end
+
+@[nogc]
+def dot_q4k_f32(q_w: Ptr[U8], x: Ptr[F32], n_elems: Usize) -> F32
+  n_blocks = n_elems / super_block_size
+  total: F32 = 0.0.to_f32
+  b: Usize = 0
+  while b < n_blocks
+    w_off = b * q4k_block_bytes
+    x_off = b * super_block_size
+    d_f = plane.fp16_to_f32(plane.read_u16_le(q_w, w_off))
+    dmin_f = plane.fp16_to_f32(plane.read_u16_le(q_w, w_off + 2))
+    s_bits = read_u48_le(q_w, w_off + 4)
+    m_bits = read_u48_le(q_w, w_off + 10)
+
+    g: Usize = 0
+    while g < 4
+      sb0 = g * 2
+      sb1 = sb0 + 1
+      sc0 = ((s_bits >> (sb0 * 6).to_u64) & 0x3F).to_i32
+      sc1 = ((s_bits >> (sb1 * 6).to_u64) & 0x3F).to_i32
+      mn0 = ((m_bits >> (sb0 * 6).to_u64) & 0x3F).to_i32
+      mn1 = ((m_bits >> (sb1 * 6).to_u64) & 0x3F).to_i32
+      eff_s0 = d_f * sc0.to_f32
+      eff_m0 = dmin_f * mn0.to_f32
+      eff_s1 = d_f * sc1.to_f32
+      eff_m1 = dmin_f * mn1.to_f32
+      q_off = w_off + 16 + g * 32
+      x_off0 = x_off + sb0 * 32
+      x_off1 = x_off + sb1 * 32
+      acc0: F32 = 0.0.to_f32
+      acc1: F32 = 0.0.to_f32
+      sumx0: F32 = 0.0.to_f32
+      sumx1: F32 = 0.0.to_f32
+      j: Usize = 0
+      while j < 32
+        p = q_w[q_off + j].to_i32
+        xv0 = x[x_off0 + j]
+        xv1 = x[x_off1 + j]
+        acc0 += (p & 0x0F).to_f32 * xv0
+        acc1 += ((p >> 4) & 0x0F).to_f32 * xv1
+        sumx0 += xv0
+        sumx1 += xv1
+        j += 1
+      end
+      total += (acc0 * eff_s0 - sumx0 * eff_m0) + (acc1 * eff_s1 - sumx1 * eff_m1)
+      g += 1
+    end
+    b += 1
+  end
+  total
+end
+
+# Integer-domain Q4_K x Q8_K dot product using pre-computed Q8_K bsums for min correction.
+@[nogc]
+def dot_q4k_q8k(q_w: Ptr[U8], q_x: Ptr[U8], n_elems: Usize) -> F32
+  n_blocks = n_elems / super_block_size
+  fast_res: F32 = 0.0.to_f32
+  if simd_x86.try_dot_q4k_q8k(q_w, q_x, n_blocks, &fast_res)
+    return fast_res
+  end
+  total: F32 = 0.0.to_f32
+  b: Usize = 0
+  while b < n_blocks
+    w_off = b * q4k_block_bytes
+    x_off = b * q8k_block_bytes
+    d_w = plane.fp16_to_f32(plane.read_u16_le(q_w, w_off))
+    dmin_w = plane.fp16_to_f32(plane.read_u16_le(q_w, w_off + 2))
+    d_x = read_f32_le(q_x, x_off)
+    s_bits = read_u48_le(q_w, w_off + 4)
+    m_bits = read_u48_le(q_w, w_off + 10)
+
+    sum_pos: I32 = 0
+    sum_min: I32 = 0
+    g: Usize = 0
+    while g < 4
+      sb0 = g * 2
+      sb1 = sb0 + 1
+      sc0 = ((s_bits >> (sb0 * 6).to_u64) & 0x3F).to_i32
+      sc1 = ((s_bits >> (sb1 * 6).to_u64) & 0x3F).to_i32
+      mn0 = ((m_bits >> (sb0 * 6).to_u64) & 0x3F).to_i32
+      mn1 = ((m_bits >> (sb1 * 6).to_u64) & 0x3F).to_i32
+
+      bs0 = read_i16_le(q_x, x_off + 260 + sb0 * 4).to_i32 + read_i16_le(q_x, x_off + 262 + sb0 * 4).to_i32
+      bs1 = read_i16_le(q_x, x_off + 260 + sb1 * 4).to_i32 + read_i16_le(q_x, x_off + 262 + sb1 * 4).to_i32
+      sum_min += mn0 * bs0 + mn1 * bs1
+
+      q_off = w_off + 16 + g * 32
+      qx_off0 = x_off + 4 + sb0 * 32
+      qx_off1 = x_off + 4 + sb1 * 32
+      dot0: I32 = 0
+      dot1: I32 = 0
+      j: Usize = 0
+      while j < 32
+        p = q_w[q_off + j].to_i32
+        dot0 += (p & 0x0F) * (q_x[qx_off0 + j].to_i8).to_i32
+        dot1 += ((p >> 4) & 0x0F) * (q_x[qx_off1 + j].to_i8).to_i32
+        j += 1
+      end
+      sum_pos += sc0 * dot0 + sc1 * dot1
+      g += 1
+    end
+
+    total += (d_w * d_x) * sum_pos.to_f32 - (dmin_w * d_x) * sum_min.to_f32
+    b += 1
+  end
+  total
+end
+
+# 4-row register-tiled FP32 GEMV range kernel.
+@[nogc]
+def gemv_f32_range(w: Ptr[F32], x: Ptr[F32], y: Ptr[F32], r_start: Usize, r_end: Usize, cols: Usize) -> Void
+  r = r_start
+  while r + 3 < r_end
+    w0 = &w[r * cols]
+    w1 = &w[(r + 1) * cols]
+    w2 = &w[(r + 2) * cols]
+    w3 = &w[(r + 3) * cols]
+    a00: F32 = 0.0.to_f32
+    a01: F32 = 0.0.to_f32
+    a02: F32 = 0.0.to_f32
+    a03: F32 = 0.0.to_f32
+    a10: F32 = 0.0.to_f32
+    a11: F32 = 0.0.to_f32
+    a12: F32 = 0.0.to_f32
+    a13: F32 = 0.0.to_f32
+    a20: F32 = 0.0.to_f32
+    a21: F32 = 0.0.to_f32
+    a22: F32 = 0.0.to_f32
+    a23: F32 = 0.0.to_f32
+    a30: F32 = 0.0.to_f32
+    a31: F32 = 0.0.to_f32
+    a32: F32 = 0.0.to_f32
+    a33: F32 = 0.0.to_f32
+    c: Usize = 0
+    while c + 3 < cols
+      x0 = x[c]
+      x1 = x[c + 1]
+      x2 = x[c + 2]
+      x3 = x[c + 3]
+      a00 += w0[c] * x0
+      a01 += w0[c + 1] * x1
+      a02 += w0[c + 2] * x2
+      a03 += w0[c + 3] * x3
+      a10 += w1[c] * x0
+      a11 += w1[c + 1] * x1
+      a12 += w1[c + 2] * x2
+      a13 += w1[c + 3] * x3
+      a20 += w2[c] * x0
+      a21 += w2[c + 1] * x1
+      a22 += w2[c + 2] * x2
+      a23 += w2[c + 3] * x3
+      a30 += w3[c] * x0
+      a31 += w3[c + 1] * x1
+      a32 += w3[c + 2] * x2
+      a33 += w3[c + 3] * x3
+      c += 4
+    end
+    acc0 = (a00 + a01) + (a02 + a03)
+    acc1 = (a10 + a11) + (a12 + a13)
+    acc2 = (a20 + a21) + (a22 + a23)
+    acc3 = (a30 + a31) + (a32 + a33)
+    while c < cols
+      xc = x[c]
+      acc0 += w0[c] * xc
+      acc1 += w1[c] * xc
+      acc2 += w2[c] * xc
+      acc3 += w3[c] * xc
+      c += 1
+    end
+    y[r] = acc0
+    y[r + 1] = acc1
+    y[r + 2] = acc2
+    y[r + 3] = acc3
+    r += 4
+  end
+  while r < r_end
+    row_ptr = &w[r * cols]
+    acc: F32 = 0.0.to_f32
+    c: Usize = 0
+    while c < cols
+      acc += row_ptr[c] * x[c]
+      c += 1
+    end
+    y[r] = acc
+    r += 1
+  end
+end
+
+# 4-row register-tiled Q8_0 x Q8_0 GEMV range kernel.
+@[nogc]
+def gemv_q8_q8_range(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, cols: Usize) -> Void
+  n_blocks = cols / quant_block_size
+  row_bytes = n_blocks * q8_block_bytes
+  if simd_x86.try_gemv_q8_q8(q_w, row_bytes, q_x, y, r_start, r_end, n_blocks)
+    return
+  end
+  if simd_arm64.try_gemv_q8_q8(q_w, row_bytes, q_x, y, r_start, r_end, n_blocks)
+    return
+  end
+  r = r_start
+  while r + 3 < r_end
+    w0 = &q_w[r * row_bytes]
+    w1 = &q_w[(r + 1) * row_bytes]
+    w2 = &q_w[(r + 2) * row_bytes]
+    w3 = &q_w[(r + 3) * row_bytes]
+    t0: F32 = 0.0.to_f32
+    t1: F32 = 0.0.to_f32
+    t2: F32 = 0.0.to_f32
+    t3: F32 = 0.0.to_f32
+    b: Usize = 0
+    while b < n_blocks
+      boff = b * q8_block_bytes
+      sx = read_f32_le(q_x, boff)
+      sw0 = read_f32_le(w0, boff)
+      sw1 = read_f32_le(w1, boff)
+      sw2 = read_f32_le(w2, boff)
+      sw3 = read_f32_le(w3, boff)
+      i0: I32 = 0
+      i1: I32 = 0
+      i2: I32 = 0
+      i3: I32 = 0
+      j: Usize = 0
+      while j < quant_block_size
+        xv = (q_x[boff + 4 + j].to_i8).to_i32
+        i0 += (w0[boff + 4 + j].to_i8).to_i32 * xv
+        i1 += (w1[boff + 4 + j].to_i8).to_i32 * xv
+        i2 += (w2[boff + 4 + j].to_i8).to_i32 * xv
+        i3 += (w3[boff + 4 + j].to_i8).to_i32 * xv
+        j += 1
+      end
+      t0 += i0.to_f32 * (sw0 * sx)
+      t1 += i1.to_f32 * (sw1 * sx)
+      t2 += i2.to_f32 * (sw2 * sx)
+      t3 += i3.to_f32 * (sw3 * sx)
+      b += 1
+    end
+    y[r] = t0
+    y[r + 1] = t1
+    y[r + 2] = t2
+    y[r + 3] = t3
+    r += 4
+  end
+  while r < r_end
+    y[r] = dot_q8_q8(&q_w[r * row_bytes], q_x, cols)
+    r += 1
+  end
+end
+
+# 4-row register-tiled Q4_0 x Q8_0 GEMV range kernel.
+@[nogc]
+def gemv_q4_q8_range(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, cols: Usize) -> Void
+  n_blocks = cols / quant_block_size
+  row_bytes = n_blocks * q4_block_bytes
+  if simd_x86.try_gemv_q4_q8(q_w, row_bytes, q_x, y, r_start, r_end, n_blocks)
+    return
+  end
+  if simd_arm64.try_gemv_q4_q8(q_w, row_bytes, q_x, y, r_start, r_end, n_blocks)
+    return
+  end
+  r = r_start
+  while r + 3 < r_end
+    w0 = &q_w[r * row_bytes]
+    w1 = &q_w[(r + 1) * row_bytes]
+    w2 = &q_w[(r + 2) * row_bytes]
+    w3 = &q_w[(r + 3) * row_bytes]
+    t0: F32 = 0.0.to_f32
+    t1: F32 = 0.0.to_f32
+    t2: F32 = 0.0.to_f32
+    t3: F32 = 0.0.to_f32
+    b: Usize = 0
+    while b < n_blocks
+      woff = b * q4_block_bytes
+      xoff = b * q8_block_bytes
+      sx = read_f32_le(q_x, xoff)
+      sw0 = read_f32_le(w0, woff)
+      sw1 = read_f32_le(w1, woff)
+      sw2 = read_f32_le(w2, woff)
+      sw3 = read_f32_le(w3, woff)
+      i0: I32 = 0
+      i1: I32 = 0
+      i2: I32 = 0
+      i3: I32 = 0
+      sx_sum: I32 = 0
+      j: Usize = 0
+      while j < 16
+        xl = (q_x[xoff + 4 + j].to_i8).to_i32
+        xh = (q_x[xoff + 4 + j + 16].to_i8).to_i32
+        sx_sum += xl + xh
+        p0 = w0[woff + 4 + j].to_i32
+        p1 = w1[woff + 4 + j].to_i32
+        p2 = w2[woff + 4 + j].to_i32
+        p3 = w3[woff + 4 + j].to_i32
+        i0 += (p0 & 0x0F) * xl + ((p0 >> 4) & 0x0F) * xh
+        i1 += (p1 & 0x0F) * xl + ((p1 >> 4) & 0x0F) * xh
+        i2 += (p2 & 0x0F) * xl + ((p2 >> 4) & 0x0F) * xh
+        i3 += (p3 & 0x0F) * xl + ((p3 >> 4) & 0x0F) * xh
+        j += 1
+      end
+      bias = 8 * sx_sum
+      t0 += (i0 - bias).to_f32 * (sw0 * sx)
+      t1 += (i1 - bias).to_f32 * (sw1 * sx)
+      t2 += (i2 - bias).to_f32 * (sw2 * sx)
+      t3 += (i3 - bias).to_f32 * (sw3 * sx)
+      b += 1
+    end
+    y[r] = t0
+    y[r + 1] = t1
+    y[r + 2] = t2
+    y[r + 3] = t3
+    r += 4
+  end
+  while r < r_end
+    y[r] = dot_q4_q8(&q_w[r * row_bytes], q_x, cols)
+    r += 1
+  end
+end
+
+# 4-row register-tiled Q8_K x Q8_K GEMV range kernel.
+@[nogc]
+def gemv_q8k_q8k_range(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, cols: Usize) -> Void
+  n_blocks = cols / super_block_size
+  row_bytes = n_blocks * q8k_block_bytes
+  if simd_x86.try_gemv_q8k_q8k(q_w, row_bytes, q_x, y, r_start, r_end, n_blocks)
+    return
+  end
+  r = r_start
+  while r + 3 < r_end
+    w0 = &q_w[r * row_bytes]
+    w1 = &q_w[(r + 1) * row_bytes]
+    w2 = &q_w[(r + 2) * row_bytes]
+    w3 = &q_w[(r + 3) * row_bytes]
+    t0: F32 = 0.0.to_f32
+    t1: F32 = 0.0.to_f32
+    t2: F32 = 0.0.to_f32
+    t3: F32 = 0.0.to_f32
+    b: Usize = 0
+    while b < n_blocks
+      boff = b * q8k_block_bytes
+      sx = read_f32_le(q_x, boff)
+      sw0 = read_f32_le(w0, boff)
+      sw1 = read_f32_le(w1, boff)
+      sw2 = read_f32_le(w2, boff)
+      sw3 = read_f32_le(w3, boff)
+      i0: I32 = 0
+      i1: I32 = 0
+      i2: I32 = 0
+      i3: I32 = 0
+      j: Usize = 0
+      while j < super_block_size
+        xv = (q_x[boff + 4 + j].to_i8).to_i32
+        i0 += (w0[boff + 4 + j].to_i8).to_i32 * xv
+        i1 += (w1[boff + 4 + j].to_i8).to_i32 * xv
+        i2 += (w2[boff + 4 + j].to_i8).to_i32 * xv
+        i3 += (w3[boff + 4 + j].to_i8).to_i32 * xv
+        j += 1
+      end
+      t0 += i0.to_f32 * (sw0 * sx)
+      t1 += i1.to_f32 * (sw1 * sx)
+      t2 += i2.to_f32 * (sw2 * sx)
+      t3 += i3.to_f32 * (sw3 * sx)
+      b += 1
+    end
+    y[r] = t0
+    y[r + 1] = t1
+    y[r + 2] = t2
+    y[r + 3] = t3
+    r += 4
+  end
+  while r < r_end
+    y[r] = dot_q8k_q8k(&q_w[r * row_bytes], q_x, cols)
+    r += 1
+  end
+end
+
+# 4-row register-tiled Q4_K x Q8_K GEMV range kernel.
+@[nogc]
+def gemv_q4k_q8k_range(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, cols: Usize) -> Void
+  n_blocks = cols / super_block_size
+  row_bytes = n_blocks * q4k_block_bytes
+  if simd_x86.try_gemv_q4k_q8k(q_w, row_bytes, q_x, y, r_start, r_end, n_blocks)
+    return
+  end
+  r = r_start
+  while r + 3 < r_end
+    w0 = &q_w[r * row_bytes]
+    w1 = &q_w[(r + 1) * row_bytes]
+    w2 = &q_w[(r + 2) * row_bytes]
+    w3 = &q_w[(r + 3) * row_bytes]
+    t0: F32 = 0.0.to_f32
+    t1: F32 = 0.0.to_f32
+    t2: F32 = 0.0.to_f32
+    t3: F32 = 0.0.to_f32
+    b: Usize = 0
+    while b < n_blocks
+      woff = b * q4k_block_bytes
+      xoff = b * q8k_block_bytes
+      d_x = read_f32_le(q_x, xoff)
+
+      dw0 = plane.fp16_to_f32(plane.read_u16_le(w0, woff))
+      dm0 = plane.fp16_to_f32(plane.read_u16_le(w0, woff + 2))
+      sb_0 = read_u48_le(w0, woff + 4)
+      mb_0 = read_u48_le(w0, woff + 10)
+
+      dw1 = plane.fp16_to_f32(plane.read_u16_le(w1, woff))
+      dm1 = plane.fp16_to_f32(plane.read_u16_le(w1, woff + 2))
+      sb_1 = read_u48_le(w1, woff + 4)
+      mb_1 = read_u48_le(w1, woff + 10)
+
+      dw2 = plane.fp16_to_f32(plane.read_u16_le(w2, woff))
+      dm2 = plane.fp16_to_f32(plane.read_u16_le(w2, woff + 2))
+      sb_2 = read_u48_le(w2, woff + 4)
+      mb_2 = read_u48_le(w2, woff + 10)
+
+      dw3 = plane.fp16_to_f32(plane.read_u16_le(w3, woff))
+      dm3 = plane.fp16_to_f32(plane.read_u16_le(w3, woff + 2))
+      sb_3 = read_u48_le(w3, woff + 4)
+      mb_3 = read_u48_le(w3, woff + 10)
+
+      pos0: I32 = 0
+      min0: I32 = 0
+      pos1: I32 = 0
+      min1: I32 = 0
+      pos2: I32 = 0
+      min2: I32 = 0
+      pos3: I32 = 0
+      min3: I32 = 0
+
+      g: Usize = 0
+      while g < 4
+        sub0 = g * 2
+        sub1 = sub0 + 1
+        sh0 = (sub0 * 6).to_u64
+        sh1 = (sub1 * 6).to_u64
+        bs0 = read_i16_le(q_x, xoff + 260 + sub0 * 4).to_i32 + read_i16_le(q_x, xoff + 262 + sub0 * 4).to_i32
+        bs1 = read_i16_le(q_x, xoff + 260 + sub1 * 4).to_i32 + read_i16_le(q_x, xoff + 262 + sub1 * 4).to_i32
+
+        min0 += ((mb_0 >> sh0) & 0x3F).to_i32 * bs0 + ((mb_0 >> sh1) & 0x3F).to_i32 * bs1
+        min1 += ((mb_1 >> sh0) & 0x3F).to_i32 * bs0 + ((mb_1 >> sh1) & 0x3F).to_i32 * bs1
+        min2 += ((mb_2 >> sh0) & 0x3F).to_i32 * bs0 + ((mb_2 >> sh1) & 0x3F).to_i32 * bs1
+        min3 += ((mb_3 >> sh0) & 0x3F).to_i32 * bs0 + ((mb_3 >> sh1) & 0x3F).to_i32 * bs1
+
+        q_off = woff + 16 + g * 32
+        qx_off0 = xoff + 4 + sub0 * 32
+        qx_off1 = xoff + 4 + sub1 * 32
+
+        d00: I32 = 0
+        d01: I32 = 0
+        d10: I32 = 0
+        d11: I32 = 0
+        d20: I32 = 0
+        d21: I32 = 0
+        d30: I32 = 0
+        d31: I32 = 0
+        j: Usize = 0
+        while j < 32
+          xl = (q_x[qx_off0 + j].to_i8).to_i32
+          xh = (q_x[qx_off1 + j].to_i8).to_i32
+          p0 = w0[q_off + j].to_i32
+          p1 = w1[q_off + j].to_i32
+          p2 = w2[q_off + j].to_i32
+          p3 = w3[q_off + j].to_i32
+          d00 += (p0 & 0x0F) * xl
+          d01 += ((p0 >> 4) & 0x0F) * xh
+          d10 += (p1 & 0x0F) * xl
+          d11 += ((p1 >> 4) & 0x0F) * xh
+          d20 += (p2 & 0x0F) * xl
+          d21 += ((p2 >> 4) & 0x0F) * xh
+          d30 += (p3 & 0x0F) * xl
+          d31 += ((p3 >> 4) & 0x0F) * xh
+          j += 1
+        end
+        pos0 += ((sb_0 >> sh0) & 0x3F).to_i32 * d00 + ((sb_0 >> sh1) & 0x3F).to_i32 * d01
+        pos1 += ((sb_1 >> sh0) & 0x3F).to_i32 * d10 + ((sb_1 >> sh1) & 0x3F).to_i32 * d11
+        pos2 += ((sb_2 >> sh0) & 0x3F).to_i32 * d20 + ((sb_2 >> sh1) & 0x3F).to_i32 * d21
+        pos3 += ((sb_3 >> sh0) & 0x3F).to_i32 * d30 + ((sb_3 >> sh1) & 0x3F).to_i32 * d31
+        g += 1
+      end
+
+      t0 += (dw0 * d_x) * pos0.to_f32 - (dm0 * d_x) * min0.to_f32
+      t1 += (dw1 * d_x) * pos1.to_f32 - (dm1 * d_x) * min1.to_f32
+      t2 += (dw2 * d_x) * pos2.to_f32 - (dm2 * d_x) * min2.to_f32
+      t3 += (dw3 * d_x) * pos3.to_f32 - (dm3 * d_x) * min3.to_f32
+      b += 1
+    end
+    y[r] = t0
+    y[r + 1] = t1
+    y[r + 2] = t2
+    y[r + 3] = t3
+    r += 4
+  end
+  while r < r_end
+    y[r] = dot_q4k_q8k(&q_w[r * row_bytes], q_x, cols)
+    r += 1
+  end
+end
+
+@[nogc]
+def gemv_exec_range(mode: I32, f32_w: Ptr[F32], q_w: Ptr[U8], x: Ptr[F32], q_x: Ptr[U8], y: Ptr[F32], r0: Usize, r1: Usize, cols: Usize) -> Void
+  if mode == gemv_mode_f32
+    gemv_f32_range(f32_w, x, y, r0, r1, cols)
+  elsif mode == gemv_mode_q8
+    gemv_q8_q8_range(q_w, q_x, y, r0, r1, cols)
+  elsif mode == gemv_mode_q4
+    gemv_q4_q8_range(q_w, q_x, y, r0, r1, cols)
+  elsif mode == gemv_mode_q8k
+    gemv_q8k_q8k_range(q_w, q_x, y, r0, r1, cols)
+  elsif mode == gemv_mode_q4k
+    gemv_q4k_q8k_range(q_w, q_x, y, r0, r1, cols)
+  elsif mode == gemv_mode_q8k_rep
+    gemv_q8k_rep_q8k_range(q_w, q_x, y, r0, r1, cols)
+  else
+    gemv_q4k_rep_q8k_range(q_w, q_x, y, r0, r1, cols)
+  end
+end
+
+# Online weight repacking & dequantization / GEMV / 8-token GEMM for repacked Q8_K (260B) & Q4_K (160B).
+@[nogc]
+def repack_q8k_range(src_q8k: Ptr[U8], b_start: Usize, b_end: Usize, dst_rep: Ptr[U8]) -> Void
+  b = b_start
+  while b < b_end
+    soff = b * q8k_block_bytes
+    doff = b * rep_q8k_block_bytes
+    d = read_f32_le(src_q8k, soff)
+    write_f32_le(dst_rep, doff, d)
+    j: Usize = 0
+    while j < super_block_size
+      dst_rep[doff + 4 + j] = (src_q8k[soff + 4 + j] ^ 0x80).to_u8
+      j += 1
+    end
+    b += 1
+  end
+end
+
+@[nogc]
+def repack_q8_k(src_q8k: Ptr[U8], n_elems: Usize, dst_rep: Ptr[U8]) -> Usize
+  n_blocks = n_elems / super_block_size
+  repack_q8k_range(src_q8k, 0, n_blocks, dst_rep)
+  n_blocks * rep_q8k_block_bytes
+end
+
+@[nogc]
+def dequantize_q8k_rep(src_rep: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  n_blocks = n_elems / super_block_size
+  b: Usize = 0
+  while b < n_blocks
+    in_off = b * rep_q8k_block_bytes
+    out_off = b * super_block_size
+    scale = read_f32_le(src_rep, in_off)
+    j: Usize = 0
+    while j < super_block_size
+      w_i8 = ((src_rep[in_off + 4 + j] ^ 0x80).to_i8).to_i32
+      dst[out_off + j] = w_i8.to_f32 * scale
+      j += 1
+    end
+    b += 1
+  end
+end
+
+@[nogc]
+def repack_q4k_range(src_q4k: Ptr[U8], b_start: Usize, b_end: Usize, dst_rep: Ptr[U8]) -> Void
+  b = b_start
+  while b < b_end
+    soff = b * q4k_block_bytes
+    doff = b * rep_q4k_block_bytes
+    h: Usize = 0
+    while h < 16
+      dst_rep[doff + h] = src_q4k[soff + h]
+      h += 1
+    end
+    j: Usize = 0
+    while j < 32
+      p0 = src_q4k[soff + 16 + j]
+      p1 = src_q4k[soff + 48 + j]
+      p2 = src_q4k[soff + 80 + j]
+      p3 = src_q4k[soff + 112 + j]
+      dst_rep[doff + 16 + j] = (p0 & 0x0F) | ((p2 & 0x0F) << 4)
+      dst_rep[doff + 48 + j] = ((p0 >> 4) & 0x0F) | (((p2 >> 4) & 0x0F) << 4)
+      dst_rep[doff + 80 + j] = (p1 & 0x0F) | ((p3 & 0x0F) << 4)
+      dst_rep[doff + 112 + j] = ((p1 >> 4) & 0x0F) | (((p3 >> 4) & 0x0F) << 4)
+      j += 1
+    end
+    b += 1
+  end
+end
+
+@[nogc]
+def repack_q4_k(src_q4k: Ptr[U8], n_elems: Usize, dst_rep: Ptr[U8]) -> Usize
+  n_blocks = n_elems / super_block_size
+  repack_q4k_range(src_q4k, 0, n_blocks, dst_rep)
+  n_blocks * rep_q4k_block_bytes
+end
+
+@[nogc]
+def dequantize_q4k_rep(src_rep: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  n_blocks = n_elems / super_block_size
+  b: Usize = 0
+  while b < n_blocks
+    in_off = b * rep_q4k_block_bytes
+    out_off = b * super_block_size
+    d = plane.fp16_to_f32(plane.read_u16_le(src_rep, in_off))
+    dm = plane.fp16_to_f32(plane.read_u16_le(src_rep, in_off + 2))
+    s_bits = read_u48_le(src_rep, in_off + 4)
+    m_bits = read_u48_le(src_rep, in_off + 10)
+    sc0 = d * (s_bits & 0x3F).to_f32
+    sc1 = d * ((s_bits >> 6) & 0x3F).to_f32
+    sc2 = d * ((s_bits >> 12) & 0x3F).to_f32
+    sc3 = d * ((s_bits >> 18) & 0x3F).to_f32
+    sc4 = d * ((s_bits >> 24) & 0x3F).to_f32
+    sc5 = d * ((s_bits >> 30) & 0x3F).to_f32
+    sc6 = d * ((s_bits >> 36) & 0x3F).to_f32
+    sc7 = d * ((s_bits >> 42) & 0x3F).to_f32
+    mn0 = dm * (m_bits & 0x3F).to_f32
+    mn1 = dm * ((m_bits >> 6) & 0x3F).to_f32
+    mn2 = dm * ((m_bits >> 12) & 0x3F).to_f32
+    mn3 = dm * ((m_bits >> 18) & 0x3F).to_f32
+    mn4 = dm * ((m_bits >> 24) & 0x3F).to_f32
+    mn5 = dm * ((m_bits >> 30) & 0x3F).to_f32
+    mn6 = dm * ((m_bits >> 36) & 0x3F).to_f32
+    mn7 = dm * ((m_bits >> 42) & 0x3F).to_f32
+    j: Usize = 0
+    while j < 32
+      a = src_rep[in_off + 16 + j].to_i32
+      bb = src_rep[in_off + 48 + j].to_i32
+      c = src_rep[in_off + 80 + j].to_i32
+      dd = src_rep[in_off + 112 + j].to_i32
+      dst[out_off + j] = sc0 * (a & 0x0F).to_f32 - mn0
+      dst[out_off + 32 + j] = sc1 * (bb & 0x0F).to_f32 - mn1
+      dst[out_off + 64 + j] = sc2 * (c & 0x0F).to_f32 - mn2
+      dst[out_off + 96 + j] = sc3 * (dd & 0x0F).to_f32 - mn3
+      dst[out_off + 128 + j] = sc4 * ((a >> 4) & 0x0F).to_f32 - mn4
+      dst[out_off + 160 + j] = sc5 * ((bb >> 4) & 0x0F).to_f32 - mn5
+      dst[out_off + 192 + j] = sc6 * ((c >> 4) & 0x0F).to_f32 - mn6
+      dst[out_off + 224 + j] = sc7 * ((dd >> 4) & 0x0F).to_f32 - mn7
+      j += 1
+    end
+    b += 1
+  end
+end
+
+@[nogc]
+def dot_q8k_rep_q8k(rep_w: Ptr[U8], q_x: Ptr[U8], n_elems: Usize) -> F32
+  n_blocks = n_elems / super_block_size
+  total: F32 = 0.0.to_f32
+  b: Usize = 0
+  while b < n_blocks
+    woff = b * rep_q8k_block_bytes
+    xoff = b * q8k_block_bytes
+    sw = read_f32_le(rep_w, woff)
+    sx = read_f32_le(q_x, xoff)
+    acc: I32 = 0
+    j: Usize = 0
+    while j < super_block_size
+      w_i8 = ((rep_w[woff + 4 + j] ^ 0x80).to_i8).to_i32
+      acc += w_i8 * (q_x[xoff + 4 + j].to_i8).to_i32
+      j += 1
+    end
+    total += acc.to_f32 * (sw * sx)
+    b += 1
+  end
+  total
+end
+
+@[nogc]
+def gemv_q8k_rep_q8k_range(rep_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, cols: Usize) -> Void
+  n_blocks = cols / super_block_size
+  row_bytes = n_blocks * rep_q8k_block_bytes
+  if simd_x86.try_gemv_q8k_rep(rep_w, row_bytes, q_x, y, r_start, r_end, n_blocks)
+    return
+  end
+  if simd_arm64.try_gemv_q8k_rep(rep_w, row_bytes, q_x, y, r_start, r_end, n_blocks)
+    return
+  end
+  r = r_start
+  while r < r_end
+    y[r] = dot_q8k_rep_q8k(&rep_w[r * row_bytes], q_x, cols)
+    r += 1
+  end
+end
+
+@[nogc]
+def dot_q4k_rep_q8k(rep_w: Ptr[U8], q_x: Ptr[U8], n_elems: Usize) -> F32
+  n_blocks = n_elems / super_block_size
+  total: F32 = 0.0.to_f32
+  b: Usize = 0
+  while b < n_blocks
+    woff = b * rep_q4k_block_bytes
+    xoff = b * q8k_block_bytes
+    dw = plane.fp16_to_f32(plane.read_u16_le(rep_w, woff))
+    dm = plane.fp16_to_f32(plane.read_u16_le(rep_w, woff + 2))
+    s_bits = read_u48_le(rep_w, woff + 4)
+    m_bits = read_u48_le(rep_w, woff + 10)
+    dx = read_f32_le(q_x, xoff)
+    sum_pos: I32 = 0
+    sum_min: I32 = 0
+    sb: Usize = 0
+    while sb < 8
+      mn = ((m_bits >> (sb * 6).to_u64) & 0x3F).to_i32
+      bs = read_i16_le(q_x, xoff + 260 + sb * 4).to_i32 + read_i16_le(q_x, xoff + 262 + sb * 4).to_i32
+      sum_min += mn * bs
+      sb += 1
+    end
+    d0: I32 = 0
+    d1: I32 = 0
+    d2: I32 = 0
+    d3: I32 = 0
+    d4: I32 = 0
+    d5: I32 = 0
+    d6: I32 = 0
+    d7: I32 = 0
+    j: Usize = 0
+    while j < 32
+      p0 = rep_w[woff + 16 + j].to_i32
+      p1 = rep_w[woff + 48 + j].to_i32
+      p2 = rep_w[woff + 80 + j].to_i32
+      p3 = rep_w[woff + 112 + j].to_i32
+      d0 += (p0 & 0x0F) * (q_x[xoff + 4 + j].to_i8).to_i32
+      d1 += (p1 & 0x0F) * (q_x[xoff + 36 + j].to_i8).to_i32
+      d2 += (p2 & 0x0F) * (q_x[xoff + 68 + j].to_i8).to_i32
+      d3 += (p3 & 0x0F) * (q_x[xoff + 100 + j].to_i8).to_i32
+      d4 += ((p0 >> 4) & 0x0F) * (q_x[xoff + 132 + j].to_i8).to_i32
+      d5 += ((p1 >> 4) & 0x0F) * (q_x[xoff + 164 + j].to_i8).to_i32
+      d6 += ((p2 >> 4) & 0x0F) * (q_x[xoff + 196 + j].to_i8).to_i32
+      d7 += ((p3 >> 4) & 0x0F) * (q_x[xoff + 228 + j].to_i8).to_i32
+      j += 1
+    end
+    sc0 = (s_bits & 0x3F).to_i32
+    sc1 = ((s_bits >> 6) & 0x3F).to_i32
+    sc2 = ((s_bits >> 12) & 0x3F).to_i32
+    sc3 = ((s_bits >> 18) & 0x3F).to_i32
+    sc4 = ((s_bits >> 24) & 0x3F).to_i32
+    sc5 = ((s_bits >> 30) & 0x3F).to_i32
+    sc6 = ((s_bits >> 36) & 0x3F).to_i32
+    sc7 = ((s_bits >> 42) & 0x3F).to_i32
+    sum_pos = sc0 * d0 + sc1 * d1 + sc2 * d2 + sc3 * d3 + sc4 * d4 + sc5 * d5 + sc6 * d6 + sc7 * d7
+    total += (dw * dx) * sum_pos.to_f32 - (dm * dx) * sum_min.to_f32
+    b += 1
+  end
+  total
+end
+
+@[nogc]
+def gemv_q4k_rep_q8k_range(rep_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, cols: Usize) -> Void
+  n_blocks = cols / super_block_size
+  row_bytes = n_blocks * rep_q4k_block_bytes
+  if simd_x86.try_gemv_q4k_rep(rep_w, row_bytes, q_x, y, r_start, r_end, n_blocks)
+    return
+  end
+  if simd_arm64.try_gemv_q4k_rep(rep_w, row_bytes, q_x, y, r_start, r_end, n_blocks)
+    return
+  end
+  r = r_start
+  while r < r_end
+    y[r] = dot_q4k_rep_q8k(&rep_w[r * row_bytes], q_x, cols)
+    r += 1
+  end
+end
+
+# 4-token-tiled GEMM kernels: load each weight row once across 4 batch tokens (m0..m3).
+@[nogc]
+def gemm_f32_4tok_range(w: Ptr[F32], x_mat: Ptr[F32], y_mat: Ptr[F32], r_start: Usize, r_end: Usize, m0: Usize, total_rows: Usize, cols: Usize) -> Void
+  x0 = &x_mat[m0 * cols]
+  x1 = &x_mat[(m0 + 1) * cols]
+  x2 = &x_mat[(m0 + 2) * cols]
+  x3 = &x_mat[(m0 + 3) * cols]
+  y0 = &y_mat[m0 * total_rows]
+  y1 = &y_mat[(m0 + 1) * total_rows]
+  y2 = &y_mat[(m0 + 2) * total_rows]
+  y3 = &y_mat[(m0 + 3) * total_rows]
+  r = r_start
+  while r < r_end
+    wr = &w[r * cols]
+    a0: F32 = 0.0.to_f32
+    a1: F32 = 0.0.to_f32
+    a2: F32 = 0.0.to_f32
+    a3: F32 = 0.0.to_f32
+    c: Usize = 0
+    while c < cols
+      wv = wr[c]
+      a0 += wv * x0[c]
+      a1 += wv * x1[c]
+      a2 += wv * x2[c]
+      a3 += wv * x3[c]
+      c += 1
+    end
+    y0[r] = a0
+    y1[r] = a1
+    y2[r] = a2
+    y3[r] = a3
+    r += 1
+  end
+end
+
+@[nogc]
+def gemm_q8_q8_4tok_range(q_w: Ptr[U8], qx_mat: Ptr[U8], y_mat: Ptr[F32], r_start: Usize, r_end: Usize, m0: Usize, total_rows: Usize, cols: Usize) -> Void
+  n_blocks = cols / quant_block_size
+  row_bytes = n_blocks * q8_block_bytes
+  x0 = &qx_mat[m0 * row_bytes]
+  x1 = &qx_mat[(m0 + 1) * row_bytes]
+  x2 = &qx_mat[(m0 + 2) * row_bytes]
+  x3 = &qx_mat[(m0 + 3) * row_bytes]
+  y0 = &y_mat[m0 * total_rows]
+  y1 = &y_mat[(m0 + 1) * total_rows]
+  y2 = &y_mat[(m0 + 2) * total_rows]
+  y3 = &y_mat[(m0 + 3) * total_rows]
+  if simd_x86.try_gemm4_q8_q8(q_w, row_bytes, x0, row_bytes, y0, total_rows * 4, r_start, r_end, n_blocks)
+    return
+  end
+  r = r_start
+  while r < r_end
+    wr = &q_w[r * row_bytes]
+    t0: F32 = 0.0.to_f32
+    t1: F32 = 0.0.to_f32
+    t2: F32 = 0.0.to_f32
+    t3: F32 = 0.0.to_f32
+    b: Usize = 0
+    while b < n_blocks
+      boff = b * q8_block_bytes
+      sw = read_f32_le(wr, boff)
+      sx0 = read_f32_le(x0, boff)
+      sx1 = read_f32_le(x1, boff)
+      sx2 = read_f32_le(x2, boff)
+      sx3 = read_f32_le(x3, boff)
+      i0: I32 = 0
+      i1: I32 = 0
+      i2: I32 = 0
+      i3: I32 = 0
+      j: Usize = 0
+      while j < quant_block_size
+        wv = (wr[boff + 4 + j].to_i8).to_i32
+        i0 += wv * (x0[boff + 4 + j].to_i8).to_i32
+        i1 += wv * (x1[boff + 4 + j].to_i8).to_i32
+        i2 += wv * (x2[boff + 4 + j].to_i8).to_i32
+        i3 += wv * (x3[boff + 4 + j].to_i8).to_i32
+        j += 1
+      end
+      t0 += i0.to_f32 * (sw * sx0)
+      t1 += i1.to_f32 * (sw * sx1)
+      t2 += i2.to_f32 * (sw * sx2)
+      t3 += i3.to_f32 * (sw * sx3)
+      b += 1
+    end
+    y0[r] = t0
+    y1[r] = t1
+    y2[r] = t2
+    y3[r] = t3
+    r += 1
+  end
+end
+
+@[nogc]
+def gemm_q4_q8_4tok_range(q_w: Ptr[U8], qx_mat: Ptr[U8], y_mat: Ptr[F32], r_start: Usize, r_end: Usize, m0: Usize, total_rows: Usize, cols: Usize) -> Void
+  n_blocks = cols / quant_block_size
+  w_row_bytes = n_blocks * q4_block_bytes
+  x_row_bytes = n_blocks * q8_block_bytes
+  x0 = &qx_mat[m0 * x_row_bytes]
+  x1 = &qx_mat[(m0 + 1) * x_row_bytes]
+  x2 = &qx_mat[(m0 + 2) * x_row_bytes]
+  x3 = &qx_mat[(m0 + 3) * x_row_bytes]
+  y0 = &y_mat[m0 * total_rows]
+  y1 = &y_mat[(m0 + 1) * total_rows]
+  y2 = &y_mat[(m0 + 2) * total_rows]
+  y3 = &y_mat[(m0 + 3) * total_rows]
+  if simd_x86.try_gemm4_q4_q8(q_w, w_row_bytes, x0, x_row_bytes, y0, total_rows * 4, r_start, r_end, n_blocks)
+    return
+  end
+  r = r_start
+  while r < r_end
+    wr = &q_w[r * w_row_bytes]
+    t0: F32 = 0.0.to_f32
+    t1: F32 = 0.0.to_f32
+    t2: F32 = 0.0.to_f32
+    t3: F32 = 0.0.to_f32
+    b: Usize = 0
+    while b < n_blocks
+      woff = b * q4_block_bytes
+      xoff = b * q8_block_bytes
+      sw = read_f32_le(wr, woff)
+      sx0 = read_f32_le(x0, xoff)
+      sx1 = read_f32_le(x1, xoff)
+      sx2 = read_f32_le(x2, xoff)
+      sx3 = read_f32_le(x3, xoff)
+      i0: I32 = 0
+      i1: I32 = 0
+      i2: I32 = 0
+      i3: I32 = 0
+      j: Usize = 0
+      while j < 16
+        p = wr[woff + 4 + j].to_i32
+        wl = (p & 0x0F) - 8
+        wh = ((p >> 4) & 0x0F) - 8
+        i0 += wl * (x0[xoff + 4 + j].to_i8).to_i32 + wh * (x0[xoff + 4 + j + 16].to_i8).to_i32
+        i1 += wl * (x1[xoff + 4 + j].to_i8).to_i32 + wh * (x1[xoff + 4 + j + 16].to_i8).to_i32
+        i2 += wl * (x2[xoff + 4 + j].to_i8).to_i32 + wh * (x2[xoff + 4 + j + 16].to_i8).to_i32
+        i3 += wl * (x3[xoff + 4 + j].to_i8).to_i32 + wh * (x3[xoff + 4 + j + 16].to_i8).to_i32
+        j += 1
+      end
+      t0 += i0.to_f32 * (sw * sx0)
+      t1 += i1.to_f32 * (sw * sx1)
+      t2 += i2.to_f32 * (sw * sx2)
+      t3 += i3.to_f32 * (sw * sx3)
+      b += 1
+    end
+    y0[r] = t0
+    y1[r] = t1
+    y2[r] = t2
+    y3[r] = t3
+    r += 1
+  end
+end
+
+@[nogc]
+def gemm_q8k_q8k_4tok_range(q_w: Ptr[U8], qx_mat: Ptr[U8], y_mat: Ptr[F32], r_start: Usize, r_end: Usize, m0: Usize, total_rows: Usize, cols: Usize) -> Void
+  n_blocks = cols / super_block_size
+  row_bytes = n_blocks * q8k_block_bytes
+  x0 = &qx_mat[m0 * row_bytes]
+  x1 = &qx_mat[(m0 + 1) * row_bytes]
+  x2 = &qx_mat[(m0 + 2) * row_bytes]
+  x3 = &qx_mat[(m0 + 3) * row_bytes]
+  y0 = &y_mat[m0 * total_rows]
+  y1 = &y_mat[(m0 + 1) * total_rows]
+  y2 = &y_mat[(m0 + 2) * total_rows]
+  y3 = &y_mat[(m0 + 3) * total_rows]
+  if simd_x86.try_gemm4_q8k_q8k(q_w, row_bytes, x0, row_bytes, y0, total_rows * 4, r_start, r_end, n_blocks)
+    return
+  end
+  r = r_start
+  while r < r_end
+    wr = &q_w[r * row_bytes]
+    t0: F32 = 0.0.to_f32
+    t1: F32 = 0.0.to_f32
+    t2: F32 = 0.0.to_f32
+    t3: F32 = 0.0.to_f32
+    b: Usize = 0
+    while b < n_blocks
+      boff = b * q8k_block_bytes
+      sw = read_f32_le(wr, boff)
+      sx0 = read_f32_le(x0, boff)
+      sx1 = read_f32_le(x1, boff)
+      sx2 = read_f32_le(x2, boff)
+      sx3 = read_f32_le(x3, boff)
+      i0: I32 = 0
+      i1: I32 = 0
+      i2: I32 = 0
+      i3: I32 = 0
+      j: Usize = 0
+      while j < super_block_size
+        wv = (wr[boff + 4 + j].to_i8).to_i32
+        i0 += wv * (x0[boff + 4 + j].to_i8).to_i32
+        i1 += wv * (x1[boff + 4 + j].to_i8).to_i32
+        i2 += wv * (x2[boff + 4 + j].to_i8).to_i32
+        i3 += wv * (x3[boff + 4 + j].to_i8).to_i32
+        j += 1
+      end
+      t0 += i0.to_f32 * (sw * sx0)
+      t1 += i1.to_f32 * (sw * sx1)
+      t2 += i2.to_f32 * (sw * sx2)
+      t3 += i3.to_f32 * (sw * sx3)
+      b += 1
+    end
+    y0[r] = t0
+    y1[r] = t1
+    y2[r] = t2
+    y3[r] = t3
+    r += 1
+  end
+end
+
+@[nogc]
+def gemm_q4k_q8k_4tok_range(q_w: Ptr[U8], qx_mat: Ptr[U8], y_mat: Ptr[F32], r_start: Usize, r_end: Usize, m0: Usize, total_rows: Usize, cols: Usize) -> Void
+  n_blocks = cols / super_block_size
+  w_row_bytes = n_blocks * q4k_block_bytes
+  x_row_bytes = n_blocks * q8k_block_bytes
+  x0 = &qx_mat[m0 * x_row_bytes]
+  x1 = &qx_mat[(m0 + 1) * x_row_bytes]
+  x2 = &qx_mat[(m0 + 2) * x_row_bytes]
+  x3 = &qx_mat[(m0 + 3) * x_row_bytes]
+  y0 = &y_mat[m0 * total_rows]
+  y1 = &y_mat[(m0 + 1) * total_rows]
+  y2 = &y_mat[(m0 + 2) * total_rows]
+  y3 = &y_mat[(m0 + 3) * total_rows]
+  if simd_x86.try_gemm4_q4k_q8k(q_w, w_row_bytes, x0, x_row_bytes, y0, total_rows * 4, r_start, r_end, n_blocks)
+    return
+  end
+  r = r_start
+  while r < r_end
+    wr = &q_w[r * w_row_bytes]
+    t0: F32 = 0.0.to_f32
+    t1: F32 = 0.0.to_f32
+    t2: F32 = 0.0.to_f32
+    t3: F32 = 0.0.to_f32
+    b: Usize = 0
+    while b < n_blocks
+      woff = b * q4k_block_bytes
+      xoff = b * q8k_block_bytes
+      dw = plane.fp16_to_f32(plane.read_u16_le(wr, woff))
+      dm = plane.fp16_to_f32(plane.read_u16_le(wr, woff + 2))
+      s_bits = read_u48_le(wr, woff + 4)
+      m_bits = read_u48_le(wr, woff + 10)
+      dx0 = read_f32_le(x0, xoff)
+      dx1 = read_f32_le(x1, xoff)
+      dx2 = read_f32_le(x2, xoff)
+      dx3 = read_f32_le(x3, xoff)
+
+      pos0: I32 = 0
+      min0: I32 = 0
+      pos1: I32 = 0
+      min1: I32 = 0
+      pos2: I32 = 0
+      min2: I32 = 0
+      pos3: I32 = 0
+      min3: I32 = 0
+
+      g: Usize = 0
+      while g < 4
+        sub0 = g * 2
+        sub1 = sub0 + 1
+        sh0 = (sub0 * 6).to_u64
+        sh1 = (sub1 * 6).to_u64
+        sc0 = ((s_bits >> sh0) & 0x3F).to_i32
+        sc1 = ((s_bits >> sh1) & 0x3F).to_i32
+        mn0 = ((m_bits >> sh0) & 0x3F).to_i32
+        mn1 = ((m_bits >> sh1) & 0x3F).to_i32
+
+        min0 += mn0 * (read_i16_le(x0, xoff + 260 + sub0 * 4).to_i32 + read_i16_le(x0, xoff + 262 + sub0 * 4).to_i32) + mn1 * (read_i16_le(x0, xoff + 260 + sub1 * 4).to_i32 + read_i16_le(x0, xoff + 262 + sub1 * 4).to_i32)
+        min1 += mn0 * (read_i16_le(x1, xoff + 260 + sub0 * 4).to_i32 + read_i16_le(x1, xoff + 262 + sub0 * 4).to_i32) + mn1 * (read_i16_le(x1, xoff + 260 + sub1 * 4).to_i32 + read_i16_le(x1, xoff + 262 + sub1 * 4).to_i32)
+        min2 += mn0 * (read_i16_le(x2, xoff + 260 + sub0 * 4).to_i32 + read_i16_le(x2, xoff + 262 + sub0 * 4).to_i32) + mn1 * (read_i16_le(x2, xoff + 260 + sub1 * 4).to_i32 + read_i16_le(x2, xoff + 262 + sub1 * 4).to_i32)
+        min3 += mn0 * (read_i16_le(x3, xoff + 260 + sub0 * 4).to_i32 + read_i16_le(x3, xoff + 262 + sub0 * 4).to_i32) + mn1 * (read_i16_le(x3, xoff + 260 + sub1 * 4).to_i32 + read_i16_le(x3, xoff + 262 + sub1 * 4).to_i32)
+
+        q_off = woff + 16 + g * 32
+        qx_off0 = xoff + 4 + sub0 * 32
+        qx_off1 = xoff + 4 + sub1 * 32
+        d0l: I32 = 0
+        d0h: I32 = 0
+        d1l: I32 = 0
+        d1h: I32 = 0
+        d2l: I32 = 0
+        d2h: I32 = 0
+        d3l: I32 = 0
+        d3h: I32 = 0
+        j: Usize = 0
+        while j < 32
+          p = wr[q_off + j].to_i32
+          wl = p & 0x0F
+          wh = (p >> 4) & 0x0F
+          d0l += wl * (x0[qx_off0 + j].to_i8).to_i32
+          d0h += wh * (x0[qx_off1 + j].to_i8).to_i32
+          d1l += wl * (x1[qx_off0 + j].to_i8).to_i32
+          d1h += wh * (x1[qx_off1 + j].to_i8).to_i32
+          d2l += wl * (x2[qx_off0 + j].to_i8).to_i32
+          d2h += wh * (x2[qx_off1 + j].to_i8).to_i32
+          d3l += wl * (x3[qx_off0 + j].to_i8).to_i32
+          d3h += wh * (x3[qx_off1 + j].to_i8).to_i32
+          j += 1
+        end
+        pos0 += sc0 * d0l + sc1 * d0h
+        pos1 += sc0 * d1l + sc1 * d1h
+        pos2 += sc0 * d2l + sc1 * d2h
+        pos3 += sc0 * d3l + sc1 * d3h
+        g += 1
+      end
+
+      t0 += (dw * dx0) * pos0.to_f32 - (dm * dx0) * min0.to_f32
+      t1 += (dw * dx1) * pos1.to_f32 - (dm * dx1) * min1.to_f32
+      t2 += (dw * dx2) * pos2.to_f32 - (dm * dx2) * min2.to_f32
+      t3 += (dw * dx3) * pos3.to_f32 - (dm * dx3) * min3.to_f32
+      b += 1
+    end
+    y0[r] = t0
+    y1[r] = t1
+    y2[r] = t2
+    y3[r] = t3
+    r += 1
+  end
+end
+
+@[nogc]
+def gemm_exec_range(mode: I32, f32_w: Ptr[F32], q_w: Ptr[U8], x_mat: Ptr[F32], qx_mat: Ptr[U8], y_mat: Ptr[F32], r0: Usize, r1: Usize, batch: Usize, total_rows: Usize, cols: Usize) -> Void
+  qx_stride: Usize = 0
+  if mode == gemv_mode_q8 or mode == gemv_mode_q4
+    qx_stride = (cols / quant_block_size) * q8_block_bytes
+  elsif mode == gemv_mode_q8k or mode == gemv_mode_q4k or mode == gemv_mode_q8k_rep or mode == gemv_mode_q4k_rep
+    qx_stride = (cols / super_block_size) * q8k_block_bytes
+  end
+
+  m: Usize = 0
+  if mode == gemv_mode_q8k_rep
+    n_blocks = cols / super_block_size
+    w_row_bytes = n_blocks * rep_q8k_block_bytes
+    while m + 7 < batch
+      x0 = &qx_mat[m * qx_stride]
+      y0 = &y_mat[m * total_rows]
+      if !simd_x86.try_gemm8_q8k_rep(q_w, w_row_bytes, x0, qx_stride, y0, total_rows * 4, r0, r1, n_blocks)
+        k: Usize = 0
+        while k < 8
+          gemv_exec_range(mode, f32_w, q_w, &x_mat[(m + k) * cols], &qx_mat[(m + k) * qx_stride], &y_mat[(m + k) * total_rows], r0, r1, cols)
+          k += 1
+        end
+      end
+      m += 8
+    end
+  elsif mode == gemv_mode_q4k_rep
+    n_blocks = cols / super_block_size
+    w_row_bytes = n_blocks * rep_q4k_block_bytes
+    while m + 7 < batch
+      x0 = &qx_mat[m * qx_stride]
+      y0 = &y_mat[m * total_rows]
+      if !simd_x86.try_gemm8_q4k_rep(q_w, w_row_bytes, x0, qx_stride, y0, total_rows * 4, r0, r1, n_blocks)
+        k: Usize = 0
+        while k < 8
+          gemv_exec_range(mode, f32_w, q_w, &x_mat[(m + k) * cols], &qx_mat[(m + k) * qx_stride], &y_mat[(m + k) * total_rows], r0, r1, cols)
+          k += 1
+        end
+      end
+      m += 8
+    end
+  end
+
+  while m + 3 < batch
+    if mode == gemv_mode_f32
+      gemm_f32_4tok_range(f32_w, x_mat, y_mat, r0, r1, m, total_rows, cols)
+    elsif mode == gemv_mode_q8
+      gemm_q8_q8_4tok_range(q_w, qx_mat, y_mat, r0, r1, m, total_rows, cols)
+    elsif mode == gemv_mode_q4
+      gemm_q4_q8_4tok_range(q_w, qx_mat, y_mat, r0, r1, m, total_rows, cols)
+    elsif mode == gemv_mode_q8k
+      gemm_q8k_q8k_4tok_range(q_w, qx_mat, y_mat, r0, r1, m, total_rows, cols)
+    elsif mode == gemv_mode_q4k
+      gemm_q4k_q8k_4tok_range(q_w, qx_mat, y_mat, r0, r1, m, total_rows, cols)
+    else
+      k: Usize = 0
+      while k < 4
+        gemv_exec_range(mode, f32_w, q_w, &x_mat[(m + k) * cols], &qx_mat[(m + k) * qx_stride], &y_mat[(m + k) * total_rows], r0, r1, cols)
+        k += 1
+      end
+    end
+    m += 4
+  end
+  while m < batch
+    gemv_exec_range(mode, f32_w, q_w, &x_mat[m * cols], &qx_mat[m * qx_stride], &y_mat[m * total_rows], r0, r1, cols)
+    m += 1
+  end
+end
+
+@[nogc]
+def repack_exec_range(mode: I32, src_q: Ptr[U8], dst_rep: Ptr[U8], b0: Usize, b1: Usize) -> Void
+  if mode == gemv_mode_q8k_rep or mode == gemv_mode_q8k
+    repack_q8k_range(src_q, b0, b1, dst_rep)
+  elsif mode == gemv_mode_q4k_rep or mode == gemv_mode_q4k
+    repack_q4k_range(src_q, b0, b1, dst_rep)
+  end
+end
+
+@[nogc]
+def quant_exec_range(mode: I32, src: Ptr[F32], dst: Ptr[U8], b0: Usize, b1: Usize) -> Void
+  if mode == gemv_mode_q8
+    quantize_q8_range(src, b0, b1, dst)
+  elsif mode == gemv_mode_q4
+    quantize_q4_range(src, b0, b1, dst)
+  elsif mode == gemv_mode_q8k
+    quantize_q8k_range(src, b0, b1, dst)
+  elsif mode == gemv_mode_q4k
+    quantize_q4k_range(src, b0, b1, dst)
+  end
+end
+
+@[nogc]
+def quant_block_count(mode: I32, n_elems: Usize) -> Usize
+  if mode == gemv_mode_q8k or mode == gemv_mode_q4k or mode == gemv_mode_q8k_rep or mode == gemv_mode_q4k_rep
+    return n_elems / super_block_size
+  end
+  n_elems / quant_block_size
+end
+
+@[nogc]
+def quant_byte_count(mode: I32, n_elems: Usize) -> Usize
+  nb = quant_block_count(mode, n_elems)
+  if mode == gemv_mode_q8
+    return nb * q8_block_bytes
+  elsif mode == gemv_mode_q4
+    return nb * q4_block_bytes
+  elsif mode == gemv_mode_q8k
+    return nb * q8k_block_bytes
+  elsif mode == gemv_mode_q4k
+    return nb * q4k_block_bytes
+  elsif mode == gemv_mode_q8k_rep
+    return nb * rep_q8k_block_bytes
+  elsif mode == gemv_mode_q4k_rep
+    return nb * rep_q4k_block_bytes
+  end
+  0
+end
+
+# Reusable worker pool eliminating per-call OS thread creation overhead across repeated
+# quantization and GEMV passes.
+class QuantPool
+  mtx: Mutex
+  cv_done: CondVar
+  workers: Array[Thread]
+  worker_mtxs: Array[Mutex]
+  worker_cvs: Array[CondVar]
+  worker_gens: StaticArray[I32, 64]
+  worker_stops: StaticArray[Bool, 64]
+  active_workers: I32
+  active_slots: I32
+  auto_cap: Bool
+  job_kind: I32        # 0 = gemv, 1 = quantize, 2 = gemm, 3 = repack
+  mode: I32
+  f32_w: Ptr[F32]?
+  q_w: Ptr[U8]?
+  x: Ptr[F32]?
+  q_x: Ptr[U8]?
+  y: Ptr[F32]?
+  total_items: I32
+  cols: Usize
+  batch: Usize
+  chunk: I32
+  next_item: AtomicI32
+  qx_buf: Slice[U8]
+  closed: Bool
+
+  def initialize(threads: I32)
+    @mtx = Mutex.new()
+    @cv_done = CondVar.new()
+    @workers = Array[Thread].new()
+    @worker_mtxs = Array[Mutex].new()
+    @worker_cvs = Array[CondVar].new()
+    @worker_gens = StaticArray[I32, 64].zero()
+    @worker_stops = StaticArray[Bool, 64].zero()
+    @active_workers = 0
+    @active_slots = 1
+    @auto_cap = true
+    @job_kind = 0
+    @mode = 0
+    @f32_w = nil
+    @q_w = nil
+    @x = nil
+    @q_x = nil
+    @y = nil
+    @total_items = 0
+    @cols = 0
+    @batch = 1
+    @chunk = 64
+    @next_item = AtomicI32.new(0)
+    @qx_buf = Heap.alloc_slice[U8](1)
+    @closed = false
+
+    nw = threads
+    if nw > 64
+      nw = 64
+    end
+    if nw > 1
+      self_ref = self
+      spawned: I32 = 0
+      while spawned < nw - 1
+        @worker_mtxs.push(Mutex.new())
+        @worker_cvs.push(CondVar.new())
+        wid = spawned
+        h = thread.spawn(fn() do
+          self_ref.worker_loop(wid)
+        end)
+        @workers.push(h)
+        spawned += 1
+      end
+    end
+  end
+
+  def set_auto_cap(enable: Bool) -> Void
+    @auto_cap = enable
+  end
+
+  def run_slice() -> Void
+    tot = @total_items
+    ch = @chunk
+    fw_opt = @f32_w
+    qw_opt = @q_w
+    x_opt = @x
+    qx_opt = @q_x
+    y_opt = @y
+    while true
+      i0 = @next_item.fetch_add(ch)
+      if i0 >= tot
+        break
+      end
+      i1 = i0 + ch
+      if i1 > tot
+        i1 = tot
+      end
+      if @job_kind == 0
+        if fw_opt != nil and qw_opt != nil and x_opt != nil and qx_opt != nil and y_opt != nil
+          gemv_exec_range(@mode, fw_opt, qw_opt, x_opt, qx_opt, y_opt, i0.to_usize, i1.to_usize, @cols)
+        end
+      elsif @job_kind == 2
+        if fw_opt != nil and qw_opt != nil and x_opt != nil and qx_opt != nil and y_opt != nil
+          gemm_exec_range(@mode, fw_opt, qw_opt, x_opt, qx_opt, y_opt, i0.to_usize, i1.to_usize, @batch, @total_items.to_usize, @cols)
+        end
+      elsif @job_kind == 3
+        if qx_opt != nil and qw_opt != nil
+          repack_exec_range(@mode, qx_opt, qw_opt, i0.to_usize, i1.to_usize)
+        end
+      else
+        if fw_opt != nil and qw_opt != nil
+          quant_exec_range(@mode, fw_opt, qw_opt, i0.to_usize, i1.to_usize)
+        end
+      end
+    end
+  end
+
+  def worker_loop(wid: I32) -> Void
+    widx = wid.to_usize
+    wm = @worker_mtxs[widx]
+    wc = @worker_cvs[widx]
+    local_gen: I32 = 0
+    while true
+      wm.lock()
+      while !@worker_stops[widx] and @worker_gens[widx] == local_gen
+        wc.wait(wm)
+      end
+      if @worker_stops[widx]
+        wm.unlock()
+        break
+      end
+      local_gen = @worker_gens[widx]
+      wm.unlock()
+
+      self.run_slice()
+
+      @mtx.lock()
+      @active_workers -= 1
+      if @active_workers == 0
+        @cv_done.signal()
+      end
+      @mtx.unlock()
+    end
+  end
+
+  def pick_active_slots(job_kind: I32, mode: I32, total_items: I32, cols: Usize, batch: Usize) -> I32
+    max_slots = @workers.len.to_i32 + 1
+    if max_slots <= 1 or !@auto_cap
+      return max_slots
+    end
+    cap = max_slots
+    if job_kind == 0
+      wb = quant_byte_count(mode, total_items.to_usize * cols)
+      if wb <= 12582912
+        cap = 8
+      elsif wb <= 25165824
+        cap = 16
+      end
+    elsif job_kind == 2
+      wb = quant_byte_count(mode, total_items.to_usize * cols)
+      if wb * batch <= 100663296
+        cap = 16
+      end
+    else
+      if total_items <= 65536
+        cap = 16
+      end
+    end
+    if cap > max_slots
+      cap = max_slots
+    end
+    if cap < 1
+      cap = 1
+    end
+    cap
+  end
+
+  def ensure_qx_cap(needed: Usize) -> Ptr[U8]
+    if needed > @qx_buf.len
+      Heap.free_slice(@qx_buf)
+      @qx_buf = Heap.alloc_slice[U8](needed)
+    end
+    @qx_buf.ptr
+  end
+
+  def dispatch_job(job_kind: I32, mode: I32, f32_w: Ptr[F32], q_w: Ptr[U8], x: Ptr[F32], q_x: Ptr[U8], y: Ptr[F32], total_items: I32, cols: Usize, chunk: I32, batch: Usize = 1) -> Void
+    use_slots = self.pick_active_slots(job_kind, mode, total_items, cols, batch)
+    if use_slots <= 1 or total_items <= chunk
+      @job_kind = job_kind
+      @mode = mode
+      @f32_w = f32_w
+      @q_w = q_w
+      @x = x
+      @q_x = q_x
+      @y = y
+      @total_items = total_items
+      @cols = cols
+      @batch = batch
+      @chunk = total_items
+      @next_item.store(0)
+      self.run_slice()
+      return
+    end
+
+    @mtx.lock()
+    @job_kind = job_kind
+    @mode = mode
+    @f32_w = f32_w
+    @q_w = q_w
+    @x = x
+    @q_x = q_x
+    @y = y
+    @total_items = total_items
+    @cols = cols
+    @batch = batch
+    @chunk = chunk
+    @next_item.store(0)
+    @active_slots = use_slots
+    @active_workers = use_slots - 1
+    @mtx.unlock()
+
+    wi: I32 = 0
+    while wi < use_slots - 1
+      widx = wi.to_usize
+      @worker_mtxs[widx].lock()
+      @worker_gens[widx] += 1
+      @worker_cvs[widx].signal()
+      @worker_mtxs[widx].unlock()
+      wi += 1
+    end
+
+    self.run_slice()
+
+    @mtx.lock()
+    while @active_workers > 0
+      @cv_done.wait(@mtx)
+    end
+    @mtx.unlock()
+  end
+
+  def repack(mode: I32, src_q: Ptr[U8], n_elems: Usize, dst_rep: Ptr[U8]) -> Usize
+    n_blocks = n_elems / super_block_size
+    if n_blocks == 0
+      return 0
+    end
+    dummy_f = @qx_buf.ptr.as_ptr[F32]()
+    self.dispatch_job(3, mode, dummy_f, dst_rep, dummy_f, src_q, dummy_f, n_blocks.to_i32, 0, 64)
+    if mode == gemv_mode_q8k_rep or mode == gemv_mode_q8k
+      return n_blocks * rep_q8k_block_bytes
+    end
+    n_blocks * rep_q4k_block_bytes
+  end
+
+  def quantize(mode: I32, src: Ptr[F32], n_elems: Usize, dst: Ptr[U8]) -> Usize
+    n_blocks = quant_block_count(mode, n_elems)
+    if n_blocks == 0
+      return 0
+    end
+    chunk: I32 = 256
+    if mode == gemv_mode_q8k or mode == gemv_mode_q4k
+      chunk = 64
+    end
+    self.dispatch_job(1, mode, src, dst, src, dst, src, n_blocks.to_i32, 0, chunk)
+    quant_byte_count(mode, n_elems)
+  end
+
+  def gemv(mode: I32, f32_w: Ptr[F32], q_w: Ptr[U8], x: Ptr[F32], y: Ptr[F32], rows: Usize, cols: Usize) -> Void
+    qx_ptr = @qx_buf.ptr
+    if mode == gemv_mode_q8 or mode == gemv_mode_q4
+      qx_ptr = self.ensure_qx_cap((cols / quant_block_size) * q8_block_bytes)
+      _ = quantize_q8(x, cols, qx_ptr)
+    elsif mode == gemv_mode_q8k or mode == gemv_mode_q4k or mode == gemv_mode_q8k_rep or mode == gemv_mode_q4k_rep
+      qx_ptr = self.ensure_qx_cap((cols / super_block_size) * q8k_block_bytes)
+      _ = quantize_q8_k(x, cols, qx_ptr)
+    end
+    if rows < 128
+      gemv_exec_range(mode, f32_w, q_w, x, qx_ptr, y, 0, rows, cols)
+      return
+    end
+    self.dispatch_job(0, mode, f32_w, q_w, x, qx_ptr, y, rows.to_i32, cols, 64)
+  end
+
+  def gemm(mode: I32, f32_w: Ptr[F32], q_w: Ptr[U8], x_mat: Ptr[F32], y_mat: Ptr[F32], batch: Usize, rows: Usize, cols: Usize) -> Void
+    if batch == 0 or rows == 0 or cols == 0
+      return
+    end
+    if batch == 1
+      self.gemv(mode, f32_w, q_w, x_mat, y_mat, rows, cols)
+      return
+    end
+    total_x = batch * cols
+    qx_ptr = @qx_buf.ptr
+    if mode == gemv_mode_q8 or mode == gemv_mode_q4
+      qx_ptr = self.ensure_qx_cap((total_x / quant_block_size) * q8_block_bytes)
+      if total_x >= 8192
+        _ = self.quantize(gemv_mode_q8, x_mat, total_x, qx_ptr)
+      else
+        _ = quantize_q8(x_mat, total_x, qx_ptr)
+      end
+    elsif mode == gemv_mode_q8k or mode == gemv_mode_q4k or mode == gemv_mode_q8k_rep or mode == gemv_mode_q4k_rep
+      qx_ptr = self.ensure_qx_cap((total_x / super_block_size) * q8k_block_bytes)
+      if total_x >= 16384
+        _ = self.quantize(gemv_mode_q8k, x_mat, total_x, qx_ptr)
+      else
+        _ = quantize_q8_k(x_mat, total_x, qx_ptr)
+      end
+    end
+    if rows < 64
+      gemm_exec_range(mode, f32_w, q_w, x_mat, qx_ptr, y_mat, 0, rows, batch, rows, cols)
+      return
+    end
+    self.dispatch_job(2, mode, f32_w, q_w, x_mat, qx_ptr, y_mat, rows.to_i32, cols, 64, batch)
+  end
+
+  def shutdown() -> Void
+    if @closed
+      return
+    end
+    @closed = true
+    if @workers.len > 0
+      wi: Usize = 0
+      while wi < @workers.len
+        @worker_mtxs[wi].lock()
+        @worker_stops[wi] = true
+        @worker_cvs[wi].signal()
+        @worker_mtxs[wi].unlock()
+        wi += 1
+      end
+      hi: Usize = 0
+      while hi < @workers.len
+        _ = @workers[hi].join()
+        @worker_cvs[hi].destroy()
+        @worker_mtxs[hi].destroy()
+        hi += 1
+      end
+    end
+    Heap.free_slice(@qx_buf)
+    @cv_done.destroy()
+    @mtx.destroy()
+  end
+end
+
+def quantize_dispatch(mode: I32, src: Ptr[F32], n_elems: Usize, dst: Ptr[U8], threads: I32) -> Usize
+  n_blocks = quant_block_count(mode, n_elems)
+  if n_blocks == 0
+    return 0
+  end
+  if threads <= 1 or n_blocks < 256
+    quant_exec_range(mode, src, dst, 0, n_blocks)
+    return quant_byte_count(mode, n_elems)
+  end
+  pool = QuantPool.new(threads)
+  out_bytes = pool.quantize(mode, src, n_elems, dst)
+  pool.shutdown()
+  out_bytes
+end
+
+def repack_dispatch(mode: I32, src_q: Ptr[U8], n_elems: Usize, dst_rep: Ptr[U8], threads: I32) -> Usize
+  n_blocks = n_elems / super_block_size
+  if n_blocks == 0
+    return 0
+  end
+  if threads <= 1 or n_blocks < 256
+    repack_exec_range(mode, src_q, dst_rep, 0, n_blocks)
+    if mode == gemv_mode_q8k_rep or mode == gemv_mode_q8k
+      return n_blocks * rep_q8k_block_bytes
+    end
+    return n_blocks * rep_q4k_block_bytes
+  end
+  pool = QuantPool.new(threads)
+  out_bytes = pool.repack(mode, src_q, n_elems, dst_rep)
+  pool.shutdown()
+  out_bytes
+end
+
+def gemv_dispatch(mode: I32, f32_w: Ptr[F32], q_w: Ptr[U8], x: Ptr[F32], y: Ptr[F32], rows: Usize, cols: Usize, threads: I32) -> Void
+  pool = QuantPool.new(threads)
+  pool.gemv(mode, f32_w, q_w, x, y, rows, cols)
+  pool.shutdown()
+end
+
+def gemm_dispatch(mode: I32, f32_w: Ptr[F32], q_w: Ptr[U8], x_mat: Ptr[F32], y_mat: Ptr[F32], batch: Usize, rows: Usize, cols: Usize, threads: I32) -> Void
+  pool = QuantPool.new(threads)
+  pool.gemm(mode, f32_w, q_w, x_mat, y_mat, batch, rows, cols)
+  pool.shutdown()
+end

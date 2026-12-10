@@ -1,0 +1,601 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Proleptic Gregorian Date, TimeOfDay, DateTime, Duration, RFC 3339, and HTTP-date.
+
+import "std/result" as result
+import "std/time" as std_time
+
+@[repr(I32)]
+enum Weekday
+  sunday = 0
+  monday = 1
+  tuesday = 2
+  wednesday = 3
+  thursday = 4
+  friday = 5
+  saturday = 6
+end
+
+struct IsoWeek
+  year: I32
+  week: I32
+
+  @[nogc]
+  def ==(other: IsoWeek) -> Bool
+    @year == other.year and @week == other.week
+  end
+end
+
+struct Date
+  year: I32
+  month: I32
+  day: I32
+
+  @[nogc]
+  def ==(other: Date) -> Bool
+    @year == other.year and @month == other.month and @day == other.day
+  end
+end
+
+struct TimeOfDay
+  hour: I32
+  minute: I32
+  second: I32
+  ms: I32
+
+  @[nogc]
+  def ==(other: TimeOfDay) -> Bool
+    @hour == other.hour and @minute == other.minute and @second == other.second and @ms == other.ms
+  end
+end
+
+struct Duration
+  total_ms: I64
+
+  @[nogc]
+  def as_ms() -> I64
+    @total_ms
+  end
+
+  @[nogc]
+  def as_seconds() -> I64
+    @total_ms / 1000
+  end
+
+  @[nogc]
+  def add(other: Duration) -> Duration
+    Duration.new(@total_ms + other.total_ms)
+  end
+
+  @[nogc]
+  def sub(other: Duration) -> Duration
+    Duration.new(@total_ms - other.total_ms)
+  end
+
+  @[nogc]
+  def neg() -> Duration
+    Duration.new(-@total_ms)
+  end
+
+  @[nogc]
+  def ==(other: Duration) -> Bool
+    @total_ms == other.total_ms
+  end
+end
+
+@[nogc]
+def duration_ms(ms: I64) -> Duration
+  Duration.new(ms)
+end
+
+@[nogc]
+def duration_seconds(secs: I64) -> Duration
+  Duration.new(secs * 1000)
+end
+
+@[nogc]
+def duration_minutes(mins: I64) -> Duration
+  Duration.new(mins * 60000)
+end
+
+@[nogc]
+def duration_hours(hours: I64) -> Duration
+  Duration.new(hours * 3600000)
+end
+
+@[nogc]
+def duration_days(days: I64) -> Duration
+  Duration.new(days * 86400000)
+end
+
+struct DateTime
+  year: I32
+  month: I32
+  day: I32
+  hour: I32
+  minute: I32
+  second: I32
+  ms: I32
+  offset_sec: I32
+
+  @[nogc]
+  def date() -> Date
+    Date.new(@year, @month, @day)
+  end
+
+  @[nogc]
+  def time() -> TimeOfDay
+    TimeOfDay.new(@hour, @minute, @second, @ms)
+  end
+
+  @[nogc]
+  def ==(other: DateTime) -> Bool
+    @year == other.year and @month == other.month and @day == other.day and \
+      @hour == other.hour and @minute == other.minute and @second == other.second and \
+      @ms == other.ms and @offset_sec == other.offset_sec
+  end
+end
+
+@[nogc]
+def is_leap_year(year: I32) -> Bool
+  (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+end
+
+@[nogc]
+def days_in_month(year: I32, month: I32) -> I32
+  if month == 1 or month == 3 or month == 5 or month == 7 or month == 8 or month == 10 or month == 12
+    return 31
+  end
+  if month == 4 or month == 6 or month == 9 or month == 11
+    return 30
+  end
+  if month == 2
+    if is_leap_year(year)
+      return 29
+    end
+    return 28
+  end
+  0
+end
+
+@[nogc]
+def is_valid_date(year: I32, month: I32, day: I32) -> Bool
+  if month < 1 or month > 12
+    return false
+  end
+  dim = days_in_month(year, month)
+  day >= 1 and day <= dim
+end
+
+@[nogc]
+def is_valid_time(hour: I32, minute: I32, second: I32, ms: I32) -> Bool
+  hour >= 0 and hour <= 23 and minute >= 0 and minute <= 59 and \
+    second >= 0 and second <= 59 and ms >= 0 and ms <= 999
+end
+
+def make_date(year: I32, month: I32, day: I32) -> Result[Date, String]
+  if !is_valid_date(year, month, day)
+    return Result[Date, String].err("invalid calendar date #{year}-#{month}-#{day}")
+  end
+  Result[Date, String].ok(Date.new(year, month, day))
+end
+
+def make_time(hour: I32, minute: I32, second: I32, ms: I32 = 0) -> Result[TimeOfDay, String]
+  if !is_valid_time(hour, minute, second, ms)
+    return Result[TimeOfDay, String].err("invalid time #{hour}:#{minute}:#{second}.#{ms}")
+  end
+  Result[TimeOfDay, String].ok(TimeOfDay.new(hour, minute, second, ms))
+end
+
+def make_datetime(
+  year: I32,
+  month: I32,
+  day: I32,
+  hour: I32,
+  minute: I32,
+  second: I32,
+  ms: I32 = 0,
+  offset_sec: I32 = 0
+) -> Result[DateTime, String]
+  if !is_valid_date(year, month, day)
+    return Result[DateTime, String].err("invalid calendar date #{year}-#{month}-#{day}")
+  end
+  if !is_valid_time(hour, minute, second, ms)
+    return Result[DateTime, String].err("invalid time #{hour}:#{minute}:#{second}.#{ms}")
+  end
+  if offset_sec < -86399 or offset_sec > 86399
+    return Result[DateTime, String].err("invalid UTC offset seconds #{offset_sec}")
+  end
+  Result[DateTime, String].ok(DateTime.new(year, month, day, hour, minute, second, ms, offset_sec))
+end
+
+def datetime_from_parts(d: Date, t: TimeOfDay, offset_sec: I32 = 0) -> Result[DateTime, String]
+  make_datetime(d.year, d.month, d.day, t.hour, t.minute, t.second, t.ms, offset_sec)
+end
+
+@[nogc]
+def days_from_civil(year: I32, month: I32, day: I32) -> I64
+  y: I64 = year.to_i64
+  if month <= 2
+    y -= 1
+  end
+  era: I64 = 0
+  if y >= 0
+    era = y / 400
+  else
+    era = (y - 399) / 400
+  end
+  yoe = y - era * 400
+  m_adj: I64 = 0
+  if month > 2
+    m_adj = month.to_i64 - 3
+  else
+    m_adj = month.to_i64 + 9
+  end
+  doy = (153 * m_adj + 2) / 5 + day.to_i64 - 1
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+end
+
+@[nogc]
+def civil_from_days(days: I64) -> Date
+  z = days + 719468
+  era: I64 = 0
+  if z >= 0
+    era = z / 146097
+  else
+    era = (z - 146096) / 146097
+  end
+  doe = z - era * 146097
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  y = yoe + era * 400
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  mp = (5 * doy + 2) / 153
+  d = doy - (153 * mp + 2) / 5 + 1
+  m: I64 = 0
+  if mp < 10
+    m = mp + 3
+  else
+    m = mp - 9
+  end
+  if m <= 2
+    y += 1
+  end
+  Date.new(y.to_i32, m.to_i32, d.to_i32)
+end
+
+@[nogc]
+def weekday_from_days(days: I64) -> Weekday
+  # 1970-01-01 (day 0) was Thursday (4)
+  w = ((days + 4) % 7 + 7) % 7
+  Weekday.from_raw(w.to_i32)
+end
+
+@[nogc]
+def weekday(d: Date) -> Weekday
+  weekday_from_days(days_from_civil(d.year, d.month, d.day))
+end
+
+@[nogc]
+def datetime_weekday(dt: DateTime) -> Weekday
+  weekday(dt.date())
+end
+
+@[nogc]
+def day_of_year(d: Date) -> I32
+  acc: I32 = 0
+  m: I32 = 1
+  while m < d.month
+    acc += days_in_month(d.year, m)
+    m += 1
+  end
+  acc + d.day
+end
+
+@[nogc]
+def iso_week(d: Date) -> IsoWeek
+  wd = weekday(d).to_i32
+  iso_dow: I64 = wd.to_i64
+  if iso_dow == 0
+    iso_dow = 7
+  end
+  days = days_from_civil(d.year, d.month, d.day)
+  thu_days = days + (4 - iso_dow)
+  thu = civil_from_days(thu_days)
+  thu_doy = day_of_year(thu)
+  wk = (thu_doy - 1) / 7 + 1
+  IsoWeek.new(thu.year, wk)
+end
+
+@[nogc]
+def from_unix_ms(ms: I64, offset_sec: I32 = 0) -> DateTime
+  utc_sec = ms / 1000
+  rem_ms = ms % 1000
+  if rem_ms < 0
+    rem_ms += 1000
+    utc_sec -= 1
+  end
+  local_sec = utc_sec + offset_sec.to_i64
+  days = local_sec / 86400
+  sec_of_day = local_sec % 86400
+  if sec_of_day < 0
+    sec_of_day += 86400
+    days -= 1
+  end
+  d = civil_from_days(days)
+  hour = (sec_of_day / 3600).to_i32
+  minute = ((sec_of_day % 3600) / 60).to_i32
+  second = (sec_of_day % 60).to_i32
+  DateTime.new(d.year, d.month, d.day, hour, minute, second, rem_ms.to_i32, offset_sec)
+end
+
+@[nogc]
+def to_unix_ms(dt: DateTime) -> I64
+  days = days_from_civil(dt.year, dt.month, dt.day)
+  local_sec = days * 86400 + dt.hour.to_i64 * 3600 + dt.minute.to_i64 * 60 + dt.second.to_i64
+  utc_sec = local_sec - dt.offset_sec.to_i64
+  utc_sec * 1000 + dt.ms.to_i64
+end
+
+@[nogc]
+def to_utc(dt: DateTime) -> DateTime
+  if dt.offset_sec == 0
+    return dt
+  end
+  from_unix_ms(to_unix_ms(dt), 0)
+end
+
+@[nogc]
+def with_offset(dt: DateTime, offset_sec: I32) -> DateTime
+  from_unix_ms(to_unix_ms(dt), offset_sec)
+end
+
+@[nogc]
+def add_seconds(dt: DateTime, secs: I64) -> DateTime
+  from_unix_ms(to_unix_ms(dt) + secs * 1000, dt.offset_sec)
+end
+
+@[nogc]
+def add_days(dt: DateTime, days: I64) -> DateTime
+  from_unix_ms(to_unix_ms(dt) + days * 86400000, dt.offset_sec)
+end
+
+@[nogc]
+def add_days_date(d: Date, days: I64) -> Date
+  civil_from_days(days_from_civil(d.year, d.month, d.day) + days)
+end
+
+@[nogc]
+def add_duration(dt: DateTime, dur: Duration) -> DateTime
+  from_unix_ms(to_unix_ms(dt) + dur.total_ms, dt.offset_sec)
+end
+
+@[nogc]
+def diff(a: DateTime, b: DateTime) -> Duration
+  Duration.new(to_unix_ms(a) - to_unix_ms(b))
+end
+
+@[nogc]
+def now_utc() -> DateTime
+  from_unix_ms(std_time.now_ms(), 0)
+end
+
+def parse_fixed_digits(s: String, pos: Usize, count: Usize) -> I32?
+  if pos + count > s.len
+    return nil
+  end
+  acc: I32 = 0
+  i: Usize = 0
+  while i < count
+    c = s[pos + i]
+    if c < '0' or c > '9'
+      return nil
+    end
+    acc = acc * 10 + (c - '0').to_i32
+    i += 1
+  end
+  acc
+end
+
+def parse_rfc3339(s: String) -> Result[DateTime, String]
+  if s.len < 20
+    return Result[DateTime, String].err("rfc3339: input too short")
+  end
+  year_opt = parse_fixed_digits(s, 0, 4)
+  if year_opt == nil or s[4] != '-'
+    return Result[DateTime, String].err("rfc3339: invalid year")
+  end
+  month_opt = parse_fixed_digits(s, 5, 2)
+  if month_opt == nil or s[7] != '-'
+    return Result[DateTime, String].err("rfc3339: invalid month")
+  end
+  day_opt = parse_fixed_digits(s, 8, 2)
+  if day_opt == nil
+    return Result[DateTime, String].err("rfc3339: invalid day")
+  end
+  sep = s[10]
+  if sep != 'T' and sep != 't' and sep != ' '
+    return Result[DateTime, String].err("rfc3339: expected date/time separator")
+  end
+  hour_opt = parse_fixed_digits(s, 11, 2)
+  if hour_opt == nil or s[13] != ':'
+    return Result[DateTime, String].err("rfc3339: invalid hour")
+  end
+  min_opt = parse_fixed_digits(s, 14, 2)
+  if min_opt == nil or s[16] != ':'
+    return Result[DateTime, String].err("rfc3339: invalid minute")
+  end
+  sec_opt = parse_fixed_digits(s, 17, 2)
+  if sec_opt == nil
+    return Result[DateTime, String].err("rfc3339: invalid second")
+  end
+
+  year: I32 = year_opt
+  month: I32 = month_opt
+  day: I32 = day_opt
+  hour: I32 = hour_opt
+  minute: I32 = min_opt
+  second: I32 = sec_opt
+
+  pos: Usize = 19
+  ms: I32 = 0
+  if pos < s.len and s[pos] == '.'
+    pos += 1
+    frac_digits: Usize = 0
+    weights: StaticArray[I32, 3] = [100, 10, 1]
+    while pos < s.len and s[pos] >= '0' and s[pos] <= '9'
+      if frac_digits < 3
+        ms += (s[pos] - '0').to_i32 * weights[frac_digits]
+      end
+      frac_digits += 1
+      pos += 1
+    end
+    if frac_digits == 0
+      return Result[DateTime, String].err("rfc3339: expected fractional digits after '.'")
+    end
+  end
+
+  if pos >= s.len
+    return Result[DateTime, String].err("rfc3339: missing timezone offset")
+  end
+  offset_sec: I32 = 0
+  tz = s[pos]
+  if tz == 'Z' or tz == 'z'
+    pos += 1
+  elsif tz == '+' or tz == '-'
+    if pos + 6 > s.len or s[pos + 3] != ':'
+      return Result[DateTime, String].err("rfc3339: invalid timezone offset format")
+    end
+    oh_opt = parse_fixed_digits(s, pos + 1, 2)
+    om_opt = parse_fixed_digits(s, pos + 4, 2)
+    if oh_opt == nil or om_opt == nil
+      return Result[DateTime, String].err("rfc3339: invalid timezone offset digits")
+    end
+    oh: I32 = oh_opt
+    om: I32 = om_opt
+    if oh > 23 or om > 59
+      return Result[DateTime, String].err("rfc3339: timezone offset out of range")
+    end
+    offset_sec = oh * 3600 + om * 60
+    if tz == '-'
+      offset_sec = -offset_sec
+    end
+    pos += 6
+  else
+    return Result[DateTime, String].err("rfc3339: invalid timezone indicator")
+  end
+
+  if pos != s.len
+    return Result[DateTime, String].err("rfc3339: trailing characters")
+  end
+  make_datetime(year, month, day, hour, minute, second, ms, offset_sec)
+end
+
+def pad_u32(val: I64, width: Usize) -> String
+  buf = Array[U8].new()
+  v = val
+  if v < 0
+    v = -v
+  end
+  rev = Array[U8].new()
+  if v == 0
+    rev.push('0')
+  else
+    while v > 0
+      rev.push('0' + (v % 10).to_u8)
+      v /= 10
+    end
+  end
+  while rev.len + buf.len < width
+    buf.push('0')
+  end
+  i = rev.len
+  while i > 0
+    i -= 1
+    buf.push(rev[i])
+  end
+  buf.as_slice.to_string
+end
+
+def format_year4(year: I32) -> String
+  if year < 0
+    return "-" + pad_u32(-(year.to_i64), 4)
+  end
+  pad_u32(year.to_i64, 4)
+end
+
+def format_rfc3339(dt: DateTime) -> String
+  base = "#{format_year4(dt.year)}-#{pad_u32(dt.month.to_i64, 2)}-#{pad_u32(dt.day.to_i64, 2)}T#{pad_u32(dt.hour.to_i64, 2)}:#{pad_u32(dt.minute.to_i64, 2)}:#{pad_u32(dt.second.to_i64, 2)}"
+  if dt.ms > 0
+    base = base + ".#{pad_u32(dt.ms.to_i64, 3)}"
+  end
+  if dt.offset_sec == 0
+    return base + "Z"
+  end
+  sign = "+"
+  abs_sec = dt.offset_sec.to_i64
+  if abs_sec < 0
+    sign = "-"
+    abs_sec = -abs_sec
+  end
+  total_min = abs_sec / 60
+  oh = total_min / 60
+  om = total_min % 60
+  base + "#{sign}#{pad_u32(oh, 2)}:#{pad_u32(om, 2)}"
+end
+
+def weekday_short_name(w: Weekday) -> String
+  match w
+  when .sunday
+    "Sun"
+  when .monday
+    "Mon"
+  when .tuesday
+    "Tue"
+  when .wednesday
+    "Wed"
+  when .thursday
+    "Thu"
+  when .friday
+    "Fri"
+  when .saturday
+    "Sat"
+  end
+end
+
+def month_short_name(m: I32) -> String
+  if m == 1
+    return "Jan"
+  elsif m == 2
+    return "Feb"
+  elsif m == 3
+    return "Mar"
+  elsif m == 4
+    return "Apr"
+  elsif m == 5
+    return "May"
+  elsif m == 6
+    return "Jun"
+  elsif m == 7
+    return "Jul"
+  elsif m == 8
+    return "Aug"
+  elsif m == 9
+    return "Sep"
+  elsif m == 10
+    return "Oct"
+  elsif m == 11
+    return "Nov"
+  elsif m == 12
+    return "Dec"
+  end
+  "Inv"
+end
+
+def format_http_date(dt: DateTime) -> String
+  u = to_utc(dt)
+  wname = weekday_short_name(weekday(u.date()))
+  mname = month_short_name(u.month)
+  "#{wname}, #{pad_u32(u.day.to_i64, 2)} #{mname} #{format_year4(u.year)} #{pad_u32(u.hour.to_i64, 2)}:#{pad_u32(u.minute.to_i64, 2)}:#{pad_u32(u.second.to_i64, 2)} GMT"
+end

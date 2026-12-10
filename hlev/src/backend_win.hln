@@ -1,0 +1,270 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Windows IOCP and WSAPoll backend for hlev.
+
+import "types"
+import "os"
+
+@[cfg(os = "windows")]
+@[repr(C)]
+struct HlevWsaPollFd
+  fd: U64
+  events: I16
+  revents: I16
+  pad0: I32
+end
+
+@[cfg(os = "windows")]
+static_assert(sizeof[HlevWsaPollFd]() == 16, "WSAPOLLFD must be 16 bytes")
+
+@[cfg(os = "windows")]
+const win_pollrdnorm: I16 = 0x100
+@[cfg(os = "windows")]
+const win_pollout: I16 = 0x10
+@[cfg(os = "windows")]
+const win_pollerr: I16 = 0x1
+@[cfg(os = "windows")]
+const win_pollhup: I16 = 0x2
+@[cfg(os = "windows")]
+const win_poll_in_flags: I16 = 0x100
+@[cfg(os = "windows")]
+const win_poll_out_flags: I16 = 0x10
+@[cfg(os = "windows")]
+const win_infinite: U32 = 0xFFFFFFFF
+
+@[cfg(os = "windows")]
+extern "winapi" def win_create_iocp(file_h: I64, existing: I64, key: Usize, threads: U32) -> I64 = "CreateIoCompletionPort"
+@[cfg(os = "windows")]
+extern "winapi" def win_get_queued_cs(port: I64, bytes: Ptr[U32], key: Ptr[Usize], ov: Ptr[Ptr[Void]?], timeout_ms: U32) -> I32 = "GetQueuedCompletionStatus"
+@[cfg(os = "windows")]
+extern "winapi" def win_post_queued_cs(port: I64, bytes: U32, key: Usize, ov: Ptr[Void]?) -> I32 = "PostQueuedCompletionStatus"
+@[cfg(os = "windows")]
+extern "winapi" def win_close_handle(h: I64) -> I32 = "CloseHandle"
+@[cfg(os = "windows")]
+extern "winapi" def win_wsa_poll(fds: Ptr[HlevWsaPollFd], nfds: U32, timeout_ms: I32) -> I32 = "WSAPoll"
+
+@[cfg(os = "windows")]
+@[nogc]
+def win_mask_from_hlev(events: I32) -> I16
+  m: I16 = 0
+  if (events & types.hlev_readable) != 0
+    m = (m.to_i32 | win_poll_in_flags.to_i32).to_i16
+  end
+  if (events & types.hlev_writable) != 0
+    m = (m.to_i32 | win_poll_out_flags.to_i32).to_i16
+  end
+  m
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_mask_from_win(revents: I16) -> I32
+  r = revents.to_i32
+  out: I32 = 0
+  if (r & win_pollrdnorm.to_i32) != 0
+    out = out | types.hlev_readable
+  end
+  if (r & win_pollout.to_i32) != 0
+    out = out | types.hlev_writable
+  end
+  if (r & win_pollerr.to_i32) != 0
+    out = out | types.hlev_err
+  end
+  if (r & win_pollhup.to_i32) != 0
+    out = out | types.hlev_hup | types.hlev_readable
+  end
+  out
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_backend_open(lp: Ptr[HlevLoop]) -> I32
+  if os.hlev_os_net_init() != types.hlev_ok
+    return types.hlev_err_io
+  end
+  iocp = win_create_iocp(-1, 0, 0, 0)
+  if iocp == 0
+    return types.hlev_err_io
+  end
+  lp.backend_fd = iocp
+  lp.wake_rx = types.hlev_invalid_fd
+  lp.wake_tx = types.hlev_invalid_fd
+  lp.wake_port = 0
+  types.hlev_ok
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def win_ensure_wake_pair(lp: Ptr[HlevLoop]) -> I32
+  if lp.wake_rx >= 0 and lp.wake_tx >= 0 and lp.wake_port != 0
+    return types.hlev_ok
+  end
+  rx = os.hlev_os_udp_bind("127.0.0.1", 0)
+  if rx < 0
+    return types.hlev_err_io
+  end
+  port = os.hlev_os_sock_local_port(rx)
+  if port == 0
+    os.hlev_os_sock_close(rx)
+    return types.hlev_err_io
+  end
+  tx = os.hlev_os_udp_bind("127.0.0.1", 0)
+  if tx < 0
+    os.hlev_os_sock_close(rx)
+    return types.hlev_err_io
+  end
+  lp.wake_rx = rx
+  lp.wake_tx = tx
+  lp.wake_port = port
+  types.hlev_ok
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_backend_close(lp: Ptr[HlevLoop]) -> Void
+  if lp.wake_rx >= 0
+    os.hlev_os_sock_close(lp.wake_rx)
+    lp.wake_rx = types.hlev_invalid_fd
+  end
+  if lp.wake_tx >= 0
+    os.hlev_os_sock_close(lp.wake_tx)
+    lp.wake_tx = types.hlev_invalid_fd
+  end
+  lp.wake_port = 0
+  if lp.backend_fd != 0 and lp.backend_fd != types.hlev_invalid_fd
+    _ = win_close_handle(lp.backend_fd)
+    lp.backend_fd = types.hlev_invalid_fd
+  end
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_backend_notify(lp: Ptr[HlevLoop]) -> I32
+  if lp.backend_fd == 0 or lp.backend_fd == types.hlev_invalid_fd
+    return types.hlev_err_closed
+  end
+  _ = win_post_queued_cs(lp.backend_fd, 0, 1, nil)
+  if lp.wake_tx >= 0 and lp.wake_port != 0
+    b: U8 = 1
+    _ = os.hlev_os_udp_send(lp.wake_tx, "127.0.0.1", lp.wake_port, &b, 1)
+  end
+  types.hlev_ok
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_backend_poll_update(lp: Ptr[HlevLoop], poll: Ptr[HlevPoll], _events: I32, _is_add: Bool) -> I32
+  if poll.fd < 0
+    return types.hlev_err_inval
+  end
+  win_ensure_wake_pair(lp)
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_backend_poll_remove(_lp: Ptr[HlevLoop], _poll: Ptr[HlevPoll]) -> I32
+  types.hlev_ok
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def win_drain_iocp(iocp: I64, timeout_ms: U32) -> Void
+  bytes: U32 = 0
+  key: Usize = 0
+  ov: Ptr[Void]? = nil
+  if timeout_ms != 0
+    _ = win_get_queued_cs(iocp, &bytes, &key, &ov, timeout_ms)
+  end
+  while win_get_queued_cs(iocp, &bytes, &key, &ov, 0) != 0
+  end
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def win_drain_wake_sock(rx: I64) -> Void
+  buf = StaticArray[U8, 64].zero()
+  while os.hlev_os_udp_recv(rx, &buf[0], 64, nil) > 0
+  end
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_backend_wait(lp: Ptr[HlevLoop], timeout_ms: I32) -> I32
+  if lp.backend_fd == 0 or lp.backend_fd == types.hlev_invalid_fd
+    return types.hlev_err_closed
+  end
+  if lp.active_polls == 0 or lp.polls_head == nil
+    wait_u: U32 = win_infinite
+    if timeout_ms >= 0
+      wait_u = timeout_ms.to_u32
+    end
+    win_drain_iocp(lp.backend_fd, wait_u)
+    lp.time_ms = os.hlev_os_now_ms()
+    return types.hlev_ok
+  end
+
+  win_drain_iocp(lp.backend_fd, 0)
+
+  fds = StaticArray[HlevWsaPollFd, 64].zero()
+  ptrs = StaticArray[Ptr[HlevPoll]?, 64].zero()
+  nfds: U32 = 0
+  has_wake = false
+  if lp.wake_rx >= 0
+    fds[0].fd = lp.wake_rx.to_u64
+    fds[0].events = win_poll_in_flags
+    fds[0].revents = 0
+    ptrs[0] = nil
+    nfds = 1
+    has_wake = true
+  end
+
+  cur = lp.polls_head
+  while cur != nil and nfds < 64
+    p = cur
+    if (p.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed)) == types.hlev_flag_active and p.fd >= 0 and p.events != 0
+      fds[nfds].fd = p.fd.to_u64
+      fds[nfds].events = win_mask_from_hlev(p.events)
+      fds[nfds].revents = 0
+      ptrs[nfds] = p
+      nfds += 1
+    end
+    cur = p.next_node
+  end
+
+  if nfds == 0
+    lp.time_ms = os.hlev_os_now_ms()
+    return types.hlev_ok
+  end
+
+  rc = win_wsa_poll(&fds[0], nfds, timeout_ms)
+  lp.time_ms = os.hlev_os_now_ms()
+  if rc < 0
+    return types.hlev_err_io
+  end
+  if has_wake and fds[0].revents != 0 and lp.wake_rx >= 0
+    win_drain_wake_sock(lp.wake_rx)
+  end
+
+  start_idx: U32 = 0
+  if has_wake
+    start_idx = 1
+  end
+  i: U32 = start_idx
+  while i < nfds
+    p_opt = ptrs[i]
+    if fds[i].revents != 0 and p_opt != nil
+      p: Ptr[HlevPoll] = p_opt
+      active_ok = (p.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed)) == types.hlev_flag_active
+      if active_ok and p.cb.to_usize != 0
+        rev = hlev_mask_from_win(fds[i].revents)
+        if rev != 0
+          f = p.cb
+          f(p.as_ptr[Void](), types.hlev_ok, rev, p.hdr.user_data)
+        end
+      end
+    end
+    i += 1
+  end
+  types.hlev_ok
+end

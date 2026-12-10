@@ -1,0 +1,1005 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Interactive pure-H GUI, Vulkan 3D, Shaders & Physics showcase (`hlgui-demo`).
+# Powered by hlwin (Wayland + XWayland/X11), hlgraphics (2D SDF/FreeType + Vulkan 3D),
+# and hlshaders (Cook-Torrance PBR, Raymarched Liquid Metaballs, Gerstner Ocean, Verlet Cloth).
+
+import "std/env" as env
+import "hlgraphics/color"
+import "hlgraphics/font"
+import "hlgraphics/canvas"
+import "hlgraphics/gpu"
+import "hlgraphics/render3d"
+import "hlgraphics/vk"
+import "hlshaders/spv_pack"
+import "hlshaders/materials"
+import "hlshaders/ocean"
+import "hlshaders/cloth"
+import "hlwin/events"
+import "hlwin/window"
+import "ui"
+
+@[repr(C)]
+struct Timespec
+  tv_sec: I64
+  tv_nsec: I64
+end
+
+extern "C" def demo_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def demo_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def demo_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
+extern "C" def demo_clock_gettime(clk_id: I32, ts: Ptr[Timespec]) -> I32 = "clock_gettime"
+
+def now_us() -> I64
+  ts = Timespec.zero()
+  _ = demo_clock_gettime(1, &ts)
+  ts.tv_sec * 1000000 + ts.tv_nsec / 1000
+end
+
+def now_ms() -> I64
+  now_us() / 1000
+end
+
+# Helper to build custom hlshaders Vulkan pipelines cleanly on top of hlgraphics/vk
+struct ShaderPipelines
+  pipe_pbr: U64
+  pipe_pbr_twosided: U64
+  pipe_fluid: U64
+  pipe_ocean: U64
+  ready: Bool
+end
+
+def shader_pipelines_init(vkc: Ptr[VkRenderer3D], sp: Ptr[ShaderPipelines]) -> Bool
+  sp.* = ShaderPipelines.zero()
+  if !vkc.ready
+    return false
+  end
+
+  # 1. Cook-Torrance GGX PBR (back-face culled for solid meshes + two-sided for cloth)
+  pv_len = hlsh_pbr_vert_len()
+  pf_len = hlsh_pbr_frag_len()
+  pvb = demo_calloc(pv_len, 4)
+  pfb = demo_calloc(pf_len, 4)
+  if pvb != nil and pfb != nil
+    hlsh_fill_pbr_vert(bitcast[Ptr[U32]](pvb))
+    hlsh_fill_pbr_frag(bitcast[Ptr[U32]](pfb))
+    _ = vk3d_create_shader_pipeline(vkc, bitcast[Ptr[U32]](pvb), pv_len, bitcast[Ptr[U32]](pfb), pf_len, 3, 2, true, true, &sp.pipe_pbr)
+    _ = vk3d_create_shader_pipeline(vkc, bitcast[Ptr[U32]](pvb), pv_len, bitcast[Ptr[U32]](pfb), pf_len, 3, 0, true, true, &sp.pipe_pbr_twosided)
+  end
+  demo_free(pvb)
+  demo_free(pfb)
+
+  # 2. Full-screen 3D SDF Raymarched Liquid Mercury Metaballs
+  fv_len = hlsh_fullscreen_vert_len()
+  ff_len = hlsh_fluid_frag_len()
+  fvb = demo_calloc(fv_len, 4)
+  ffb = demo_calloc(ff_len, 4)
+  if fvb != nil and ffb != nil
+    hlsh_fill_fullscreen_vert(bitcast[Ptr[U32]](fvb))
+    hlsh_fill_fluid_frag(bitcast[Ptr[U32]](ffb))
+    _ = vk3d_create_shader_pipeline(vkc, bitcast[Ptr[U32]](fvb), fv_len, bitcast[Ptr[U32]](ffb), ff_len, 3, 0, false, false, &sp.pipe_fluid)
+  end
+  demo_free(fvb)
+  demo_free(ffb)
+
+  # 3. 4-Octave Gerstner Ocean Waves
+  ov_len = hlsh_ocean_vert_len()
+  of_len = hlsh_ocean_frag_len()
+  ovb = demo_calloc(ov_len, 4)
+  ofb = demo_calloc(of_len, 4)
+  if ovb != nil and ofb != nil
+    hlsh_fill_ocean_vert(bitcast[Ptr[U32]](ovb))
+    hlsh_fill_ocean_frag(bitcast[Ptr[U32]](ofb))
+    _ = vk3d_create_shader_pipeline(vkc, bitcast[Ptr[U32]](ovb), ov_len, bitcast[Ptr[U32]](ofb), of_len, 3, 0, true, true, &sp.pipe_ocean)
+  end
+  demo_free(ovb)
+  demo_free(ofb)
+
+  sp.ready = sp.pipe_pbr != 0 and sp.pipe_fluid != 0 and sp.pipe_ocean != 0
+  sp.ready
+end
+
+def shader_pipelines_destroy(vkc: Ptr[VkRenderer3D], sp: Ptr[ShaderPipelines]) -> Void
+  vk3d_destroy_shader_pipeline(vkc, sp.pipe_pbr)
+  vk3d_destroy_shader_pipeline(vkc, sp.pipe_pbr_twosided)
+  vk3d_destroy_shader_pipeline(vkc, sp.pipe_fluid)
+  vk3d_destroy_shader_pipeline(vkc, sp.pipe_ocean)
+  sp.* = ShaderPipelines.zero()
+end
+
+# Scene modes in Tab 0: 0=Liquid Metaballs, 1=Ocean Waves, 2=Cloth Physics, 3=PBR Mesh
+class DemoState
+  active_tab: I32
+  count: I32
+  dark_mode: Bool
+  show_metrics: Bool
+  accent_mix: F32
+  speed: F32
+  note: String
+  gpu_profile_idx: I32
+  backend_label: String
+  font_label: String
+  scale_pct: I32
+  explicit_sync: Bool
+  frames_rendered: I32
+  live_gpu: GpuInfo
+
+  # 3D & Shaders Lab state
+  scene_mode: I32
+  mesh_kind: MeshKind
+  mat_idx: I32
+  use_vulkan: Bool
+  vk_available: Bool
+  auto_orbit: Bool
+  wireframe: Bool
+  fx_param: F32
+  rough_param: F32
+  light_deg: F32
+  zoom_val: F32
+  yaw: F32
+  pitch: F32
+  sim_time: F32
+  dragging_3d: Bool
+  last_mouse_x: I32
+  last_mouse_y: I32
+  fps: I32
+  frame_ms_x10: I32
+  fps_frames: I32
+  fps_last_ms: I64
+  dt_sec: F32
+  pending_burst: Bool
+
+  def initialize()
+    @active_tab = 0
+    @count = 7
+    @dark_mode = true
+    @show_metrics = true
+    @accent_mix = 35.0.to_f32
+    @speed = 72.0.to_f32
+    @note = "Built in H: hlwin + hlgraphics + hlshaders"
+    @gpu_profile_idx = 0
+    @backend_label = "Headless"
+    @font_label = "Built-in 8x8"
+    @scale_pct = 100
+    @explicit_sync = false
+    @frames_rendered = 0
+    @live_gpu = GpuInfo.zero()
+
+    @scene_mode = 0 # Liquid Mercury Metaballs star scene
+    @mesh_kind = MeshKind.torus
+    @mat_idx = 0
+    @use_vulkan = true
+    @vk_available = false
+    @auto_orbit = true
+    @wireframe = false
+    @fx_param = 58.0.to_f32
+    @rough_param = 16.0.to_f32
+    @light_deg = 45.0.to_f32
+    @zoom_val = 32.0.to_f32
+    @yaw = 0.45.to_f32
+    @pitch = 0.28.to_f32
+    @sim_time = 1.8.to_f32
+    @dragging_3d = false
+    @last_mouse_x = 0
+    @last_mouse_y = 0
+    @fps = 60
+    @frame_ms_x10 = 160
+    @fps_frames = 0
+    @fps_last_ms = now_ms()
+    @dt_sec = 0.016.to_f32
+    @pending_burst = false
+  end
+
+  def active_gpu() -> GpuInfo
+    if @gpu_profile_idx == 1
+      g = gpu_classify_device(0x10DE, 0x2684, 2, 4, @explicit_sync)
+      g.vulkan_available = true
+      g.api_major = 1
+      g.api_minor = 3
+      g.device_name_len = gpu_copy_cstr_256(&g.device_name[0], "NVIDIA GeForce RTX 4090 (Profile)")
+      g.quirks.supports_wayland_wsi = true
+      g.quirks.supports_xlib_wsi = true
+      return g
+    elsif @gpu_profile_idx == 2
+      g = gpu_classify_device(0x8086, 0x56A0, 2, 6, @explicit_sync)
+      g.vulkan_available = true
+      g.api_major = 1
+      g.api_minor = 3
+      g.device_name_len = gpu_copy_cstr_256(&g.device_name[0], "Intel Arc A770 Graphics (Profile)")
+      g.quirks.supports_wayland_wsi = true
+      g.quirks.supports_xlib_wsi = true
+      return g
+    elsif @gpu_profile_idx == 3
+      g = gpu_classify_device(0x1002, 0x744C, 2, 3, @explicit_sync)
+      g.vulkan_available = true
+      g.api_major = 1
+      g.api_minor = 3
+      g.device_name_len = gpu_copy_cstr_256(&g.device_name[0], "AMD Radeon RX 7900 XTX (Profile)")
+      g.quirks.supports_wayland_wsi = true
+      g.quirks.supports_xlib_wsi = true
+      return g
+    elsif @gpu_profile_idx == 4
+      g = gpu_classify_device(0x106B, 0x0001, 1, 14, false)
+      g.vulkan_available = true
+      g.api_major = 1
+      g.api_minor = 2
+      g.device_name_len = gpu_copy_cstr_256(&g.device_name[0], "Apple M3 Max via MoltenVK (Profile)")
+      return g
+    end
+    @live_gpu
+  end
+end
+
+def demo_tint_mesh(mesh: Ptr[Mesh3D], r: F32, g: F32, b: F32) -> Void
+  tv_opt = mesh.tri_verts
+  if tv_opt == nil
+    return
+  end
+  tv: Ptr[Vertex3D] = tv_opt
+  i: U32 = 0
+  while i < mesh.tri_count
+    v = tv[i.to_usize]
+    v.cr = r
+    v.cg = g
+    v.cb = b
+    tv[i.to_usize] = v
+    i += 1
+  end
+  mesh.revision = mesh.revision + 1
+end
+
+def render_demo(
+  u: Ui,
+  st: DemoState,
+  mesh: Ptr[Mesh3D],
+  ocean_mesh: Ptr[Mesh3D],
+  cloth_mesh: Ptr[Mesh3D],
+  cloth_sim: Ptr[ClothSim],
+  vk3d: Ptr[VkRenderer3D],
+  sp: Ptr[ShaderPipelines],
+  cpu3d: Ptr[CpuRenderer3D],
+  ps: Ptr[ParticleSystem]
+) -> Bool
+  g = st.active_gpu()
+  vendor_str = gpu_vendor_name(g.vendor)
+  vendor_col = u.theme.accent
+  if g.vendor == GpuVendor.nvidia
+    vendor_col = u.theme.success
+  elsif g.vendor == GpuVendor.intel
+    vendor_col = color_from_hex(0x60A5FA)
+  elsif g.vendor == GpuVendor.amd
+    vendor_col = u.theme.danger
+  elsif g.vendor == GpuVendor.apple
+    vendor_col = color_from_hex(0xC084FC)
+  else
+    vendor_col = u.theme.warning
+  end
+
+  u.header_bar("hlgui", "hlwin + hlgraphics + hlshaders (Vulkan GPU)") do |bar|
+    theme_lbl = "Light"
+    if !st.dark_mode
+      theme_lbl = "Dark"
+    end
+    b1_w = canvas_measure_text_px(&bar.canvas, st.backend_label, 12, true) + 26
+    b2_w = canvas_measure_text_px(&bar.canvas, vendor_str, 12, true) + 26
+    b3_w = canvas_measure_text_px(&bar.canvas, theme_lbl, 12, true) + 22
+    if b3_w < 64
+      b3_w = 64
+    end
+    bar.push_right(b1_w + b2_w + b3_w + 16)
+    bar.badge(st.backend_label, u.theme.accent)
+    bar.badge(vendor_str, vendor_col)
+    if bar.compact_button(theme_lbl)
+      st.dark_mode = !st.dark_mode
+    end
+  end
+
+  tab_names = Array[String].new()
+  tab_names.push("Shaders & Physics")
+  tab_names.push("Interactive UI")
+  tab_names.push("GPU & WSI")
+  tab_names.push("Typography")
+  st.active_tab = u.tabs(tab_names, st.active_tab)
+
+  avail_w = u.available_width()
+  col_gap: I32 = 14
+  body_h = u.canvas.height - 178
+  if body_h < 420
+    body_h = 420
+  end
+  keep_animating = false
+
+  if st.active_tab == 0
+    vp_col_w = (avail_w * 58) / 100
+    ctrl_col_w = avail_w - col_gap - vp_col_w
+
+    u.columns(body_h, col_gap) do |row|
+      row.panel_w("Real-Time Vulkan Shader Viewport", vp_col_w, body_h) do |p|
+        vp_h = body_h - 76
+        if vp_h < 260
+          vp_h = 260
+        end
+        vp = p.viewport_box(0, vp_h)
+
+        in_vp = rect_contains(vp, p.input.mouse_x, p.input.mouse_y)
+        if in_vp and p.input.mouse_pressed
+          st.dragging_3d = true
+          st.last_mouse_x = p.input.mouse_x
+          st.last_mouse_y = p.input.mouse_y
+          particles_burst(ps, p.input.mouse_x.to_f32, p.input.mouse_y.to_f32, 22)
+          if st.scene_mode == 2
+            cloth_impulse(cloth_sim, 0.0.to_f32, 0.04.to_f32, 0.14.to_f32)
+          end
+        end
+        if !p.input.mouse_down
+          st.dragging_3d = false
+        end
+        if st.dragging_3d and p.input.mouse_down
+          dx = p.input.mouse_x - st.last_mouse_x
+          dy = p.input.mouse_y - st.last_mouse_y
+          st.yaw = st.yaw + dx.to_f32 * 0.012.to_f32
+          st.pitch = st.pitch + dy.to_f32 * 0.012.to_f32
+          if st.scene_mode == 2
+            cloth_impulse(cloth_sim, dx.to_f32 * 0.003.to_f32, 0.0.to_f32, dy.to_f32 * 0.004.to_f32)
+          end
+          st.last_mouse_x = p.input.mouse_x
+          st.last_mouse_y = p.input.mouse_y
+        end
+        if in_vp and p.input.scroll_y != 0
+          st.zoom_val = st.zoom_val + p.input.scroll_y.to_f32 * 2.5.to_f32
+          if st.zoom_val < 20.0.to_f32
+            st.zoom_val = 20.0.to_f32
+          elsif st.zoom_val > 60.0.to_f32
+            st.zoom_val = 60.0.to_f32
+          end
+        end
+        if st.pending_burst
+          particles_burst(ps, (vp.x + vp.w / 2).to_f32, (vp.y + vp.h / 2).to_f32, 42)
+          if st.scene_mode == 2
+            cloth_impulse(cloth_sim, 0.06.to_f32, 0.05.to_f32, 0.22.to_f32)
+          end
+          st.pending_burst = false
+        end
+
+        st.sim_time = st.sim_time + st.dt_sec * 1.15.to_f32
+        if st.auto_orbit and !st.dragging_3d
+          if st.scene_mode != 2
+            st.yaw = st.yaw + st.dt_sec * 0.55.to_f32
+          end
+          keep_animating = true
+        end
+        if st.scene_mode == 0 or st.scene_mode == 1 or st.scene_mode == 2
+          keep_animating = true
+        end
+
+        aspect = vp.w.to_f32 / vp.h.to_f32
+        cam_dist = st.zoom_val / 10.0.to_f32
+        light_rad = st.light_deg * 0.01745329.to_f32
+        vp_bg_top = color_from_hex(0x070B14)
+        vp_bg_bot = color_from_hex(0x111C30)
+
+        rendered_vk = false
+        scene_label = "Liquid Mercury (HDRI Raymarch)"
+        tri_info = "48-step SDF"
+
+        if st.scene_mode == 0 and st.use_vulkan and st.vk_available and sp.pipe_fluid != 0
+          fp = fluid_preset_by_index(st.mat_idx % 3)
+          pc = PushConstants3D.zero()
+          pc.r0[0] = aspect
+          pc.r0[1] = st.yaw
+          pc.r0[2] = st.pitch
+          pc.r0[3] = cam_dist
+          pc.r1[0] = r3d_cos(light_rad) * 0.85.to_f32
+          pc.r1[1] = 0.85.to_f32
+          pc.r1[2] = r3d_sin(light_rad) * 0.85.to_f32 + 0.45.to_f32
+          pc.r1[3] = 0.25.to_f32 + (st.fx_param / 100.0.to_f32) * 0.70.to_f32
+          pc.r2[0] = fp.r
+          pc.r2[1] = fp.g
+          pc.r2[2] = fp.b
+          pc.r2[3] = fp.metallic
+          pc.params[0] = st.sim_time
+          pc.params[1] = st.rough_param / 100.0.to_f32
+          pc.params[2] = 1.0.to_f32
+          pc.params[3] = 0.0.to_f32
+          rendered_vk = vk3d_render_fullscreen_shader(vk3d, sp.pipe_fluid, &pc, &p.canvas, vp)
+        elsif st.scene_mode == 1 and st.use_vulkan and st.vk_available and sp.pipe_ocean != 0
+          scene_label = "Gerstner Ocean (Capillary Normals)"
+          tri_info = "#{ocean_mesh.tri_count / 3} tris"
+          pc = build_push_constants_3d(
+            st.yaw, 0.36.to_f32 + st.pitch * 0.35.to_f32, 0.0.to_f32,
+            cam_dist + 0.35.to_f32, aspect, light_rad,
+            st.sim_time, 0.35.to_f32 + (st.rough_param / 100.0.to_f32) * 1.1.to_f32,
+            0.35.to_f32 + (st.fx_param / 100.0.to_f32) * 1.25.to_f32, 1.0.to_f32
+          )
+          rendered_vk = vk3d_render_custom_mesh(vk3d, sp.pipe_ocean, ocean_mesh, &pc, color_from_hex(0x0A162B), st.wireframe, &p.canvas, vp)
+        elsif st.scene_mode == 2
+          scene_label = "Verlet Woven Cloth + PBR"
+          wind = 1.0.to_f32 + (st.fx_param / 100.0.to_f32) * 8.0.to_f32
+          cloth_step(cloth_sim, st.dt_sec, wind, 3.2.to_f32)
+          cr = 0.78.to_f32; cg = 0.14.to_f32; cb = 0.26.to_f32 # Crimson velvet default
+          if st.mat_idx == 1
+            cr = 0.16.to_f32; cg = 0.42.to_f32; cb = 0.82.to_f32 # Royal cobalt silk
+          elsif st.mat_idx == 2
+            cr = 0.86.to_f32; cg = 0.64.to_f32; cb = 0.22.to_f32 # Imperial gold silk
+          elsif st.mat_idx == 3
+            cr = 0.18.to_f32; cg = 0.20.to_f32; cb = 0.28.to_f32 # Midnight obsidian silk
+          end
+          tc: U32 = 0
+          lc: U32 = 0
+          tv_opt = cloth_mesh.tri_verts
+          lv_opt = cloth_mesh.line_verts
+          if tv_opt != nil and lv_opt != nil
+            cloth_write_mesh(
+              cloth_sim, cr, cg, cb,
+              bitcast[Ptr[F32]](tv_opt), cloth_mesh.tri_cap,
+              bitcast[Ptr[F32]](lv_opt), cloth_mesh.line_cap,
+              &tc, &lc
+            )
+            cloth_mesh.tri_count = tc
+            cloth_mesh.line_count = lc
+            cloth_mesh.revision = cloth_mesh.revision + 1
+          end
+          tri_info = "#{cloth_mesh.tri_count / 3} tris"
+          pc = build_push_constants_3d(
+            st.yaw * 0.45.to_f32, st.pitch * 0.35.to_f32, 0.0.to_f32,
+            cam_dist, aspect, light_rad,
+            0.06.to_f32, 0.28.to_f32 + (st.rough_param / 100.0.to_f32) * 0.60.to_f32,
+            st.sim_time, 3.0.to_f32
+          )
+          if st.use_vulkan and st.vk_available and sp.pipe_pbr_twosided != 0
+            rendered_vk = vk3d_render_custom_mesh(vk3d, sp.pipe_pbr_twosided, cloth_mesh, &pc, vp_bg_top, st.wireframe, &p.canvas, vp)
+          else
+            _ = cpu3d_render(cpu3d, cloth_mesh, &pc, vp_bg_top, vp_bg_bot, st.wireframe, &p.canvas, vp)
+          end
+        else
+          scene_label = "Textured PBR GGX"
+          tri_info = "#{mesh.tri_count / 3} tris"
+          pm = pbr_preset_by_index(st.mat_idx)
+          pc = build_push_constants_3d(
+            st.yaw, st.pitch, 0.12.to_f32,
+            cam_dist, aspect, light_rad,
+            pm.metallic, 0.06.to_f32 + (st.rough_param / 100.0.to_f32) * 0.85.to_f32,
+            st.sim_time, pm.tex_style
+          )
+          if st.use_vulkan and st.vk_available and sp.pipe_pbr != 0
+            rendered_vk = vk3d_render_custom_mesh(vk3d, sp.pipe_pbr, mesh, &pc, vp_bg_top, st.wireframe, &p.canvas, vp)
+          else
+            pc_cpu = build_push_constants_3d(
+              st.yaw, st.pitch, 0.12.to_f32,
+              cam_dist, aspect, light_rad,
+              0.22.to_f32, 0.65.to_f32, 0.48.to_f32, 0.0.to_f32
+            )
+            _ = cpu3d_render(cpu3d, mesh, &pc_cpu, vp_bg_top, vp_bg_bot, st.wireframe, &p.canvas, vp)
+          end
+        end
+
+        if particles_step_and_draw(ps, &p.canvas, vp)
+          keep_animating = true
+        end
+
+        canvas_fill_rounded_rect(&p.canvas, vp, 10, rgba(0, 0, 0, 0), 1, p.theme.panel_border)
+        mode_lbl = "CPU Fallback"
+        mode_col = p.theme.warning
+        if rendered_vk
+          mode_lbl = "Vulkan GPU"
+          mode_col = p.theme.success
+        end
+        ms_whole = st.frame_ms_x10 / 10
+        ms_dec = st.frame_ms_x10 % 10
+        hud_txt = "#{mode_lbl} | #{scene_label} | #{st.fps} FPS (#{ms_whole}.#{ms_dec}ms)"
+        hw = canvas_measure_text_px(&p.canvas, hud_txt, 12, true)
+        hud_r = Rect.new(vp.x + 10, vp.y + 10, hw + 24, 24)
+        canvas_fill_rounded_rect(&p.canvas, hud_r, 12, rgba(7, 11, 20, 205), 1, color_with_alpha(mode_col, 145))
+        canvas_fill_circle(&p.canvas, hud_r.x + 11, hud_r.y + 12, 3, mode_col)
+        canvas_draw_text_px(&p.canvas, hud_r.x + 19, hud_r.y + 5, hud_txt, 12, true, rgb(241, 245, 249))
+
+        hint = "Drag to orbit / gust cloth | Scroll to zoom | Click for particle burst"
+        canvas_draw_text_px(&p.canvas, vp.x + 12, vp.y + vp.h - 20, hint, 12, false, rgba(203, 213, 225, 210))
+      end
+
+      row.panel_w("hlshaders & Physics Controls", ctrl_col_w, body_h) do |p|
+        p.muted_label("Shader / Physics Scene (hlshaders):")
+        p.hstack(30, 6) do |sr|
+          if sr.compact_button("Liquid")
+            st.scene_mode = 0
+            st.pitch = 0.25.to_f32
+            st.zoom_val = 32.0.to_f32
+          end
+          if sr.compact_button("Ocean")
+            st.scene_mode = 1
+            st.pitch = 0.28.to_f32
+            st.zoom_val = 36.0.to_f32
+          end
+          if sr.compact_button("Cloth")
+            st.scene_mode = 2
+            st.mat_idx = 0
+            st.yaw = 0.15.to_f32
+            st.pitch = 0.05.to_f32
+            st.zoom_val = 33.0.to_f32
+            cloth_init(cloth_sim)
+          end
+          if sr.compact_button("PBR 3D")
+            st.scene_mode = 3
+            st.mat_idx = 3 # Veined dark obsidian marble star preset
+            st.pitch = 0.42.to_f32
+            st.zoom_val = 34.0.to_f32
+            pm = pbr_preset_by_index(st.mat_idx)
+            demo_tint_mesh(mesh, pm.r, pm.g, pm.b)
+          end
+        end
+
+        p.muted_label("Texture / Material Finish:")
+        p.hstack(30, 6) do |mr|
+          if st.scene_mode == 3
+            if mr.compact_button("Marble")
+              st.mat_idx = 3
+              pm = pbr_preset_by_index(st.mat_idx)
+              demo_tint_mesh(mesh, pm.r, pm.g, pm.b)
+            end
+            if mr.compact_button("Gold")
+              st.mat_idx = 2
+              pm = pbr_preset_by_index(st.mat_idx)
+              demo_tint_mesh(mesh, pm.r, pm.g, pm.b)
+            end
+            if mr.compact_button("Chrome")
+              st.mat_idx = 1
+              pm = pbr_preset_by_index(st.mat_idx)
+              demo_tint_mesh(mesh, pm.r, pm.g, pm.b)
+            end
+            if mr.compact_button("Mesh")
+              next_m = (st.mesh_kind.to_u32 + 1) % 4
+              st.mesh_kind = MeshKind.from_raw(next_m)
+              mesh3d_build(mesh, st.mesh_kind)
+              pm = pbr_preset_by_index(st.mat_idx)
+              demo_tint_mesh(mesh, pm.r, pm.g, pm.b)
+            end
+          elsif st.scene_mode == 2
+            if mr.compact_button("Crimson")
+              st.mat_idx = 0
+            end
+            if mr.compact_button("Cobalt")
+              st.mat_idx = 1
+            end
+            if mr.compact_button("Gold")
+              st.mat_idx = 2
+            end
+            if mr.compact_button("Obsidian")
+              st.mat_idx = 3
+            end
+          else
+            if mr.compact_button("Mercury")
+              st.mat_idx = 0
+            end
+            if mr.compact_button("Cyan")
+              st.mat_idx = 1
+            end
+            if mr.compact_button("Gold")
+              st.mat_idx = 2
+            end
+          end
+        end
+
+        p.separator()
+        if st.vk_available
+          st.use_vulkan = p.toggle("Vulkan GPU acceleration", st.use_vulkan)
+        else
+          p.muted_label("Vulkan GPU unavailable (CPU fallback)")
+        end
+        st.auto_orbit = p.toggle("Auto-orbit camera", st.auto_orbit)
+        st.wireframe = p.toggle("Wireframe mesh overlay", st.wireframe)
+
+        fx_lbl = "Fluid viscosity / blend"
+        if st.scene_mode == 1
+          fx_lbl = "Ocean wave amplitude"
+        elsif st.scene_mode == 2
+          fx_lbl = "Turbulent wind force"
+        end
+        st.fx_param = p.slider(fx_lbl, st.fx_param, 0.0.to_f32, 100.0.to_f32)
+        st.rough_param = p.slider("Surface roughness / chop", st.rough_param, 0.0.to_f32, 100.0.to_f32)
+        st.light_deg = p.slider("Key light azimuth (deg)", st.light_deg, 0.0.to_f32, 360.0.to_f32)
+
+        p.hstack(36, 8) do |ar|
+          if ar.accent_button("Gust / Burst")
+            st.pending_burst = true
+            keep_animating = true
+          end
+          if ar.button("Reset")
+            st.yaw = 0.45.to_f32
+            st.pitch = 0.28.to_f32
+            st.zoom_val = 32.0.to_f32
+            cloth_init(cloth_sim)
+          end
+        end
+      end
+    end
+  elsif st.active_tab == 1
+    left_w = (avail_w - col_gap) / 2
+    right_w = avail_w - col_gap - left_w
+    u.columns(body_h, col_gap) do |row|
+      row.panel_w("Controls & State", left_w, body_h) do |p|
+        p.hstack(28, 8) do |cr|
+          cr.label("Counter value:")
+          cr.badge("#{st.count}", u.theme.accent)
+        end
+        p.hstack(36, 8) do |br|
+          if br.accent_button("+ Increment")
+            st.count = st.count + 1
+          end
+          if br.button("- 1")
+            st.count = st.count - 1
+          end
+          if br.button("Reset")
+            st.count = 0
+          end
+        end
+        p.separator()
+        st.dark_mode = p.toggle("Dark slate theme", st.dark_mode)
+        st.show_metrics = p.checkbox("Show live buffer fill meter", st.show_metrics)
+        st.speed = p.slider("Buffer fill target", st.speed, 0.0.to_f32, 100.0.to_f32)
+        st.accent_mix = p.slider("Gradient hue shift", st.accent_mix, 0.0.to_f32, 100.0.to_f32)
+      end
+
+      row.panel_w("Live Input & Preview", right_w, body_h) do |p|
+        st.note = p.text_input("Editable text input (click to focus, Backspace supported):", st.note)
+        if st.show_metrics
+          p.progress_bar("Framebuffer Fill", st.speed / 100.0.to_f32)
+        end
+        t_mix = st.accent_mix / 100.0.to_f32
+        grad_a = color_lerp(color_from_hex(0x0EA5E9), color_from_hex(0xEC4899), t_mix)
+        grad_b = color_lerp(color_from_hex(0x6366F1), color_from_hex(0xF59E0B), t_mix)
+        p.gradient_preview("Live SDF Gradient Preview", grad_a, grad_b, 58)
+        p.separator()
+        p.kv_row("Font Engine", st.font_label, u.theme.text)
+        p.kv_row("Display", st.backend_label, u.theme.accent)
+        p.kv_row("Note Length", "#{st.note.len} chars", u.theme.text_muted)
+      end
+    end
+  elsif st.active_tab == 2
+    left_w = (avail_w - col_gap) / 2
+    right_w = avail_w - col_gap - left_w
+    u.columns(body_h, col_gap) do |row|
+      row.panel_w("GPU Hardware & Driver", left_w, body_h) do |p|
+        p.muted_label("Inspect live hardware or vendor WSI profiles:")
+        p.hstack(30, 6) do |pr|
+          if pr.compact_button("Live")
+            st.gpu_profile_idx = 0
+          end
+          if pr.compact_button("NVIDIA")
+            st.gpu_profile_idx = 1
+          end
+          if pr.compact_button("Intel")
+            st.gpu_profile_idx = 2
+          end
+          if pr.compact_button("AMD")
+            st.gpu_profile_idx = 3
+          end
+          if pr.compact_button("Apple M")
+            st.gpu_profile_idx = 4
+          end
+        end
+        p.separator()
+        p.kv_row("Device", gpu_device_name_str(&g), u.theme.text)
+        p.kv_row("Vendor", vendor_str, vendor_col)
+        p.kv_row("Architecture", gpu_arch_label_str(&g), u.theme.text)
+        p.kv_row("Driver", gpu_driver_name(g.driver), u.theme.accent)
+        vk_str = "Software Fallback"
+        if g.vulkan_available
+          vk_str = "Vulkan #{g.api_major}.#{g.api_minor}.#{g.api_patch}"
+        end
+        p.kv_row("Vulkan API", vk_str, u.theme.success)
+        port_str = "Standard Core"
+        if g.quirks.requires_portability_subset
+          port_str = "VK_KHR_portability_subset"
+        end
+        p.kv_row("Portability", port_str, u.theme.text_muted)
+      end
+
+      row.panel_w("Display & WSI Quirks", right_w, body_h) do |p|
+        p.kv_row("Active Backend", st.backend_label, u.theme.accent)
+        p.kv_row("Surface Size", "#{u.canvas.width} x #{u.canvas.height}", u.theme.text)
+        p.kv_row("HiDPI Scale", "#{st.scale_pct}%", u.theme.text)
+        sync_str = "Unavailable"
+        sync_col = u.theme.warning
+        if st.explicit_sync
+          sync_str = "wp_linux_drm_syncobj_v1"
+          sync_col = u.theme.success
+        end
+        p.kv_row("Explicit Sync", sync_str, sync_col)
+        p.separator()
+        p.kv_row("Present Mode", gpu_present_mode_name(g.quirks.preferred_present_mode), u.theme.accent)
+        p.kv_row("Swapchain Images", "#{g.quirks.swapchain_image_count} buffers", u.theme.text)
+        xway_rec = "Native Wayland OK"
+        xway_col = u.theme.success
+        if g.quirks.recommend_xwayland_without_syncobj
+          xway_rec = "Prefer XWayland (no syncobj)"
+          xway_col = u.theme.warning
+        end
+        p.kv_row("WSI Guidance", xway_rec, xway_col)
+        dmg = "Partial Damage"
+        if g.quirks.require_full_damage
+          dmg = "Full-Frame Damage"
+        end
+        p.kv_row("Surface Damage", dmg, u.theme.text_muted)
+      end
+    end
+  else
+    u.panel("Anti-Aliased Typography & Surfaces", body_h) do |p|
+      p.heading("H — Systems Speed, High-Level Ergonomics")
+      p.subheading("Subheading 17px Bold — #{st.font_label}")
+      p.label("Body 14px Regular — Powered by hlwin, hlgraphics, and hlshaders via hlpkg.")
+      p.muted_label("Caption 12px Muted — Supports Wayland, XWayland/X11, Linux x86_64/ARM64, and Apple Silicon MoltenVK groundwork.")
+      p.separator()
+      p.hstack(32, 8) do |br|
+        br.badge("hlshaders (PBR/Fluid)", color_from_hex(0xF472B6))
+        br.badge("hlgraphics (Vulkan 3D)", u.theme.success)
+        br.badge("hlwin (Wayland/X11)", u.theme.accent)
+        br.badge("NVIDIA / Intel / AMD / Apple", color_from_hex(0xC084FC))
+      end
+      p.space(4)
+      p.gradient_preview("Sky to Indigo — Linear Gradient + SDF Rounded Clip", u.theme.accent, u.theme.accent_end, 48)
+      p.gradient_preview("Emerald to Cyan — Anti-Aliased Alpha Compositing", color_from_hex(0x10B981), color_from_hex(0x06B6D4), 48)
+      p.muted_label("Press Esc or click the window close button to exit | Rendered frames: #{st.frames_rendered}")
+    end
+  end
+
+  u.muted_label("hlgui v0.2.0 | Packages: hlwin + hlgraphics + hlshaders via hlpkg | --backend=auto|wayland|xwayland | Esc to quit")
+  keep_animating
+end
+
+def main() -> I32
+  args = env.args()
+  st = DemoState.new()
+  inp = InputState.new()
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+  st.font_label = font_engine_label(&fe)
+
+  mesh = mesh3d_empty()
+  ocean_mesh = mesh3d_empty()
+  cloth_mesh = mesh3d_empty()
+  if !mesh3d_init(&mesh, 12288, 12288) or !mesh3d_init(&ocean_mesh, 16384, 16384) or !mesh3d_init(&cloth_mesh, 6144, 6144)
+    puts("hlgui-demo: failed to allocate 3D mesh buffers")
+    return 1
+  end
+  defer mesh3d_destroy(&mesh)
+  defer mesh3d_destroy(&ocean_mesh)
+  defer mesh3d_destroy(&cloth_mesh)
+
+  mesh3d_build(&mesh, st.mesh_kind)
+  pm0 = pbr_preset_by_index(st.mat_idx)
+  demo_tint_mesh(&mesh, pm0.r, pm0.g, pm0.b)
+
+  otc: U32 = 0
+  olc: U32 = 0
+  otv = ocean_mesh.tri_verts
+  olv = ocean_mesh.line_verts
+  if otv != nil and olv != nil
+    ocean_build_grid(bitcast[Ptr[F32]](otv), ocean_mesh.tri_cap, bitcast[Ptr[F32]](olv), ocean_mesh.line_cap, &otc, &olc)
+    ocean_mesh.tri_count = otc
+    ocean_mesh.line_count = olc
+    ocean_mesh.revision = 1
+  end
+
+  cloth_sim = ClothSim.zero()
+  cloth_init(&cloth_sim)
+
+  vk3d = vk3d_empty()
+  st.vk_available = vk3d_init(&vk3d, 540, 400)
+  defer vk3d_destroy(&vk3d)
+
+  sp = ShaderPipelines.zero()
+  if st.vk_available
+    _ = shader_pipelines_init(&vk3d, &sp)
+  end
+  defer shader_pipelines_destroy(&vk3d, &sp)
+
+  cpu3d = cpu3d_empty()
+  defer cpu3d_destroy(&cpu3d)
+  ps = particles_init()
+
+  headless = false
+  bench_frames: I32 = 0
+  headless_out = "/tmp/hlgui_demo.ppm"
+  max_frames: I32 = 0
+  requested = DisplayBackend.auto
+
+  env_b = demo_getenv("HLGUI_BACKEND")
+  if env_b != nil
+    eb_p: Ptr[U8] = env_b
+    eb_buf = Array[U8].new()
+    k: Usize = 0
+    while eb_p[k] != 0 and k < 32
+      eb_buf.push(eb_p[k])
+      k += 1
+    end
+    requested = parse_backend_name(eb_buf.as_slice.to_string)
+  end
+
+  ai: Usize = 1
+  while ai < args.len
+    a = args[ai]
+    if a == "--headless"
+      headless = true
+      if ai + 1 < args.len and args[ai + 1][0] != 45
+        headless_out = args[ai + 1]
+        ai += 1
+      end
+    elsif a == "--scene=liquid"
+      st.scene_mode = 0
+    elsif a == "--scene=ocean"
+      st.scene_mode = 1
+    elsif a == "--scene=cloth"
+      st.scene_mode = 2
+    elsif a == "--scene=pbr"
+      st.scene_mode = 3
+      st.mat_idx = 3
+      pm_p = pbr_preset_by_index(st.mat_idx)
+      demo_tint_mesh(&mesh, pm_p.r, pm_p.g, pm_p.b)
+    elsif a == "--bench"
+      bench_frames = 120
+      headless = true
+    elsif a == "--max-frames"
+      max_frames = 3
+      if ai + 1 < args.len
+        ai += 1
+      end
+    elsif a == "--backend=wayland"
+      requested = DisplayBackend.wayland
+    elsif a == "--backend=x11" or a == "--backend=xwayland"
+      requested = DisplayBackend.x11
+    elsif a == "--backend=auto"
+      requested = DisplayBackend.auto
+    elsif a == "--backend" and ai + 1 < args.len
+      requested = parse_backend_name(args[ai + 1])
+      ai += 1
+    end
+    ai += 1
+  end
+
+  if headless
+    st.live_gpu = gpu_probe_system(false)
+    w: I32 = 960
+    h: I32 = 720
+    raw_opt = demo_calloc((w * h).to_usize, 4)
+    if raw_opt == nil
+      puts("hlgui-demo: failed to allocate framebuffer")
+      return 1
+    end
+    defer demo_free(raw_opt)
+
+    # Pre-step cloth physics a few times if rendering cloth scene headless
+    if st.scene_mode == 2
+      cs: I32 = 0
+      while cs < 25
+        cloth_step(&cloth_sim, 0.016.to_f32, 4.5.to_f32, 3.0.to_f32)
+        cs += 1
+      end
+    end
+
+    c = canvas_init(bitcast[Ptr[U32]](raw_opt), w, h)
+    canvas_set_font(&c, &fe)
+    u = Ui.new(c, theme_dark(), inp)
+
+    if bench_frames > 0
+      t0 = now_us()
+      bf: I32 = 0
+      while bf < bench_frames
+        u.begin_frame(c, theme_dark(), inp)
+        _ = render_demo(u, st, &mesh, &ocean_mesh, &cloth_mesh, &cloth_sim, &vk3d, &sp, &cpu3d, &ps)
+        u.end_frame()
+        bf += 1
+      end
+      t1 = now_us()
+      elapsed_ms = (t1 - t0) / 1000
+      if elapsed_ms < 1
+        elapsed_ms = 1
+      end
+      fps_b = (bench_frames.to_i64 * 1000) / elapsed_ms
+      puts("HLGUI_BENCH_OK scene=#{st.scene_mode} frames=#{bench_frames} elapsed_ms=#{elapsed_ms} fps=#{fps_b}")
+      return 0
+    end
+
+    u.begin_frame(c, theme_dark(), inp)
+    _ = render_demo(u, st, &mesh, &ocean_mesh, &cloth_mesh, &cloth_sim, &vk3d, &sp, &cpu3d, &ps)
+    u.end_frame()
+    if !canvas_save_ppm(&u.canvas, headless_out)
+      puts("hlgui-demo: failed to write #{headless_out}")
+      return 1
+    end
+    puts("HLGUI_HEADLESS_OK #{headless_out} (#{w}x#{h}) font=#{st.font_label} vk3d=#{st.vk_available} shaders=#{sp.ready}")
+    return 0
+  end
+
+  win = window_empty()
+  if !window_open(&win, "hlgui — Pure-H GUI + Vulkan Shaders & Physics", 960, 720, requested)
+    puts("hlgui-demo: no Wayland or X11/XWayland display available (try --headless /tmp/hlgui_demo.ppm)")
+    return 1
+  end
+  defer window_close(&win)
+
+  st.backend_label = window_backend_label(&win)
+  st.explicit_sync = window_has_explicit_sync(&win)
+  st.scale_pct = window_scale_percent(&win)
+  st.live_gpu = gpu_probe_system(st.explicit_sync)
+
+  pb0 = window_pixel_buffer(&win)
+  p0_opt = pb0.pixels
+  if p0_opt == nil
+    puts("hlgui-demo: failed to acquire pixel buffer")
+    return 1
+  end
+  c0 = canvas_init(p0_opt, pb0.width, pb0.height)
+  canvas_set_font(&c0, &fe)
+  u = Ui.new(c0, theme_dark(), inp)
+
+  frames: I32 = 0
+  animating = true
+  last_frame_us = now_us()
+  while !window_is_closed(&win)
+    if window_needs_redraw(&win) or animating or frames == 0 or max_frames > 0
+      t_start = now_us()
+      dt_us = t_start - last_frame_us
+      last_frame_us = t_start
+      dt_f = dt_us.to_f32 / 1000000.0.to_f32
+      if dt_f < 0.001.to_f32
+        dt_f = 0.001.to_f32
+      elsif dt_f > 0.05.to_f32
+        dt_f = 0.05.to_f32
+      end
+      st.dt_sec = dt_f
+
+      th = theme_dark()
+      if !st.dark_mode
+        th = theme_light()
+      end
+      st.scale_pct = window_scale_percent(&win)
+      st.frames_rendered = frames + 1
+
+      st.fps_frames = st.fps_frames + 1
+      t_now_ms = t_start / 1000
+      dt_ms = t_now_ms - st.fps_last_ms
+      if dt_ms >= 400
+        st.fps = ((st.fps_frames.to_i64 * 1000) / dt_ms).to_i32
+        st.fps_frames = 0
+        st.fps_last_ms = t_now_ms
+      end
+
+      inp.sync_from_win(window_input(&win))
+      pb = window_pixel_buffer(&win)
+      px_opt = pb.pixels
+      if px_opt != nil
+        c = canvas_init(px_opt, pb.width, pb.height)
+        canvas_set_font(&c, &fe)
+        u.begin_frame(c, th, inp)
+        animating = render_demo(u, st, &mesh, &ocean_mesh, &cloth_mesh, &cloth_sim, &vk3d, &sp, &cpu3d, &ps)
+        u.end_frame()
+        window_set_cursor(&win, u.cursor_hint)
+        _ = window_present(&win)
+        render_us = now_us() - t_start
+        st.frame_ms_x10 = (render_us / 100).to_i32
+        frames += 1
+        if max_frames > 0 and frames >= max_frames
+          puts("HLGUI_LIVE_OK backend=#{st.backend_label} frames=#{frames} size=#{pb.width}x#{pb.height} gpu=#{gpu_vendor_name(st.live_gpu.vendor)} shaders=#{sp.ready}")
+          return 0
+        end
+      end
+    end
+
+    window_begin_frame_input(&win)
+    # Non-blocking event drain while animating (zero artificial sleep), 16ms sleep when idle
+    wait_ms: I32 = 16
+    if animating
+      wait_ms = 0
+    end
+    _ = window_pump_events(&win, wait_ms)
+    cur_in = window_input(&win)
+    if cur_in.escape_pressed
+      break
+    end
+  end
+
+  0
+end

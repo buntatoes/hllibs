@@ -1,0 +1,517 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H PNG encoder and decoder using std/compress/flate, std/hash/crc32,
+# and std/hash/adler32 (color types 0, 2, 3, 4, 6; bit depth 8; all 5 filters).
+
+import "std/result"
+import "std/binary" as binary
+import "std/hash/crc32" as crc32
+import "std/hash/adler32" as adler32
+import "std/compress/flate" as flate
+import "image"
+
+const png_filter_adaptive: I32 = -1
+const png_filter_none: I32 = 0
+const png_filter_sub: I32 = 1
+const png_filter_up: I32 = 2
+const png_filter_avg: I32 = 3
+const png_filter_paeth: I32 = 4
+
+@[nogc]
+def paeth_predictor(a: I32, b: I32, c: I32) -> I32
+  p = a + b - c
+  pa = p - a
+  if pa < 0
+    pa = -pa
+  end
+  pb = p - b
+  if pb < 0
+    pb = -pb
+  end
+  pc = p - c
+  if pc < 0
+    pc = -pc
+  end
+  if pa <= pb and pa <= pc
+    return a
+  end
+  if pb <= pc
+    return b
+  end
+  c
+end
+
+@[nogc]
+def abs_s8(b: U8) -> I64
+  v = b.to_i32
+  if v >= 128
+    v = 256 - v
+  end
+  v.to_i64
+end
+
+@[nogc]
+def chunk_is(data: Slice[U8], off: Usize, c0: U8, c1: U8, c2: U8, c3: U8) -> Bool
+  data[off] == c0 and data[off + 1] == c1 and data[off + 2] == c2 and data[off + 3] == c3
+end
+
+def append_u32_be(out: Array[U8], v: U32) -> Void
+  out.push(((v >> 24) & 0xFF).to_u8)
+  out.push(((v >> 16) & 0xFF).to_u8)
+  out.push(((v >> 8) & 0xFF).to_u8)
+  out.push((v & 0xFF).to_u8)
+end
+
+def append_png_chunk(out: Array[U8], t0: U8, t1: U8, t2: U8, t3: U8, payload: Slice[U8]) -> Void
+  append_u32_be(out, payload.len.to_u32)
+  start_crc = out.len
+  out.push(t0)
+  out.push(t1)
+  out.push(t2)
+  out.push(t3)
+  i: Usize = 0
+  while i < payload.len
+    out.push(payload[i])
+    i += 1
+  end
+  c = crc32.checksum(out.as_slice.slice(start_crc, out.len))
+  append_u32_be(out, c)
+end
+
+def zlib_decompress(zdata: Slice[U8]) -> Result[Array[U8], String]
+  if zdata.len < 6
+    return Result[Array[U8], String].err("truncated zlib stream in PNG IDAT")
+  end
+  cmf = zdata[0]
+  flg = zdata[1]
+  if (cmf & 0x0F) != 8
+    return Result[Array[U8], String].err("unsupported zlib compression method")
+  end
+  if (cmf >> 4) > 7
+    return Result[Array[U8], String].err("unsupported zlib window size")
+  end
+  if ((cmf.to_u32 * 256 + flg.to_u32) % 31) != 0
+    return Result[Array[U8], String].err("zlib header FCHECK mismatch")
+  end
+  if (flg & 0x20) != 0
+    return Result[Array[U8], String].err("zlib preset dictionary not supported in PNG")
+  end
+
+  raw = flate.decompress_slice(zdata.slice(2, zdata.len - 4))?
+  want_adler = binary.get_u32_be(zdata, zdata.len - 4)
+  got_adler = adler32.checksum(raw.as_slice)
+  if got_adler != want_adler
+    return Result[Array[U8], String].err("PNG zlib Adler-32 checksum mismatch")
+  end
+  Result[Array[U8], String].ok(raw)
+end
+
+def zlib_compress(raw: Slice[U8]) -> Array[U8]
+  deflated = flate.compress_fixed(raw)
+  out = Array[U8].new()
+  # RFC 1950 header: CMF=0x78 (DEFLATE, 32K window), FLG=0x9C (FCHECK valid: 0x789C % 31 == 0)
+  out.push(0x78)
+  out.push(0x9C)
+  i: Usize = 0
+  while i < deflated.len
+    out.push(deflated[i])
+    i += 1
+  end
+  append_u32_be(out, adler32.checksum(raw))
+  out
+end
+
+def decode(data: Slice[U8]) -> Result[Image, String]
+  if data.len < 8
+    return Result[Image, String].err("truncated PNG signature")
+  end
+  if data[0] != 137 or data[1] != 80 or data[2] != 78 or data[3] != 71 or \
+     data[4] != 13 or data[5] != 10 or data[6] != 26 or data[7] != 10
+    return Result[Image, String].err("invalid PNG signature")
+  end
+
+  pos: Usize = 8
+  saw_ihdr = false
+  saw_iend = false
+  saw_plte = false
+  width: U32 = 0
+  height: U32 = 0
+  bit_depth: U8 = 0
+  color_type: U8 = 0
+
+  plte = Array[U8].new()
+  trns = Array[U8].new()
+  idat = Array[U8].new()
+
+  while pos < data.len
+    if pos + 12 > data.len
+      return Result[Image, String].err("truncated PNG chunk header")
+    end
+    clen = binary.get_u32_be(data, pos).to_usize
+    t_off = pos + 4
+    d_off = pos + 8
+    if d_off.to_u64 + clen.to_u64 + 4 > data.len.to_u64
+      return Result[Image, String].err("truncated PNG chunk payload")
+    end
+    want_crc = binary.get_u32_be(data, d_off + clen)
+    got_crc = crc32.checksum(data.slice(t_off, d_off + clen))
+    if got_crc != want_crc
+      return Result[Image, String].err("PNG chunk CRC-32 mismatch")
+    end
+
+    if !saw_ihdr
+      if !chunk_is(data, t_off, 'I', 'H', 'D', 'R') or clen != 13
+        return Result[Image, String].err("PNG must start with valid 13-byte IHDR chunk")
+      end
+      width = binary.get_u32_be(data, d_off)
+      height = binary.get_u32_be(data, d_off + 4)
+      bit_depth = data[d_off + 8]
+      color_type = data[d_off + 9]
+      comp_m = data[d_off + 10]
+      filt_m = data[d_off + 11]
+      interlace_m = data[d_off + 12]
+
+      if width == 0 or height == 0
+        return Result[Image, String].err("PNG dimensions must be non-zero")
+      end
+      if bit_depth != 8
+        return Result[Image, String].err("unsupported PNG bit depth (only bit depth 8 supported)")
+      end
+      if color_type != 0 and color_type != 2 and color_type != 3 and color_type != 4 and color_type != 6
+        return Result[Image, String].err("unsupported PNG color type")
+      end
+      if comp_m != 0 or filt_m != 0
+        return Result[Image, String].err("unsupported PNG compression or filter method")
+      end
+      if interlace_m != 0
+        return Result[Image, String].err("interlaced PNG is not supported")
+      end
+      _ = image.check_image_dims(width, height)?
+      saw_ihdr = true
+    elsif chunk_is(data, t_off, 'P', 'L', 'T', 'E')
+      if clen == 0 or clen > 768 or (clen % 3) != 0
+        return Result[Image, String].err("invalid PNG PLTE chunk length")
+      end
+      saw_plte = true
+      pi: Usize = 0
+      while pi < clen
+        plte.push(data[d_off + pi])
+        pi += 1
+      end
+    elsif chunk_is(data, t_off, 't', 'R', 'N', 'S')
+      ti: Usize = 0
+      while ti < clen
+        trns.push(data[d_off + ti])
+        ti += 1
+      end
+    elsif chunk_is(data, t_off, 'I', 'D', 'A', 'T')
+      di: Usize = 0
+      while di < clen
+        idat.push(data[d_off + di])
+        di += 1
+      end
+    elsif chunk_is(data, t_off, 'I', 'E', 'N', 'D')
+      if clen != 0
+        return Result[Image, String].err("invalid non-empty PNG IEND chunk")
+      end
+      saw_iend = true
+      pos = d_off + clen + 4
+      break
+    end
+
+    pos = d_off + clen + 4
+  end
+
+  if !saw_ihdr or !saw_iend
+    return Result[Image, String].err("missing IHDR or IEND chunk in PNG")
+  end
+  if idat.len == 0
+    return Result[Image, String].err("missing IDAT data in PNG")
+  end
+  if color_type == 3 and !saw_plte
+    return Result[Image, String].err("indexed PNG requires PLTE chunk")
+  end
+
+  bpp: Usize = 4
+  if color_type == 0 or color_type == 3
+    bpp = 1
+  elsif color_type == 2
+    bpp = 3
+  elsif color_type == 4
+    bpp = 2
+  end
+
+  raw = zlib_decompress(idat.as_slice)?
+  stride = width.to_usize * bpp
+  expected_raw = height.to_u64 * (1 + stride.to_u64)
+  if raw.len.to_u64 != expected_raw
+    return Result[Image, String].err("PNG decompressed scanline length mismatch")
+  end
+
+  unfilt = Heap.alloc_slice[U8](height.to_usize * stride)
+  defer Heap.free_slice(unfilt)
+
+  y: Usize = 0
+  h_us = height.to_usize
+  while y < h_us
+    src_row = y * (1 + stride)
+    ftype = raw[src_row]
+    if ftype > 4
+      return Result[Image, String].err("invalid PNG scanline filter type")
+    end
+    dst_row = y * stride
+    prev_row: Usize = 0
+    if y > 0
+      prev_row = (y - 1) * stride
+    end
+
+    x: Usize = 0
+    while x < stride
+      raw_b = raw[src_row + 1 + x].to_i32
+      a: I32 = 0
+      b: I32 = 0
+      c: I32 = 0
+      if x >= bpp
+        a = unfilt[dst_row + x - bpp].to_i32
+      end
+      if y > 0
+        b = unfilt[prev_row + x].to_i32
+        if x >= bpp
+          c = unfilt[prev_row + x - bpp].to_i32
+        end
+      end
+
+      recon: I32 = raw_b
+      if ftype == 1
+        recon = raw_b + a
+      elsif ftype == 2
+        recon = raw_b + b
+      elsif ftype == 3
+        recon = raw_b + ((a + b) >> 1)
+      elsif ftype == 4
+        recon = raw_b + paeth_predictor(a, b, c)
+      end
+      unfilt[dst_row + x] = (recon & 0xFF).to_u8
+      x += 1
+    end
+    y += 1
+  end
+
+  pixels = Array[U8].new()
+  npx = (width.to_u64 * height.to_u64).to_usize
+  pi: Usize = 0
+  if color_type == 6
+    while pi < npx * 4
+      pixels.push(unfilt[pi])
+      pi += 1
+    end
+  elsif color_type == 2
+    has_key = trns.len >= 6
+    key_r: U8 = 0
+    key_g: U8 = 0
+    key_b: U8 = 0
+    if has_key
+      key_r = trns[1]
+      key_g = trns[3]
+      key_b = trns[5]
+    end
+    while pi < npx
+      off = pi * 3
+      r = unfilt[off]
+      g = unfilt[off + 1]
+      b = unfilt[off + 2]
+      a: U8 = 255
+      if has_key and r == key_r and g == key_g and b == key_b
+        a = 0
+      end
+      pixels.push(r)
+      pixels.push(g)
+      pixels.push(b)
+      pixels.push(a)
+      pi += 1
+    end
+  elsif color_type == 0
+    has_key = trns.len >= 2
+    key_gray: U8 = 0
+    if has_key
+      key_gray = trns[1]
+    end
+    while pi < npx
+      g = unfilt[pi]
+      a: U8 = 255
+      if has_key and g == key_gray
+        a = 0
+      end
+      pixels.push(g)
+      pixels.push(g)
+      pixels.push(g)
+      pixels.push(a)
+      pi += 1
+    end
+  elsif color_type == 4
+    while pi < npx
+      off = pi * 2
+      g = unfilt[off]
+      a = unfilt[off + 1]
+      pixels.push(g)
+      pixels.push(g)
+      pixels.push(g)
+      pixels.push(a)
+      pi += 1
+    end
+  elsif color_type == 3
+    pal_entries = plte.len / 3
+    while pi < npx
+      idx = unfilt[pi].to_usize
+      if idx >= pal_entries
+        return Result[Image, String].err("PNG palette index out of range")
+      end
+      poff = idx * 3
+      a: U8 = 255
+      if idx < trns.len
+        a = trns[idx]
+      end
+      pixels.push(plte[poff])
+      pixels.push(plte[poff + 1])
+      pixels.push(plte[poff + 2])
+      pixels.push(a)
+      pi += 1
+    end
+  end
+
+  Result[Image, String].ok(Image.new(width, height, pixels))
+end
+
+def apply_row_filter(
+  src: Slice[U8],
+  y: Usize,
+  stride: Usize,
+  bpp: Usize,
+  ftype: U8,
+  dst: Slice[U8]
+) -> I64
+  dst[0] = ftype
+  cur_off = y * stride
+  prev_off: Usize = 0
+  if y > 0
+    prev_off = (y - 1) * stride
+  end
+  score: I64 = 0
+  x: Usize = 0
+  while x < stride
+    cur = src[cur_off + x].to_i32
+    a: I32 = 0
+    b: I32 = 0
+    c: I32 = 0
+    if x >= bpp
+      a = src[cur_off + x - bpp].to_i32
+    end
+    if y > 0
+      b = src[prev_off + x].to_i32
+      if x >= bpp
+        c = src[prev_off + x - bpp].to_i32
+      end
+    end
+
+    pred: I32 = 0
+    if ftype == 1
+      pred = a
+    elsif ftype == 2
+      pred = b
+    elsif ftype == 3
+      pred = (a + b) >> 1
+    elsif ftype == 4
+      pred = paeth_predictor(a, b, c)
+    end
+    fv = ((cur - pred) & 0xFF).to_u8
+    dst[1 + x] = fv
+    score += abs_s8(fv)
+    x += 1
+  end
+  score
+end
+
+def encode_with_filter(img: Image, filter_mode: I32) -> Result[Array[U8], String]
+  if !img.is_valid()
+    return Result[Array[U8], String].err("invalid image for PNG encode")
+  end
+  if filter_mode < -1 or filter_mode > 4
+    return Result[Array[U8], String].err("invalid PNG filter mode")
+  end
+
+  bpp: Usize = 4
+  stride = img.width.to_usize * bpp
+  h_us = img.height.to_usize
+  raw = Array[U8].new()
+
+  row_buf = Heap.alloc_slice[U8](1 + stride)
+  best_buf = Heap.alloc_slice[U8](1 + stride)
+  defer Heap.free_slice(row_buf)
+  defer Heap.free_slice(best_buf)
+
+  px_slice = img.pixels.as_slice
+  y: Usize = 0
+  while y < h_us
+    if filter_mode >= 0
+      _ = apply_row_filter(px_slice, y, stride, bpp, filter_mode.to_u8, best_buf)
+    else
+      best_score = apply_row_filter(px_slice, y, stride, bpp, 0, best_buf)
+      ft: U8 = 1
+      while ft <= 4
+        sc = apply_row_filter(px_slice, y, stride, bpp, ft, row_buf)
+        if sc < best_score
+          best_score = sc
+          ci: Usize = 0
+          while ci < 1 + stride
+            best_buf[ci] = row_buf[ci]
+            ci += 1
+          end
+        end
+        ft += 1
+      end
+    end
+    ri: Usize = 0
+    while ri < 1 + stride
+      raw.push(best_buf[ri])
+      ri += 1
+    end
+    y += 1
+  end
+
+  zbytes = zlib_compress(raw.as_slice)
+  out = Array[U8].new()
+  # PNG signature
+  out.push(137)
+  out.push(80)
+  out.push(78)
+  out.push(71)
+  out.push(13)
+  out.push(10)
+  out.push(26)
+  out.push(10)
+
+  # IHDR (13 bytes, color_type=6 RGBA, bit_depth=8)
+  ihdr = StaticArray[U8, 13].zero()
+  binary.put_u32_be(ihdr.as_slice, 0, img.width)
+  binary.put_u32_be(ihdr.as_slice, 4, img.height)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  ihdr[10] = 0
+  ihdr[11] = 0
+  ihdr[12] = 0
+  append_png_chunk(out, 'I', 'H', 'D', 'R', ihdr.as_slice)
+
+  # IDAT
+  append_png_chunk(out, 'I', 'D', 'A', 'T', zbytes.as_slice)
+
+  # IEND
+  empty = ihdr.as_slice.slice(0, 0)
+  append_png_chunk(out, 'I', 'E', 'N', 'D', empty)
+
+  Result[Array[U8], String].ok(out)
+end
+
+def encode(img: Image) -> Result[Array[U8], String]
+  encode_with_filter(img, png_filter_adaptive)
+end

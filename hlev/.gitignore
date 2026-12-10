@@ -1,0 +1,10 @@
+/build/
+*.o
+*.obj
+*.so
+*.dll
+*.a
+*.lib
+*.exe
+*.exp
+*.pdb

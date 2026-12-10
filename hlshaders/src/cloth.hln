@@ -1,0 +1,481 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Low-level @[nogc] 3D Verlet spring-mass cloth physics engine for hlshaders.
+# Simulates a 26x18 deformable silk/velvet cloth banner with fixed-substep
+# Verlet integration, structural + shear + bend constraints, turbulent wind,
+# sphere/plane collisions, and smooth per-vertex normals (unindexed or indexed).
+
+import "std/math" as math
+
+const cloth_cols: Usize = 26
+const cloth_rows: Usize = 18
+const cloth_count: Usize = 468 # 26 * 18
+
+@[nogc]
+def cloth_idx(c: Usize, r: Usize) -> Usize
+  r * cloth_cols + c
+end
+
+struct ClothSim
+  px: StaticArray[F32, 468]
+  py: StaticArray[F32, 468]
+  pz: StaticArray[F32, 468]
+  ox: StaticArray[F32, 468]
+  oy: StaticArray[F32, 468]
+  oz: StaticArray[F32, 468]
+  nx: StaticArray[F32, 468]
+  ny: StaticArray[F32, 468]
+  nz: StaticArray[F32, 468]
+  pinned: StaticArray[Bool, 468]
+  rest_x: F32
+  rest_y: F32
+  rest_diag: F32
+  time: F32
+end
+
+@[nogc]
+def cloth_pin(s: Ptr[ClothSim], c: Usize, r: Usize) -> Void
+  if c < cloth_cols and r < cloth_rows
+    s.pinned[cloth_idx(c, r)] = true
+  end
+end
+
+@[nogc]
+def cloth_unpin(s: Ptr[ClothSim], c: Usize, r: Usize) -> Void
+  if c < cloth_cols and r < cloth_rows
+    s.pinned[cloth_idx(c, r)] = false
+  end
+end
+
+@[nogc]
+def cloth_init(s: Ptr[ClothSim]) -> Void
+  s.* = ClothSim.zero()
+  w = 2.45.to_f32
+  h = 1.65.to_f32
+  s.rest_x = w / (cloth_cols - 1).to_f32
+  s.rest_y = h / (cloth_rows - 1).to_f32
+  s.rest_diag = (s.rest_x * s.rest_x + s.rest_y * s.rest_y).sqrt()
+
+  r: Usize = 0
+  while r < cloth_rows
+    c: Usize = 0
+    while c < cloth_cols
+      i = cloth_idx(c, r)
+      u = c.to_f32 / (cloth_cols - 1).to_f32
+      v = r.to_f32 / (cloth_rows - 1).to_f32
+      x = (u - 0.5.to_f32) * w
+      y = 0.88.to_f32 - v * h
+      # Gentle natural drape wave at startup
+      z = 0.08.to_f32 * math.sin_f32(u * math.tau.to_f32 * 1.5.to_f32) * v
+      s.px[i] = x
+      s.py[i] = y
+      s.pz[i] = z
+      s.ox[i] = x
+      s.oy[i] = y
+      s.oz[i] = z
+      s.nz[i] = 1.0.to_f32
+      # Pin 5 top banner grommets for deep realistic vertical curtain folds
+      if r == 0 and (c == 0 or c == 6 or c == 12 or c == 19 or c == cloth_cols - 1)
+        s.pinned[i] = true
+      end
+      c += 1
+    end
+    r += 1
+  end
+end
+
+@[nogc]
+def cloth_solve_link(s: Ptr[ClothSim], a: Usize, b: Usize, rest: F32, stiff: F32) -> Void
+  dx = s.px[b] - s.px[a]
+  dy = s.py[b] - s.py[a]
+  dz = s.pz[b] - s.pz[a]
+  dist = (dx * dx + dy * dy + dz * dz).sqrt()
+  if dist < 0.00001.to_f32
+    return
+  end
+  diff = ((dist - rest) / dist) * stiff
+  pa = s.pinned[a]
+  pb = s.pinned[b]
+  if !pa and !pb
+    hx = dx * diff * 0.5.to_f32
+    hy = dy * diff * 0.5.to_f32
+    hz = dz * diff * 0.5.to_f32
+    s.px[a] = s.px[a] + hx
+    s.py[a] = s.py[a] + hy
+    s.pz[a] = s.pz[a] + hz
+    s.px[b] = s.px[b] - hx
+    s.py[b] = s.py[b] - hy
+    s.pz[b] = s.pz[b] - hz
+  elsif !pa and pb
+    s.px[a] = s.px[a] + dx * diff
+    s.py[a] = s.py[a] + dy * diff
+    s.pz[a] = s.pz[a] + dz * diff
+  elsif pa and !pb
+    s.px[b] = s.px[b] - dx * diff
+    s.py[b] = s.py[b] - dy * diff
+    s.pz[b] = s.pz[b] - dz * diff
+  end
+end
+
+# Inject smooth velocity impulse (via previous position offset) so cloth ripples organically.
+@[nogc]
+def cloth_impulse(s: Ptr[ClothSim], gx: F32, gy: F32, gz: F32) -> Void
+  r: Usize = 0
+  while r < cloth_rows
+    v = r.to_f32 / (cloth_rows - 1).to_f32
+    c: Usize = 0
+    while c < cloth_cols
+      i = cloth_idx(c, r)
+      if !s.pinned[i]
+        u = c.to_f32 / (cloth_cols - 1).to_f32
+        wave = 0.55.to_f32 + 0.45.to_f32 * math.sin_f32(u * math.pi.to_f32)
+        w = v * wave * 0.35.to_f32
+        s.ox[i] = s.ox[i] - gx * w
+        s.oy[i] = s.oy[i] - gy * w
+        s.oz[i] = s.oz[i] - gz * w
+      end
+      c += 1
+    end
+    r += 1
+  end
+end
+
+@[nogc]
+def cloth_step_sub(s: Ptr[ClothSim], dt: F32, wind_strength: F32, gravity: F32) -> Void
+  s.time = s.time + dt
+  dt2 = dt * dt
+  damp = 0.991.to_f32
+  t = s.time
+
+  r: Usize = 0
+  while r < cloth_rows
+    v = r.to_f32 / (cloth_rows - 1).to_f32
+    c: Usize = 0
+    while c < cloth_cols
+      i = cloth_idx(c, r)
+      if !s.pinned[i]
+        vx = (s.px[i] - s.ox[i]) * damp
+        vy = (s.py[i] - s.oy[i]) * damp
+        vz = (s.pz[i] - s.oz[i]) * damp
+        # Clamp velocity for bulletproof stability on any frame spike
+        if vx > 0.12.to_f32
+          vx = 0.12.to_f32
+        elsif vx < (0.0.to_f32 - 0.12.to_f32)
+          vx = 0.0.to_f32 - 0.12.to_f32
+        end
+        if vy > 0.12.to_f32
+          vy = 0.12.to_f32
+        elsif vy < (0.0.to_f32 - 0.12.to_f32)
+          vy = 0.0.to_f32 - 0.12.to_f32
+        end
+        if vz > 0.12.to_f32
+          vz = 0.12.to_f32
+        elsif vz < (0.0.to_f32 - 0.12.to_f32)
+          vz = 0.0.to_f32 - 0.12.to_f32
+        end
+
+        s.ox[i] = s.px[i]
+        s.oy[i] = s.py[i]
+        s.oz[i] = s.pz[i]
+
+        w1 = math.sin_f32(t * 2.8.to_f32 + c.to_f32 * 0.36.to_f32 + r.to_f32 * 0.22.to_f32)
+        w2 = math.sin_f32(t * 4.9.to_f32 - c.to_f32 * 0.27.to_f32 + r.to_f32 * 0.48.to_f32)
+        w3 = math.sin_f32(t * 1.4.to_f32 + c.to_f32 * 0.18.to_f32)
+        gust = 0.65.to_f32 + 0.35.to_f32 * w3
+        wx = wind_strength * gust * (0.28.to_f32 + 0.40.to_f32 * w2)
+        wz = wind_strength * gust * (0.85.to_f32 + 0.95.to_f32 * w1 + 0.50.to_f32 * w2) * (0.35.to_f32 + 0.65.to_f32 * v)
+        wy = (0.0.to_f32 - gravity) + wind_strength * 0.16.to_f32 * w1
+
+        s.px[i] = s.px[i] + vx + wx * dt2
+        s.py[i] = s.py[i] + vy + wy * dt2
+        s.pz[i] = s.pz[i] + vz + wz * dt2
+      end
+      c += 1
+    end
+    r += 1
+  end
+
+  # 6 passes of structural + shear + 2-hop bend constraints for crisp cloth folds
+  iter: I32 = 0
+  while iter < 6
+    rr: Usize = 0
+    while rr < cloth_rows
+      cc: Usize = 0
+      while cc < cloth_cols
+        a = cloth_idx(cc, rr)
+        if cc + 1 < cloth_cols
+          cloth_solve_link(s, a, cloth_idx(cc + 1, rr), s.rest_x, 0.95.to_f32)
+        end
+        if rr + 1 < cloth_rows
+          cloth_solve_link(s, a, cloth_idx(cc, rr + 1), s.rest_y, 0.95.to_f32)
+        end
+        if cc + 1 < cloth_cols and rr + 1 < cloth_rows
+          cloth_solve_link(s, a, cloth_idx(cc + 1, rr + 1), s.rest_diag, 0.65.to_f32)
+          cloth_solve_link(s, cloth_idx(cc + 1, rr), cloth_idx(cc, rr + 1), s.rest_diag, 0.65.to_f32)
+        end
+        if cc + 2 < cloth_cols
+          cloth_solve_link(s, a, cloth_idx(cc + 2, rr), s.rest_x * 2.0.to_f32, 0.25.to_f32)
+        end
+        if rr + 2 < cloth_rows
+          cloth_solve_link(s, a, cloth_idx(cc, rr + 2), s.rest_y * 2.0.to_f32, 0.25.to_f32)
+        end
+        cc += 1
+      end
+      rr += 1
+    end
+    iter += 1
+  end
+end
+
+@[nogc]
+def cloth_step(s: Ptr[ClothSim], dt_in: F32, wind_strength: F32, gravity: F32) -> Void
+  dt = dt_in
+  if dt > 0.032.to_f32
+    dt = 0.032.to_f32
+  elsif dt < 0.002.to_f32
+    dt = 0.002.to_f32
+  end
+  half = dt * 0.5.to_f32
+  cloth_step_sub(s, half, wind_strength, gravity)
+  cloth_step_sub(s, half, wind_strength, gravity)
+end
+
+@[nogc]
+def cloth_collide_sphere(s: Ptr[ClothSim], cx: F32, cy: F32, cz: F32, radius: F32) -> Void
+  if radius <= 0.0.to_f32
+    return
+  end
+  r2 = radius * radius
+  i: Usize = 0
+  while i < cloth_count
+    if !s.pinned[i]
+      dx = s.px[i] - cx
+      dy = s.py[i] - cy
+      dz = s.pz[i] - cz
+      d2 = dx * dx + dy * dy + dz * dz
+      if d2 < r2 and d2 > 0.0000001.to_f32
+        d = d2.sqrt()
+        inv = radius / d
+        s.px[i] = cx + dx * inv
+        s.py[i] = cy + dy * inv
+        s.pz[i] = cz + dz * inv
+      end
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def cloth_collide_plane(s: Ptr[ClothSim], min_y: F32) -> Void
+  i: Usize = 0
+  while i < cloth_count
+    if !s.pinned[i] and s.py[i] < min_y
+      s.py[i] = min_y
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def cloth_recompute_normals(s: Ptr[ClothSim]) -> Void
+  r: Usize = 0
+  while r < cloth_rows
+    c: Usize = 0
+    while c < cloth_cols
+      i = cloth_idx(c, r)
+      c0 = c
+      if c > 0
+        c0 = c - 1
+      end
+      c1 = c
+      if c + 1 < cloth_cols
+        c1 = c + 1
+      end
+      r0 = r
+      if r > 0
+        r0 = r - 1
+      end
+      r1 = r
+      if r + 1 < cloth_rows
+        r1 = r + 1
+      end
+      il = cloth_idx(c0, r)
+      ir = cloth_idx(c1, r)
+      iu = cloth_idx(c, r0)
+      id = cloth_idx(c, r1)
+      tx = s.px[ir] - s.px[il]
+      ty = s.py[ir] - s.py[il]
+      tz = s.pz[ir] - s.pz[il]
+      bx = s.px[iu] - s.px[id]
+      by = s.py[iu] - s.py[id]
+      bz = s.pz[iu] - s.pz[id]
+      nx = ty * bz - tz * by
+      ny = tz * bx - tx * bz
+      nz = tx * by - ty * bx
+      len = (nx * nx + ny * ny + nz * nz).sqrt()
+      if len > 0.00001.to_f32
+        inv = 1.0.to_f32 / len
+        s.nx[i] = nx * inv
+        s.ny[i] = ny * inv
+        s.nz[i] = nz * inv
+      else
+        s.nx[i] = 0.0.to_f32
+        s.ny[i] = 0.0.to_f32
+        s.nz[i] = 1.0.to_f32
+      end
+      c += 1
+    end
+    r += 1
+  end
+end
+
+@[nogc]
+def cloth_put_v(buf: Ptr[F32], idx: U32, s: Ptr[ClothSim], pi: Usize, r: F32, g: F32, b: F32) -> Void
+  o = (idx.to_usize) * 9
+  buf[o] = s.px[pi]
+  buf[o + 1] = s.py[pi]
+  buf[o + 2] = s.pz[pi]
+  buf[o + 3] = s.nx[pi]
+  buf[o + 4] = s.ny[pi]
+  buf[o + 5] = s.nz[pi]
+  buf[o + 6] = r
+  buf[o + 7] = g
+  buf[o + 8] = b
+end
+
+@[nogc]
+def cloth_cell_color(cx: Usize, ry: Usize, tr: F32, tg: F32, tb: F32, out_rgb: Ptr[F32]) -> Void
+  fy0 = ry.to_f32 / (cloth_rows - 1).to_f32
+  fx0 = cx.to_f32 / (cloth_cols - 1).to_f32
+  if ry == cloth_rows - 2
+    out_rgb[0] = 0.92.to_f32
+    out_rgb[1] = 0.72.to_f32
+    out_rgb[2] = 0.28.to_f32
+    return
+  end
+  out_rgb[0] = tr * (0.80.to_f32 + 0.20.to_f32 * (1.0.to_f32 - fy0))
+  out_rgb[1] = tg * (0.82.to_f32 + 0.18.to_f32 * fx0)
+  out_rgb[2] = tb * (0.82.to_f32 + 0.18.to_f32 * fy0)
+end
+
+@[nogc]
+def cloth_write_mesh(
+  s: Ptr[ClothSim],
+  tr: F32,
+  tg: F32,
+  tb: F32,
+  out_tri_f32: Ptr[F32],
+  max_tri_verts: U32,
+  out_line_f32: Ptr[F32],
+  max_line_verts: U32,
+  out_tri_count: Ptr[U32],
+  out_line_count: Ptr[U32]
+) -> Void
+  cloth_recompute_normals(s)
+
+  rgb: StaticArray[F32, 3] = StaticArray[F32, 3].zero()
+  tc: U32 = 0
+  lc: U32 = 0
+  ry: Usize = 0
+  while ry + 1 < cloth_rows
+    cx: Usize = 0
+    while cx + 1 < cloth_cols
+      i00 = cloth_idx(cx, ry)
+      i10 = cloth_idx(cx + 1, ry)
+      i11 = cloth_idx(cx + 1, ry + 1)
+      i01 = cloth_idx(cx, ry + 1)
+      cloth_cell_color(cx, ry, tr, tg, tb, &rgb[0])
+
+      if tc + 6 <= max_tri_verts
+        cloth_put_v(out_tri_f32, tc, s, i00, rgb[0], rgb[1], rgb[2])
+        cloth_put_v(out_tri_f32, tc + 1, s, i01, rgb[0], rgb[1], rgb[2])
+        cloth_put_v(out_tri_f32, tc + 2, s, i11, rgb[0], rgb[1], rgb[2])
+
+        cloth_put_v(out_tri_f32, tc + 3, s, i00, rgb[0], rgb[1], rgb[2])
+        cloth_put_v(out_tri_f32, tc + 4, s, i11, rgb[0], rgb[1], rgb[2])
+        cloth_put_v(out_tri_f32, tc + 5, s, i10, rgb[0], rgb[1], rgb[2])
+        tc += 6
+      end
+
+      if lc + 4 <= max_line_verts
+        cloth_put_v(out_line_f32, lc, s, i00, 0.65.to_f32, 0.92.to_f32, 1.0.to_f32)
+        cloth_put_v(out_line_f32, lc + 1, s, i10, 0.65.to_f32, 0.92.to_f32, 1.0.to_f32)
+        cloth_put_v(out_line_f32, lc + 2, s, i00, 0.65.to_f32, 0.92.to_f32, 1.0.to_f32)
+        cloth_put_v(out_line_f32, lc + 3, s, i01, 0.65.to_f32, 0.92.to_f32, 1.0.to_f32)
+        lc += 4
+      end
+      cx += 1
+    end
+    ry += 1
+  end
+
+  out_tri_count.* = tc
+  out_line_count.* = lc
+end
+
+@[nogc]
+def cloth_write_indexed_mesh(
+  s: Ptr[ClothSim],
+  tr: F32,
+  tg: F32,
+  tb: F32,
+  out_verts_f32: Ptr[F32],
+  max_verts: U32,
+  out_indices: Ptr[U32],
+  max_indices: U32,
+  out_vert_count: Ptr[U32],
+  out_index_count: Ptr[U32]
+) -> Void
+  if max_verts < cloth_count.to_u32
+    out_vert_count.* = 0
+    out_index_count.* = 0
+    return
+  end
+  cloth_recompute_normals(s)
+
+  rgb: StaticArray[F32, 3] = StaticArray[F32, 3].zero()
+  vc: U32 = 0
+  r: Usize = 0
+  while r < cloth_rows
+    c: Usize = 0
+    while c < cloth_cols
+      pi = cloth_idx(c, r)
+      ry_clamp = r
+      if ry_clamp + 1 >= cloth_rows
+        ry_clamp = cloth_rows - 2
+      end
+      cloth_cell_color(c, ry_clamp, tr, tg, tb, &rgb[0])
+      cloth_put_v(out_verts_f32, vc, s, pi, rgb[0], rgb[1], rgb[2])
+      vc += 1
+      c += 1
+    end
+    r += 1
+  end
+
+  ic: U32 = 0
+  ry: Usize = 0
+  while ry + 1 < cloth_rows
+    cx: Usize = 0
+    while cx + 1 < cloth_cols
+      if ic + 6 <= max_indices
+        i00 = cloth_idx(cx, ry).to_u32
+        i10 = cloth_idx(cx + 1, ry).to_u32
+        i11 = cloth_idx(cx + 1, ry + 1).to_u32
+        i01 = cloth_idx(cx, ry + 1).to_u32
+        out_indices[ic.to_usize] = i00
+        out_indices[ic.to_usize + 1] = i01
+        out_indices[ic.to_usize + 2] = i11
+        out_indices[ic.to_usize + 3] = i00
+        out_indices[ic.to_usize + 4] = i11
+        out_indices[ic.to_usize + 5] = i10
+        ic += 6
+      end
+      cx += 1
+    end
+    ry += 1
+  end
+
+  out_vert_count.* = vc
+  out_index_count.* = ic
+end

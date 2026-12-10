@@ -1,0 +1,266 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# QOI (Quite OK Image) lossless RGB/RGBA encoder and decoder.
+
+import "std/result"
+import "std/binary" as binary
+import "image"
+
+const qoi_op_index: U8 = 0x00
+const qoi_op_diff: U8 = 0x40
+const qoi_op_luma: U8 = 0x80
+const qoi_op_run: U8 = 0xC0
+const qoi_op_rgb: U8 = 0xFE
+const qoi_op_rgba: U8 = 0xFF
+const qoi_mask_2: U8 = 0xC0
+
+@[nogc]
+def qoi_pack(r: U8, g: U8, b: U8, a: U8) -> U32
+  (r.to_u32 << 24) | (g.to_u32 << 16) | (b.to_u32 << 8) | a.to_u32
+end
+
+@[nogc]
+def qoi_hash(r: U8, g: U8, b: U8, a: U8) -> Usize
+  ((r.to_u32 * 3 + g.to_u32 * 5 + b.to_u32 * 7 + a.to_u32 * 11) & 63).to_usize
+end
+
+@[nogc]
+def qoi_wrap_s8(diff: I32) -> I32
+  d = diff & 0xFF
+  if d >= 128
+    return d - 256
+  end
+  d
+end
+
+def decode(data: Slice[U8]) -> Result[Image, String]
+  if data.len < 22
+    return Result[Image, String].err("truncated QOI data")
+  end
+  if data[0] != 'q' or data[1] != 'o' or data[2] != 'i' or data[3] != 'f'
+    return Result[Image, String].err("invalid QOI magic")
+  end
+  w = binary.get_u32_be(data, 4)
+  h = binary.get_u32_be(data, 8)
+  channels = data[12]
+  colorspace = data[13]
+  if channels != 3 and channels != 4
+    return Result[Image, String].err("unsupported QOI channel count")
+  end
+  if colorspace > 1
+    return Result[Image, String].err("unsupported QOI colorspace")
+  end
+  _ = image.check_image_dims(w, h)?
+
+  npx = (w.to_u64 * h.to_u64).to_usize
+  pixels = Array[U8].new()
+  index = StaticArray[U32, 64].zero()
+
+  pr: U8 = 0
+  pg: U8 = 0
+  pb: U8 = 0
+  pa: U8 = 255
+  run: U32 = 0
+  pos: Usize = 14
+  end_limit = data.len - 8
+
+  px_i: Usize = 0
+  while px_i < npx
+    if run > 0
+      run -= 1
+    else
+      if pos >= end_limit
+        return Result[Image, String].err("unexpected EOF in QOI pixel stream")
+      end
+      b1 = data[pos]
+      pos += 1
+      if b1 == qoi_op_rgb
+        if pos + 3 > end_limit
+          return Result[Image, String].err("truncated QOI_OP_RGB")
+        end
+        pr = data[pos]
+        pg = data[pos + 1]
+        pb = data[pos + 2]
+        pos += 3
+        index[qoi_hash(pr, pg, pb, pa)] = qoi_pack(pr, pg, pb, pa)
+      elsif b1 == qoi_op_rgba
+        if pos + 4 > end_limit
+          return Result[Image, String].err("truncated QOI_OP_RGBA")
+        end
+        pr = data[pos]
+        pg = data[pos + 1]
+        pb = data[pos + 2]
+        pa = data[pos + 3]
+        pos += 4
+        index[qoi_hash(pr, pg, pb, pa)] = qoi_pack(pr, pg, pb, pa)
+      elsif (b1 & qoi_mask_2) == qoi_op_index
+        packed = index[(b1 & 0x3F).to_usize]
+        pr = ((packed >> 24) & 0xFF).to_u8
+        pg = ((packed >> 16) & 0xFF).to_u8
+        pb = ((packed >> 8) & 0xFF).to_u8
+        pa = (packed & 0xFF).to_u8
+      elsif (b1 & qoi_mask_2) == qoi_op_diff
+        dr = ((b1 >> 4) & 3).to_i32 - 2
+        dg = ((b1 >> 2) & 3).to_i32 - 2
+        db = (b1 & 3).to_i32 - 2
+        pr = ((pr.to_i32 + dr) & 0xFF).to_u8
+        pg = ((pg.to_i32 + dg) & 0xFF).to_u8
+        pb = ((pb.to_i32 + db) & 0xFF).to_u8
+        index[qoi_hash(pr, pg, pb, pa)] = qoi_pack(pr, pg, pb, pa)
+      elsif (b1 & qoi_mask_2) == qoi_op_luma
+        if pos >= end_limit
+          return Result[Image, String].err("truncated QOI_OP_LUMA")
+        end
+        b2 = data[pos]
+        pos += 1
+        vg = (b1 & 0x3F).to_i32 - 32
+        vr = vg - 8 + ((b2 >> 4) & 0x0F).to_i32
+        vb = vg - 8 + (b2 & 0x0F).to_i32
+        pr = ((pr.to_i32 + vr) & 0xFF).to_u8
+        pg = ((pg.to_i32 + vg) & 0xFF).to_u8
+        pb = ((pb.to_i32 + vb) & 0xFF).to_u8
+        index[qoi_hash(pr, pg, pb, pa)] = qoi_pack(pr, pg, pb, pa)
+      elsif (b1 & qoi_mask_2) == qoi_op_run
+        run = (b1 & 0x3F).to_u32
+      end
+    end
+
+    pixels.push(pr)
+    pixels.push(pg)
+    pixels.push(pb)
+    pixels.push(pa)
+    px_i += 1
+  end
+
+  if pos + 8 > data.len
+    return Result[Image, String].err("missing QOI 8-byte end marker")
+  end
+  ei: Usize = 0
+  while ei < 7
+    if data[pos + ei] != 0
+      return Result[Image, String].err("invalid QOI end marker")
+    end
+    ei += 1
+  end
+  if data[pos + 7] != 1
+    return Result[Image, String].err("invalid QOI end marker terminator")
+  end
+
+  Result[Image, String].ok(Image.new(w, h, pixels))
+end
+
+def encode_ex(img: Image, channels: U8 = 4, colorspace: U8 = 0) -> Result[Array[U8], String]
+  if !img.is_valid()
+    return Result[Array[U8], String].err("invalid image for QOI encode")
+  end
+  if channels != 3 and channels != 4
+    return Result[Array[U8], String].err("QOI channels must be 3 or 4")
+  end
+  if colorspace > 1
+    return Result[Array[U8], String].err("QOI colorspace must be 0 or 1")
+  end
+
+  out = Array[U8].new()
+  # 14-byte header
+  out.push('q')
+  out.push('o')
+  out.push('i')
+  out.push('f')
+  hdr_tmp = StaticArray[U8, 8].zero()
+  binary.put_u32_be(hdr_tmp.as_slice, 0, img.width)
+  binary.put_u32_be(hdr_tmp.as_slice, 4, img.height)
+  hi: Usize = 0
+  while hi < 8
+    out.push(hdr_tmp[hi])
+    hi += 1
+  end
+  out.push(channels)
+  out.push(colorspace)
+
+  index = StaticArray[U32, 64].zero()
+  pr: U8 = 0
+  pg: U8 = 0
+  pb: U8 = 0
+  pa: U8 = 255
+  run: U32 = 0
+
+  npx = (img.width.to_u64 * img.height.to_u64).to_usize
+  px_i: Usize = 0
+  while px_i < npx
+    off = px_i * 4
+    r = img.pixels[off]
+    g = img.pixels[off + 1]
+    b = img.pixels[off + 2]
+    a: U8 = 255
+    if channels == 4
+      a = img.pixels[off + 3]
+    end
+
+    if r == pr and g == pg and b == pb and a == pa
+      run += 1
+      if run == 62 or px_i + 1 == npx
+        out.push((qoi_op_run.to_u32 | (run - 1)).to_u8)
+        run = 0
+      end
+    else
+      if run > 0
+        out.push((qoi_op_run.to_u32 | (run - 1)).to_u8)
+        run = 0
+      end
+
+      idx = qoi_hash(r, g, b, a)
+      packed = qoi_pack(r, g, b, a)
+      if index[idx] == packed
+        out.push((qoi_op_index.to_u32 | idx.to_u32).to_u8)
+      else
+        index[idx] = packed
+        if a == pa
+          vr = qoi_wrap_s8(r.to_i32 - pr.to_i32)
+          vg = qoi_wrap_s8(g.to_i32 - pg.to_i32)
+          vb = qoi_wrap_s8(b.to_i32 - pb.to_i32)
+          vg_r = qoi_wrap_s8(vr - vg)
+          vg_b = qoi_wrap_s8(vb - vg)
+
+          if vr >= -2 and vr <= 1 and vg >= -2 and vg <= 1 and vb >= -2 and vb <= 1
+            tag = qoi_op_diff.to_i32 | ((vr + 2) << 4) | ((vg + 2) << 2) | (vb + 2)
+            out.push(tag.to_u8)
+          elsif vg >= -32 and vg <= 31 and vg_r >= -8 and vg_r <= 7 and vg_b >= -8 and vg_b <= 7
+            out.push((qoi_op_luma.to_i32 | (vg + 32)).to_u8)
+            out.push((((vg_r + 8) << 4) | (vg_b + 8)).to_u8)
+          else
+            out.push(qoi_op_rgb)
+            out.push(r)
+            out.push(g)
+            out.push(b)
+          end
+        else
+          out.push(qoi_op_rgba)
+          out.push(r)
+          out.push(g)
+          out.push(b)
+          out.push(a)
+        end
+      end
+    end
+
+    pr = r
+    pg = g
+    pb = b
+    pa = a
+    px_i += 1
+  end
+
+  # 8-byte QOI end marker
+  zi: Usize = 0
+  while zi < 7
+    out.push(0)
+    zi += 1
+  end
+  out.push(1)
+  Result[Array[U8], String].ok(out)
+end
+
+def encode(img: Image) -> Result[Array[U8], String]
+  encode_ex(img, 4, 0)
+end

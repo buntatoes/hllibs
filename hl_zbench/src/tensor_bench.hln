@@ -1,0 +1,639 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Tensor compression, quantization, GEMV/GEMM, and .safetensors benchmarks
+# for hl-zbench built on the hltensor and hl-zip H libraries.
+
+import "std/time" as time
+import "std/result" as res
+import "hl_zip/codec" as codec
+import "hltensor" as hlt
+import "hltensor/plane" as plane
+import "hltensor/quant" as quant
+import "hltensor/safetensors" as st
+import fmt
+
+struct TensorCompStats
+  raw_len: Usize
+  comp_len: Usize
+  comp_ns: I64
+  dec_ns: I64
+  comp_iters: I32
+  dec_iters: I32
+end
+
+struct QuantBenchRow
+  name: String
+  packed_bytes: Usize
+  quant_1t_ns: I64
+  quant_mt_ns: I64
+  w_cos: F64
+  w_rmse: F64
+  w_max_err: F64
+  gemv_1t_ns: I64
+  gemv_1t_iters: I32
+  gemv_mt_ns: I64
+  gemv_mt_iters: I32
+  y_cos: F64
+  gemm_mt_ns: I64
+  gemm_mt_iters: I32
+  gemm_batch: Usize
+end
+
+struct DramSweepRow
+  name: String
+  layer_bytes: Usize
+  total_bytes: Usize
+  n_layers: Usize
+  gemv_mt_ns: I64
+  gemv_passes: I32
+end
+
+# Synthetic Gaussian-like BF16 weight matrix (CLT sum of 6 uniforms in ~[-1.2, 1.2])
+def make_bf16_dense_corpus(raw_bytes: Usize) -> BenchBuffer
+  aligned_bytes = (raw_bytes / 2) * 2
+  n_elems = aligned_bytes / 2
+  sl = Heap.alloc_slice[U8](aligned_bytes)
+  st_rng: U64 = 0x243F6A8885A308D3.to_u64
+  i: Usize = 0
+  while i < n_elems
+    acc: F64 = 0.0
+    k: I32 = 0
+    while k < 6
+      r = fmt.next_xorshift64(&st_rng)
+      u = ((r >> 11).to_f64 / 9007199254740992.0) - 0.5
+      acc += u
+      k += 1
+    end
+    w = (acc * 0.4).to_f32
+    plane.write_u16_le(sl.ptr, i * 2, hlt.f32_to_bf16(w))
+    i += 1
+  end
+  BenchBuffer.new("bf16-dense", sl, true)
+end
+
+# Sparse/pruned BF16 tensor: 50% zero 64-byte blocks + Gaussian BF16 weights
+def make_bf16_sparse_corpus(raw_bytes: Usize) -> BenchBuffer
+  aligned_bytes = (raw_bytes / 64) * 64
+  sl = Heap.alloc_slice[U8](aligned_bytes)
+  _ = plane.hlt_memset(sl.ptr, 0, aligned_bytes)
+  n_blocks = aligned_bytes / 64
+  st_rng: U64 = 0x9E3779B97F4A7C15.to_u64
+  b: Usize = 0
+  while b < n_blocks
+    if (b & 1) == 0
+      off = b * 64
+      j: Usize = 0
+      while j < 32
+        acc: F64 = 0.0
+        k: I32 = 0
+        while k < 6
+          r = fmt.next_xorshift64(&st_rng)
+          u = ((r >> 11).to_f64 / 9007199254740992.0) - 0.5
+          acc += u
+          k += 1
+        end
+        w = (acc * 0.4).to_f32
+        plane.write_u16_le(sl.ptr, off + j * 2, hlt.f32_to_bf16(w))
+        j += 1
+      end
+    end
+    b += 1
+  end
+  BenchBuffer.new("bf16-sparse", sl, true)
+end
+
+def make_fp16_corpus(raw_bytes: Usize) -> BenchBuffer
+  aligned_bytes = (raw_bytes / 2) * 2
+  n_elems = aligned_bytes / 2
+  sl = Heap.alloc_slice[U8](aligned_bytes)
+  st_rng: U64 = 0x517CC1B727220A95.to_u64
+  i: Usize = 0
+  while i < n_elems
+    acc: F64 = 0.0
+    k: I32 = 0
+    while k < 6
+      r = fmt.next_xorshift64(&st_rng)
+      u = ((r >> 11).to_f64 / 9007199254740992.0) - 0.5
+      acc += u
+      k += 1
+    end
+    w = (acc * 0.4).to_f32
+    plane.write_u16_le(sl.ptr, i * 2, hlt.f32_to_fp16(w))
+    i += 1
+  end
+  BenchBuffer.new("fp16-dense", sl, true)
+end
+
+def make_fp32_corpus(raw_bytes: Usize) -> BenchBuffer
+  aligned_bytes = (raw_bytes / 4) * 4
+  n_elems = aligned_bytes / 4
+  sl = Heap.alloc_slice[U8](aligned_bytes)
+  st_rng: U64 = 0xA5A5F0F013572468.to_u64
+  i: Usize = 0
+  while i < n_elems
+    acc: F64 = 0.0
+    k: I32 = 0
+    while k < 6
+      r = fmt.next_xorshift64(&st_rng)
+      u = ((r >> 11).to_f64 / 9007199254740992.0) - 0.5
+      acc += u
+      k += 1
+    end
+    w = (acc * 0.4).to_f32
+    quant.write_f32_le(sl.ptr, i * 4, w)
+    i += 1
+  end
+  BenchBuffer.new("fp32-dense", sl, true)
+end
+
+def fill_f32_synthetic(dst: Slice[F32], n_elems: Usize, seed: U64) -> Void
+  st_rng: U64 = seed
+  i: Usize = 0
+  while i < n_elems
+    acc: F64 = 0.0
+    k: I32 = 0
+    while k < 6
+      r = fmt.next_xorshift64(&st_rng)
+      u = ((r >> 11).to_f64 / 9007199254740992.0) - 0.5
+      acc += u
+      k += 1
+    end
+    dst[i] = (acc * 0.4).to_f32
+    i += 1
+  end
+end
+
+# Benchmark hltensor HLT1 lossless tensor pack/unpack (dtype_kind: 0=bf16, 1=fp16, 2=fp32).
+def run_hlt1_bench(data: Slice[U8], min_iters: I32, threads: I32 = 1, dtype_kind: I32 = 0) -> Result[TensorCompStats, String]
+  pp = PlanePool.new(threads)
+  defer pp.shutdown()
+  warm_opt: Slice[U8]? = nil
+  if dtype_kind == 1
+    warm_opt = pp.fp16_pack_slice(data)
+  elsif dtype_kind == 2
+    warm_opt = pp.fp32_pack_slice(data)
+  else
+    warm_opt = pp.bf16_pack_slice(data)
+  end
+  if warm_opt == nil
+    return Result[TensorCompStats, String].err("empty warmup HLT1 buffer")
+  end
+  warm: Slice[U8] = warm_opt
+  warm_dec = pp.hlt1_unpack_slice(warm)
+  Heap.free_slice(warm)
+  match warm_dec
+  when .err(e)
+    return Result[TensorCompStats, String].err("HLT1 unpack failed: #{e}")
+  when .ok(db)
+    defer Heap.free_slice(db)
+    if db.len != data.len or (data.len > 0 and fmt.zb_memcmp(db.ptr, data.ptr, data.len) != 0)
+      return Result[TensorCompStats, String].err("HLT1 roundtrip verification mismatch")
+    end
+  end
+
+  comp_ns: I64 = 0
+  comp_iters: I32 = 0
+  comp_len: Usize = 0
+  saved: Slice[U8]? = nil
+  while comp_iters < min_iters or (comp_ns < 120000000 and comp_iters < 32)
+    if saved != nil
+      prev: Slice[U8] = saved
+      Heap.free_slice(prev)
+      saved = nil
+    end
+    t0 = time.monotonic_ns()
+    if dtype_kind == 1
+      p = pp.fp16_pack_slice(data)
+      t1 = time.monotonic_ns()
+      comp_len = p.len
+      saved = p
+      comp_ns += (t1 - t0)
+    elsif dtype_kind == 2
+      p = pp.fp32_pack_slice(data)
+      t1 = time.monotonic_ns()
+      comp_len = p.len
+      saved = p
+      comp_ns += (t1 - t0)
+    else
+      p = pp.bf16_pack_slice(data)
+      t1 = time.monotonic_ns()
+      comp_len = p.len
+      saved = p
+      comp_ns += (t1 - t0)
+    end
+    comp_iters += 1
+  end
+
+  if saved == nil
+    return Result[TensorCompStats, String].err("empty HLT1 buffer")
+  end
+  packed: Slice[U8] = saved
+  defer Heap.free_slice(packed)
+
+  dec_ns: I64 = 0
+  dec_iters: I32 = 0
+  while dec_iters < min_iters or (dec_ns < 120000000 and dec_iters < 64)
+    t2 = time.monotonic_ns()
+    dr = pp.hlt1_unpack_slice(packed)
+    t3 = time.monotonic_ns()
+    match dr
+    when .err(e)
+      return Result[TensorCompStats, String].err("HLT1 unpack failed: #{e}")
+    when .ok(db)
+      Heap.free_slice(db)
+    end
+    dec_ns += (t3 - t2)
+    dec_iters += 1
+  end
+
+  Result[TensorCompStats, String].ok(TensorCompStats.new(data.len, comp_len, comp_ns, dec_ns, comp_iters, dec_iters))
+end
+
+# Benchmark hltensor byte-plane separation + hl-zip end-to-end (dtype_kind: 0=bf16, 1=fp16, 2=fp32).
+def run_plane_hlz_bench(data: Slice[U8], dtype_kind: I32, level: I32, threads: I32, min_iters: I32) -> Result[TensorCompStats, String]
+  cfg = codec.default_config(level, threads)
+  pp = PlanePool.new(threads)
+  defer pp.shutdown()
+  split_buf = Heap.alloc_slice[U8](data.len)
+  defer Heap.free_slice(split_buf)
+  out_buf = Heap.alloc_slice[U8](data.len)
+  defer Heap.free_slice(out_buf)
+
+  n_elems2 = data.len / 2
+  if dtype_kind == 0
+    pp.bf16_split_forward(data.ptr, n_elems2, split_buf.ptr, &split_buf.ptr[n_elems2])
+  elsif dtype_kind == 1
+    pp.fp16_split_forward(data.ptr, n_elems2, split_buf.ptr, &split_buf.ptr[n_elems2])
+  else
+    pp.fp32_split_forward(data.ptr, data.len, split_buf.ptr)
+  end
+
+  # Warmup + byte-exact verification
+  wres = codec.compress_bytes(split_buf, cfg)
+  comp_len: Usize = 0
+  match wres
+  when .err(e)
+    return Result[TensorCompStats, String].err("plane+hlz compress failed: #{e}")
+  when .ok(cb)
+    defer cb.free_buf()
+    comp_len = cb.len
+    wd = codec.decompress_bytes(cb.as_slice(), threads)
+    match wd
+    when .err(de)
+      return Result[TensorCompStats, String].err("plane+hlz decompress failed: #{de}")
+    when .ok(db)
+      defer db.free_buf()
+      if db.len != data.len
+        return Result[TensorCompStats, String].err("plane+hlz length mismatch")
+      end
+      dsl = db.as_slice()
+      if dtype_kind == 0
+        pp.bf16_split_inverse(dsl.ptr, &dsl.ptr[n_elems2], n_elems2, out_buf.ptr)
+      elsif dtype_kind == 1
+        pp.fp16_split_inverse(dsl.ptr, &dsl.ptr[n_elems2], n_elems2, out_buf.ptr)
+      else
+        pp.fp32_split_inverse(dsl.ptr, data.len, out_buf.ptr)
+      end
+      if data.len > 0 and fmt.zb_memcmp(out_buf.ptr, data.ptr, data.len) != 0
+        return Result[TensorCompStats, String].err("plane+hlz roundtrip mismatch")
+      end
+    end
+  end
+
+  comp_ns: I64 = 0
+  comp_iters: I32 = 0
+  saved_cb: DecodedBuffer? = nil
+  while comp_iters < min_iters or (comp_ns < 120000000 and comp_iters < 32)
+    if saved_cb != nil
+      prev = saved_cb
+      prev.free_buf()
+      saved_cb = nil
+    end
+    t0 = time.monotonic_ns()
+    if dtype_kind == 0
+      pp.bf16_split_forward(data.ptr, n_elems2, split_buf.ptr, &split_buf.ptr[n_elems2])
+    elsif dtype_kind == 1
+      pp.fp16_split_forward(data.ptr, n_elems2, split_buf.ptr, &split_buf.ptr[n_elems2])
+    else
+      pp.fp32_split_forward(data.ptr, data.len, split_buf.ptr)
+    end
+    cr = codec.compress_bytes(split_buf, cfg)
+    t1 = time.monotonic_ns()
+    match cr
+    when .err(e)
+      return Result[TensorCompStats, String].err("plane+hlz compress failed: #{e}")
+    when .ok(cb)
+      comp_len = cb.len
+      saved_cb = cb
+    end
+    comp_ns += (t1 - t0)
+    comp_iters += 1
+  end
+
+  if saved_cb == nil
+    return Result[TensorCompStats, String].err("empty plane+hlz buffer")
+  end
+  cb_final = saved_cb
+  defer cb_final.free_buf()
+  csl = cb_final.as_slice()
+
+  dec_ns: I64 = 0
+  dec_iters: I32 = 0
+  while dec_iters < min_iters or (dec_ns < 120000000 and dec_iters < 64)
+    t2 = time.monotonic_ns()
+    dr = codec.decompress_bytes(csl, threads)
+    match dr
+    when .err(de)
+      return Result[TensorCompStats, String].err("plane+hlz decompress failed: #{de}")
+    when .ok(db)
+      dsl = db.as_slice()
+      if dtype_kind == 0
+        pp.bf16_split_inverse(dsl.ptr, &dsl.ptr[n_elems2], n_elems2, out_buf.ptr)
+      elsif dtype_kind == 1
+        pp.fp16_split_inverse(dsl.ptr, &dsl.ptr[n_elems2], n_elems2, out_buf.ptr)
+      else
+        pp.fp32_split_inverse(dsl.ptr, data.len, out_buf.ptr)
+      end
+      db.free_buf()
+    end
+    t3 = time.monotonic_ns()
+    dec_ns += (t3 - t2)
+    dec_iters += 1
+  end
+
+  Result[TensorCompStats, String].ok(TensorCompStats.new(data.len, comp_len, comp_ns, dec_ns, comp_iters, dec_iters))
+end
+
+# Run full quantization accuracy + GEMV + GEMM matrix benchmark for a given (rows, cols, batch).
+def run_quant_matrix_suite(rows: Usize, cols: Usize, batch: Usize, threads: I32, min_iters: I32) -> Array[QuantBenchRow]
+  aligned = rows * cols
+  f32_w = Heap.alloc_slice[F32](aligned)
+  x_mat = Heap.alloc_slice[F32](batch * cols)
+  y_f32_1 = Heap.alloc_slice[F32](rows)
+  y_f32_m = Heap.alloc_slice[F32](batch * rows)
+  y_tmp = Heap.alloc_slice[F32](batch * rows)
+  deq = Heap.alloc_slice[F32](aligned)
+  defer Heap.free_slice(f32_w)
+  defer Heap.free_slice(x_mat)
+  defer Heap.free_slice(y_f32_1)
+  defer Heap.free_slice(y_f32_m)
+  defer Heap.free_slice(y_tmp)
+  defer Heap.free_slice(deq)
+
+  fill_f32_synthetic(f32_w, aligned, 0x243F6A8885A308D3.to_u64)
+  st_rng: U64 = 0x13198A2E03707344.to_u64
+  i: Usize = 0
+  while i < batch * cols
+    r = fmt.next_xorshift64(&st_rng)
+    x_mat[i] = ((((r >> 11).to_f64 / 9007199254740992.0) - 0.5) * 2.0).to_f32
+    i += 1
+  end
+
+  pool_1 = QuantPool.new(1)
+  pool_mt = QuantPool.new(threads)
+  defer pool_1.shutdown()
+  defer pool_mt.shutdown()
+
+  # Reference FP32 GEMV + GEMM
+  pool_1.gemv(hlt.gemv_mode_f32, f32_w.ptr, deq.ptr.as_ptr[U8], x_mat.ptr, y_f32_1.ptr, rows, cols)
+  g1_ns: I64 = 0
+  g1_it: I32 = 0
+  while g1_it < min_iters or (g1_ns < 80000000 and g1_it < 32)
+    t0 = time.monotonic_ns()
+    pool_1.gemv(hlt.gemv_mode_f32, f32_w.ptr, deq.ptr.as_ptr[U8], x_mat.ptr, y_f32_1.ptr, rows, cols)
+    g1_ns += time.monotonic_ns() - t0
+    g1_it += 1
+  end
+
+  pool_mt.gemv(hlt.gemv_mode_f32, f32_w.ptr, deq.ptr.as_ptr[U8], x_mat.ptr, y_tmp.ptr, rows, cols)
+  gmt_ns: I64 = 0
+  gmt_it: I32 = 0
+  while gmt_it < min_iters or (gmt_ns < 80000000 and gmt_it < 64)
+    t0 = time.monotonic_ns()
+    pool_mt.gemv(hlt.gemv_mode_f32, f32_w.ptr, deq.ptr.as_ptr[U8], x_mat.ptr, y_tmp.ptr, rows, cols)
+    gmt_ns += time.monotonic_ns() - t0
+    gmt_it += 1
+  end
+
+  pool_mt.gemm(hlt.gemv_mode_f32, f32_w.ptr, deq.ptr.as_ptr[U8], x_mat.ptr, y_f32_m.ptr, batch, rows, cols)
+  mm_ns: I64 = 0
+  mm_it: I32 = 0
+  while mm_it < min_iters or (mm_ns < 80000000 and mm_it < 32)
+    t0 = time.monotonic_ns()
+    pool_mt.gemm(hlt.gemv_mode_f32, f32_w.ptr, deq.ptr.as_ptr[U8], x_mat.ptr, y_f32_m.ptr, batch, rows, cols)
+    mm_ns += time.monotonic_ns() - t0
+    mm_it += 1
+  end
+
+  out = Array[QuantBenchRow].new()
+  out.push(QuantBenchRow.new(
+    "FP32",
+    aligned * 4,
+    0,
+    0,
+    1.0,
+    0.0,
+    0.0,
+    g1_ns,
+    g1_it,
+    gmt_ns,
+    gmt_it,
+    1.0,
+    mm_ns,
+    mm_it,
+    batch
+  ))
+
+  modes = [hlt.gemv_mode_q8, hlt.gemv_mode_q8k, hlt.gemv_mode_q8k_rep, hlt.gemv_mode_q4, hlt.gemv_mode_q4k, hlt.gemv_mode_q4k_rep]
+  names = ["Q8_0", "Q8_K", "Q8_K_REP", "Q4_0", "Q4_K", "Q4_K_REP"]
+  mi: Usize = 0
+  while mi < modes.len
+    md = modes[mi]
+    nm = names[mi]
+    q_bytes = quant.quant_byte_count(md, aligned)
+    q_buf = Heap.alloc_slice[U8](q_bytes)
+
+    q1_ns: I64 = 0
+    qmt_ns: I64 = 0
+    if md == hlt.gemv_mode_q8k_rep or md == hlt.gemv_mode_q4k_rep
+      src_mode = hlt.gemv_mode_q4k
+      if md == hlt.gemv_mode_q8k_rep
+        src_mode = hlt.gemv_mode_q8k
+      end
+      src_bytes = quant.quant_byte_count(src_mode, aligned)
+      src_buf = Heap.alloc_slice[U8](src_bytes)
+      _ = pool_mt.quantize(src_mode, f32_w.ptr, aligned, src_buf.ptr)
+
+      t0 = time.monotonic_ns()
+      _ = pool_1.repack(md, src_buf.ptr, aligned, q_buf.ptr)
+      q1_ns = time.monotonic_ns() - t0
+
+      _ = pool_mt.repack(md, src_buf.ptr, aligned, q_buf.ptr)
+      t0 = time.monotonic_ns()
+      _ = pool_mt.repack(md, src_buf.ptr, aligned, q_buf.ptr)
+      qmt_ns = time.monotonic_ns() - t0
+      Heap.free_slice(src_buf)
+    else
+      t0 = time.monotonic_ns()
+      _ = pool_1.quantize(md, f32_w.ptr, aligned, q_buf.ptr)
+      q1_ns = time.monotonic_ns() - t0
+
+      _ = pool_mt.quantize(md, f32_w.ptr, aligned, q_buf.ptr)
+      t0 = time.monotonic_ns()
+      _ = pool_mt.quantize(md, f32_w.ptr, aligned, q_buf.ptr)
+      qmt_ns = time.monotonic_ns() - t0
+    end
+
+    if md == hlt.gemv_mode_q8
+      hlt.dequantize_q8(q_buf.ptr, aligned, deq.ptr)
+    elsif md == hlt.gemv_mode_q8k
+      hlt.dequantize_q8_k(q_buf.ptr, aligned, deq.ptr)
+    elsif md == hlt.gemv_mode_q8k_rep
+      hlt.dequantize_q8k_rep(q_buf.ptr, aligned, deq.ptr)
+    elsif md == hlt.gemv_mode_q4
+      hlt.dequantize_q4(q_buf.ptr, aligned, deq.ptr)
+    elsif md == hlt.gemv_mode_q4k
+      hlt.dequantize_q4_k(q_buf.ptr, aligned, deq.ptr)
+    else
+      hlt.dequantize_q4k_rep(q_buf.ptr, aligned, deq.ptr)
+    end
+    wm = hlt.compare_f32_tensors(f32_w.ptr, deq.ptr, aligned)
+
+    # GEMV 1T
+    pool_1.gemv(md, f32_w.ptr, q_buf.ptr, x_mat.ptr, y_tmp.ptr, rows, cols)
+    v1_ns: I64 = 0
+    v1_it: I32 = 0
+    while v1_it < min_iters or (v1_ns < 80000000 and v1_it < 32)
+      t0 = time.monotonic_ns()
+      pool_1.gemv(md, f32_w.ptr, q_buf.ptr, x_mat.ptr, y_tmp.ptr, rows, cols)
+      v1_ns += time.monotonic_ns() - t0
+      v1_it += 1
+    end
+
+    # GEMV MT
+    pool_mt.gemv(md, f32_w.ptr, q_buf.ptr, x_mat.ptr, y_tmp.ptr, rows, cols)
+    ym = hlt.compare_f32_tensors(y_f32_1.ptr, y_tmp.ptr, rows)
+    vmt_ns: I64 = 0
+    vmt_it: I32 = 0
+    while vmt_it < min_iters or (vmt_ns < 80000000 and vmt_it < 64)
+      t0 = time.monotonic_ns()
+      pool_mt.gemv(md, f32_w.ptr, q_buf.ptr, x_mat.ptr, y_tmp.ptr, rows, cols)
+      vmt_ns += time.monotonic_ns() - t0
+      vmt_it += 1
+    end
+
+    # GEMM batched MT
+    pool_mt.gemm(md, f32_w.ptr, q_buf.ptr, x_mat.ptr, y_tmp.ptr, batch, rows, cols)
+    m_ns: I64 = 0
+    m_it: I32 = 0
+    while m_it < min_iters or (m_ns < 80000000 and m_it < 32)
+      t0 = time.monotonic_ns()
+      pool_mt.gemm(md, f32_w.ptr, q_buf.ptr, x_mat.ptr, y_tmp.ptr, batch, rows, cols)
+      m_ns += time.monotonic_ns() - t0
+      m_it += 1
+    end
+
+    Heap.free_slice(q_buf)
+    out.push(QuantBenchRow.new(
+      nm,
+      q_bytes,
+      q1_ns,
+      qmt_ns,
+      wm.cosine_sim,
+      wm.rmse,
+      wm.max_abs_err,
+      v1_ns,
+      v1_it,
+      vmt_ns,
+      vmt_it,
+      ym.cosine_sim,
+      m_ns,
+      m_it,
+      batch
+    ))
+    mi += 1
+  end
+  out
+end
+
+# Cold-DRAM streaming GEMV sweep across n_layers independent copies of (rows, cols) weights
+# so total working set exceeds L3 cache (>192 MiB on 4096x4096 with 22+ layers).
+def run_dram_gemv_suite(rows: Usize, cols: Usize, n_layers: Usize, threads: I32, min_passes: I32) -> Array[DramSweepRow]
+  aligned = rows * cols
+  f32_w = Heap.alloc_slice[F32](aligned)
+  x_vec = Heap.alloc_slice[F32](cols)
+  y_vec = Heap.alloc_slice[F32](rows)
+  defer Heap.free_slice(f32_w)
+  defer Heap.free_slice(x_vec)
+  defer Heap.free_slice(y_vec)
+
+  fill_f32_synthetic(f32_w, aligned, 0x243F6A8885A308D3.to_u64)
+  st_rng: U64 = 0x13198A2E03707344.to_u64
+  i: Usize = 0
+  while i < cols
+    r = fmt.next_xorshift64(&st_rng)
+    x_vec[i] = ((((r >> 11).to_f64 / 9007199254740992.0) - 0.5) * 2.0).to_f32
+    i += 1
+  end
+
+  pool_mt = QuantPool.new(threads)
+  defer pool_mt.shutdown()
+
+  modes = [hlt.gemv_mode_q8k, hlt.gemv_mode_q8k_rep, hlt.gemv_mode_q4k, hlt.gemv_mode_q4k_rep]
+  names = ["Q8_K", "Q8_K_REP", "Q4_K", "Q4_K_REP"]
+  out = Array[DramSweepRow].new()
+  mi: Usize = 0
+  while mi < modes.len
+    md = modes[mi]
+    nm = names[mi]
+    layer_bytes = quant.quant_byte_count(md, aligned)
+    total_bytes = layer_bytes * n_layers
+    big_w = Heap.alloc_slice[U8](total_bytes)
+
+    if md == hlt.gemv_mode_q8k_rep or md == hlt.gemv_mode_q4k_rep
+      src_mode = hlt.gemv_mode_q4k
+      if md == hlt.gemv_mode_q8k_rep
+        src_mode = hlt.gemv_mode_q8k
+      end
+      src_bytes = quant.quant_byte_count(src_mode, aligned)
+      src_buf = Heap.alloc_slice[U8](src_bytes)
+      _ = pool_mt.quantize(src_mode, f32_w.ptr, aligned, src_buf.ptr)
+      _ = pool_mt.repack(md, src_buf.ptr, aligned, big_w.ptr)
+      Heap.free_slice(src_buf)
+    else
+      _ = pool_mt.quantize(md, f32_w.ptr, aligned, big_w.ptr)
+    end
+
+    li: Usize = 1
+    while li < n_layers
+      _ = plane.hlt_memcpy(&big_w.ptr[li * layer_bytes], big_w.ptr, layer_bytes)
+      li += 1
+    end
+
+    # Warmup pass across all layers
+    li = 0
+    while li < n_layers
+      pool_mt.gemv(md, f32_w.ptr, &big_w.ptr[li * layer_bytes], x_vec.ptr, y_vec.ptr, rows, cols)
+      li += 1
+    end
+
+    sw_ns: I64 = 0
+    passes: I32 = 0
+    while passes < min_passes or (sw_ns < 150000000 and passes < 16)
+      t0 = time.monotonic_ns()
+      li = 0
+      while li < n_layers
+        pool_mt.gemv(md, f32_w.ptr, &big_w.ptr[li * layer_bytes], x_vec.ptr, y_vec.ptr, rows, cols)
+        li += 1
+      end
+      sw_ns += time.monotonic_ns() - t0
+      passes += 1
+    end
+
+    Heap.free_slice(big_w)
+    out.push(DramSweepRow.new(nm, layer_bytes, total_bytes, n_layers, sw_ns, passes))
+    mi += 1
+  end
+  out
+end

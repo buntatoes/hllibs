@@ -1,0 +1,1056 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# RFC 6455 WebSocket library: @[nogc] frame pack/unpack and XOR masking,
+# SHA-1 + Base64 key derivation, HTTP/1.1 Upgrade handshake, and WsConn over TcpStream.
+
+import "std/result"
+import "std/binary" as binary
+import "std/str" as str
+import "std/map" as map
+import "std/net" as net
+import "std/rand" as rand
+import "std/hash/sha1" as sha1
+
+const ws_guid: String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const ws_default_max_frame: Usize = 16777216
+
+@[repr(U8)]
+enum WsOpcode
+  cont = 0
+  text = 1
+  bin = 2
+  close = 8
+  ping = 9
+  pong = 10
+end
+
+@[nogc]
+def is_valid_ws_opcode(raw: U8) -> Bool
+  raw == 0 or raw == 1 or raw == 2 or raw == 8 or raw == 9 or raw == 10
+end
+
+@[nogc]
+def is_control_opcode(op: WsOpcode) -> Bool
+  op == WsOpcode.close or op == WsOpcode.ping or op == WsOpcode.pong
+end
+
+@[nogc]
+def b64_enc_char(idx: U32) -> U8
+  if idx < 26
+    return ('A'.to_u32 + idx).to_u8
+  elsif idx < 52
+    return ('a'.to_u32 + (idx - 26)).to_u8
+  elsif idx < 62
+    return ('0'.to_u32 + (idx - 52)).to_u8
+  elsif idx == 62
+    return '+'
+  end
+  '/'
+end
+
+@[nogc]
+def b64_dec_char(c: U8) -> I32
+  if c >= 'A' and c <= 'Z'
+    return (c - 'A').to_i32
+  elsif c >= 'a' and c <= 'z'
+    return (c - 'a').to_i32 + 26
+  elsif c >= '0' and c <= '9'
+    return (c - '0').to_i32 + 52
+  elsif c == '+'
+    return 62
+  elsif c == '/'
+    return 63
+  end
+  -1
+end
+
+@[nogc]
+def base64_encode_buf(src: Slice[U8], dst: Slice[U8]) -> I64
+  out_len = ((src.len + 2) / 3) * 4
+  if dst.len < out_len
+    return -1
+  end
+  si: Usize = 0
+  di: Usize = 0
+  while si < src.len
+    rem = src.len - si
+    b0 = src[si].to_u32
+    b1: U32 = 0
+    b2: U32 = 0
+    if rem > 1
+      b1 = src[si + 1].to_u32
+    end
+    if rem > 2
+      b2 = src[si + 2].to_u32
+    end
+    triple = (b0 << 16) | (b1 << 8) | b2
+    dst[di] = b64_enc_char((triple >> 18) & 0x3F)
+    dst[di + 1] = b64_enc_char((triple >> 12) & 0x3F)
+    if rem > 1
+      dst[di + 2] = b64_enc_char((triple >> 6) & 0x3F)
+    else
+      dst[di + 2] = '='
+    end
+    if rem > 2
+      dst[di + 3] = b64_enc_char(triple & 0x3F)
+    else
+      dst[di + 3] = '='
+    end
+    si += 3
+    di += 4
+  end
+  out_len.to_i64
+end
+
+def base64_encode(src: Slice[U8]) -> String
+  if src.len == 0
+    return ""
+  end
+  out_len = ((src.len + 2) / 3) * 4
+  buf = Heap.alloc_slice[U8](out_len)
+  defer Heap.free_slice(buf)
+  n = base64_encode_buf(src, buf)
+  if n <= 0
+    return ""
+  end
+  String.from_bytes(buf.ptr, n.to_usize)
+end
+
+def base64_decode(s: String) -> Result[Array[U8], String]
+  out = Array[U8].new()
+  if s.len == 0
+    return Result[Array[U8], String].ok(out)
+  end
+  if (s.len % 4) != 0
+    return Result[Array[U8], String].err("invalid base64 length")
+  end
+  i: Usize = 0
+  while i < s.len
+    c0 = s[i]
+    c1 = s[i + 1]
+    c2 = s[i + 2]
+    c3 = s[i + 3]
+    v0 = b64_dec_char(c0)
+    v1 = b64_dec_char(c1)
+    if v0 < 0 or v1 < 0
+      return Result[Array[U8], String].err("invalid base64 character")
+    end
+    pad2 = (c2 == '=')
+    pad3 = (c3 == '=')
+    if pad2 and !pad3
+      return Result[Array[U8], String].err("invalid base64 padding")
+    end
+    if (pad2 or pad3) and i + 4 != s.len
+      return Result[Array[U8], String].err("base64 padding before end")
+    end
+    v2: I32 = 0
+    v3: I32 = 0
+    if !pad2
+      v2 = b64_dec_char(c2)
+      if v2 < 0
+        return Result[Array[U8], String].err("invalid base64 character")
+      end
+    end
+    if !pad3
+      v3 = b64_dec_char(c3)
+      if v3 < 0
+        return Result[Array[U8], String].err("invalid base64 character")
+      end
+    end
+    triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3
+    out.push(((triple >> 16) & 0xFF).to_u8)
+    if !pad2
+      out.push(((triple >> 8) & 0xFF).to_u8)
+    end
+    if !pad3
+      out.push((triple & 0xFF).to_u8)
+    end
+    i += 4
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def compute_accept_key(client_key: String) -> String
+  trimmed = str.trim(client_key)
+  combined = "#{trimmed}#{ws_guid}"
+  dig = sha1.digest(combined.slice(0, combined.len))
+  base64_encode(dig.as_slice)
+end
+
+def generate_ws_key() -> Result[String, String]
+  raw = StaticArray[U8, 16].zero()
+  if !rand.fill_bytes(raw.as_slice)
+    return Result[String, String].err("failed to generate WebSocket key")
+  end
+  Result[String, String].ok(base64_encode(raw.as_slice))
+end
+
+@[repr(C)]
+struct WsFrameHeader
+  fin: Bool
+  rsv: U8
+  opcode: WsOpcode
+  masked: Bool
+  mask_key: StaticArray[U8, 4]
+  payload_len: U64
+  header_len: Usize
+end
+
+@[nogc]
+def header_size_for(payload_len: U64, masked: Bool) -> Usize
+  sz: Usize = 2
+  if payload_len > 65535
+    sz += 8
+  elsif payload_len > 125
+    sz += 2
+  end
+  if masked
+    sz += 4
+  end
+  sz
+end
+
+@[nogc]
+def pack_frame_header(
+  fin: Bool,
+  opcode: WsOpcode,
+  masked: Bool,
+  mask_key: StaticArray[U8, 4],
+  payload_len: U64,
+  out: Slice[U8]
+) -> I64
+  if is_control_opcode(opcode) and (!fin or payload_len > 125)
+    return -2
+  end
+  if opcode == WsOpcode.close and payload_len == 1
+    return -2
+  end
+  if (payload_len >> 63) != 0
+    return -2
+  end
+  need = header_size_for(payload_len, masked)
+  if out.len < need
+    return -1
+  end
+
+  b0: U8 = opcode.to_u8 & 0x0F
+  if fin
+    b0 = b0 | 0x80
+  end
+  out[0] = b0
+
+  mask_bit: U8 = 0
+  if masked
+    mask_bit = 0x80
+  end
+  off: Usize = 2
+  if payload_len <= 125
+    out[1] = mask_bit | payload_len.to_u8
+  elsif payload_len <= 65535
+    out[1] = mask_bit | 126
+    binary.put_u16_be(out, 2, payload_len.to_u16)
+    off = 4
+  else
+    out[1] = mask_bit | 127
+    binary.put_u64_be(out, 2, payload_len)
+    off = 10
+  end
+
+  if masked
+    out[off] = mask_key[0]
+    out[off + 1] = mask_key[1]
+    out[off + 2] = mask_key[2]
+    out[off + 3] = mask_key[3]
+    off += 4
+  end
+  off.to_i64
+end
+
+@[nogc]
+def unpack_frame_header(buf: Slice[U8], out: Ptr[WsFrameHeader]) -> I64
+  if buf.len < 2
+    return 0
+  end
+  b0 = buf[0]
+  b1 = buf[1]
+  rsv = (b0 >> 4) & 0x07
+  if rsv != 0
+    return -1
+  end
+  op_raw = b0 & 0x0F
+  if !is_valid_ws_opcode(op_raw)
+    return -2
+  end
+  op = WsOpcode.from_raw(op_raw)
+  fin = (b0 & 0x80) != 0
+  masked = (b1 & 0x80) != 0
+  len7 = b1 & 0x7F
+
+  need: Usize = 2
+  if len7 == 126
+    need += 2
+  elsif len7 == 127
+    need += 8
+  end
+  if masked
+    need += 4
+  end
+  if buf.len < need
+    return 0
+  end
+
+  plen: U64 = len7.to_u64
+  off: Usize = 2
+  if len7 == 126
+    plen = binary.get_u16_be(buf, 2).to_u64
+    off = 4
+    if plen < 126
+      return -4
+    end
+  elsif len7 == 127
+    plen = binary.get_u64_be(buf, 2)
+    off = 10
+    if plen < 65536 or (plen >> 63) != 0
+      return -4
+    end
+  end
+
+  if is_control_opcode(op) and (!fin or plen > 125)
+    return -3
+  end
+  if op == WsOpcode.close and plen == 1
+    return -3
+  end
+
+  mk = StaticArray[U8, 4].zero()
+  if masked
+    mk[0] = buf[off]
+    mk[1] = buf[off + 1]
+    mk[2] = buf[off + 2]
+    mk[3] = buf[off + 3]
+    off += 4
+  end
+
+  out.* = WsFrameHeader.new(fin, rsv, op, masked, mk, plen, off)
+  off.to_i64
+end
+
+@[nogc]
+def apply_mask(data: Slice[U8], mask_key: StaticArray[U8, 4], start_offset: Usize = 0) -> Void
+  i: Usize = 0
+  while i < data.len
+    data[i] = data[i] ^ mask_key[(start_offset + i) & 3]
+    i += 1
+  end
+end
+
+class WsFrame
+  fin: Bool
+  opcode: WsOpcode
+  masked: Bool
+  payload: Array[U8]
+
+  def initialize(@fin: Bool, @opcode: WsOpcode, @masked: Bool, @payload: Array[U8])
+  end
+
+  def as_text() -> String
+    @payload.as_slice.to_string
+  end
+
+  def close_code() -> U16?
+    if @opcode == WsOpcode.close and @payload.len >= 2
+      return binary.get_u16_be(@payload.as_slice, 0)
+    end
+    nil
+  end
+
+  def close_reason() -> String
+    if @opcode == WsOpcode.close and @payload.len > 2
+      return @payload.as_slice.slice(2, @payload.len).to_string
+    end
+    ""
+  end
+end
+
+def encode_frame(
+  fin: Bool,
+  opcode: WsOpcode,
+  payload: Slice[U8],
+  masked: Bool,
+  mask_key: StaticArray[U8, 4]
+) -> Result[Array[U8], String]
+  hdr = StaticArray[U8, 14].zero()
+  hlen = pack_frame_header(fin, opcode, masked, mask_key, payload.len.to_u64, hdr.as_slice)
+  if hlen < 0
+    return Result[Array[U8], String].err("invalid WebSocket frame parameters")
+  end
+  out = Array[U8].new()
+  hi: Usize = 0
+  while hi < hlen.to_usize
+    out.push(hdr[hi])
+    hi += 1
+  end
+  if masked
+    i: Usize = 0
+    while i < payload.len
+      out.push(payload[i] ^ mask_key[i & 3])
+      i += 1
+    end
+  else
+    i: Usize = 0
+    while i < payload.len
+      out.push(payload[i])
+      i += 1
+    end
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def decode_frame(buf: Slice[U8]) -> Result[WsFrame, String]
+  hdr = WsFrameHeader.zero()
+  hlen = unpack_frame_header(buf, &hdr)
+  if hlen == 0
+    return Result[WsFrame, String].err("truncated WebSocket frame header")
+  end
+  if hlen < 0
+    return Result[WsFrame, String].err("invalid WebSocket frame header (code #{hlen})")
+  end
+  need = hlen.to_u64 + hdr.payload_len
+  if buf.len.to_u64 < need
+    return Result[WsFrame, String].err("truncated WebSocket frame payload")
+  end
+  payload = Array[U8].new()
+  start = hlen.to_usize
+  plen = hdr.payload_len.to_usize
+  i: Usize = 0
+  if hdr.masked
+    while i < plen
+      payload.push(buf[start + i] ^ hdr.mask_key[i & 3])
+      i += 1
+    end
+  else
+    while i < plen
+      payload.push(buf[start + i])
+      i += 1
+    end
+  end
+  Result[WsFrame, String].ok(WsFrame.new(hdr.fin, hdr.opcode, hdr.masked, payload))
+end
+
+class WsHandshakeRequest
+  path: String
+  host: String
+  sec_key: String
+  protocol: String
+  headers: StrMap
+
+  def initialize(
+    @path: String,
+    @host: String,
+    @sec_key: String,
+    @protocol: String,
+    @headers: StrMap
+  )
+  end
+end
+
+def header_has_token_ci(val: String, target_low: String) -> Bool
+  parts = str.split(val, ',')
+  i: Usize = 0
+  while i < parts.len
+    tok = str.to_lower(str.trim(parts[i]))
+    if tok == target_low
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def format_upgrade_request(
+  host_header: String,
+  path: String,
+  client_key: String,
+  protocol: String = ""
+) -> String
+  target = path
+  if target.len == 0
+    target = "/"
+  end
+  req = "GET #{target} HTTP/1.1\r\nHost: #{host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{client_key}\r\nSec-WebSocket-Version: 13\r\n"
+  if protocol.len > 0
+    req = req + "Sec-WebSocket-Protocol: #{protocol}\r\n"
+  end
+  req + "\r\n"
+end
+
+def format_upgrade_response(accept_key: String, protocol: String = "") -> String
+  resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: #{accept_key}\r\n"
+  if protocol.len > 0
+    resp = resp + "Sec-WebSocket-Protocol: #{protocol}\r\n"
+  end
+  resp + "\r\n"
+end
+
+def parse_upgrade_request(raw_http: String) -> Result[WsHandshakeRequest, String]
+  lines = str.split(raw_http, '\n')
+  if lines.len == 0
+    return Result[WsHandshakeRequest, String].err("empty WebSocket upgrade request")
+  end
+  req_line = str.trim(lines[0])
+  parts = str.fields(req_line)
+  if parts.len < 3
+    return Result[WsHandshakeRequest, String].err("malformed HTTP request line")
+  end
+  if parts[0] != "GET"
+    return Result[WsHandshakeRequest, String].err("WebSocket upgrade must use GET")
+  end
+  if !str.starts_with(parts[2], "HTTP/1.1") and !str.starts_with(parts[2], "HTTP/2")
+    return Result[WsHandshakeRequest, String].err("WebSocket upgrade requires HTTP/1.1")
+  end
+  target = parts[1]
+
+  hdrs = StrMap.new()
+  i: Usize = 1
+  while i < lines.len
+    line = str.trim(lines[i])
+    if line.len == 0
+      break
+    end
+    cpos = str.index_of(line, ":")
+    if cpos != nil
+      name = str.to_lower(str.trim(line.slice(0, cpos).to_string))
+      val = str.trim(line.slice(cpos + 1, line.len).to_string)
+      hdrs.set(name, val)
+    end
+    i += 1
+  end
+
+  upg = hdrs.get("upgrade") ?? ""
+  if str.to_lower(str.trim(upg)) != "websocket"
+    return Result[WsHandshakeRequest, String].err("missing or invalid Upgrade: websocket header")
+  end
+  conn = hdrs.get("connection") ?? ""
+  if !header_has_token_ci(conn, "upgrade")
+    return Result[WsHandshakeRequest, String].err("missing Connection: Upgrade header")
+  end
+  ver = str.trim(hdrs.get("sec-websocket-version") ?? "")
+  if ver != "13"
+    return Result[WsHandshakeRequest, String].err("unsupported Sec-WebSocket-Version (expected 13)")
+  end
+  skey = str.trim(hdrs.get("sec-websocket-key") ?? "")
+  if skey.len == 0
+    return Result[WsHandshakeRequest, String].err("missing Sec-WebSocket-Key header")
+  end
+  key_bytes = base64_decode(skey)?
+  if key_bytes.len != 16
+    return Result[WsHandshakeRequest, String].err("Sec-WebSocket-Key must decode to 16 bytes")
+  end
+
+  host = hdrs.get("host") ?? ""
+  proto = hdrs.get("sec-websocket-protocol") ?? ""
+  Result[WsHandshakeRequest, String].ok(WsHandshakeRequest.new(target, host, skey, proto, hdrs))
+end
+
+def parse_upgrade_response(raw_http: String, expected_client_key: String) -> Result[Bool, String]
+  lines = str.split(raw_http, '\n')
+  if lines.len == 0
+    return Result[Bool, String].err("empty WebSocket upgrade response")
+  end
+  status_line = str.trim(lines[0])
+  valid_101 = false
+  if str.starts_with(status_line, "HTTP/1.1 101") or str.starts_with(status_line, "HTTP/1.0 101")
+    if status_line.len == 12 or status_line[12] == ' ' or status_line[12] == '\t'
+      valid_101 = true
+    end
+  end
+  if !valid_101
+    return Result[Bool, String].err("expected HTTP 101 Switching Protocols, got '#{status_line}'")
+  end
+
+  hdrs = StrMap.new()
+  i: Usize = 1
+  while i < lines.len
+    line = str.trim(lines[i])
+    if line.len == 0
+      break
+    end
+    cpos = str.index_of(line, ":")
+    if cpos != nil
+      name = str.to_lower(str.trim(line.slice(0, cpos).to_string))
+      val = str.trim(line.slice(cpos + 1, line.len).to_string)
+      hdrs.set(name, val)
+    end
+    i += 1
+  end
+
+  upg = hdrs.get("upgrade") ?? ""
+  if str.to_lower(str.trim(upg)) != "websocket"
+    return Result[Bool, String].err("invalid Upgrade response header")
+  end
+  conn = hdrs.get("connection") ?? ""
+  if !header_has_token_ci(conn, "upgrade")
+    return Result[Bool, String].err("invalid Connection response header")
+  end
+  got_accept = str.trim(hdrs.get("sec-websocket-accept") ?? "")
+  want_accept = compute_accept_key(expected_client_key)
+  if got_accept != want_accept
+    return Result[Bool, String].err("Sec-WebSocket-Accept mismatch")
+  end
+  Result[Bool, String].ok(true)
+end
+
+struct WsUrl
+  host: String
+  port: U16
+  path: String
+  query: String
+
+  def request_target() -> String
+    if @query.len > 0
+      return "#{@path}?#{@query}"
+    end
+    @path
+  end
+
+  def host_header() -> String
+    bh = @host
+    if str.contains(@host, ":") and !str.starts_with(@host, "[")
+      bh = "[#{@host}]"
+    end
+    if @port == 80
+      return bh
+    end
+    "#{bh}:#{@port}"
+  end
+end
+
+def parse_ws_port(s: String) -> U16?
+  if s.len == 0 or s.len > 5
+    return nil
+  end
+  v = str.parse_u64(s)
+  if v == nil
+    return nil
+  end
+  if v == 0 or v > 65535
+    return nil
+  end
+  v.to_u16
+end
+
+def parse_ws_url(raw: String) -> Result[WsUrl, String]
+  s = str.trim(raw)
+  low = str.to_lower(s)
+  if str.starts_with(low, "wss://")
+    return Result[WsUrl, String].err("wss:// is not supported (only ws:// over TcpStream)")
+  end
+  if !str.starts_with(low, "ws://")
+    return Result[WsUrl, String].err("expected ws:// URL scheme in '#{raw}'")
+  end
+  rest = s.slice(5, s.len).to_string
+  if rest.len == 0
+    return Result[WsUrl, String].err("empty host in ws:// URL")
+  end
+
+  auth = rest
+  tail = ""
+  slash = str.index_of(rest, "/")
+  qmark = str.index_of(rest, "?")
+  split_idx: I64 = -1
+  if slash != nil and qmark != nil
+    if slash < qmark
+      split_idx = slash.to_i64
+    else
+      split_idx = qmark.to_i64
+    end
+  elsif slash != nil
+    split_idx = slash.to_i64
+  elsif qmark != nil
+    split_idx = qmark.to_i64
+  end
+  if split_idx >= 0
+    auth = rest.slice(0, split_idx.to_usize).to_string
+    tail = rest.slice(split_idx.to_usize, rest.len).to_string
+  end
+  if auth.len == 0
+    return Result[WsUrl, String].err("empty host in ws:// URL")
+  end
+
+  host = ""
+  port: U16 = 80
+  if auth[0] == '['
+    cb = str.index_of(auth, "]")
+    if cb == nil
+      return Result[WsUrl, String].err("unclosed IPv6 bracket in URL")
+    end
+    host = auth.slice(1, cb).to_string
+    after = auth.slice(cb + 1, auth.len).to_string
+    if after.len > 0
+      if after[0] != ':'
+        return Result[WsUrl, String].err("invalid authority in URL")
+      end
+      po = parse_ws_port(after.slice(1, after.len).to_string)
+      if po == nil
+        return Result[WsUrl, String].err("invalid port in URL")
+      end
+      port = po
+    end
+  else
+    cpos = str.index_of(auth, ":")
+    if cpos != nil
+      host = auth.slice(0, cpos).to_string
+      po = parse_ws_port(auth.slice(cpos + 1, auth.len).to_string)
+      if po == nil
+        return Result[WsUrl, String].err("invalid port in URL")
+      end
+      port = po
+    else
+      host = auth
+    end
+  end
+  if host.len == 0
+    return Result[WsUrl, String].err("empty host in URL")
+  end
+
+  path = "/"
+  query = ""
+  if tail.len > 0
+    qp = str.index_of(tail, "?")
+    if qp != nil
+      p = tail.slice(0, qp).to_string
+      if p.len > 0
+        path = p
+      end
+      query = tail.slice(qp + 1, tail.len).to_string
+    else
+      path = tail
+    end
+  end
+  Result[WsUrl, String].ok(WsUrl.new(host, port, path, query))
+end
+
+class WsConn
+  stream: TcpStream
+  is_client: Bool
+  closed: Bool
+  rx_buf: Array[U8]
+  rx_pos: Usize
+  max_frame_size: Usize
+
+  def initialize(@stream: TcpStream, @is_client: Bool, initial_rx: Slice[U8])
+    @closed = false
+    @rx_buf = Array[U8].new()
+    @rx_pos = 0
+    @max_frame_size = ws_default_max_frame
+    i: Usize = 0
+    while i < initial_rx.len
+      @rx_buf.push(initial_rx[i])
+      i += 1
+    end
+  end
+
+  def set_timeout_ms(timeout_ms: I64) -> Bool
+    @stream.set_timeout_ms(timeout_ms)
+  end
+
+  def compact_rx() -> Void
+    if @rx_pos == 0
+      return
+    end
+    if @rx_pos >= @rx_buf.len
+      @rx_buf = Array[U8].new()
+      @rx_pos = 0
+      return
+    end
+    if @rx_pos >= 4096
+      next_buf = Array[U8].new()
+      i = @rx_pos
+      while i < @rx_buf.len
+        next_buf.push(@rx_buf[i])
+        i += 1
+      end
+      @rx_buf = next_buf
+      @rx_pos = 0
+    end
+  end
+
+  def rx_available() -> Usize
+    if @rx_pos >= @rx_buf.len
+      return 0
+    end
+    @rx_buf.len - @rx_pos
+  end
+
+  def ensure_rx(need: Usize) -> Result[Bool, String]
+    if @closed
+      return Result[Bool, String].err("WebSocket connection is closed")
+    end
+    self.compact_rx()
+    if self.rx_available() >= need
+      return Result[Bool, String].ok(true)
+    end
+    tmp = Heap.alloc_slice[U8](4096)
+    defer Heap.free_slice(tmp)
+    while self.rx_available() < need
+      n = @stream.read_bytes(tmp)?
+      if n == 0
+        return Result[Bool, String].err("unexpected EOF on WebSocket connection")
+      end
+      i: Usize = 0
+      while i < n
+        @rx_buf.push(tmp[i])
+        i += 1
+      end
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def recv_raw_frame() -> Result[WsFrame, String]
+    if @closed
+      return Result[WsFrame, String].err("WebSocket connection is closed")
+    end
+    _ = self.ensure_rx(2)?
+    hdr = WsFrameHeader.zero()
+    hlen: I64 = 0
+    while true
+      avail = @rx_buf.as_slice.slice(@rx_pos, @rx_buf.len)
+      hlen = unpack_frame_header(avail, &hdr)
+      if hlen > 0
+        break
+      end
+      if hlen < 0
+        return Result[WsFrame, String].err("invalid WebSocket frame header (code #{hlen})")
+      end
+      _ = self.ensure_rx(avail.len + 1)?
+    end
+
+    if @is_client and hdr.masked
+      return Result[WsFrame, String].err("RFC 6455 violation: server sent masked frame")
+    end
+    if !@is_client and !hdr.masked
+      return Result[WsFrame, String].err("RFC 6455 violation: client sent unmasked frame")
+    end
+    if hdr.payload_len > @max_frame_size.to_u64
+      return Result[WsFrame, String].err("WebSocket frame exceeds max_frame_size")
+    end
+
+    total_need = hlen.to_usize + hdr.payload_len.to_usize
+    _ = self.ensure_rx(total_need)?
+
+    payload = Array[U8].new()
+    pstart = @rx_pos + hlen.to_usize
+    plen = hdr.payload_len.to_usize
+    i: Usize = 0
+    if hdr.masked
+      while i < plen
+        payload.push(@rx_buf[pstart + i] ^ hdr.mask_key[i & 3])
+        i += 1
+      end
+    else
+      while i < plen
+        payload.push(@rx_buf[pstart + i])
+        i += 1
+      end
+    end
+    @rx_pos += total_need
+    self.compact_rx()
+    Result[WsFrame, String].ok(WsFrame.new(hdr.fin, hdr.opcode, hdr.masked, payload))
+  end
+
+  def send_frame(opcode: WsOpcode, payload: Slice[U8], fin: Bool = true) -> Result[Bool, String]
+    if @closed
+      return Result[Bool, String].err("WebSocket connection is closed")
+    end
+    mk = StaticArray[U8, 4].zero()
+    if @is_client
+      if !rand.fill_bytes(mk.as_slice)
+        return Result[Bool, String].err("failed to generate WebSocket mask key")
+      end
+    end
+    wire = encode_frame(fin, opcode, payload, @is_client, mk)?
+    _ = @stream.write_bytes(wire.as_slice)?
+    Result[Bool, String].ok(true)
+  end
+
+  def send_text(text: String) -> Result[Bool, String]
+    self.send_frame(WsOpcode.text, text.slice(0, text.len), true)
+  end
+
+  def send_binary(data: Slice[U8]) -> Result[Bool, String]
+    self.send_frame(WsOpcode.bin, data, true)
+  end
+
+  def send_ping(data: Slice[U8]) -> Result[Bool, String]
+    if data.len > 125
+      return Result[Bool, String].err("ping payload must be <= 125 bytes")
+    end
+    self.send_frame(WsOpcode.ping, data, true)
+  end
+
+  def send_pong(data: Slice[U8]) -> Result[Bool, String]
+    if data.len > 125
+      return Result[Bool, String].err("pong payload must be <= 125 bytes")
+    end
+    self.send_frame(WsOpcode.pong, data, true)
+  end
+
+  def send_close(code: U16 = 1000, reason: String = "") -> Result[Bool, String]
+    if 2 + reason.len > 125
+      return Result[Bool, String].err("close payload must be <= 125 bytes")
+    end
+    payload = Array[U8].new()
+    payload.push(((code >> 8) & 0xFF).to_u8)
+    payload.push((code & 0xFF).to_u8)
+    i: Usize = 0
+    while i < reason.len
+      payload.push(reason[i])
+      i += 1
+    end
+    self.send_frame(WsOpcode.close, payload.as_slice, true)
+  end
+
+  def recv_frame() -> Result[WsFrame, String]
+    first = self.recv_raw_frame()?
+    if first.opcode == WsOpcode.cont
+      return Result[WsFrame, String].err("unexpected WebSocket continuation frame")
+    end
+    if first.fin or is_control_opcode(first.opcode)
+      return Result[WsFrame, String].ok(first)
+    end
+
+    # Reassemble fragmented message; auto-answer interleaved ping control frames.
+    acc = first.payload
+    init_op = first.opcode
+    while true
+      nxt = self.recv_raw_frame()?
+      if nxt.opcode == WsOpcode.ping
+        _ = self.send_pong(nxt.payload.as_slice)?
+        next
+      elsif nxt.opcode == WsOpcode.pong
+        next
+      elsif nxt.opcode == WsOpcode.close
+        return Result[WsFrame, String].ok(nxt)
+      elsif nxt.opcode == WsOpcode.cont
+        if acc.len + nxt.payload.len > @max_frame_size
+          return Result[WsFrame, String].err("reassembled WebSocket message exceeds max_frame_size")
+        end
+        i: Usize = 0
+        while i < nxt.payload.len
+          acc.push(nxt.payload[i])
+          i += 1
+        end
+        if nxt.fin
+          return Result[WsFrame, String].ok(WsFrame.new(true, init_op, first.masked, acc))
+        end
+      else
+        return Result[WsFrame, String].err("unexpected non-continuation frame inside fragmented message")
+      end
+    end
+    Result[WsFrame, String].err("unreachable")
+  end
+
+  def close() -> Void
+    if !@closed
+      @closed = true
+      @stream.close()
+    end
+  end
+end
+
+class WsAccepted
+  conn: WsConn
+  request: WsHandshakeRequest
+
+  def initialize(@conn: WsConn, @request: WsHandshakeRequest)
+  end
+end
+
+def find_header_end(buf: Slice[U8]) -> I64
+  if buf.len < 4
+    return -1
+  end
+  i: Usize = 0
+  limit = buf.len - 4
+  while i <= limit
+    if buf[i] == '\r' and buf[i + 1] == '\n' and buf[i + 2] == '\r' and buf[i + 3] == '\n'
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+def read_http_header_block(stream: TcpStream, out_extra: Array[U8]) -> Result[String, String]
+  acc = Array[U8].new()
+  tmp = Heap.alloc_slice[U8](2048)
+  defer Heap.free_slice(tmp)
+  while acc.len < 65536
+    hdr_end = find_header_end(acc.as_slice)
+    if hdr_end >= 0
+      head_len = hdr_end.to_usize + 4
+      i = head_len
+      while i < acc.len
+        out_extra.push(acc[i])
+        i += 1
+      end
+      return Result[String, String].ok(acc.as_slice.slice(0, head_len).to_string)
+    end
+    n = stream.read_bytes(tmp)?
+    if n == 0
+      return Result[String, String].err("unexpected EOF during WebSocket HTTP handshake")
+    end
+    j: Usize = 0
+    while j < n
+      acc.push(tmp[j])
+      j += 1
+    end
+  end
+  Result[String, String].err("WebSocket HTTP handshake exceeded 64 KiB")
+end
+
+def handshake(
+  stream: TcpStream,
+  host_header: String,
+  path: String = "/",
+  protocol: String = ""
+) -> Result[WsConn, String]
+  key = generate_ws_key()?
+  req = format_upgrade_request(host_header, path, key, protocol)
+  _ = stream.write_str(req)?
+  extra = Array[U8].new()
+  raw_resp = read_http_header_block(stream, extra)?
+  _ = parse_upgrade_response(raw_resp, key)?
+  Result[WsConn, String].ok(WsConn.new(stream, true, extra.as_slice))
+end
+
+def connect_url(url_str: String, timeout_ms: I64 = 5000) -> Result[WsConn, String]
+  u = parse_ws_url(url_str)?
+  stream = net.tcp_connect_timeout(u.host, u.port, timeout_ms)?
+  _ = stream.set_timeout_ms(timeout_ms)
+  hr = handshake(stream, u.host_header(), u.request_target(), "")
+  match hr
+  when .ok(conn)
+    Result[WsConn, String].ok(conn)
+  when .err(e)
+    stream.close()
+    Result[WsConn, String].err(e)
+  end
+end
+
+def accept_conn_with_request(stream: TcpStream) -> Result[WsAccepted, String]
+  extra = Array[U8].new()
+  raw_req = read_http_header_block(stream, extra)?
+  req = parse_upgrade_request(raw_req)?
+  accept_key = compute_accept_key(req.sec_key)
+  resp = format_upgrade_response(accept_key, "")
+  _ = stream.write_str(resp)?
+  conn = WsConn.new(stream, false, extra.as_slice)
+  Result[WsAccepted, String].ok(WsAccepted.new(conn, req))
+end
+
+def accept_conn(stream: TcpStream) -> Result[WsConn, String]
+  acc = accept_conn_with_request(stream)?
+  Result[WsConn, String].ok(acc.conn)
+end

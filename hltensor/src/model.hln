@@ -1,0 +1,910 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# Minimal LLaMA-style Transformer forward harness (RMSNorm, RoPE, GQA KV-cache, SwiGLU MLP)
+# comparing FP32 reference vs Q8_K_REP and Q4_K_REP across multi-layer token decode.
+
+import "std/math" as math
+import "std/time" as time
+import quant
+
+extern "C" def exp_f64(x: F64) -> F64 = "exp"
+
+@[nogc]
+def rmsnorm(x: Ptr[F32], weight: Ptr[F32], out: Ptr[F32], n: Usize, eps: F32) -> Void
+  if n == 0
+    return
+  end
+  ss: F64 = 0.0
+  i: Usize = 0
+  while i < n
+    v = x[i].to_f64
+    ss += v * v
+    i += 1
+  end
+  mean_sq = (ss / n.to_f64) + eps.to_f64
+  inv_rms = (1.0 / math.sqrt(mean_sq)).to_f32
+  i = 0
+  while i < n
+    out[i] = weight[i] * (x[i] * inv_rms)
+    i += 1
+  end
+end
+
+@[nogc]
+def softmax_inplace(x: Ptr[F32], n: Usize) -> Void
+  if n == 0
+    return
+  end
+  max_v = x[0].to_f64
+  i: Usize = 1
+  while i < n
+    v = x[i].to_f64
+    if v > max_v
+      max_v = v
+    end
+    i += 1
+  end
+  sum_e: F64 = 0.0
+  i = 0
+  while i < n
+    e = exp_f64(x[i].to_f64 - max_v)
+    x[i] = e.to_f32
+    sum_e += e
+    i += 1
+  end
+  if sum_e > 0.0
+    inv = (1.0 / sum_e).to_f32
+    i = 0
+    while i < n
+      x[i] = x[i] * inv
+      i += 1
+    end
+  end
+end
+
+@[nogc]
+def swiglu_inplace(gate: Ptr[F32], up: Ptr[F32], n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    g = gate[i].to_f64
+    sig = 1.0 / (1.0 + exp_f64(-g))
+    gate[i] = ((g * sig) * up[i].to_f64).to_f32
+    i += 1
+  end
+end
+
+@[nogc]
+def apply_rope(
+  q: Ptr[F32],
+  k: Ptr[F32],
+  n_heads: Usize,
+  n_kv_heads: Usize,
+  head_dim: Usize,
+  pos: Usize,
+  rope_theta: F64
+) -> Void
+  pos_f = pos.to_f64
+  hd_f = head_dim.to_f64
+  pair: Usize = 0
+  while pair + 1 < head_dim
+    freq = math.pow_f64(rope_theta, -(pair.to_f64 / hd_f))
+    ang = pos_f * freq
+    c = math.cos(ang).to_f32
+    s = math.sin(ang).to_f32
+
+    h: Usize = 0
+    while h < n_heads
+      off = h * head_dim + pair
+      v0 = q[off]
+      v1 = q[off + 1]
+      q[off] = v0 * c - v1 * s
+      q[off + 1] = v0 * s + v1 * c
+      h += 1
+    end
+
+    kh: Usize = 0
+    while kh < n_kv_heads
+      off = kh * head_dim + pair
+      k0 = k[off]
+      k1 = k[off + 1]
+      k[off] = k0 * c - k1 * s
+      k[off + 1] = k0 * s + k1 * c
+      kh += 1
+    end
+    pair += 2
+  end
+end
+
+@[nogc]
+def apply_rope_neox(
+  q: Ptr[F32],
+  k: Ptr[F32],
+  n_heads: Usize,
+  n_kv_heads: Usize,
+  head_dim: Usize,
+  pos: Usize,
+  rope_theta: F64
+) -> Void
+  half = head_dim / 2
+  if half == 0
+    return
+  end
+  pos_f = pos.to_f64
+  hd_f = head_dim.to_f64
+  i: Usize = 0
+  while i < half
+    freq = math.pow_f64(rope_theta, -((i * 2).to_f64 / hd_f))
+    ang = pos_f * freq
+    c = math.cos(ang).to_f32
+    s = math.sin(ang).to_f32
+
+    h: Usize = 0
+    while h < n_heads
+      off = h * head_dim + i
+      v0 = q[off]
+      v1 = q[off + half]
+      q[off] = v0 * c - v1 * s
+      q[off + half] = v0 * s + v1 * c
+      h += 1
+    end
+
+    kh: Usize = 0
+    while kh < n_kv_heads
+      off = kh * head_dim + i
+      k0 = k[off]
+      k1 = k[off + half]
+      k[off] = k0 * c - k1 * s
+      k[off + half] = k0 * s + k1 * c
+      kh += 1
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def gqa_attention_decode(
+  q: Ptr[F32],
+  k_cache: Ptr[F32],
+  v_cache: Ptr[F32],
+  out: Ptr[F32],
+  n_heads: Usize,
+  n_kv_heads: Usize,
+  head_dim: Usize,
+  seq_len: Usize,
+  scores: Ptr[F32]
+) -> Void
+  if n_kv_heads == 0 or head_dim == 0 or seq_len == 0
+    return
+  end
+  kv_mul = n_heads / n_kv_heads
+  if kv_mul == 0
+    kv_mul = 1
+  end
+  kv_stride = n_kv_heads * head_dim
+  inv_sqrt_hd = (1.0 / math.sqrt(head_dim.to_f64)).to_f32
+
+  h: Usize = 0
+  while h < n_heads
+    kv_h = h / kv_mul
+    q_h = &q[h * head_dim]
+    kv_h_off = kv_h * head_dim
+
+    t: Usize = 0
+    while t < seq_len
+      k_t = &k_cache[t * kv_stride + kv_h_off]
+      dot: F32 = 0.0.to_f32
+      d: Usize = 0
+      while d < head_dim
+        dot += q_h[d] * k_t[d]
+        d += 1
+      end
+      scores[t] = dot * inv_sqrt_hd
+      t += 1
+    end
+
+    softmax_inplace(scores, seq_len)
+
+    out_h = &out[h * head_dim]
+    d: Usize = 0
+    while d < head_dim
+      out_h[d] = 0.0.to_f32
+      d += 1
+    end
+    t = 0
+    while t < seq_len
+      a = scores[t]
+      v_t = &v_cache[t * kv_stride + kv_h_off]
+      d = 0
+      while d < head_dim
+        out_h[d] += a * v_t[d]
+        d += 1
+      end
+      t += 1
+    end
+    h += 1
+  end
+end
+
+@[nogc]
+def vec_add_inplace(dst: Ptr[F32], src: Ptr[F32], n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    dst[i] += src[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def copy_f32(dst: Ptr[F32], src: Ptr[F32], n: Usize) -> Void
+  i: Usize = 0
+  while i < n
+    dst[i] = src[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def argmax_f32(arr: Ptr[F32], n: Usize) -> Usize
+  if n == 0
+    return 0
+  end
+  best_i: Usize = 0
+  best_v = arr[0]
+  i: Usize = 1
+  while i < n
+    if arr[i] > best_v
+      best_v = arr[i]
+      best_i = i
+    end
+    i += 1
+  end
+  best_i
+end
+
+class TransformerConfig
+  dim: Usize
+  hidden_dim: Usize
+  n_layers: Usize
+  n_heads: Usize
+  n_kv_heads: Usize
+  max_seq: Usize
+  vocab_size: Usize
+  rope_theta: F64
+  rms_norm_eps: F64
+  rope_neox: Bool
+  explicit_head_dim: Usize
+
+  def initialize(
+    @dim: Usize,
+    @hidden_dim: Usize,
+    @n_layers: Usize,
+    @n_heads: Usize,
+    @n_kv_heads: Usize,
+    @max_seq: Usize,
+    @vocab_size: Usize,
+    @rope_theta: F64 = 10000.0,
+    @rms_norm_eps: F64 = 0.00001,
+    @rope_neox: Bool = false,
+    @explicit_head_dim: Usize = 0
+  )
+  end
+
+  def head_dim() -> Usize
+    if @explicit_head_dim > 0
+      return @explicit_head_dim
+    end
+    @dim / @n_heads
+  end
+
+  def q_dim() -> Usize
+    @n_heads * self.head_dim()
+  end
+
+  def kv_dim() -> Usize
+    @n_kv_heads * self.head_dim()
+  end
+end
+
+class LinearStorage
+  f32_data: Slice[F32]
+  q_data: Slice[U8]
+  rows: Usize
+  cols: Usize
+  eff_mode: I32
+
+  def initialize(@f32_data: Slice[F32], @q_data: Slice[U8], @rows: Usize, @cols: Usize, @eff_mode: I32 = -1)
+  end
+
+  def byte_len() -> I64
+    (@f32_data.len * 4 + @q_data.len).to_i64
+  end
+
+  def free_mem() -> Void
+    if @f32_data.len > 0
+      Heap.free_slice(@f32_data)
+    end
+    if @q_data.len > 0
+      Heap.free_slice(@q_data)
+    end
+  end
+end
+
+class TransformerLayerWeights
+  attn_norm: Slice[F32]
+  ffn_norm: Slice[F32]
+  wq: LinearStorage
+  wk: LinearStorage
+  wv: LinearStorage
+  wo: LinearStorage
+  w1: LinearStorage
+  w3: LinearStorage
+  w2: LinearStorage
+  bq: Slice[F32]
+  bk: Slice[F32]
+  bv: Slice[F32]
+
+  def initialize(
+    @attn_norm: Slice[F32],
+    @ffn_norm: Slice[F32],
+    @wq: LinearStorage,
+    @wk: LinearStorage,
+    @wv: LinearStorage,
+    @wo: LinearStorage,
+    @w1: LinearStorage,
+    @w3: LinearStorage,
+    @w2: LinearStorage
+  )
+    @bq = Heap.alloc_slice[F32](0)
+    @bk = Heap.alloc_slice[F32](0)
+    @bv = Heap.alloc_slice[F32](0)
+  end
+
+  def set_qkv_bias(bq: Slice[F32], bk: Slice[F32], bv: Slice[F32]) -> Void
+    if @bq.len > 0
+      Heap.free_slice(@bq)
+    end
+    if @bk.len > 0
+      Heap.free_slice(@bk)
+    end
+    if @bv.len > 0
+      Heap.free_slice(@bv)
+    end
+    @bq = bq
+    @bk = bk
+    @bv = bv
+  end
+
+  def free_mem() -> Void
+    Heap.free_slice(@attn_norm)
+    Heap.free_slice(@ffn_norm)
+    @wq.free_mem()
+    @wk.free_mem()
+    @wv.free_mem()
+    @wo.free_mem()
+    @w1.free_mem()
+    @w3.free_mem()
+    @w2.free_mem()
+    if @bq.len > 0
+      Heap.free_slice(@bq)
+    end
+    if @bk.len > 0
+      Heap.free_slice(@bk)
+    end
+    if @bv.len > 0
+      Heap.free_slice(@bv)
+    end
+  end
+end
+
+class TransformerBenchReport
+  mode: I32
+  weight_bytes: I64
+  warmup_ms: F64
+  decode_ms_per_tok: F64
+  tok_per_sec: F64
+  hidden_cos_vs_f32: F64
+  logits_cos_vs_f32: F64
+  logits_rmse_vs_f32: F64
+  top1_token: Usize
+  top1_match_f32: Bool
+
+  def initialize(
+    @mode: I32,
+    @weight_bytes: I64,
+    @warmup_ms: F64,
+    @decode_ms_per_tok: F64,
+    @tok_per_sec: F64,
+    @hidden_cos_vs_f32: F64,
+    @logits_cos_vs_f32: F64,
+    @logits_rmse_vs_f32: F64,
+    @top1_token: Usize,
+    @top1_match_f32: Bool
+  )
+  end
+end
+
+class TransformerEvalSuite
+  total_params: I64
+  f32_report: TransformerBenchReport
+  q8kr_report: TransformerBenchReport
+  q4kr_report: TransformerBenchReport
+
+  def initialize(
+    @total_params: I64,
+    @f32_report: TransformerBenchReport,
+    @q8kr_report: TransformerBenchReport,
+    @q4kr_report: TransformerBenchReport
+  )
+  end
+end
+
+def next_model_rng(s: Ptr[U64]) -> U64
+  x = s.*
+  x ^= x << 13
+  x ^= x >> 7
+  x ^= x << 17
+  s.* = x
+  x
+end
+
+def fill_scaled_norm_weights(dst: Slice[F32], rng: Ptr[U64], base: F32) -> Void
+  i: Usize = 0
+  while i < dst.len
+    r = next_model_rng(rng)
+    delta = ((((r >> 16) & 0xFF).to_i32 - 128).to_f32) * 0.001.to_f32
+    dst[i] = base + delta
+    i += 1
+  end
+end
+
+# Synthetic Transformer projection weights: pseudo-Gaussian variance ~ 1 / sqrt(cols)
+def fill_scaled_proj_f32(dst: Slice[F32], rows: Usize, cols: Usize, rng: Ptr[U64], gain: F64) -> Void
+  inv_scale = (gain / math.sqrt(cols.to_f64)).to_f32
+  r: Usize = 0
+  while r < rows
+    c: Usize = 0
+    while c < cols
+      acc: F64 = 0.0
+      k: I32 = 0
+      while k < 4
+        rv = next_model_rng(rng)
+        acc += (((rv >> 11).to_f64 / 9007199254740992.0) - 0.5)
+        k += 1
+      end
+      dst[r * cols + c] = (acc.to_f32) * inv_scale
+      c += 1
+    end
+    r += 1
+  end
+end
+
+def resolve_linear_mode(mode: I32, cols: Usize) -> I32
+  if mode == quant.gemv_mode_f32
+    return quant.gemv_mode_f32
+  end
+  if cols >= quant.super_block_size and (cols % quant.super_block_size) == 0
+    return mode
+  end
+  if cols >= quant.quant_block_size and (cols % quant.quant_block_size) == 0
+    if mode == quant.gemv_mode_q8k_rep or mode == quant.gemv_mode_q8k or mode == quant.gemv_mode_q8
+      return quant.gemv_mode_q8
+    end
+    return quant.gemv_mode_q4
+  end
+  quant.gemv_mode_f32
+end
+
+def build_linear_for_mode(
+  src_f32: Slice[F32],
+  rows: Usize,
+  cols: Usize,
+  mode: I32,
+  qpool: QuantPool
+) -> LinearStorage
+  eff = resolve_linear_mode(mode, cols)
+  n_elems = rows * cols
+  if eff == quant.gemv_mode_f32
+    f_copy = Heap.alloc_slice[F32](n_elems)
+    copy_f32(f_copy.ptr, src_f32.ptr, n_elems)
+    empty_q = Heap.alloc_slice[U8](0)
+    return LinearStorage.new(f_copy, empty_q, rows, cols, eff)
+  end
+
+  empty_f = Heap.alloc_slice[F32](0)
+  if eff == quant.gemv_mode_q8 or eff == quant.gemv_mode_q4
+    n_blocks = n_elems / quant.quant_block_size
+    bpb = quant.q8_block_bytes
+    if eff == quant.gemv_mode_q4
+      bpb = quant.q4_block_bytes
+    end
+    q_out = Heap.alloc_slice[U8](n_blocks * bpb)
+    _ = qpool.quantize(eff, src_f32.ptr, n_elems, q_out.ptr)
+    return LinearStorage.new(empty_f, q_out, rows, cols, eff)
+  end
+
+  if eff == quant.gemv_mode_q8k or eff == quant.gemv_mode_q4k
+    n_blocks = n_elems / quant.super_block_size
+    bpb = quant.q8k_block_bytes
+    if eff == quant.gemv_mode_q4k
+      bpb = quant.q4k_block_bytes
+    end
+    q_out = Heap.alloc_slice[U8](n_blocks * bpb)
+    _ = qpool.quantize(eff, src_f32.ptr, n_elems, q_out.ptr)
+    return LinearStorage.new(empty_f, q_out, rows, cols, eff)
+  end
+
+  base_mode = quant.gemv_mode_q8k
+  raw_bpb = quant.q8k_block_bytes
+  rep_bpb = quant.rep_q8k_block_bytes
+  if eff == quant.gemv_mode_q4k_rep
+    base_mode = quant.gemv_mode_q4k
+    raw_bpb = quant.q4k_block_bytes
+    rep_bpb = quant.rep_q4k_block_bytes
+  end
+  n_blocks = n_elems / quant.super_block_size
+  tmp_raw = Heap.alloc_slice[U8](n_blocks * raw_bpb)
+  q_out = Heap.alloc_slice[U8](n_blocks * rep_bpb)
+  _ = qpool.quantize(base_mode, src_f32.ptr, n_elems, tmp_raw.ptr)
+  _ = qpool.repack(eff, tmp_raw.ptr, n_elems, q_out.ptr)
+  Heap.free_slice(tmp_raw)
+  LinearStorage.new(empty_f, q_out, rows, cols, eff)
+end
+
+def run_linear(qpool: QuantPool, mode: I32, mat: LinearStorage, x: Ptr[F32], y: Ptr[F32]) -> Void
+  eff = mode
+  if mat.eff_mode >= 0
+    eff = mat.eff_mode
+  end
+  qpool.gemv(eff, mat.f32_data.ptr, mat.q_data.ptr, x, y, mat.rows, mat.cols)
+end
+
+def embed_token_into(embed_f32: Slice[F32], tok_id: Usize, dim: Usize, dst: Ptr[F32]) -> Void
+  off = tok_id * dim
+  if off + dim <= embed_f32.len
+    copy_f32(dst, &embed_f32.ptr[off], dim)
+  else
+    i: Usize = 0
+    while i < dim
+      dst[i] = 0.0.to_f32
+      i += 1
+    end
+  end
+end
+
+def forward_token(
+  cfg: TransformerConfig,
+  layers: Array[TransformerLayerWeights],
+  out_norm: Slice[F32],
+  lm_head: LinearStorage,
+  mode: I32,
+  qpool: QuantPool,
+  x_in: Ptr[F32],
+  pos: Usize,
+  k_cache: Slice[F32],
+  v_cache: Slice[F32],
+  xb: Slice[F32],
+  xb2: Slice[F32],
+  hb: Slice[F32],
+  hb2: Slice[F32],
+  q_buf: Slice[F32],
+  scores: Slice[F32],
+  logits: Slice[F32]
+) -> Void
+  dim = cfg.dim
+  q_dim = cfg.q_dim()
+  kv_dim = cfg.kv_dim()
+  head_dim = cfg.head_dim()
+  hidden_dim = cfg.hidden_dim
+  eps = cfg.rms_norm_eps.to_f32
+  layer_kv_stride = cfg.max_seq * kv_dim
+
+  l: Usize = 0
+  while l < layers.len
+    lw = layers[l]
+    rmsnorm(x_in, lw.attn_norm.ptr, xb.ptr, dim, eps)
+
+    kv_off = l * layer_kv_stride + pos * kv_dim
+    k_pos = &k_cache.ptr[kv_off]
+    v_pos = &v_cache.ptr[kv_off]
+
+    run_linear(qpool, mode, lw.wq, xb.ptr, q_buf.ptr)
+    run_linear(qpool, mode, lw.wk, xb.ptr, k_pos)
+    run_linear(qpool, mode, lw.wv, xb.ptr, v_pos)
+
+    if lw.bq.len == q_dim
+      vec_add_inplace(q_buf.ptr, lw.bq.ptr, q_dim)
+    end
+    if lw.bk.len == kv_dim
+      vec_add_inplace(k_pos, lw.bk.ptr, kv_dim)
+    end
+    if lw.bv.len == kv_dim
+      vec_add_inplace(v_pos, lw.bv.ptr, kv_dim)
+    end
+
+    if cfg.rope_neox
+      apply_rope_neox(q_buf.ptr, k_pos, cfg.n_heads, cfg.n_kv_heads, head_dim, pos, cfg.rope_theta)
+    else
+      apply_rope(q_buf.ptr, k_pos, cfg.n_heads, cfg.n_kv_heads, head_dim, pos, cfg.rope_theta)
+    end
+
+    layer_k = &k_cache.ptr[l * layer_kv_stride]
+    layer_v = &v_cache.ptr[l * layer_kv_stride]
+    # Note: gqa_attention_decode expects q_buf output in xb[0..q_dim] (make sure xb has max(dim, q_dim))
+    gqa_attention_decode(q_buf.ptr, layer_k, layer_v, xb.ptr, cfg.n_heads, cfg.n_kv_heads, head_dim, pos + 1, scores.ptr)
+
+    run_linear(qpool, mode, lw.wo, xb.ptr, xb2.ptr)
+    vec_add_inplace(x_in, xb2.ptr, dim)
+
+    rmsnorm(x_in, lw.ffn_norm.ptr, xb.ptr, dim, eps)
+    run_linear(qpool, mode, lw.w1, xb.ptr, hb.ptr)
+    run_linear(qpool, mode, lw.w3, xb.ptr, hb2.ptr)
+    swiglu_inplace(hb.ptr, hb2.ptr, hidden_dim)
+    run_linear(qpool, mode, lw.w2, hb.ptr, xb2.ptr)
+    vec_add_inplace(x_in, xb2.ptr, dim)
+
+    l += 1
+  end
+
+  rmsnorm(x_in, out_norm.ptr, xb.ptr, dim, eps)
+  run_linear(qpool, mode, lm_head, xb.ptr, logits.ptr)
+end
+
+def eval_one_model_mode(
+  cfg: TransformerConfig,
+  layers: Array[TransformerLayerWeights],
+  out_norm: Slice[F32],
+  lm_head: LinearStorage,
+  mode: I32,
+  qpool: QuantPool,
+  prefill_toks: Usize,
+  bench_toks: Usize,
+  seed: U64,
+  out_hidden: Slice[F32],
+  out_logits: Slice[F32],
+  ref_hidden: Slice[F32]?,
+  ref_logits: Slice[F32]?,
+  ref_top1: Usize
+) -> TransformerBenchReport
+  dim = cfg.dim
+  kv_dim = cfg.kv_dim()
+  q_dim = cfg.q_dim()
+  xb_dim = dim
+  if q_dim > xb_dim
+    xb_dim = q_dim
+  end
+  total_kv = cfg.n_layers * cfg.max_seq * kv_dim
+  k_cache = Heap.alloc_slice[F32](total_kv)
+  v_cache = Heap.alloc_slice[F32](total_kv)
+  x = Heap.alloc_slice[F32](dim)
+  xb = Heap.alloc_slice[F32](xb_dim)
+  xb2 = Heap.alloc_slice[F32](dim)
+  hb = Heap.alloc_slice[F32](cfg.hidden_dim)
+  hb2 = Heap.alloc_slice[F32](cfg.hidden_dim)
+  q_buf = Heap.alloc_slice[F32](q_dim)
+  scores = Heap.alloc_slice[F32](cfg.max_seq)
+  defer Heap.free_slice(k_cache)
+  defer Heap.free_slice(v_cache)
+  defer Heap.free_slice(x)
+  defer Heap.free_slice(xb)
+  defer Heap.free_slice(xb2)
+  defer Heap.free_slice(hb)
+  defer Heap.free_slice(hb2)
+  defer Heap.free_slice(q_buf)
+  defer Heap.free_slice(scores)
+
+  w_bytes: I64 = (out_norm.len * 4).to_i64
+  li: Usize = 0
+  while li < layers.len
+    lw = layers[li]
+    w_bytes += (lw.attn_norm.len * 4 + lw.ffn_norm.len * 4).to_i64
+    if mode == quant.gemv_mode_f32
+      w_bytes += (lw.wq.f32_data.len + lw.wk.f32_data.len + lw.wv.f32_data.len + lw.wo.f32_data.len + lw.w1.f32_data.len + lw.w3.f32_data.len + lw.w2.f32_data.len).to_i64 * 4
+    else
+      w_bytes += (lw.wq.q_data.len + lw.wk.q_data.len + lw.wv.q_data.len + lw.wo.q_data.len + lw.w1.q_data.len + lw.w3.q_data.len + lw.w2.q_data.len).to_i64
+    end
+    li += 1
+  end
+  if mode == quant.gemv_mode_f32
+    w_bytes += (lm_head.f32_data.len * 4).to_i64
+  else
+    w_bytes += lm_head.q_data.len.to_i64
+  end
+
+  # Deterministic input embedding vector per token step
+  rng = seed
+  t0 = time.monotonic_ns()
+  p: Usize = 0
+  while p < prefill_toks and p < cfg.max_seq
+    fill_scaled_norm_weights(x, &rng, 0.02.to_f32)
+    forward_token(cfg, layers, out_norm, lm_head, mode, qpool, x.ptr, p, k_cache, v_cache, xb, xb2, hb, hb2, q_buf, scores, out_logits)
+    p += 1
+  end
+  warmup_ms = (time.monotonic_ns() - t0).to_f64 / 1000000.0
+
+  timed_steps = bench_toks
+  if prefill_toks + timed_steps > cfg.max_seq
+    timed_steps = cfg.max_seq - prefill_toks
+  end
+  if timed_steps == 0
+    timed_steps = 1
+  end
+
+  b0 = time.monotonic_ns()
+  s: Usize = 0
+  while s < timed_steps
+    fill_scaled_norm_weights(x, &rng, 0.02.to_f32)
+    forward_token(cfg, layers, out_norm, lm_head, mode, qpool, x.ptr, prefill_toks + s, k_cache, v_cache, xb, xb2, hb, hb2, q_buf, scores, out_logits)
+    s += 1
+  end
+  decode_ns = time.monotonic_ns() - b0
+  copy_f32(out_hidden.ptr, x.ptr, dim)
+
+  ms_per_tok = (decode_ns.to_f64 / 1000000.0) / timed_steps.to_f64
+  tok_s = 1000.0 / ms_per_tok
+  top1 = argmax_f32(out_logits.ptr, cfg.vocab_size)
+
+  h_cos = 1.0
+  l_cos = 1.0
+  l_rmse = 0.0
+  t_match = true
+  if ref_hidden != nil and ref_logits != nil
+    hm = quant.compare_f32_tensors(ref_hidden.ptr, out_hidden.ptr, dim)
+    lm = quant.compare_f32_tensors(ref_logits.ptr, out_logits.ptr, cfg.vocab_size)
+    h_cos = hm.cosine_sim
+    l_cos = lm.cosine_sim
+    l_rmse = lm.rmse
+    t_match = top1 == ref_top1
+  end
+
+  TransformerBenchReport.new(
+    mode,
+    w_bytes,
+    warmup_ms,
+    ms_per_tok,
+    tok_s,
+    h_cos,
+    l_cos,
+    l_rmse,
+    top1,
+    t_match
+  )
+end
+
+def run_transformer_eval_suite(
+  cfg: TransformerConfig,
+  prefill_toks: Usize,
+  bench_toks: Usize,
+  threads: I32
+) -> TransformerEvalSuite
+  qpool = QuantPool.new(threads)
+  defer qpool.shutdown()
+
+  dim = cfg.dim
+  hidden_dim = cfg.hidden_dim
+  kv_dim = cfg.kv_dim()
+
+  rng: U64 = 0x517CC1B727220A95.to_u64
+
+  # Build one base F32 weight template layer at a time, cloning across F32 / Q8_K_REP / Q4_K_REP
+  f32_layers = Array[TransformerLayerWeights].new()
+  q8_layers = Array[TransformerLayerWeights].new()
+  q4_layers = Array[TransformerLayerWeights].new()
+
+  w_sq = Heap.alloc_slice[F32](dim * dim)
+  w_skv = Heap.alloc_slice[F32](kv_dim * dim)
+  w_sm = Heap.alloc_slice[F32](hidden_dim * dim)
+  w_sd = Heap.alloc_slice[F32](dim * hidden_dim)
+  w_sv = Heap.alloc_slice[F32](cfg.vocab_size * dim)
+  defer Heap.free_slice(w_sq)
+  defer Heap.free_slice(w_skv)
+  defer Heap.free_slice(w_sm)
+  defer Heap.free_slice(w_sd)
+  defer Heap.free_slice(w_sv)
+
+  total_params: I64 = dim.to_i64 + (cfg.vocab_size * dim).to_i64
+  li: Usize = 0
+  while li < cfg.n_layers
+    an_f = Heap.alloc_slice[F32](dim)
+    fn_f = Heap.alloc_slice[F32](dim)
+    fill_scaled_norm_weights(an_f, &rng, 1.0.to_f32)
+    fill_scaled_norm_weights(fn_f, &rng, 1.0.to_f32)
+
+    an_q8 = Heap.alloc_slice[F32](dim)
+    fn_q8 = Heap.alloc_slice[F32](dim)
+    an_q4 = Heap.alloc_slice[F32](dim)
+    fn_q4 = Heap.alloc_slice[F32](dim)
+    copy_f32(an_q8.ptr, an_f.ptr, dim)
+    copy_f32(fn_q8.ptr, fn_f.ptr, dim)
+    copy_f32(an_q4.ptr, an_f.ptr, dim)
+    copy_f32(fn_q4.ptr, fn_f.ptr, dim)
+
+    fill_scaled_proj_f32(w_sq, dim, dim, &rng, 0.8)
+    wq_f = build_linear_for_mode(w_sq, dim, dim, quant.gemv_mode_f32, qpool)
+    wq_8 = build_linear_for_mode(w_sq, dim, dim, quant.gemv_mode_q8k_rep, qpool)
+    wq_4 = build_linear_for_mode(w_sq, dim, dim, quant.gemv_mode_q4k_rep, qpool)
+
+    fill_scaled_proj_f32(w_skv, kv_dim, dim, &rng, 0.8)
+    wk_f = build_linear_for_mode(w_skv, kv_dim, dim, quant.gemv_mode_f32, qpool)
+    wk_8 = build_linear_for_mode(w_skv, kv_dim, dim, quant.gemv_mode_q8k_rep, qpool)
+    wk_4 = build_linear_for_mode(w_skv, kv_dim, dim, quant.gemv_mode_q4k_rep, qpool)
+
+    fill_scaled_proj_f32(w_skv, kv_dim, dim, &rng, 0.8)
+    wv_f = build_linear_for_mode(w_skv, kv_dim, dim, quant.gemv_mode_f32, qpool)
+    wv_8 = build_linear_for_mode(w_skv, kv_dim, dim, quant.gemv_mode_q8k_rep, qpool)
+    wv_4 = build_linear_for_mode(w_skv, kv_dim, dim, quant.gemv_mode_q4k_rep, qpool)
+
+    fill_scaled_proj_f32(w_sq, dim, dim, &rng, 0.5)
+    wo_f = build_linear_for_mode(w_sq, dim, dim, quant.gemv_mode_f32, qpool)
+    wo_8 = build_linear_for_mode(w_sq, dim, dim, quant.gemv_mode_q8k_rep, qpool)
+    wo_4 = build_linear_for_mode(w_sq, dim, dim, quant.gemv_mode_q4k_rep, qpool)
+
+    fill_scaled_proj_f32(w_sm, hidden_dim, dim, &rng, 0.8)
+    w1_f = build_linear_for_mode(w_sm, hidden_dim, dim, quant.gemv_mode_f32, qpool)
+    w1_8 = build_linear_for_mode(w_sm, hidden_dim, dim, quant.gemv_mode_q8k_rep, qpool)
+    w1_4 = build_linear_for_mode(w_sm, hidden_dim, dim, quant.gemv_mode_q4k_rep, qpool)
+
+    fill_scaled_proj_f32(w_sm, hidden_dim, dim, &rng, 0.8)
+    w3_f = build_linear_for_mode(w_sm, hidden_dim, dim, quant.gemv_mode_f32, qpool)
+    w3_8 = build_linear_for_mode(w_sm, hidden_dim, dim, quant.gemv_mode_q8k_rep, qpool)
+    w3_4 = build_linear_for_mode(w_sm, hidden_dim, dim, quant.gemv_mode_q4k_rep, qpool)
+
+    fill_scaled_proj_f32(w_sd, dim, hidden_dim, &rng, 0.5)
+    w2_f = build_linear_for_mode(w_sd, dim, hidden_dim, quant.gemv_mode_f32, qpool)
+    w2_8 = build_linear_for_mode(w_sd, dim, hidden_dim, quant.gemv_mode_q8k_rep, qpool)
+    w2_4 = build_linear_for_mode(w_sd, dim, hidden_dim, quant.gemv_mode_q4k_rep, qpool)
+
+    f32_layers.push(TransformerLayerWeights.new(an_f, fn_f, wq_f, wk_f, wv_f, wo_f, w1_f, w3_f, w2_f))
+    q8_layers.push(TransformerLayerWeights.new(an_q8, fn_q8, wq_8, wk_8, wv_8, wo_8, w1_8, w3_8, w2_8))
+    q4_layers.push(TransformerLayerWeights.new(an_q4, fn_q4, wq_4, wk_4, wv_4, wo_4, w1_4, w3_4, w2_4))
+
+    total_params += (2 * dim + 2 * dim * dim + 2 * kv_dim * dim + 3 * hidden_dim * dim).to_i64
+    li += 1
+  end
+
+  on_f = Heap.alloc_slice[F32](dim)
+  fill_scaled_norm_weights(on_f, &rng, 1.0.to_f32)
+  on_8 = Heap.alloc_slice[F32](dim)
+  on_4 = Heap.alloc_slice[F32](dim)
+  copy_f32(on_8.ptr, on_f.ptr, dim)
+  copy_f32(on_4.ptr, on_f.ptr, dim)
+
+  fill_scaled_proj_f32(w_sv, cfg.vocab_size, dim, &rng, 1.2)
+  lm_f = build_linear_for_mode(w_sv, cfg.vocab_size, dim, quant.gemv_mode_f32, qpool)
+  lm_8 = build_linear_for_mode(w_sv, cfg.vocab_size, dim, quant.gemv_mode_q8k_rep, qpool)
+  lm_4 = build_linear_for_mode(w_sv, cfg.vocab_size, dim, quant.gemv_mode_q4k_rep, qpool)
+
+  h_f = Heap.alloc_slice[F32](dim)
+  h_8 = Heap.alloc_slice[F32](dim)
+  h_4 = Heap.alloc_slice[F32](dim)
+  l_f = Heap.alloc_slice[F32](cfg.vocab_size)
+  l_8 = Heap.alloc_slice[F32](cfg.vocab_size)
+  l_4 = Heap.alloc_slice[F32](cfg.vocab_size)
+  defer Heap.free_slice(h_f)
+  defer Heap.free_slice(h_8)
+  defer Heap.free_slice(h_4)
+  defer Heap.free_slice(l_f)
+  defer Heap.free_slice(l_8)
+  defer Heap.free_slice(l_4)
+
+  eval_seed: U64 = 0xDEADBEEFCAFEBABE.to_u64
+  r_f = eval_one_model_mode(cfg, f32_layers, on_f, lm_f, quant.gemv_mode_f32, qpool, prefill_toks, bench_toks, eval_seed, h_f, l_f, nil, nil, 0)
+  r_8 = eval_one_model_mode(cfg, q8_layers, on_8, lm_8, quant.gemv_mode_q8k_rep, qpool, prefill_toks, bench_toks, eval_seed, h_8, l_8, h_f, l_f, r_f.top1_token)
+  r_4 = eval_one_model_mode(cfg, q4_layers, on_4, lm_4, quant.gemv_mode_q4k_rep, qpool, prefill_toks, bench_toks, eval_seed, h_4, l_4, h_f, l_f, r_f.top1_token)
+
+  # Free weight buffers cleanly
+  li = 0
+  while li < f32_layers.len
+    f32_layers[li].free_mem()
+    q8_layers[li].free_mem()
+    q4_layers[li].free_mem()
+    li += 1
+  end
+  Heap.free_slice(on_f)
+  Heap.free_slice(on_8)
+  Heap.free_slice(on_4)
+  lm_f.free_mem()
+  lm_8.free_mem()
+  lm_4.free_mem()
+
+  TransformerEvalSuite.new(total_params, r_f, r_8, r_4)
+end

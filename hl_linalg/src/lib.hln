@@ -1,0 +1,906 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# @[nogc] C-ABI linear algebra library: Vec2, Vec3, Vec4, column-major Mat4,
+# Quat, and Aabb in F32 (matching hlgraphics/hlshaders layouts), plus F64
+# precision conversions.
+
+import "std/math" as math
+import "f64"
+
+@[repr(C)]
+struct Vec2
+  x: F32
+  y: F32
+
+  @[nogc]
+  def +(o: Vec2) -> Vec2
+    Vec2.new(@x + o.x, @y + o.y)
+  end
+
+  @[nogc]
+  def -(o: Vec2) -> Vec2
+    Vec2.new(@x - o.x, @y - o.y)
+  end
+
+  @[nogc]
+  def *(s: F32) -> Vec2
+    Vec2.new(@x * s, @y * s)
+  end
+
+  @[nogc]
+  def /(s: F32) -> Vec2
+    Vec2.new(@x / s, @y / s)
+  end
+
+  @[nogc]
+  def ==(o: Vec2) -> Bool
+    @x == o.x and @y == o.y
+  end
+
+  @[nogc]
+  def neg() -> Vec2
+    Vec2.new(0.0.to_f32 - @x, 0.0.to_f32 - @y)
+  end
+
+  @[nogc]
+  def mul(o: Vec2) -> Vec2
+    Vec2.new(@x * o.x, @y * o.y)
+  end
+
+  @[nogc]
+  def dot(o: Vec2) -> F32
+    @x * o.x + @y * o.y
+  end
+
+  @[nogc]
+  def perp_dot(o: Vec2) -> F32
+    @x * o.y - @y * o.x
+  end
+
+  @[nogc]
+  def length_sq() -> F32
+    @x * @x + @y * @y
+  end
+
+  @[nogc]
+  def length() -> F32
+    self.length_sq().sqrt()
+  end
+
+  @[nogc]
+  def distance(o: Vec2) -> F32
+    (self - o).length()
+  end
+
+  @[nogc]
+  def normalize() -> Vec2
+    dx = @x.to_f64
+    dy = @y.to_f64
+    len = (dx * dx + dy * dy).sqrt()
+    if len <= 0.000000000000000000000000000001
+      return Vec2.new(0.0.to_f32, 0.0.to_f32)
+    end
+    inv = 1.0 / len
+    Vec2.new((dx * inv).to_f32, (dy * inv).to_f32)
+  end
+
+  @[nogc]
+  def lerp(o: Vec2, t: F32) -> Vec2
+    Vec2.new(@x + (o.x - @x) * t, @y + (o.y - @y) * t)
+  end
+
+  @[nogc]
+  def min_comp(o: Vec2) -> Vec2
+    Vec2.new(@x.min(o.x), @y.min(o.y))
+  end
+
+  @[nogc]
+  def max_comp(o: Vec2) -> Vec2
+    Vec2.new(@x.max(o.x), @y.max(o.y))
+  end
+
+  @[nogc]
+  def approx_eq(o: Vec2, eps: F32) -> Bool
+    (@x - o.x).fabs() <= eps and (@y - o.y).fabs() <= eps
+  end
+
+  @[nogc]
+  def to_f64() -> Vec2d
+    Vec2d.new(@x.to_f64, @y.to_f64)
+  end
+end
+
+@[repr(C)]
+struct Vec3
+  x: F32
+  y: F32
+  z: F32
+
+  @[nogc]
+  def +(o: Vec3) -> Vec3
+    Vec3.new(@x + o.x, @y + o.y, @z + o.z)
+  end
+
+  @[nogc]
+  def -(o: Vec3) -> Vec3
+    Vec3.new(@x - o.x, @y - o.y, @z - o.z)
+  end
+
+  @[nogc]
+  def *(s: F32) -> Vec3
+    Vec3.new(@x * s, @y * s, @z * s)
+  end
+
+  @[nogc]
+  def /(s: F32) -> Vec3
+    Vec3.new(@x / s, @y / s, @z / s)
+  end
+
+  @[nogc]
+  def ==(o: Vec3) -> Bool
+    @x == o.x and @y == o.y and @z == o.z
+  end
+
+  @[nogc]
+  def neg() -> Vec3
+    Vec3.new(0.0.to_f32 - @x, 0.0.to_f32 - @y, 0.0.to_f32 - @z)
+  end
+
+  @[nogc]
+  def mul(o: Vec3) -> Vec3
+    Vec3.new(@x * o.x, @y * o.y, @z * o.z)
+  end
+
+  @[nogc]
+  def dot(o: Vec3) -> F32
+    @x * o.x + @y * o.y + @z * o.z
+  end
+
+  @[nogc]
+  def cross(o: Vec3) -> Vec3
+    Vec3.new(
+      @y * o.z - @z * o.y,
+      @z * o.x - @x * o.z,
+      @x * o.y - @y * o.x
+    )
+  end
+
+  @[nogc]
+  def length_sq() -> F32
+    @x * @x + @y * @y + @z * @z
+  end
+
+  @[nogc]
+  def length() -> F32
+    self.length_sq().sqrt()
+  end
+
+  @[nogc]
+  def distance(o: Vec3) -> F32
+    (self - o).length()
+  end
+
+  @[nogc]
+  def normalize() -> Vec3
+    dx = @x.to_f64
+    dy = @y.to_f64
+    dz = @z.to_f64
+    len = (dx * dx + dy * dy + dz * dz).sqrt()
+    if len <= 0.000000000000000000000000000001
+      return Vec3.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+    end
+    inv = 1.0 / len
+    Vec3.new((dx * inv).to_f32, (dy * inv).to_f32, (dz * inv).to_f32)
+  end
+
+  @[nogc]
+  def lerp(o: Vec3, t: F32) -> Vec3
+    Vec3.new(@x + (o.x - @x) * t, @y + (o.y - @y) * t, @z + (o.z - @z) * t)
+  end
+
+  @[nogc]
+  def min_comp(o: Vec3) -> Vec3
+    Vec3.new(@x.min(o.x), @y.min(o.y), @z.min(o.z))
+  end
+
+  @[nogc]
+  def max_comp(o: Vec3) -> Vec3
+    Vec3.new(@x.max(o.x), @y.max(o.y), @z.max(o.z))
+  end
+
+  @[nogc]
+  def clamp(lo: Vec3, hi: Vec3) -> Vec3
+    Vec3.new(@x.max(lo.x).min(hi.x), @y.max(lo.y).min(hi.y), @z.max(lo.z).min(hi.z))
+  end
+
+  @[nogc]
+  def reflect(n: Vec3) -> Vec3
+    self - n * (2.0.to_f32 * self.dot(n))
+  end
+
+  @[nogc]
+  def approx_eq(o: Vec3, eps: F32) -> Bool
+    (@x - o.x).fabs() <= eps and (@y - o.y).fabs() <= eps and (@z - o.z).fabs() <= eps
+  end
+
+  @[nogc]
+  def to_vec4(w: F32) -> Vec4
+    Vec4.new(@x, @y, @z, w)
+  end
+
+  @[nogc]
+  def to_f64() -> Vec3d
+    Vec3d.new(@x.to_f64, @y.to_f64, @z.to_f64)
+  end
+end
+
+@[repr(C)]
+struct Vec4
+  x: F32
+  y: F32
+  z: F32
+  w: F32
+
+  @[nogc]
+  def +(o: Vec4) -> Vec4
+    Vec4.new(@x + o.x, @y + o.y, @z + o.z, @w + o.w)
+  end
+
+  @[nogc]
+  def -(o: Vec4) -> Vec4
+    Vec4.new(@x - o.x, @y - o.y, @z - o.z, @w - o.w)
+  end
+
+  @[nogc]
+  def *(s: F32) -> Vec4
+    Vec4.new(@x * s, @y * s, @z * s, @w * s)
+  end
+
+  @[nogc]
+  def /(s: F32) -> Vec4
+    Vec4.new(@x / s, @y / s, @z / s, @w / s)
+  end
+
+  @[nogc]
+  def ==(o: Vec4) -> Bool
+    @x == o.x and @y == o.y and @z == o.z and @w == o.w
+  end
+
+  @[nogc]
+  def neg() -> Vec4
+    Vec4.new(0.0.to_f32 - @x, 0.0.to_f32 - @y, 0.0.to_f32 - @z, 0.0.to_f32 - @w)
+  end
+
+  @[nogc]
+  def mul(o: Vec4) -> Vec4
+    Vec4.new(@x * o.x, @y * o.y, @z * o.z, @w * o.w)
+  end
+
+  @[nogc]
+  def dot(o: Vec4) -> F32
+    @x * o.x + @y * o.y + @z * o.z + @w * o.w
+  end
+
+  @[nogc]
+  def length_sq() -> F32
+    @x * @x + @y * @y + @z * @z + @w * @w
+  end
+
+  @[nogc]
+  def length() -> F32
+    self.length_sq().sqrt()
+  end
+
+  @[nogc]
+  def normalize() -> Vec4
+    dx = @x.to_f64
+    dy = @y.to_f64
+    dz = @z.to_f64
+    dw = @w.to_f64
+    len = (dx * dx + dy * dy + dz * dz + dw * dw).sqrt()
+    if len <= 0.000000000000000000000000000001
+      return Vec4.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+    end
+    inv = 1.0 / len
+    Vec4.new((dx * inv).to_f32, (dy * inv).to_f32, (dz * inv).to_f32, (dw * inv).to_f32)
+  end
+
+  @[nogc]
+  def lerp(o: Vec4, t: F32) -> Vec4
+    Vec4.new(@x + (o.x - @x) * t, @y + (o.y - @y) * t, @z + (o.z - @z) * t, @w + (o.w - @w) * t)
+  end
+
+  @[nogc]
+  def xyz() -> Vec3
+    Vec3.new(@x, @y, @z)
+  end
+
+  @[nogc]
+  def approx_eq(o: Vec4, eps: F32) -> Bool
+    (@x - o.x).fabs() <= eps and (@y - o.y).fabs() <= eps and \
+    (@z - o.z).fabs() <= eps and (@w - o.w).fabs() <= eps
+  end
+
+  @[nogc]
+  def to_f64() -> Vec4d
+    Vec4d.new(@x.to_f64, @y.to_f64, @z.to_f64, @w.to_f64)
+  end
+end
+
+# Column-major 4x4 matrix matching GLSL/Vulkan mat4 layout (m[col * 4 + row]).
+@[repr(C)]
+struct Mat4
+  m: StaticArray[F32, 16]
+
+  @[nogc]
+  def at(col: Usize, row: Usize) -> F32
+    @m[col * 4 + row]
+  end
+
+  @[nogc]
+  mut def set_at(col: Usize, row: Usize, val: F32) -> Void
+    self.m[col * 4 + row] = val
+  end
+
+  @[nogc]
+  def col_vec4(col: Usize) -> Vec4
+    b = col * 4
+    Vec4.new(@m[b], @m[b + 1], @m[b + 2], @m[b + 3])
+  end
+
+  @[nogc]
+  def mul(b: Mat4) -> Mat4
+    out = Mat4.zero()
+    col: Usize = 0
+    while col < 4
+      row: Usize = 0
+      while row < 4
+        out.m[col * 4 + row] = \
+          @m[row] * b.m[col * 4] + \
+          @m[4 + row] * b.m[col * 4 + 1] + \
+          @m[8 + row] * b.m[col * 4 + 2] + \
+          @m[12 + row] * b.m[col * 4 + 3]
+        row += 1
+      end
+      col += 1
+    end
+    out
+  end
+
+  @[nogc]
+  def *(b: Mat4) -> Mat4
+    self.mul(b)
+  end
+
+  @[nogc]
+  def mul_vec4(v: Vec4) -> Vec4
+    Vec4.new(
+      @m[0] * v.x + @m[4] * v.y + @m[8] * v.z + @m[12] * v.w,
+      @m[1] * v.x + @m[5] * v.y + @m[9] * v.z + @m[13] * v.w,
+      @m[2] * v.x + @m[6] * v.y + @m[10] * v.z + @m[14] * v.w,
+      @m[3] * v.x + @m[7] * v.y + @m[11] * v.z + @m[15] * v.w
+    )
+  end
+
+  @[nogc]
+  def transform_point(v: Vec3) -> Vec3
+    r = self.mul_vec4(Vec4.new(v.x, v.y, v.z, 1.0.to_f32))
+    if r.w != 0.0.to_f32 and r.w != 1.0.to_f32
+      inv = 1.0.to_f32 / r.w
+      return Vec3.new(r.x * inv, r.y * inv, r.z * inv)
+    end
+    Vec3.new(r.x, r.y, r.z)
+  end
+
+  @[nogc]
+  def transform_dir(v: Vec3) -> Vec3
+    Vec3.new(
+      @m[0] * v.x + @m[4] * v.y + @m[8] * v.z,
+      @m[1] * v.x + @m[5] * v.y + @m[9] * v.z,
+      @m[2] * v.x + @m[6] * v.y + @m[10] * v.z
+    )
+  end
+
+  @[nogc]
+  def transpose() -> Mat4
+    out = Mat4.zero()
+    c: Usize = 0
+    while c < 4
+      r: Usize = 0
+      while r < 4
+        out.m[r * 4 + c] = @m[c * 4 + r]
+        r += 1
+      end
+      c += 1
+    end
+    out
+  end
+
+  @[nogc]
+  def determinant() -> F32
+    d = StaticArray[F64, 16].zero()
+    i: Usize = 0
+    while i < 16
+      d[i] = @m[i].to_f64
+      i += 1
+    end
+    c0 = d[5] * d[10] * d[15] - d[5] * d[11] * d[14] - d[9] * d[6] * d[15] + d[9] * d[7] * d[14] + d[13] * d[6] * d[11] - d[13] * d[7] * d[10]
+    c4 = -d[4] * d[10] * d[15] + d[4] * d[11] * d[14] + d[8] * d[6] * d[15] - d[8] * d[7] * d[14] - d[12] * d[6] * d[11] + d[12] * d[7] * d[10]
+    c8 = d[4] * d[9] * d[15] - d[4] * d[11] * d[13] - d[8] * d[5] * d[15] + d[8] * d[7] * d[13] + d[12] * d[5] * d[11] - d[12] * d[7] * d[9]
+    c12 = -d[4] * d[9] * d[14] + d[4] * d[10] * d[13] + d[8] * d[5] * d[14] - d[8] * d[6] * d[13] - d[12] * d[5] * d[10] + d[12] * d[6] * d[9]
+    (d[0] * c0 + d[1] * c4 + d[2] * c8 + d[3] * c12).to_f32
+  end
+
+  @[nogc]
+  def inverse() -> Mat4?
+    d = StaticArray[F64, 16].zero()
+    inv = StaticArray[F64, 16].zero()
+    i: Usize = 0
+    while i < 16
+      d[i] = @m[i].to_f64
+      i += 1
+    end
+
+    inv[0] = d[5] * d[10] * d[15] - d[5] * d[11] * d[14] - d[9] * d[6] * d[15] + d[9] * d[7] * d[14] + d[13] * d[6] * d[11] - d[13] * d[7] * d[10]
+    inv[4] = -d[4] * d[10] * d[15] + d[4] * d[11] * d[14] + d[8] * d[6] * d[15] - d[8] * d[7] * d[14] - d[12] * d[6] * d[11] + d[12] * d[7] * d[10]
+    inv[8] = d[4] * d[9] * d[15] - d[4] * d[11] * d[13] - d[8] * d[5] * d[15] + d[8] * d[7] * d[13] + d[12] * d[5] * d[11] - d[12] * d[7] * d[9]
+    inv[12] = -d[4] * d[9] * d[14] + d[4] * d[10] * d[13] + d[8] * d[5] * d[14] - d[8] * d[6] * d[13] - d[12] * d[5] * d[10] + d[12] * d[6] * d[9]
+
+    inv[1] = -d[1] * d[10] * d[15] + d[1] * d[11] * d[14] + d[9] * d[2] * d[15] - d[9] * d[3] * d[14] - d[13] * d[2] * d[11] + d[13] * d[3] * d[10]
+    inv[5] = d[0] * d[10] * d[15] - d[0] * d[11] * d[14] - d[8] * d[2] * d[15] + d[8] * d[3] * d[14] + d[12] * d[2] * d[11] - d[12] * d[3] * d[10]
+    inv[9] = -d[0] * d[9] * d[15] + d[0] * d[11] * d[13] + d[8] * d[1] * d[15] - d[8] * d[3] * d[13] - d[12] * d[1] * d[11] + d[12] * d[3] * d[9]
+    inv[13] = d[0] * d[9] * d[14] - d[0] * d[10] * d[13] - d[8] * d[1] * d[14] + d[8] * d[2] * d[13] + d[12] * d[1] * d[10] - d[12] * d[2] * d[9]
+
+    inv[2] = d[1] * d[6] * d[15] - d[1] * d[7] * d[14] - d[5] * d[2] * d[15] + d[5] * d[3] * d[14] + d[13] * d[2] * d[7] - d[13] * d[3] * d[6]
+    inv[6] = -d[0] * d[6] * d[15] + d[0] * d[7] * d[14] + d[4] * d[2] * d[15] - d[4] * d[3] * d[14] - d[12] * d[2] * d[7] + d[12] * d[3] * d[6]
+    inv[10] = d[0] * d[5] * d[15] - d[0] * d[7] * d[13] - d[4] * d[1] * d[15] + d[4] * d[3] * d[13] + d[12] * d[1] * d[7] - d[12] * d[3] * d[5]
+    inv[14] = -d[0] * d[5] * d[14] + d[0] * d[6] * d[13] + d[4] * d[1] * d[14] - d[4] * d[2] * d[13] - d[12] * d[1] * d[6] + d[12] * d[2] * d[5]
+
+    inv[3] = -d[1] * d[6] * d[11] + d[1] * d[7] * d[10] + d[5] * d[2] * d[11] - d[5] * d[3] * d[10] - d[9] * d[2] * d[7] + d[9] * d[3] * d[6]
+    inv[7] = d[0] * d[6] * d[11] - d[0] * d[7] * d[10] - d[4] * d[2] * d[11] + d[4] * d[3] * d[10] + d[8] * d[2] * d[7] - d[8] * d[3] * d[6]
+    inv[11] = -d[0] * d[5] * d[11] + d[0] * d[7] * d[9] + d[4] * d[1] * d[11] - d[4] * d[3] * d[9] - d[8] * d[1] * d[7] + d[8] * d[3] * d[5]
+    inv[15] = d[0] * d[5] * d[10] - d[0] * d[6] * d[9] - d[4] * d[1] * d[10] + d[4] * d[2] * d[9] + d[8] * d[1] * d[6] - d[8] * d[2] * d[5]
+
+    det = d[0] * inv[0] + d[1] * inv[4] + d[2] * inv[8] + d[3] * inv[12]
+    if det.fabs() <= 0.000000000000000000000000000001
+      return nil
+    end
+    inv_det = 1.0 / det
+    out = Mat4.zero()
+    k: Usize = 0
+    while k < 16
+      v = (inv[k] * inv_det).to_f32
+      if !math.is_finite_f32(v)
+        return nil
+      end
+      out.m[k] = v
+      k += 1
+    end
+    out
+  end
+
+  @[nogc]
+  def approx_eq(o: Mat4, eps: F32) -> Bool
+    i: Usize = 0
+    while i < 16
+      if (@m[i] - o.m[i]).fabs() > eps
+        return false
+      end
+      i += 1
+    end
+    true
+  end
+
+  @[nogc]
+  def to_f64() -> Mat4d
+    out = Mat4d.zero()
+    i: Usize = 0
+    while i < 16
+      out.m[i] = @m[i].to_f64
+      i += 1
+    end
+    out
+  end
+end
+
+@[repr(C)]
+struct Quat
+  x: F32
+  y: F32
+  z: F32
+  w: F32
+
+  @[nogc]
+  def ==(o: Quat) -> Bool
+    @x == o.x and @y == o.y and @z == o.z and @w == o.w
+  end
+
+  @[nogc]
+  def dot(o: Quat) -> F32
+    @x * o.x + @y * o.y + @z * o.z + @w * o.w
+  end
+
+  @[nogc]
+  def length_sq() -> F32
+    self.dot(self)
+  end
+
+  @[nogc]
+  def length() -> F32
+    self.length_sq().sqrt()
+  end
+
+  @[nogc]
+  def normalize() -> Quat
+    dx = @x.to_f64
+    dy = @y.to_f64
+    dz = @z.to_f64
+    dw = @w.to_f64
+    len = (dx * dx + dy * dy + dz * dz + dw * dw).sqrt()
+    if len <= 0.000000000000000000000000000001
+      return Quat.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+    end
+    inv = 1.0 / len
+    Quat.new((dx * inv).to_f32, (dy * inv).to_f32, (dz * inv).to_f32, (dw * inv).to_f32)
+  end
+
+  @[nogc]
+  def conjugate() -> Quat
+    Quat.new(0.0.to_f32 - @x, 0.0.to_f32 - @y, 0.0.to_f32 - @z, @w)
+  end
+
+  @[nogc]
+  def mul(o: Quat) -> Quat
+    Quat.new(
+      @w * o.x + @x * o.w + @y * o.z - @z * o.y,
+      @w * o.y - @x * o.z + @y * o.w + @z * o.x,
+      @w * o.z + @x * o.y - @y * o.x + @z * o.w,
+      @w * o.w - @x * o.x - @y * o.y - @z * o.z
+    )
+  end
+
+  @[nogc]
+  def *(o: Quat) -> Quat
+    self.mul(o)
+  end
+
+  @[nogc]
+  def rotate_vec3(v: Vec3) -> Vec3
+    qxyz = Vec3.new(@x, @y, @z)
+    t = qxyz.cross(v) * 2.0.to_f32
+    v + t * @w + qxyz.cross(t)
+  end
+
+  @[nogc]
+  def slerp(o: Quat, t: F32) -> Quat
+    a = self.normalize()
+    b = o.normalize()
+    d = a.dot(b).to_f64
+    if d < 0.0
+      b = Quat.new(0.0.to_f32 - b.x, 0.0.to_f32 - b.y, 0.0.to_f32 - b.z, 0.0.to_f32 - b.w)
+      d = 0.0 - d
+    end
+    if d > 0.9995
+      return Quat.new(
+        a.x + (b.x - a.x) * t,
+        a.y + (b.y - a.y) * t,
+        a.z + (b.z - a.z) * t,
+        a.w + (b.w - a.w) * t
+      ).normalize()
+    end
+    if d > 1.0
+      d = 1.0
+    end
+    theta0 = math.acos_f64(d)
+    sin0 = math.sin_f64(theta0)
+    theta = theta0 * t.to_f64
+    sin_t = math.sin_f64(theta)
+    s0 = (math.cos_f64(theta) - d * sin_t / sin0).to_f32
+    s1 = (sin_t / sin0).to_f32
+    Quat.new(
+      a.x * s0 + b.x * s1,
+      a.y * s0 + b.y * s1,
+      a.z * s0 + b.z * s1,
+      a.w * s0 + b.w * s1
+    )
+  end
+
+  @[nogc]
+  def to_mat4() -> Mat4
+    q = self.normalize()
+    xx = q.x * q.x
+    yy = q.y * q.y
+    zz = q.z * q.z
+    xy = q.x * q.y
+    xz = q.x * q.z
+    yz = q.y * q.z
+    wx = q.w * q.x
+    wy = q.w * q.y
+    wz = q.w * q.z
+    one = 1.0.to_f32
+    two = 2.0.to_f32
+
+    r = mat4_identity()
+    r.m[0] = one - two * (yy + zz)
+    r.m[1] = two * (xy + wz)
+    r.m[2] = two * (xz - wy)
+    r.m[4] = two * (xy - wz)
+    r.m[5] = one - two * (xx + zz)
+    r.m[6] = two * (yz + wx)
+    r.m[8] = two * (xz + wy)
+    r.m[9] = two * (yz - wx)
+    r.m[10] = one - two * (xx + yy)
+    r
+  end
+
+  @[nogc]
+  def approx_eq(o: Quat, eps: F32) -> Bool
+    (@x - o.x).fabs() <= eps and (@y - o.y).fabs() <= eps and \
+    (@z - o.z).fabs() <= eps and (@w - o.w).fabs() <= eps
+  end
+
+  @[nogc]
+  def to_f64() -> Quatd
+    Quatd.new(@x.to_f64, @y.to_f64, @z.to_f64, @w.to_f64)
+  end
+end
+
+@[repr(C)]
+struct Aabb
+  min: Vec3
+  max: Vec3
+
+  @[nogc]
+  def ==(o: Aabb) -> Bool
+    @min == o.min and @max == o.max
+  end
+
+  @[nogc]
+  def center() -> Vec3
+    (@min + @max) * 0.5.to_f32
+  end
+
+  @[nogc]
+  def size() -> Vec3
+    @max - @min
+  end
+
+  @[nogc]
+  def half_extents() -> Vec3
+    (@max - @min) * 0.5.to_f32
+  end
+
+  @[nogc]
+  def contains(p: Vec3) -> Bool
+    p.x >= @min.x and p.x <= @max.x and \
+    p.y >= @min.y and p.y <= @max.y and \
+    p.z >= @min.z and p.z <= @max.z
+  end
+
+  @[nogc]
+  def contains_aabb(o: Aabb) -> Bool
+    o.min.x >= @min.x and o.max.x <= @max.x and \
+    o.min.y >= @min.y and o.max.y <= @max.y and \
+    o.min.z >= @min.z and o.max.z <= @max.z
+  end
+
+  @[nogc]
+  def intersects(o: Aabb) -> Bool
+    @min.x <= o.max.x and @max.x >= o.min.x and \
+    @min.y <= o.max.y and @max.y >= o.min.y and \
+    @min.z <= o.max.z and @max.z >= o.min.z
+  end
+
+  @[nogc]
+  def expand(p: Vec3) -> Aabb
+    Aabb.new(@min.min_comp(p), @max.max_comp(p))
+  end
+
+  @[nogc]
+  def merge(o: Aabb) -> Aabb
+    Aabb.new(@min.min_comp(o.min), @max.max_comp(o.max))
+  end
+
+  @[nogc]
+  def transform(m: Mat4) -> Aabb
+    c = self.center()
+    e = self.half_extents()
+    nc = m.transform_point(c)
+    ex = m.m[0].fabs() * e.x + m.m[4].fabs() * e.y + m.m[8].fabs() * e.z
+    ey = m.m[1].fabs() * e.x + m.m[5].fabs() * e.y + m.m[9].fabs() * e.z
+    ez = m.m[2].fabs() * e.x + m.m[6].fabs() * e.y + m.m[10].fabs() * e.z
+    ne = Vec3.new(ex, ey, ez)
+    Aabb.new(nc - ne, nc + ne)
+  end
+end
+
+@[nogc]
+def vec2(x: F32, y: F32) -> Vec2
+  Vec2.new(x, y)
+end
+
+@[nogc]
+def vec3(x: F32, y: F32, z: F32) -> Vec3
+  Vec3.new(x, y, z)
+end
+
+@[nogc]
+def vec4(x: F32, y: F32, z: F32, w: F32) -> Vec4
+  Vec4.new(x, y, z, w)
+end
+
+@[nogc]
+def mat4_identity() -> Mat4
+  r = Mat4.zero()
+  r.m[0] = 1.0.to_f32
+  r.m[5] = 1.0.to_f32
+  r.m[10] = 1.0.to_f32
+  r.m[15] = 1.0.to_f32
+  r
+end
+
+@[nogc]
+def mat4_translate(v: Vec3) -> Mat4
+  r = mat4_identity()
+  r.m[12] = v.x
+  r.m[13] = v.y
+  r.m[14] = v.z
+  r
+end
+
+@[nogc]
+def mat4_translate_xyz(tx: F32, ty: F32, tz: F32) -> Mat4
+  r = mat4_identity()
+  r.m[12] = tx
+  r.m[13] = ty
+  r.m[14] = tz
+  r
+end
+
+@[nogc]
+def mat4_scale(v: Vec3) -> Mat4
+  r = Mat4.zero()
+  r.m[0] = v.x
+  r.m[5] = v.y
+  r.m[10] = v.z
+  r.m[15] = 1.0.to_f32
+  r
+end
+
+@[nogc]
+def mat4_scale_xyz(sx: F32, sy: F32, sz: F32) -> Mat4
+  r = Mat4.zero()
+  r.m[0] = sx
+  r.m[5] = sy
+  r.m[10] = sz
+  r.m[15] = 1.0.to_f32
+  r
+end
+
+@[nogc]
+def mat4_rotate_x(rad: F32) -> Mat4
+  c = math.cos_f64(rad.to_f64).to_f32
+  s = math.sin_f64(rad.to_f64).to_f32
+  r = mat4_identity()
+  r.m[5] = c
+  r.m[6] = s
+  r.m[9] = 0.0.to_f32 - s
+  r.m[10] = c
+  r
+end
+
+@[nogc]
+def mat4_rotate_y(rad: F32) -> Mat4
+  c = math.cos_f64(rad.to_f64).to_f32
+  s = math.sin_f64(rad.to_f64).to_f32
+  r = mat4_identity()
+  r.m[0] = c
+  r.m[2] = 0.0.to_f32 - s
+  r.m[8] = s
+  r.m[10] = c
+  r
+end
+
+@[nogc]
+def mat4_rotate_z(rad: F32) -> Mat4
+  c = math.cos_f64(rad.to_f64).to_f32
+  s = math.sin_f64(rad.to_f64).to_f32
+  r = mat4_identity()
+  r.m[0] = c
+  r.m[1] = s
+  r.m[4] = 0.0.to_f32 - s
+  r.m[5] = c
+  r
+end
+
+# Standard right-handed OpenGL perspective projection (Z in [-1, 1], Y-up).
+@[nogc]
+def mat4_perspective(fovy_rad: F32, aspect: F32, znear: F32, zfar: F32) -> Mat4
+  f = (1.0 / math.tan_f64(fovy_rad.to_f64 * 0.5)).to_f32
+  r = Mat4.zero()
+  r.m[0] = f / aspect
+  r.m[5] = f
+  r.m[10] = (zfar + znear) / (znear - zfar)
+  r.m[11] = 0.0.to_f32 - 1.0.to_f32
+  r.m[14] = (2.0.to_f32 * zfar * znear) / (znear - zfar)
+  r
+end
+
+# Vulkan right-handed perspective projection (Y-down clip space, Z in [0, 1]).
+@[nogc]
+def mat4_perspective_vk(fovy_rad: F32, aspect: F32, znear: F32, zfar: F32) -> Mat4
+  f = (1.0 / math.tan_f64(fovy_rad.to_f64 * 0.5)).to_f32
+  r = Mat4.zero()
+  r.m[0] = f / aspect
+  r.m[5] = 0.0.to_f32 - f
+  r.m[10] = zfar / (znear - zfar)
+  r.m[11] = 0.0.to_f32 - 1.0.to_f32
+  r.m[14] = (zfar * znear) / (znear - zfar)
+  r
+end
+
+@[nogc]
+def mat4_ortho(left: F32, right: F32, bottom: F32, top: F32, znear: F32, zfar: F32) -> Mat4
+  rl = right - left
+  tb = top - bottom
+  fn_d = zfar - znear
+  r = mat4_identity()
+  r.m[0] = 2.0.to_f32 / rl
+  r.m[5] = 2.0.to_f32 / tb
+  r.m[10] = (0.0.to_f32 - 2.0.to_f32) / fn_d
+  r.m[12] = (0.0.to_f32 - (right + left)) / rl
+  r.m[13] = (0.0.to_f32 - (top + bottom)) / tb
+  r.m[14] = (0.0.to_f32 - (zfar + znear)) / fn_d
+  r
+end
+
+@[nogc]
+def mat4_look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4
+  f = (target - eye).normalize()
+  s = f.cross(up).normalize()
+  u = s.cross(f)
+  r = mat4_identity()
+  r.m[0] = s.x
+  r.m[4] = s.y
+  r.m[8] = s.z
+  r.m[12] = 0.0.to_f32 - s.dot(eye)
+  r.m[1] = u.x
+  r.m[5] = u.y
+  r.m[9] = u.z
+  r.m[13] = 0.0.to_f32 - u.dot(eye)
+  r.m[2] = 0.0.to_f32 - f.x
+  r.m[6] = 0.0.to_f32 - f.y
+  r.m[10] = 0.0.to_f32 - f.z
+  r.m[14] = f.dot(eye)
+  r
+end
+
+@[nogc]
+def quat_identity() -> Quat
+  Quat.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+end
+
+@[nogc]
+def quat_from_axis_angle(axis: Vec3, rad: F32) -> Quat
+  n = axis.normalize()
+  half = rad.to_f64 * 0.5
+  s = math.sin_f64(half).to_f32
+  c = math.cos_f64(half).to_f32
+  Quat.new(n.x * s, n.y * s, n.z * s, c)
+end
+
+@[nogc]
+def quat_slerp(a: Quat, b: Quat, t: F32) -> Quat
+  a.slerp(b, t)
+end
+
+@[nogc]
+def aabb_new(min_pt: Vec3, max_pt: Vec3) -> Aabb
+  Aabb.new(min_pt, max_pt)
+end
+
+@[nogc]
+def aabb_from_center_half_extents(center: Vec3, half: Vec3) -> Aabb
+  Aabb.new(center - half, center + half)
+end

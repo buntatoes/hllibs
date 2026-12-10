@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Deterministic unit and pixel-readback tests for hlgui + hlgraphics + hlwin.
+
+import "std/test" as t
+import "hlgraphics/color"
+import "hlgraphics/font"
+import "hlgraphics/canvas"
+import "hlgraphics/gpu"
+import "hlgraphics/vk"
+import "hlshaders/spv_pack"
+import "hlshaders/materials"
+import "hlshaders/cloth"
+import "hlwin/events"
+import "hlwin/window"
+import "ui"
+
+extern "C" def t_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def t_free(ptr: Ptr[U8]?) -> Void = "free"
+
+def test_ui_tabs_toggles_buttons_and_text_input() -> Void
+  w: I32 = 800
+  h: I32 = 520
+  raw = t_calloc((w * h).to_usize, 4)
+  t.assert(raw != nil, "alloc ui fb")
+  defer t_free(raw)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  c = canvas_init(bitcast[Ptr[U32]](raw), w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  tab_names = Array[String].new()
+  tab_names.push("First")
+  tab_names.push("Second")
+  active_tab: I32 = 0
+  toggled = false
+  checked = false
+  val: F32 = 30.0.to_f32
+  text = "Hi"
+
+  # Frame 1: press on second tab (x=550, y=42)
+  inp.mouse_x = 550
+  inp.mouse_y = 42
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  active_tab = u.tabs(tab_names, active_tab)
+  u.panel("Controls", 300) do |p|
+    _ = p.button("Click Me")
+    toggled = p.toggle("Dark Mode", toggled)
+    checked = p.checkbox("Enable", checked)
+    val = p.slider("Level", val, 0.0.to_f32, 100.0.to_f32)
+    text = p.text_input("Name", text)
+  end
+  u.end_frame()
+  t.assert_eq(active_tab, 0, "tab not switched on press alone")
+  t.assert(u.cursor_hint == CursorShape.pointer, "hovering tab sets pointer cursor")
+
+  # Frame 2: release on second tab -> switches to tab 1
+  inp.clear_frame_edges()
+  inp.mouse_down = false
+  inp.mouse_released = true
+  u.begin_frame(c, theme_dark(), inp)
+  active_tab = u.tabs(tab_names, active_tab)
+  u.panel("Controls", 300) do |p|
+    _ = p.button("Click Me")
+    toggled = p.toggle("Dark Mode", toggled)
+    checked = p.checkbox("Enable", checked)
+    val = p.slider("Level", val, 0.0.to_f32, 100.0.to_f32)
+    text = p.text_input("Name", text)
+  end
+  u.end_frame()
+  t.assert_eq(active_tab, 1, "tab switched on release")
+
+  # Frame 3: focus text input near bottom of panel (y=325) and type '!'
+  inp.clear_frame_edges()
+  inp.mouse_x = 120
+  inp.mouse_y = 325
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  inp.typed_chars.push(33)
+  u.begin_frame(c, theme_dark(), inp)
+  active_tab = u.tabs(tab_names, active_tab)
+  u.panel("Controls", 300) do |p|
+    _ = p.button("Click Me")
+    toggled = p.toggle("Dark Mode", toggled)
+    checked = p.checkbox("Enable", checked)
+    val = p.slider("Level", val, 0.0.to_f32, 100.0.to_f32)
+    text = p.text_input("Name", text)
+  end
+  u.end_frame()
+  t.assert_eq_str(text, "Hi!", "text_input typed char")
+  t.assert(u.cursor_hint == CursorShape.text, "hovering text_input sets text cursor")
+
+  # Verify rendered surface pixels changed across framebuffer
+  top_bg = color_to_argb(theme_dark().bg)
+  non_top: Usize = 0
+  total = (w * h).to_usize
+  i: Usize = 0
+  while i < total
+    if u.canvas.pixels[i] != top_bg
+      non_top += 1
+    end
+    i += 1
+  end
+  t.assert(non_top > 100000, "rendered UI visible across framebuffer")
+end
+
+def test_hlwin_and_hlgraphics_integration() -> Void
+  # Verify hlwin, hlgraphics, and hlshaders cooperate cleanly via hlpkg
+  b = choose_display_backend(DisplayBackend.auto, false, true)
+  t.assert(b == DisplayBackend.x11, "xwayland fallback when wayland absent")
+  g_nv = gpu_classify_device(0x10DE, 0x2684, 2, 4, false)
+  t.assert(g_nv.quirks.recommend_xwayland_without_syncobj, "nvidia xwayland quirk")
+  g_in = gpu_classify_device(0x8086, 0x56A0, 2, 6, true)
+  t.assert(g_in.vendor == GpuVendor.intel, "intel vendor detected")
+  g_ap = gpu_classify_device(0x106B, 0x0001, 1, 14, false)
+  t.assert(g_ap.vendor == GpuVendor.apple, "apple silicon vendor detected")
+
+  chrome = pbr_chrome()
+  t.assert(chrome.metallic > 0.9.to_f32, "hlshaders chrome metallic")
+  sim = ClothSim.zero()
+  cloth_init(&sim)
+  cloth_step(&sim, 0.016.to_f32, 4.0.to_f32, 3.0.to_f32)
+  t.assert(sim.pinned[0], "hlshaders cloth pin preserved")
+end

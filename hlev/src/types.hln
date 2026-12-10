@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Core ABI types, enums, constants, and callback signatures for hlev.
+
+const hlev_version_major: U32 = 0
+const hlev_version_minor: U32 = 1
+const hlev_version_patch: U32 = 0
+
+# Run modes matching standard event-loop semantics.
+@[repr(I32)]
+enum HlevRunMode
+  default_mode = 0
+  once = 1
+  nowait = 2
+end
+
+# Runtime handle kinds.
+@[repr(I32)]
+enum HlevHandleKind
+  unknown = 0
+  timer = 1
+  async_wake = 2
+  poll = 3
+  idle = 4
+  prepare = 5
+  check = 6
+end
+
+# Poll readiness bitflags.
+const hlev_readable: I32 = 1
+const hlev_writable: I32 = 2
+const hlev_err: I32 = 4
+const hlev_hup: I32 = 8
+
+# Status and error codes.
+const hlev_ok: I32 = 0
+const hlev_err_inval: I32 = -1
+const hlev_err_nomem: I32 = -2
+const hlev_err_again: I32 = -3
+const hlev_err_io: I32 = -4
+const hlev_err_busy: I32 = -5
+const hlev_err_closed: I32 = -6
+const hlev_err_nosys: I32 = -7
+const hlev_err_exists: I32 = -8
+const hlev_err_notfound: I32 = -9
+
+# Handle state flags.
+const hlev_flag_active: U32 = 1
+const hlev_flag_unref: U32 = 2
+const hlev_flag_closing: U32 = 4
+const hlev_flag_closed: U32 = 8
+const hlev_flag_owned: U32 = 16
+
+const hlev_invalid_fd: I64 = -1
+
+# C-ABI callback function pointer signatures.
+# Every callback receives the handle pointer first and the registered user_data last.
+@[repr(C)]
+struct HlevHandleHdr
+  kind: I32
+  flags: U32
+  loop_ptr: Ptr[HlevLoop]?
+  user_data: Ptr[Void]?
+  close_cb: @[nogc] Fn(Ptr[Void]?, Ptr[Void]?) -> Void
+  close_next: Ptr[HlevHandleHdr]?
+end
+
+@[repr(C)]
+struct HlevTimer
+  hdr: HlevHandleHdr
+  cb: @[nogc] Fn(Ptr[Void]?, Ptr[Void]?) -> Void
+  due_ms: U64
+  repeat_ms: U64
+  seq: U64
+  prev_node: Ptr[HlevTimer]?
+  next_node: Ptr[HlevTimer]?
+end
+
+@[repr(C)]
+struct HlevAsync
+  hdr: HlevHandleHdr
+  cb: @[nogc] Fn(Ptr[Void]?, Ptr[Void]?) -> Void
+  pending: I32
+  pad0: I32
+  prev_node: Ptr[HlevAsync]?
+  next_node: Ptr[HlevAsync]?
+end
+
+@[repr(C)]
+struct HlevPoll
+  hdr: HlevHandleHdr
+  fd: I64
+  events: I32
+  pad0: I32
+  cb: @[nogc] Fn(Ptr[Void]?, I32, I32, Ptr[Void]?) -> Void
+  prev_node: Ptr[HlevPoll]?
+  next_node: Ptr[HlevPoll]?
+end
+
+@[repr(C)]
+struct HlevHook
+  hdr: HlevHandleHdr
+  cb: @[nogc] Fn(Ptr[Void]?, Ptr[Void]?) -> Void
+  prev_node: Ptr[HlevHook]?
+  next_node: Ptr[HlevHook]?
+end
+
+@[repr(C)]
+struct HlevLoop
+  backend_fd: I64
+  wake_rx: I64
+  wake_tx: I64
+  wake_port: U16
+  in_tick: U16
+  pad0: U32
+  time_ms: U64
+  next_timer_seq: U64
+  stop_flag: I32
+  closing: I32
+  active_refs: U32
+  active_polls: U32
+  timers_head: Ptr[HlevTimer]?
+  asyncs_head: Ptr[HlevAsync]?
+  polls_head: Ptr[HlevPoll]?
+  idles_head: Ptr[HlevHook]?
+  prepares_head: Ptr[HlevHook]?
+  checks_head: Ptr[HlevHook]?
+  close_head: Ptr[HlevHandleHdr]?
+  close_tail: Ptr[HlevHandleHdr]?
+end
+
+static_assert(offsetof[HlevTimer, hdr]() == 0, "HlevTimer must embed hdr at offset 0")
+static_assert(offsetof[HlevAsync, hdr]() == 0, "HlevAsync must embed hdr at offset 0")
+static_assert(offsetof[HlevPoll, hdr]() == 0, "HlevPoll must embed hdr at offset 0")
+static_assert(offsetof[HlevHook, hdr]() == 0, "HlevHook must embed hdr at offset 0")
