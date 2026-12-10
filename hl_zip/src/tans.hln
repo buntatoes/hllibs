@@ -136,14 +136,14 @@ end
 #   state_tbl: Ptr[U16] (len 2048) -> next encoder state [2048..4095]
 @[nogc]
 def build_tans_tables(
-  norm: Ptr[U16],
-  dec_tbl: Ptr[U32],
-  sym_start: Ptr[I32],
-  nb_hi_arr: Ptr[U8],
-  split_arr: Ptr[U16],
-  state_tbl: Ptr[U16],
-  need_enc: Bool
-) -> Void
+    norm: Ptr[U16],
+    dec_tbl: Ptr[U32],
+    sym_start: Ptr[I32],
+    nb_hi_arr: Ptr[U8],
+    split_arr: Ptr[U16],
+    state_tbl: Ptr[U16],
+    need_enc: Bool
+  ) -> Void
   sym_spread = StaticArray[U8, 2048].zero()
 
   next_occ = StaticArray[U32, 256].zero()

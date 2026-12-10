@@ -1,0 +1,33 @@
+.TH HL_XML 3 "December 2026" "H 0.1.0" "H Library Manual"
+.SH NAME
+hl_xml \- streaming XML 1.0 tokenizer, DOM tree, entity codec, and serializer for H
+.SH SYNOPSIS
+.B hlpkg pin
+\fIhl_xml\fR | \fIhllibs\fR
+.PP
+\fBimport "hl_xml" as xml\fR
+.br
+\fBimport "hllibs/hl_xml" as xml\fR
+.SH DESCRIPTION
+.B hl_xml
+implements a streaming XML 1.0 pull tokenizer, DOM tree, UTF-8 entity codec, and compact/pretty serializer in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It parses XML declarations, processing instructions, elements, attributes, text, CDATA sections, comments, and skips \fB<!DOCTYPE ...>\fR declarations while enforcing strict well-formedness rules with 1-based line and column diagnostics. Maximum element nesting depth is 512; external DTD entity resolution and namespace URI resolution are not performed.
+.SH MODULES
+.TP
+.B hl_xml
+Package module (\fIsrc/lib.hln\fR) exporting \fBXmlLexer\fR (\fBnew\fR, \fBnext_token\fR, \fBcurrent_line\fR, \fBcurrent_col\fR, \fBis_eof\fR), \fBXmlToken\fR, \fBXmlTokenKind\fR (\fBdecl\fR, \fBpi\fR, \fBstart_elem\fR, \fBend_elem\fR, \fBtext\fR, \fBcdata\fR, \fBcomment\fR, \fBdoctype\fR, \fBeof\fR), \fBXmlAttr\fR, \fBXmlNodeKind\fR, \fBXmlNode\fR (\fBattr\fR, \fBhas_attr\fR, \fBset_attr\fR, \fBadd_child\fR, \fBadd_text\fR, \fBchild\fR, \fBchildren_named\fR, \fBfind_all\fR, \fBtext_content\fR), \fBXmlDoc\fR, node constructors (\fBelement\fR, \fBtext_node\fR, \fBcdata_node\fR, \fBcomment_node\fR, \fBpi_node\fR), \fBparse\fR, serializers (\fBto_xml\fR, \fBto_pretty_xml\fR, \fBnode_to_xml\fR, \fBnode_to_pretty_xml\fR), and entity helpers (\fBdecode_entities\fR, \fBencode_entities\fR, \fBencode_text\fR, \fBencode_attr\fR).
+.SH INSTALL
+Pin as a dependency inside an H project (accepts \fBhl_xml\fR or \fBhl\-xml\fR):
+.PP
+.RS
+hlpkg pin hl_xml
+.br
+hlpkg sync \-\-locked
+.RE
+.PP
+Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hllibs/hl_xml"\fR, or pin a local checkout (\fBhlpkg pin ../hllibs/hl_xml\fR).
+.SH SEE ALSO
+.BR hllibs (3),
+.BR hlpkg (1),
+.BR h-lang (7)
+.SH BUGS
+For bugs, please email hlangdev@pm.me

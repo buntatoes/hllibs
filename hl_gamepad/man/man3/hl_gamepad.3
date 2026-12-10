@@ -1,0 +1,44 @@
+.TH HL_GAMEPAD 3 "December 2026" "H 0.1.0" "H Library Manual"
+.SH NAME
+hl_gamepad \- normalized gamepad input, deadzones, Linux evdev, and Windows XInput for H
+.SH SYNOPSIS
+.B hlpkg pin
+\fIhl_gamepad\fR | \fIhllibs\fR
+.PP
+\fBimport "hl_gamepad" as gp\fR
+.br
+\fBimport "hllibs/hl_gamepad" as gp\fR
+.SH DESCRIPTION
+.B hl_gamepad
+provides a normalized multi-slot controller input library written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It normalizes button masks, analog triggers, and dual thumbsticks with configurable radial and axial deadzones, decodes Linux \fBevdev\fR input events, dynamically probes Windows XInput DLLs via \fIstd/ffi\fR, and supports deterministic virtual packet injection for testing.
+.PP
+Hardware Y-axes (\fBABS_Y\fR/\fBABS_RY\fR and \fBsThumbLY\fR/\fBsThumbRY\fR) are normalized directly from each backend's axis range without implicit sign inversion. Linux force-feedback rumble re-opens the event device with \fBO_RDWR | O_NONBLOCK\fR and returns \fBResult.err\fR if device permissions forbid writes. On non-Windows hosts, XInput hardware probes return clean errors while 16-byte \fBXINPUT_STATE\fR and 4-byte \fBXINPUT_VIBRATION\fR codecs remain available cross-platform.
+.SH MODULES
+.TP
+.B hl_gamepad
+Package root (\fIsrc/lib.hln\fR) exporting \fBGamepadButtons\fR, \fBbtn_*\fR bitmask constants, \fBGamepadState\fR (\fBis_down\fR, \fBjust_pressed\fR, \fBjust_released\fR), \fBDeadzoneConfig\fR (\fBapply_radial\fR, \fBapply_axial\fR, \fBapply_stick\fR, \fBapply_trigger\fR), and \fBGamepadManager\fR (\fBfeed_evdev_bytes\fR, \fBfeed_xinput_bytes\fR, \fBpoll\fR, \fBset_rumble\fR, \fBscan_devices\fR).
+.TP
+.B hl_gamepad/evdev_linux
+Linux \fB/dev/input/event0..event31\fR reader, 24-byte \fBEvdevInputEvent\fR decoder, \fBEVIOCGNAME\fR/\fBEVIOCGID\fR/\fBEVIOCGABS\fR/\fBEVIOCSFF\fR/\fBFF_RUMBLE\fR constants, \fBAbsInfo\fR normalization, hat mapping, and 48-byte \fBff_effect\fR rumble packet builder.
+.TP
+.B hl_gamepad/xinput_win
+Dynamic \fIxinput1_4.dll\fR / \fIxinput9_1_1.dll\fR loader (\fBXInputGetState\fR, \fBXInputSetState\fR) and 16-byte \fBXINPUT_STATE\fR / 4-byte \fBXINPUT_VIBRATION\fR codecs.
+.TP
+.B hl_gamepad/buttons
+Shared normalized \fBbtn_*\fR bitmask constants.
+.SH INSTALL
+Pin as a dependency inside an H project (accepts \fBhl_gamepad\fR or \fBhl\-gamepad\fR):
+.PP
+.RS
+hlpkg pin hl_gamepad
+.br
+hlpkg sync \-\-locked
+.RE
+.PP
+Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hllibs/hl_gamepad"\fR, or pin a local checkout (\fBhlpkg pin ../hllibs/hl_gamepad\fR).
+.SH SEE ALSO
+.BR hllibs (3),
+.BR hl_audio (3),
+.BR hlpkg (1)
+.SH BUGS
+For bugs, please email hlangdev@pm.me

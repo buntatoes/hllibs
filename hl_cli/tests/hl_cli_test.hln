@@ -371,3 +371,98 @@ def test_subcommand_help_propagation_and_shared_flags() -> Void
     t.fail("default shared flag test failed: #{e}")
   end
 end
+
+def test_counts_multi_opts_f64_choices_aliases_rest_suggestions_and_completions() -> Void
+  app = CliApp.new("buildr", "2.1.0", "Build runner")
+  app.count_flag("verbose", "v", "verbose", "Verbosity level")
+  app.multi_opt("include", "I", "include", "Include directories")
+  app.f64_opt("scale", "s", "scale", "Scale factor", "1.0")
+  app.choice_opt("mode", ["fast", "safe", "tiny"], "m", "mode", "Build mode", "safe")
+  app.add_arg(cli.opt_arg("color", "", "color", "Color output").with_alias("colour"))
+  app.add_arg(cli.flag_arg("internal", "", "internal", "Internal flag").with_hidden(true))
+  app.rest_positional("files", "Input files", true)
+
+  run_sub = cli.Subcommand.new("build", "Build project")
+  run_sub.count_flag("verbose", "v", "verbose")
+  app.add_subcommand(run_sub)
+
+  # 1. Bundled count flag -vvv, repeated -I / --include, float parsing, choices, alias --colour, rest positionals
+  match app.parse(["-vvv", "--verbose", "-I", "/inc/a", "--include=/inc/b", "-I/inc/c", "--scale", "-2.5e1", "--mode", "fast", "--colour", "always", "main.hln", "util.hln"])
+  when .ok(m)
+    t.assert(m.get_flag("verbose"), "count flag sets get_flag == true")
+    t.assert_eq_i64(m.get_count("verbose"), 4, "-vvv --verbose -> count == 4")
+    incs = m.get_strs("include")
+    t.assert_eq_i64(incs.len.to_i64, 3, "multi_opt collected 3 include dirs")
+    t.assert_eq_str(incs[0], "/inc/a", "include[0]")
+    t.assert_eq_str(incs[1], "/inc/b", "include[1]")
+    t.assert_eq_str(incs[2], "/inc/c", "include[2]")
+    sc = m.get_f64("scale")
+    t.assert(sc != nil and sc < -24.9 and sc > -25.1, "get_f64 parses -2.5e1 == -25.0")
+    t.assert_eq_str(m.get_str("mode") ?? "", "fast", "choice_opt accepted fast")
+    t.assert_eq_str(m.get_str("color") ?? "", "always", "alias --colour populated color")
+    files = m.get_strs("files")
+    t.assert_eq_i64(files.len.to_i64, 2, "rest_positional collected 2 files")
+    t.assert_eq_str(files[0], "main.hln", "files[0]")
+    t.assert_eq_str(files[1], "util.hln", "files[1]")
+  when .err(e)
+    t.fail("deep CLI parse failed: #{e}")
+  end
+
+  # --verbose=false resets count
+  match app.parse(["-vv", "--verbose=false", "f.hln"])
+  when .ok(mr)
+    t.assert(!mr.get_flag("verbose"), "--verbose=false clears flag")
+    t.assert_eq_i64(mr.get_count("verbose"), 0, "--verbose=false resets count to 0")
+  when .err(e)
+    t.fail("count reset failed: #{e}")
+  end
+
+  # Shared count accumulation across parent & subcommand
+  match app.parse(["-v", "build", "-vv"])
+  when .ok(mb)
+    t.assert_eq_i64(mb.get_count("verbose"), 3, "root + subcommand -v -vv == 3")
+    smb = mb.subcommand_matches()
+    t.assert(smb != nil and smb.get_count("verbose") == 3, "subcommand get_count == 3")
+  when .err(e)
+    t.fail("subcommand count failed: #{e}")
+  end
+
+  # Hidden option still parses cleanly, omitted from help & completions
+  match app.parse(["--internal", "one.hln"])
+  when .ok(mh)
+    t.assert(mh.get_flag("internal"), "hidden flag still parses")
+  when .err(e)
+    t.fail("hidden flag parse err: #{e}")
+  end
+
+  # Invalid float, invalid choice, missing rest positional, typo suggestion
+  t.assert(result.is_err(app.parse(["--scale=1.2.3", "a.hln"])), "invalid float rejected")
+  t.assert(result.is_err(app.parse(["--mode=turbo", "a.hln"])), "invalid choice rejected")
+  t.assert(result.is_err(app.parse([])), "missing required rest_positional rejected")
+
+  match app.parse(["--verbos", "a.hln"])
+  when .ok(_)
+    t.fail("expected typo error")
+  when .err(msg)
+    t.assert(str.contains(msg, "did you mean '--verbose'"), "did you mean suggestion for --verbos")
+  end
+
+  # Help renders choices, defaults, rest ellipses, and omits hidden
+  help_txt = app.format_help()
+  t.assert(str.contains(help_txt, "[possible: fast, safe, tiny]"), "help shows choices")
+  t.assert(str.contains(help_txt, "<include...>"), "help shows repeatable option")
+  t.assert(str.contains(help_txt, "<files...>"), "help shows rest positional")
+  t.assert(!str.contains(help_txt, "--internal"), "help omits hidden option")
+
+  # Shell completions (bash, zsh, fish) and invalid shell error
+  t.assert(result.is_ok(app.render_completions("bash")), "bash completions")
+  t.assert(result.is_ok(app.render_completions("zsh")), "zsh completions")
+  t.assert(result.is_ok(app.render_completions("fish")), "fish completions")
+  t.assert(result.is_err(app.render_completions("tcsh")), "unsupported shell rejected")
+  match app.render_completions("fish")
+  when .ok(fs_out)
+    t.assert(str.contains(fs_out, "complete -c buildr -s v -l verbose"), "fish completion mentions -v/--verbose")
+    t.assert(!str.contains(fs_out, "internal"), "completions omit hidden option")
+  when .err(_)
+  end
+end

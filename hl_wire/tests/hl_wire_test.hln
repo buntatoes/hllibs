@@ -1,0 +1,739 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Comprehensive tests for hl_wire: WireVal/cursor/IEEE-754 f16, MessagePack,
+# CBOR (RFC 8949 Appendix A vectors + deterministic encoding), and Protobuf wire format.
+
+import "std/hex" as hex
+import "std/math" as math
+import "std/result" as result
+import "std/test" as t
+import "lib" as wire
+import "val" as val
+import "msgpack" as msgpack
+import "cbor" as cbor
+import "protobuf" as pb
+
+def decode_hex(s: String) -> Array[U8]
+  match hex.decode(s)
+  when .ok(arr)
+    arr
+  when .err(_)
+    Array[U8].new()
+  end
+end
+
+def assert_hex(bytes: Array[U8], expected_hex: String, msg: String) -> Void
+  got = hex.encode(bytes.as_slice)
+  t.assert_eq_str(got, expected_hex, msg)
+end
+
+def must_ok_bytes(r: Result[Array[U8], String], msg: String) -> Array[U8]
+  match r
+  when .ok(bs)
+    bs
+  when .err(e)
+    t.fail("#{msg}: #{e}")
+    Array[U8].new()
+  end
+end
+
+def must_ok_val(r: Result[val.WireVal, String], msg: String) -> val.WireVal
+  match r
+  when .ok(v)
+    v
+  when .err(e)
+    t.fail("#{msg}: #{e}")
+    wire.w_nil()
+  end
+end
+
+def must_ok_pb(r: Result[pb.PbMessage, String], msg: String) -> pb.PbMessage
+  match r
+  when .ok(m)
+    m
+  when .err(e)
+    t.fail("#{msg}: #{e}")
+    wire.pb_new()
+  end
+end
+
+def assert_msgpack_vec(v: val.WireVal, expected_hex: String, msg: String) -> Void
+  enc = must_ok_bytes(wire.msgpack_encode(v), "#{msg} encode")
+  assert_hex(enc, expected_hex, msg)
+  dec = must_ok_val(wire.msgpack_decode_array(enc), "#{msg} decode")
+  t.assert(wire.wire_eq(v, dec), "#{msg} roundtrip")
+end
+
+def test_ieee754_f16_conversions_and_cursor() -> Void
+  # Exact f16 bit patterns -> f64 and f32
+  t.assert_eq_u64(bitcast[U64](val.f16_bits_to_f64(0x0000)), 0x0000000000000000.to_u64, "f16 +0.0 bits")
+  t.assert_eq_u64(bitcast[U64](val.f16_bits_to_f64(0x8000)), 0x8000000000000000.to_u64, "f16 -0.0 sign bit")
+  t.assert_eq_u64(bitcast[U64](val.f16_bits_to_f64(0x3C00)), bitcast[U64](1.0), "f16 1.0")
+  t.assert_eq_u64(bitcast[U64](val.f16_bits_to_f64(0x3E00)), bitcast[U64](1.5), "f16 1.5")
+  t.assert_eq_u64(bitcast[U64](val.f16_bits_to_f64(0xC000)), bitcast[U64](-2.0), "f16 -2.0")
+  t.assert_eq_u64(bitcast[U64](val.f16_bits_to_f64(0x7BFF)), bitcast[U64](65504.0), "f16 max finite 65504.0")
+  t.assert_eq_u64(bitcast[U64](val.f16_bits_to_f64(0x0400)), bitcast[U64](1.0 / 16384.0), "f16 min normal 2^-14")
+  t.assert_eq_u64(bitcast[U64](val.f16_bits_to_f64(0x0001)), 0x3E70000000000000.to_u64, "f16 min subnormal 2^-24")
+  t.assert(math.is_inf_f64(val.f16_bits_to_f64(0x7C00)) and val.f16_bits_to_f64(0x7C00) > 0.0, "f16 +Inf")
+  t.assert(math.is_inf_f64(val.f16_bits_to_f64(0xFC00)) and val.f16_bits_to_f64(0xFC00) < 0.0, "f16 -Inf")
+  t.assert(math.is_nan_f64(val.f16_bits_to_f64(0x7E00)), "f16 NaN")
+
+  # f32 <-> f16
+  t.assert_eq_u64(val.f32_to_f16_bits(1.5.to_f32).to_u64, 0x3E00, "f32 1.5 -> f16")
+  t.assert_eq_u64(bitcast[U32](val.f16_bits_to_f32(0x8000)).to_u64, 0x80000000.to_u64, "f16 -0.0 -> f32 -0.0")
+  t.assert_eq_u64(val.f64_to_f16_bits(65519.0).to_u64, 0x7BFF, "65519 rounds to 65504")
+  t.assert_eq_u64(val.f64_to_f16_bits(65520.0).to_u64, 0x7C00, "65520 ties to even -> +Inf")
+  t.assert_eq_u64(val.f64_to_f16_bits(bitcast[F64](0x3E70000000000000.to_u64)).to_u64, 0x0001, "f64 2^-24 -> f16 0x0001")
+
+  # Exact shrinking checks
+  t.assert_eq_u64((val.f64_to_f16_exact(1.5) ?? 0).to_u64, 0x3E00, "1.5 exact f16")
+  t.assert_eq_u64((val.f64_to_f16_exact(-0.0) ?? 0).to_u64, 0x8000, "-0.0 exact f16")
+  t.assert(val.f64_to_f16_exact(1.1) == nil, "1.1 not exact f16")
+  t.assert(val.f64_to_f16_exact(100000.0) == nil, "100000.0 not exact f16")
+  t.assert_eq_u64((val.f64_to_f32_exact(100000.0) ?? 0).to_u64, 0x47C35000, "100000.0 exact f32")
+  t.assert(val.f64_to_f32_exact(1.1) == nil, "1.1 not exact f32")
+
+  # WireWriter / WireReader BE & LE roundtrip + bounds checks
+  w = wire.writer_new()
+  w.write_u16_be(0x1234)
+  w.write_u32_le(0xDEADBEEF.to_u32)
+  w.write_i64_be(-9223372036854775808)
+  w.write_f32_le(3.25.to_f32)
+  w.write_f64_be(-42.5)
+  r = wire.reader_new(w.as_slice())
+  t.assert_eq_u64(result.unwrap_or(r.read_u16_be(), 0).to_u64, 0x1234, "cursor u16_be")
+  t.assert_eq_u64(result.unwrap_or(r.read_u32_le(), 0).to_u64, 0xDEADBEEF.to_u64, "cursor u32_le")
+  t.assert_eq_i64(result.unwrap_or(r.read_i64_be(), 0), -9223372036854775808, "cursor i64_be I64.min")
+  t.assert(result.unwrap_or(r.read_f32_le(), 0.0.to_f32) == 3.25.to_f32, "cursor f32_le")
+  t.assert(result.unwrap_or(r.read_f64_be(), 0.0) == -42.5, "cursor f64_be")
+  t.assert(r.is_eof(), "cursor at EOF")
+  t.assert(result.is_err(r.read_u8()), "cursor EOF read_u8 fails")
+  t.assert(result.is_err(r.read_bytes(100)), "cursor EOF huge read_bytes fails")
+end
+
+def test_wire_val_constructors_and_accessors() -> Void
+  m = wire.w_map_new()
+  m.put_str("name", wire.w_str("hl_wire"))
+  m.put_str("neg", wire.w_i64(-99))
+  m.put_str("big", wire.w_u64(0xFFFFFFFFFFFFFFFF.to_u64))
+  m.put_str("flag", wire.w_bool(true))
+  m.put_str("pi", wire.w_f64(3.14))
+  arr = Array[val.WireVal].new()
+  arr.push(wire.w_i64(10))
+  arr.push(wire.w_nil())
+  m.put_str("items", wire.w_arr(arr))
+  v = wire.w_map_from(m)
+
+  t.assert_eq_str(wire.map_get_str(v, "name") ?? "", "hl_wire", "map_get_str")
+  t.assert_eq_i64(wire.map_get_i64(v, "neg") ?? 0, -99, "map_get_i64")
+  t.assert_eq_u64(wire.map_get_u64(v, "big") ?? 0, 0xFFFFFFFFFFFFFFFF.to_u64, "map_get_u64")
+  t.assert(wire.map_get_i64(v, "big") == nil, "U64.max does not fit in I64")
+  t.assert_eq_bool(wire.map_get_bool(v, "flag") ?? false, true, "map_get_bool")
+  t.assert(math.abs_f64((wire.map_get_f64(v, "pi") ?? 0.0) - 3.14) < 0.000000000001, "map_get_f64")
+  t.assert_eq_u64(wire.arr_len(wire.map_get(v, "items") ?? wire.w_nil()).to_u64, 2, "arr_len")
+  t.assert_eq_i64(wire.as_i64(wire.arr_get(wire.map_get(v, "items") ?? wire.w_nil(), 0) ?? wire.w_nil()) ?? 0, 10, "arr_get[0]")
+  t.assert(wire.is_nil(wire.arr_get(wire.map_get(v, "items") ?? wire.w_nil(), 1) ?? wire.w_i64(1)), "arr_get[1] nil")
+
+  tagged = wire.w_tag(42, wire.w_tag(99, wire.w_str("inner")))
+  t.assert_eq_u64((wire.as_tag(tagged) ?? val.WireTag.new(0, wire.w_nil())).tag, 42, "outer tag")
+  t.assert_eq_str(wire.as_str(wire.unwrap_tag(tagged)) ?? "", "inner", "unwrap nested tags")
+end
+
+def test_msgpack_official_vectors_and_roundtrip() -> Void
+  # Nil & bools
+  assert_msgpack_vec(wire.w_nil(), "c0", "msgpack nil")
+  assert_msgpack_vec(wire.w_bool(false), "c2", "msgpack false")
+  assert_msgpack_vec(wire.w_bool(true), "c3", "msgpack true")
+
+  # Integer boundaries
+  assert_msgpack_vec(wire.w_i64(0), "00", "msgpack 0")
+  assert_msgpack_vec(wire.w_i64(127), "7f", "msgpack 127")
+  assert_msgpack_vec(wire.w_i64(128), "cc80", "msgpack 128 uint8")
+  assert_msgpack_vec(wire.w_i64(255), "ccff", "msgpack 255 uint8")
+  assert_msgpack_vec(wire.w_i64(256), "cd0100", "msgpack 256 uint16")
+  assert_msgpack_vec(wire.w_i64(65536), "ce00010000", "msgpack 65536 uint32")
+  assert_msgpack_vec(wire.w_u64(0xFFFFFFFFFFFFFFFF.to_u64), "cfffffffffffffffff", "msgpack U64.max")
+  assert_msgpack_vec(wire.w_i64(-1), "ff", "msgpack -1")
+  assert_msgpack_vec(wire.w_i64(-32), "e0", "msgpack -32")
+  assert_msgpack_vec(wire.w_i64(-33), "d0df", "msgpack -33 int8")
+  assert_msgpack_vec(wire.w_i64(-128), "d080", "msgpack -128 int8")
+  assert_msgpack_vec(wire.w_i64(-129), "d1ff7f", "msgpack -129 int16")
+  assert_msgpack_vec(wire.w_i64(-32768), "d18000", "msgpack -32768 int16")
+  assert_msgpack_vec(wire.w_i64(-32769), "d2ffff7fff", "msgpack -32769 int32")
+  assert_msgpack_vec(wire.w_i64(-2147483648), "d280000000", "msgpack I32.min")
+  assert_msgpack_vec(wire.w_i64(-2147483649), "d3ffffffff7fffffff", "msgpack -2147483649 int64")
+  assert_msgpack_vec(wire.w_i64(-9223372036854775808), "d38000000000000000", "msgpack I64.min")
+
+  # Floats including special values and I64.max
+  assert_msgpack_vec(wire.w_f32(1.5.to_f32), "ca3fc00000", "msgpack f32 1.5")
+  assert_msgpack_vec(wire.w_f64(1.1), "cb3ff199999999999a", "msgpack f64 1.1")
+  assert_msgpack_vec(wire.w_f64(-0.0), "cb8000000000000000", "msgpack f64 -0.0")
+  assert_msgpack_vec(wire.w_f64(math.f64_pos_inf()), "cb7ff0000000000000", "msgpack f64 +Inf")
+  assert_msgpack_vec(wire.w_f64(0.0 - math.f64_pos_inf()), "cbfff0000000000000", "msgpack f64 -Inf")
+  assert_msgpack_vec(wire.w_f64(math.f64_nan()), "cb7ff8000000000000", "msgpack f64 NaN")
+  assert_msgpack_vec(wire.w_i64(0x7FFFFFFFFFFFFFFF.to_i64), "cf7fffffffffffffff", "msgpack I64.max")
+
+  # Official MessagePack homepage example: {"compact": true, "schema": 0}
+  es = wire.w_entries_empty()
+  es.push(wire.w_entry_str("compact", wire.w_bool(true)))
+  es.push(wire.w_entry_str("schema", wire.w_i64(0)))
+  assert_msgpack_vec(wire.w_map(es), "82a7636f6d70616374c3a6736368656d6100", "msgpack official map example")
+
+  # Strings (fixstr, str8, str16) and bin (bin8, bin16)
+  assert_msgpack_vec(wire.w_str(""), "a0", "msgpack empty fixstr")
+  s32 = "01234567890123456789012345678901"
+  enc_s32 = must_ok_bytes(wire.msgpack_encode(wire.w_str(s32)), "msgpack str8 encode")
+  t.assert_eq_u64(enc_s32[0].to_u64, 0xD9, "msgpack str 8 tag")
+  t.assert_eq_u64(enc_s32[1].to_u64, 32, "msgpack str 8 len 32")
+  t.assert_eq_str(wire.as_str(must_ok_val(wire.msgpack_decode_array(enc_s32), "msgpack str8 decode")) ?? "", s32, "msgpack str 8 roundtrip")
+
+  b300 = Array[U8].new()
+  i: Usize = 0
+  while i < 300
+    b300.push((i & 0xFF).to_u8)
+    i += 1
+  end
+  enc_b300 = must_ok_bytes(wire.msgpack_encode(wire.w_bytes(b300)), "msgpack bin16 encode")
+  t.assert_eq_u64(enc_b300[0].to_u64, 0xC5, "msgpack bin 16 tag")
+  t.assert(wire.wire_eq(wire.w_bytes(b300), must_ok_val(wire.msgpack_decode_array(enc_b300), "msgpack bin16 decode")), "msgpack bin 16 roundtrip")
+
+  # str 16 (256 bytes) & ext 16 (256 bytes)
+  s256_arr = Array[U8].new()
+  ext256_arr = Array[U8].new()
+  si: Usize = 0
+  while si < 256
+    s256_arr.push('a')
+    ext256_arr.push((si & 0xFF).to_u8)
+    si += 1
+  end
+  s256 = val.slice_to_string_safe(s256_arr.as_slice)
+  enc_s256 = must_ok_bytes(wire.msgpack_encode(wire.w_str(s256)), "msgpack str16 encode")
+  t.assert_eq_u64(enc_s256[0].to_u64, 0xDA, "msgpack str 16 header")
+  t.assert_eq_str(wire.as_str(must_ok_val(wire.msgpack_decode_array(enc_s256), "msgpack str16 decode")) ?? "", s256, "msgpack str 16 roundtrip")
+  enc_e256 = must_ok_bytes(wire.msgpack_encode(wire.w_ext(12, ext256_arr)), "msgpack ext16 encode")
+  t.assert_eq_u64(enc_e256[0].to_u64, 0xC8, "msgpack ext 16 header")
+  t.assert(wire.wire_eq(wire.w_ext(12, ext256_arr), must_ok_val(wire.msgpack_decode_array(enc_e256), "msgpack ext16 decode")), "msgpack ext 16 roundtrip")
+
+  # fixext 1/2/4/8/16 and ext 8
+  assert_msgpack_vec(wire.w_ext(7, decode_hex("aa")), "d407aa", "msgpack fixext 1")
+  assert_msgpack_vec(wire.w_ext(-1, decode_hex("1234")), "d5ff1234", "msgpack fixext 2 negative type")
+  assert_msgpack_vec(wire.w_ext(1, decode_hex("deadbeef")), "d601deadbeef", "msgpack fixext 4")
+  assert_msgpack_vec(wire.w_ext(2, decode_hex("0102030405060708")), "d7020102030405060708", "msgpack fixext 8")
+  ext16 = decode_hex("000102030405060708090a0b0c0d0e0f")
+  assert_msgpack_vec(wire.w_ext(3, ext16), "d803000102030405060708090a0b0c0d0e0f", "msgpack fixext 16")
+  assert_msgpack_vec(wire.w_ext(42, decode_hex("010203")), "c7032a010203", "msgpack ext 8")
+  ext_dec = must_ok_val(wire.msgpack_decode_array(decode_hex("d5ff1234")), "fixext 2 decode")
+  ext_obj = wire.as_ext(ext_dec)
+  t.assert(ext_obj != nil, "decoded fixext 2")
+  if ext_obj != nil
+    t.assert_eq_i64(ext_obj.ext_type.to_i64, -1, "fixext 2 negative ext_type == -1")
+    assert_hex(ext_obj.data, "1234", "fixext 2 payload")
+  end
+
+  # Decode str32, bin32, ext32, array32, map32
+  t.assert_eq_str(wire.as_str(must_ok_val(wire.msgpack_decode_array(decode_hex("db00000003616263")), "str32")) ?? "", "abc", "msgpack str32 decode")
+  assert_hex(wire.as_bytes(must_ok_val(wire.msgpack_decode_array(decode_hex("c600000002aabb")), "bin32")) ?? Array[U8].new(), "aabb", "msgpack bin32 decode")
+  ext32_dec = must_ok_val(wire.msgpack_decode_array(decode_hex("c90000000205cafe")), "ext32")
+  t.assert(wire.wire_eq(ext32_dec, wire.w_ext(5, decode_hex("cafe"))), "msgpack ext32 decode")
+  t.assert_eq_u64(wire.arr_len(must_ok_val(wire.msgpack_decode_array(decode_hex("dd000000020102")), "array32")).to_u64, 2, "msgpack array32 decode")
+  t.assert_eq_i64(wire.map_get_i64(must_ok_val(wire.msgpack_decode_array(decode_hex("df00000001a1612a")), "map32"), "a") ?? 0, 42, "msgpack map32 decode")
+
+  # Array16 / Map16 roundtrip (16 elements)
+  a16 = Array[val.WireVal].new()
+  m16 = wire.w_map_new()
+  j: Usize = 0
+  while j < 16
+    a16.push(wire.w_i64(j.to_i64))
+    m16.put_i64(j.to_i64, wire.w_i64(j.to_i64 * 2))
+    j += 1
+  end
+  enc_a16 = must_ok_bytes(wire.msgpack_encode(wire.w_arr(a16)), "array16 encode")
+  t.assert_eq_u64(enc_a16[0].to_u64, 0xDC, "msgpack array 16 header")
+  t.assert(wire.wire_eq(wire.w_arr(a16), must_ok_val(wire.msgpack_decode_array(enc_a16), "array16 decode")), "msgpack array 16 roundtrip")
+  enc_m16 = must_ok_bytes(wire.msgpack_encode(wire.w_map_from(m16)), "map16 encode")
+  t.assert_eq_u64(enc_m16[0].to_u64, 0xDE, "msgpack map 16 header")
+  t.assert(wire.wire_eq(wire.w_map_from(m16), must_ok_val(wire.msgpack_decode_array(enc_m16), "map16 decode")), "msgpack map 16 roundtrip")
+
+  # Stream cursor decode across concatenated items
+  stream = decode_hex("c0c2c32a")
+  cur = wire.reader_new(stream.as_slice)
+  t.assert(wire.is_nil(must_ok_val(wire.msgpack_decode_cursor(cur), "stream 0")), "stream item 0 nil")
+  t.assert_eq_bool(wire.as_bool(must_ok_val(wire.msgpack_decode_cursor(cur), "stream 1")) ?? true, false, "stream item 1 false")
+  t.assert_eq_bool(wire.as_bool(must_ok_val(wire.msgpack_decode_cursor(cur), "stream 2")) ?? false, true, "stream item 2 true")
+  t.assert_eq_i64(wire.as_i64(must_ok_val(wire.msgpack_decode_cursor(cur), "stream 3")) ?? 0, 42, "stream item 3 42")
+  t.assert(cur.is_eof(), "stream cursor finished")
+end
+
+def test_msgpack_error_cases() -> Void
+  t.assert(result.is_err(msgpack.decode_array(Array[U8].new())), "msgpack empty rejected")
+  t.assert(result.is_err(msgpack.decode_array(decode_hex("c1"))), "msgpack 0xC1 never-used rejected")
+  t.assert(result.is_err(msgpack.decode_array(decode_hex("cf010203"))), "msgpack truncated uint64 rejected")
+  t.assert(result.is_err(msgpack.decode_array(decode_hex("a36162"))), "msgpack truncated fixstr rejected")
+  t.assert(result.is_err(msgpack.decode_array(decode_hex("c4050102"))), "msgpack truncated bin8 rejected")
+  t.assert(result.is_err(msgpack.decode_array(decode_hex("d6010203"))), "msgpack truncated fixext4 rejected")
+  t.assert(result.is_err(msgpack.decode_array(decode_hex("00ff"))), "msgpack strict trailing garbage rejected")
+  t.assert(result.is_err(msgpack.decode_array(decode_hex("a2c328"))), "msgpack invalid UTF-8 rejected")
+  t.assert(result.is_err(msgpack.decode_array(decode_hex("ddffffffff"))), "msgpack huge bogus array32 rejected")
+  t.assert(result.is_err(msgpack.decode_array(decode_hex("dfffffffff"))), "msgpack huge bogus map32 rejected")
+
+  # Recursion depth guard (max_depth = 4, 5 nested arrays)
+  deep = decode_hex("919191919100")
+  t.assert(result.is_ok(msgpack.decode_array(deep, 5)), "msgpack depth 5 allowed at max_depth 5")
+  t.assert(result.is_err(msgpack.decode_array(deep, 4)), "msgpack depth 5 rejected at max_depth 4")
+
+  # Default max depth 256 exceeded (257 nested arrays)
+  over = Array[U8].new()
+  k: Usize = 0
+  while k < 257
+    over.push(0x91)
+    k += 1
+  end
+  over.push(0x00)
+  t.assert(result.is_err(msgpack.decode_array(over)), "msgpack depth 257 rejected by default max_depth 256")
+end
+
+def assert_cbor_vec(hex_str: String, expected: val.WireVal, check_canon_encode: Bool, msg: String) -> Void
+  raw = decode_hex(hex_str)
+  match cbor.decode_array(raw)
+  when .ok(decoded)
+    t.assert(wire.wire_eq(decoded, expected), "#{msg} (decode)")
+    if check_canon_encode
+      match cbor.encode_canonical(decoded)
+      when .ok(reenc)
+        assert_hex(reenc, hex_str, "#{msg} (canonical encode)")
+      when .err(e)
+        t.fail("#{msg} canonical encode err: #{e}")
+      end
+    end
+  when .err(e)
+    t.fail("#{msg} decode err: #{e}")
+  end
+end
+
+def test_cbor_rfc8949_appendix_a_vectors() -> Void
+  # Unsigned and negative integers (RFC 8949 Appendix A)
+  assert_cbor_vec("00", wire.w_u64(0), true, "CBOR 0")
+  assert_cbor_vec("01", wire.w_u64(1), true, "CBOR 1")
+  assert_cbor_vec("0a", wire.w_u64(10), true, "CBOR 10")
+  assert_cbor_vec("17", wire.w_u64(23), true, "CBOR 23")
+  assert_cbor_vec("1818", wire.w_u64(24), true, "CBOR 24")
+  assert_cbor_vec("1819", wire.w_u64(25), true, "CBOR 25")
+  assert_cbor_vec("1864", wire.w_u64(100), true, "CBOR 100")
+  assert_cbor_vec("1903e8", wire.w_u64(1000), true, "CBOR 1000")
+  assert_cbor_vec("1a000f4240", wire.w_u64(1000000), true, "CBOR 1000000")
+  assert_cbor_vec("1b000000e8d4a51000", wire.w_u64(1000000000000), true, "CBOR 1e12")
+  assert_cbor_vec("1bffffffffffffffff", wire.w_u64(0xFFFFFFFFFFFFFFFF.to_u64), true, "CBOR U64.max")
+
+  assert_cbor_vec("20", wire.w_i64(-1), true, "CBOR -1")
+  assert_cbor_vec("29", wire.w_i64(-10), true, "CBOR -10")
+  assert_cbor_vec("37", wire.w_i64(-24), true, "CBOR -24")
+  assert_cbor_vec("3818", wire.w_i64(-25), true, "CBOR -25")
+  assert_cbor_vec("3863", wire.w_i64(-100), true, "CBOR -100")
+  assert_cbor_vec("3903e7", wire.w_i64(-1000), true, "CBOR -1000")
+  assert_cbor_vec("3b7fffffffffffffff", wire.w_i64(-9223372036854775808), true, "CBOR I64.min")
+  assert_cbor_vec("3b8000000000000000", wire.w_nint(0x8000000000000000.to_u64), true, "CBOR -9223372036854775809")
+  assert_cbor_vec("3bffffffffffffffff", wire.w_nint(0xFFFFFFFFFFFFFFFF.to_u64), true, "CBOR -18446744073709551616")
+
+  # Floats & simple values (RFC 8949 Appendix A)
+  assert_cbor_vec("f90000", wire.w_f64(0.0), true, "CBOR 0.0")
+  assert_cbor_vec("f98000", wire.w_f64(-0.0), true, "CBOR -0.0")
+  neg_zero_dec = must_ok_val(cbor.decode_array(decode_hex("f98000")), "CBOR -0.0")
+  t.assert_eq_u64(bitcast[U64](wire.as_f64(neg_zero_dec) ?? 1.0), 0x8000000000000000.to_u64, "CBOR f98000 preserves -0.0 bit")
+
+  assert_cbor_vec("f93c00", wire.w_f64(1.0), true, "CBOR 1.0")
+  assert_cbor_vec("fb3ff199999999999a", wire.w_f64(1.1), true, "CBOR 1.1")
+  assert_cbor_vec("f93e00", wire.w_f64(1.5), true, "CBOR 1.5")
+  assert_cbor_vec("f97bff", wire.w_f64(65504.0), true, "CBOR 65504.0")
+  assert_cbor_vec("fa47c35000", wire.w_f64(100000.0), true, "CBOR 100000.0")
+  assert_cbor_vec("fa7f7fffff", wire.w_f32(bitcast[F32](0x7F7FFFFF.to_u32)), true, "CBOR F32.max")
+  assert_cbor_vec("fa7f7fffff", wire.w_f64(bitcast[F32](0x7F7FFFFF.to_u32).to_f64), true, "CBOR F64->F32.max canonical shrink")
+  assert_cbor_vec("fb7e37e43c8800759c", wire.w_f64(bitcast[F64](0x7E37E43C8800759C.to_u64)), true, "CBOR 1.0e300")
+  assert_cbor_vec("f90001", wire.w_f64(bitcast[F64](0x3E70000000000000.to_u64)), true, "CBOR f16 min subnormal")
+  assert_cbor_vec("f90400", wire.w_f64(1.0 / 16384.0), true, "CBOR f16 min normal")
+  assert_cbor_vec("f9c400", wire.w_f64(-4.0), true, "CBOR -4.0")
+  assert_cbor_vec("fbc010666666666666", wire.w_f64(-4.1), true, "CBOR -4.1")
+  assert_cbor_vec("f97c00", wire.w_f64(math.f64_pos_inf()), true, "CBOR +Inf")
+  assert_cbor_vec("f97e00", wire.w_f64(math.f64_nan()), true, "CBOR NaN")
+  assert_cbor_vec("f9fc00", wire.w_f64(0.0 - math.f64_pos_inf()), true, "CBOR -Inf")
+
+  assert_cbor_vec("f4", wire.w_bool(false), true, "CBOR false")
+  assert_cbor_vec("f5", wire.w_bool(true), true, "CBOR true")
+  assert_cbor_vec("f6", wire.w_nil(), true, "CBOR null")
+  assert_cbor_vec("f7", wire.w_undefined(), true, "CBOR undefined")
+  assert_cbor_vec("f0", wire.w_simple(16), true, "CBOR simple(16)")
+  assert_cbor_vec("f8ff", wire.w_simple(255), true, "CBOR simple(255)")
+
+  # Tags (major type 6)
+  assert_cbor_vec("c074323031332d30332d32315432303a30343a30305a", wire.w_tag(0, wire.w_str("2013-03-21T20:04:00Z")), true, "CBOR tag 0 datetime")
+  assert_cbor_vec("c11a514b67b0", wire.w_tag(1, wire.w_u64(1363896240)), true, "CBOR tag 1 int epoch")
+  assert_cbor_vec("c1fb41d452d9ec200000", wire.w_tag(1, wire.w_f64(1363896240.5)), true, "CBOR tag 1 float epoch")
+  assert_cbor_vec("d74401020304", wire.w_tag(23, wire.w_bytes(decode_hex("01020304"))), true, "CBOR tag 23")
+  assert_cbor_vec("d818456449455446", wire.w_tag(24, wire.w_bytes(decode_hex("6449455446"))), true, "CBOR tag 24")
+  assert_cbor_vec("d82076687474703a2f2f7777772e6578616d706c652e636f6d", wire.w_tag(32, wire.w_str("http://www.example.com")), true, "CBOR tag 32 URI")
+  assert_cbor_vec("d9d9f7626869", wire.w_tag(cbor.cbor_tag_self_describe, wire.w_str("hi")), true, "CBOR self-describe tag 55799")
+
+  # Byte & text strings
+  assert_cbor_vec("40", wire.w_bytes(Array[U8].new()), true, "CBOR empty bytes")
+  assert_cbor_vec("4401020304", wire.w_bytes(decode_hex("01020304")), true, "CBOR bytes 01020304")
+  assert_cbor_vec("60", wire.w_str(""), true, "CBOR empty string")
+  assert_cbor_vec("6161", wire.w_str("a"), true, "CBOR 'a'")
+  assert_cbor_vec("6449455446", wire.w_str("IETF"), true, "CBOR 'IETF'")
+  assert_cbor_vec("62225c", wire.w_str("\"\\"), true, "CBOR quote backslash")
+  assert_cbor_vec("62c3bc", wire.w_str(val.slice_to_string_safe(decode_hex("c3bc").as_slice)), true, "CBOR U+00FC")
+  assert_cbor_vec("63e6b0b4", wire.w_str(val.slice_to_string_safe(decode_hex("e6b0b4").as_slice)), true, "CBOR U+6C34")
+  assert_cbor_vec("64f0908591", wire.w_str(val.slice_to_string_safe(decode_hex("f0908591").as_slice)), true, "CBOR U+10151")
+
+  # Definite arrays & maps
+  assert_cbor_vec("80", wire.w_arr(Array[val.WireVal].new()), true, "CBOR []")
+  a123 = Array[val.WireVal].new()
+  a123.push(wire.w_u64(1))
+  a123.push(wire.w_u64(2))
+  a123.push(wire.w_u64(3))
+  assert_cbor_vec("83010203", wire.w_arr(a123), true, "CBOR [1, 2, 3]")
+
+  a1_25 = Array[val.WireVal].new()
+  n25: U64 = 1
+  while n25 <= 25
+    a1_25.push(wire.w_u64(n25))
+    n25 += 1
+  end
+  assert_cbor_vec("98190102030405060708090a0b0c0d0e0f101112131415161718181819", wire.w_arr(a1_25), true, "CBOR [1..25]")
+
+  assert_cbor_vec("a0", wire.w_map(Array[val.WireMapEntry].new()), true, "CBOR {}")
+  m_int = Array[val.WireMapEntry].new()
+  m_int.push(wire.w_entry(wire.w_u64(1), wire.w_u64(2)))
+  m_int.push(wire.w_entry(wire.w_u64(3), wire.w_u64(4)))
+  assert_cbor_vec("a201020304", wire.w_map(m_int), true, "CBOR {1: 2, 3: 4}")
+
+  a23 = Array[val.WireVal].new()
+  a23.push(wire.w_u64(2))
+  a23.push(wire.w_u64(3))
+  m_ab = Array[val.WireMapEntry].new()
+  m_ab.push(wire.w_entry_str("a", wire.w_u64(1)))
+  m_ab.push(wire.w_entry_str("b", wire.w_arr(a23)))
+  assert_cbor_vec("a26161016162820203", wire.w_map(m_ab), true, "CBOR {a: 1, b: [2, 3]}")
+
+  # Indefinite-length byte strings, text strings, arrays, and maps (RFC 8949 Appendix A)
+  assert_cbor_vec("5f42010243030405ff", wire.w_bytes(decode_hex("0102030405")), false, "CBOR indef bytes")
+  assert_cbor_vec("7f657374726561646d696e67ff", wire.w_str("streaming"), false, "CBOR indef text")
+  assert_cbor_vec("9fff", wire.w_arr(Array[val.WireVal].new()), false, "CBOR indef []")
+
+  a45 = Array[val.WireVal].new()
+  a45.push(wire.w_u64(4))
+  a45.push(wire.w_u64(5))
+  nested_arr = Array[val.WireVal].new()
+  nested_arr.push(wire.w_u64(1))
+  nested_arr.push(wire.w_arr(a23))
+  nested_arr.push(wire.w_arr(a45))
+  assert_cbor_vec("9f018202039f0405ffff", wire.w_arr(nested_arr), false, "CBOR indef nested array")
+  assert_cbor_vec("83019f0203ff820405", wire.w_arr(nested_arr), false, "CBOR mixed definite/indef array")
+
+  assert_cbor_vec("bf61610161629f0203ffff", wire.w_map(m_ab), false, "CBOR indef map")
+
+  m_fun = Array[val.WireMapEntry].new()
+  m_fun.push(wire.w_entry_str("Fun", wire.w_bool(true)))
+  m_fun.push(wire.w_entry_str("Amt", wire.w_i64(-2)))
+  assert_cbor_vec("bf6346756ef563416d7421ff", wire.w_map(m_fun), false, "CBOR indef Fun/Amt map")
+end
+
+def test_cbor_canonical_sorting_and_errors() -> Void
+  # RFC 8949 Section 4.2.1 bytewise lexicographic sorting of map keys
+  # Unsorted keys: "aa" (626161), "z" (617a), -1 (20), 100 (1864), 10 (0a)
+  unsorted = Array[val.WireMapEntry].new()
+  unsorted.push(wire.w_entry_str("aa", wire.w_i64(1)))
+  unsorted.push(wire.w_entry_str("z", wire.w_i64(2)))
+  unsorted.push(wire.w_entry(wire.w_i64(-1), wire.w_i64(3)))
+  unsorted.push(wire.w_entry(wire.w_i64(100), wire.w_i64(4)))
+  unsorted.push(wire.w_entry(wire.w_i64(10), wire.w_i64(5)))
+  canon = must_ok_bytes(wire.cbor_encode_canonical(wire.w_map(unsorted)), "CBOR canonical map")
+  assert_hex(canon, "a50a051864042003617a0262616101", "CBOR canonical map key sort (RFC 8949 4.2.1)")
+
+  # Non-canonical encode preserves key order & explicit F64 width
+  noncanon_f = must_ok_bytes(wire.cbor_encode(wire.w_f64(1.5)), "CBOR non-canonical f64")
+  assert_hex(noncanon_f, "fb3ff8000000000000", "CBOR non-canonical f64 preserves 64-bit width")
+  canon_f = must_ok_bytes(wire.cbor_encode_canonical(wire.w_f64(1.5)), "CBOR canonical f64")
+  assert_hex(canon_f, "f93e00", "CBOR canonical f64 shrinks to f16")
+
+  # Duplicate map key rejected in canonical mode
+  dup = Array[val.WireMapEntry].new()
+  dup.push(wire.w_entry_str("x", wire.w_i64(1)))
+  dup.push(wire.w_entry(wire.w_str("x"), wire.w_i64(2)))
+  t.assert(result.is_err(wire.cbor_encode_canonical(wire.w_map(dup))), "CBOR canonical rejects duplicate map keys")
+
+  # Invalid CBOR inputs rejected
+  t.assert(result.is_err(cbor.decode_array(Array[U8].new())), "CBOR empty rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("f818"))), "CBOR 0xF8 0x18 (<32) rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("1c"))), "CBOR reserved ai=28 rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("1f"))), "CBOR indef uint rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("3f"))), "CBOR indef nint rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("df00"))), "CBOR indef tag rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("ff"))), "CBOR bare break rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("bf6161ff"))), "CBOR odd map break rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("5f6161ff"))), "CBOR text chunk in indef bytes rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("7f4161ff"))), "CBOR byte chunk in indef text rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("5f5f00ffff"))), "CBOR nested indef bytes rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("9f01"))), "CBOR unterminated indef array rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("62c328"))), "CBOR invalid UTF-8 rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("7f61c361bcff"))), "CBOR split UTF-8 across indef chunks rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("0001"))), "CBOR trailing byte rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("9bffffffffffffffff"))), "CBOR huge array length rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("818181818100"), 4)), "CBOR recursion limit rejected")
+  t.assert(result.is_err(cbor.decode_array(decode_hex("c0c0c0c0c000"), 4)), "CBOR tag recursion limit rejected")
+end
+
+def test_protobuf_wire_vectors_and_unknown_fields() -> Void
+  # Official Protobuf Encoding Guide Test1: a = 150 -> 08 96 01
+  m1 = wire.pb_new()
+  m1.add_i32(1, 150)
+  b1 = must_ok_bytes(m1.encode(), "Protobuf Test1 encode")
+  assert_hex(b1, "089601", "Protobuf Test1 int32=150")
+  d1 = must_ok_pb(wire.pb_decode_array(b1), "Protobuf Test1 decode")
+  t.assert_eq_i64((d1.get_i32(1) ?? 0).to_i64, 150, "Protobuf Test1 decode a=150")
+
+  # Official Test2: b = "testing" -> 12 07 74 65 73 74 69 6e 67
+  m2 = wire.pb_new()
+  m2.add_string(2, "testing")
+  b2 = must_ok_bytes(m2.encode(), "Protobuf Test2 encode")
+  assert_hex(b2, "120774657374696e67", "Protobuf Test2 string='testing'")
+  d2 = must_ok_pb(wire.pb_decode_array(b2), "Protobuf Test2 decode")
+  t.assert_eq_str(d2.get_string(2) ?? "", "testing", "Protobuf Test2 decode")
+
+  # Official Test3: c = Test1 { a: 150 } -> 1a 03 08 96 01
+  m3 = wire.pb_new()
+  m3.add_submessage(3, m1)
+  b3 = must_ok_bytes(m3.encode(), "Protobuf Test3 encode")
+  assert_hex(b3, "1a03089601", "Protobuf Test3 nested submessage")
+  d3 = must_ok_pb(wire.pb_decode_array(b3), "Protobuf Test3 decode")
+  match d3.get_submessage(3)
+  when .ok(sub3)
+    t.assert_eq_i64((sub3.get_i32(1) ?? 0).to_i64, 150, "Protobuf Test3 decode submessage a=150")
+  when .err(e)
+    t.fail("Protobuf Test3 get_submessage failed: #{e}")
+  end
+
+  # Official Test4: packed repeated d = [3, 270, 86942] -> 22 06 03 8e 02 9e a7 05
+  m4 = wire.pb_new()
+  pv: StaticArray[U64, 3] = [3, 270, 86942]
+  m4.add_packed_varints(4, pv.as_slice)
+  b4 = must_ok_bytes(m4.encode(), "Protobuf Test4 encode")
+  assert_hex(b4, "2206038e029ea705", "Protobuf Test4 packed repeated varints")
+  d4 = must_ok_pb(wire.pb_decode_array(b4), "Protobuf Test4 decode")
+  match d4.get_all_varints(4)
+  when .ok(vs)
+    t.assert_eq_u64(vs.len.to_u64, 3, "Protobuf packed varints count")
+    t.assert_eq_u64(vs[0], 3, "packed[0]")
+    t.assert_eq_u64(vs[1], 270, "packed[1]")
+    t.assert_eq_u64(vs[2], 86942, "packed[2]")
+  when .err(e)
+    t.fail("Protobuf get_all_varints failed: #{e}")
+  end
+
+  # ZigZag 32 and 64
+  t.assert_eq_u64(wire.pb_zigzag_encode32(0).to_u64, 0, "zigzag32 0")
+  t.assert_eq_u64(wire.pb_zigzag_encode32(-1).to_u64, 1, "zigzag32 -1")
+  t.assert_eq_u64(wire.pb_zigzag_encode32(1).to_u64, 2, "zigzag32 1")
+  t.assert_eq_u64(wire.pb_zigzag_encode32(-2).to_u64, 3, "zigzag32 -2")
+  t.assert_eq_u64(wire.pb_zigzag_encode32(2147483647).to_u64, 4294967294, "zigzag32 I32.max")
+  t.assert_eq_u64(wire.pb_zigzag_encode32(-2147483648).to_u64, 4294967295, "zigzag32 I32.min")
+  t.assert_eq_i64(wire.pb_zigzag_decode32(4294967295).to_i64, -2147483648, "zigzag32 decode I32.min")
+  t.assert_eq_i64(wire.pb_zigzag_decode64(wire.pb_zigzag_encode64(-9223372036854775808)), -9223372036854775808, "zigzag64 I64.min")
+  t.assert_eq_i64(wire.pb_zigzag_decode64(wire.pb_zigzag_encode64(9223372036854775807)), 9223372036854775807, "zigzag64 I64.max")
+
+  # All scalar wire types + negative int32 10-byte varint
+  mall = wire.pb_new()
+  mall.add_i32(1, -1)
+  mall.add_bool(2, true)
+  mall.add_sint32(3, -42)
+  mall.add_sint64(4, -9000000000)
+  mall.add_fixed32(5, 0xCAFEBABE.to_u32)
+  mall.add_fixed64(6, 0x0102030405060708.to_u64)
+  mall.add_float(7, 2.5.to_f32)
+  mall.add_double(8, -125.75)
+  raw_bytes = decode_hex("deadbeef")
+  mall.add_bytes_array(9, raw_bytes)
+  ball = must_ok_bytes(mall.encode(), "pb all scalars encode")
+  dall = must_ok_pb(wire.pb_decode_array(ball), "pb all scalars decode")
+  t.assert_eq_i64((dall.get_i32(1) ?? 0).to_i64, -1, "pb int32 -1 roundtrip")
+  t.assert_eq_bool(dall.get_bool(2) ?? false, true, "pb bool roundtrip")
+  t.assert_eq_i64((dall.get_sint32(3) ?? 0).to_i64, -42, "pb sint32 roundtrip")
+  t.assert_eq_i64(dall.get_sint64(4) ?? 0, -9000000000, "pb sint64 roundtrip")
+  t.assert_eq_u64((dall.get_fixed32(5) ?? 0).to_u64, 0xCAFEBABE.to_u64, "pb fixed32 roundtrip")
+  t.assert_eq_u64(dall.get_fixed64(6) ?? 0, 0x0102030405060708.to_u64, "pb fixed64 roundtrip")
+  t.assert((dall.get_float(7) ?? 0.0.to_f32) == 2.5.to_f32, "pb float roundtrip")
+  t.assert((dall.get_double(8) ?? 0.0) == -125.75, "pb double roundtrip")
+  assert_hex(dall.get_bytes(9) ?? Array[U8].new(), "deadbeef", "pb bytes roundtrip")
+
+  # Unknown fields preserved identically across decode -> re-encode roundtrip
+  unknown_wire = decode_hex("0801f806960112026869ad0604030201a1060807060504030201ba0603aabbcc")
+  du = must_ok_pb(wire.pb_decode_array(unknown_wire), "pb unknown fields decode")
+  t.assert_eq_u64(du.get_varint(1) ?? 0, 1, "known field 1 preserved")
+  t.assert_eq_str(du.get_string(2) ?? "", "hi", "known field 2 preserved")
+  t.assert(du.has_field(111), "unknown varint field 111 kept")
+  t.assert(du.has_field(101), "unknown fixed32 field 101 kept")
+  t.assert(du.has_field(100), "unknown fixed64 field 100 kept")
+  t.assert(du.has_field(103), "unknown bytes field 103 kept")
+  reenc_u = must_ok_bytes(du.encode(), "pb unknown fields re-encode")
+  assert_hex(reenc_u, "0801f806960112026869ad0604030201a1060807060504030201ba0603aabbcc", "Protobuf preserves unknown fields byte-for-byte")
+end
+
+def test_protobuf_error_cases() -> Void
+  # Truncated varints & overlong >10-byte varints
+  t.assert(result.is_err(wire.pb_decode_array(decode_hex("0880"))), "pb truncated varint rejected")
+  t.assert(result.is_err(wire.pb_decode_array(decode_hex("088080808080808080808001"))), "pb >10-byte varint rejected")
+  t.assert(result.is_err(wire.pb_decode_array(decode_hex("08ffffffffffffffffff02"))), "pb 10th-byte overflow rejected")
+
+  # Direct varint decoder tests
+  r_over = wire.reader_new(decode_hex("8181818181818181818101").as_slice)
+  t.assert(result.is_err(wire.pb_decode_varint_u64(r_over)), "pb_decode_varint_u64 rejects 11-byte varint")
+  r_trunc = wire.reader_new(decode_hex("8181").as_slice)
+  t.assert(result.is_err(wire.pb_decode_varint_u64(r_trunc)), "pb_decode_varint_u64 rejects truncated varint")
+
+  # Truncated fixed32 / fixed64 / length-delimited
+  t.assert(result.is_err(wire.pb_decode_array(decode_hex("0d0102"))), "pb truncated fixed32 rejected")
+  t.assert(result.is_err(wire.pb_decode_array(decode_hex("0901020304"))), "pb truncated fixed64 rejected")
+  t.assert(result.is_err(wire.pb_decode_array(decode_hex("12ffff0f01"))), "pb oversized length-delimited rejected")
+
+  # Wire type validation: 3 (start group), 4 (end group), 6, 7, and field 0
+  t.assert(result.is_err(wire.pb_decode_array(decode_hex("0b"))), "pb deprecated wire type 3 rejected")
+  t.assert(result.is_err(wire.pb_decode_array(decode_hex("0c"))), "pb deprecated wire type 4 rejected")
+  t.assert(result.is_err(wire.pb_decode_array(decode_hex("0e"))), "pb invalid wire type 6 rejected")
+  t.assert(result.is_err(wire.pb_decode_array(decode_hex("0f"))), "pb invalid wire type 7 rejected")
+  t.assert(result.is_err(wire.pb_decode_array(decode_hex("0001"))), "pb field number 0 rejected")
+
+  bad = wire.pb_new()
+  bad.add_varint(0, 123)
+  t.assert(result.is_err(bad.encode()), "pb builder rejects field number 0 on encode")
+
+  # Recursion depth limits (encode & decode)
+  leaf = pb.PbMessage.new(3)
+  leaf.add_i32(1, 7)
+  n1 = pb.PbMessage.new(3)
+  n1.add_submessage(1, leaf)
+  n2 = pb.PbMessage.new(3)
+  n2.add_submessage(1, n1)
+  n3 = pb.PbMessage.new(3)
+  n3.add_submessage(1, n2)
+  t.assert(result.is_ok(n3.encode()), "pb nest_depth=3 allowed at max_depth=3")
+  n4 = pb.PbMessage.new(3)
+  n4.add_submessage(1, n3)
+  t.assert(result.is_err(n4.encode()), "pb nest_depth=4 rejected at max_depth=3")
+
+  raw_n3 = must_ok_bytes(n3.encode(), "raw_n3 encode")
+  dec_ok = must_ok_pb(wire.pb_decode_array(raw_n3, 3), "raw_n3 decode")
+  match dec_ok.get_submessage(1)
+  when .ok(s1)
+    match s1.get_submessage(1)
+    when .ok(s2)
+      t.assert(result.is_ok(s2.get_submessage(1)), "pb decode depth 3 ok")
+    when .err(e)
+      t.fail("pb decode depth 2 failed: #{e}")
+    end
+  when .err(e)
+    t.fail("pb decode depth 1 failed: #{e}")
+  end
+
+  # Restrict max_depth to 2 on the same 3-level nested message -> fails at 3rd unwrap
+  dec_lim = must_ok_pb(wire.pb_decode_array(raw_n3, 2), "raw_n3 decode max_depth=2")
+  match dec_lim.get_submessage(1)
+  when .ok(v1)
+    match v1.get_submessage(1)
+    when .ok(v2)
+      t.assert(result.is_err(v2.get_submessage(1)), "pb decode max_depth=2 step 3 exceeds limit")
+    when .err(_)
+      t.fail("unexpected err at step 2")
+    end
+  when .err(_)
+    t.fail("unexpected err at step 1")
+  end
+
+  # Packed fixed32 / fixed64 / sint32 and singular last-wins
+  mp = wire.pb_new()
+  ps32: StaticArray[I32, 3] = [0, -1, -2147483648]
+  mp.add_packed_sint32(1, ps32.as_slice)
+  pf32: StaticArray[U32, 2] = [10, 20]
+  mp.add_packed_fixed32(2, pf32.as_slice)
+  pf64: StaticArray[U64, 2] = [100, 200]
+  mp.add_packed_fixed64(3, pf64.as_slice)
+  mp.add_varint(4, 111)
+  mp.add_varint(4, 222)
+  bp = must_ok_bytes(mp.encode(), "packed pb encode")
+  dp = must_ok_pb(wire.pb_decode_array(bp), "packed pb decode")
+  t.assert_eq_u64(dp.get_varint(4) ?? 0, 222, "pb singular last-wins")
+  match dp.get_all_sint32(1)
+  when .ok(s32s)
+    t.assert_eq_u64(s32s.len.to_u64, 3, "packed sint32 len")
+    t.assert_eq_i64(s32s[1].to_i64, -1, "packed sint32[1]")
+    t.assert_eq_i64(s32s[2].to_i64, -2147483648, "packed sint32[2]")
+  when .err(e)
+    t.fail("get_all_sint32 err: #{e}")
+  end
+  match dp.get_all_fixed32(2)
+  when .ok(f32s)
+    t.assert_eq_u64(f32s.len.to_u64, 2, "packed fixed32 len")
+    t.assert_eq_u64(f32s[1].to_u64, 20, "packed fixed32[1]")
+  when .err(e)
+    t.fail("get_all_fixed32 err: #{e}")
+  end
+  match dp.get_all_fixed64(3)
+  when .ok(f64s)
+    t.assert_eq_u64(f64s.len.to_u64, 2, "packed fixed64 len")
+    t.assert_eq_u64(f64s[1], 200, "packed fixed64[1]")
+  when .err(e)
+    t.fail("get_all_fixed64 err: #{e}")
+  end
+
+  # Default max_depth = 256 exceeded on Protobuf encode
+  cur_pb = wire.pb_new()
+  cur_pb.add_i32(1, 1)
+  idx: Usize = 0
+  while idx < 257
+    wrap = wire.pb_new()
+    wrap.add_submessage(1, cur_pb)
+    cur_pb = wrap
+    idx += 1
+  end
+  t.assert(result.is_err(cur_pb.encode()), "pb default max_depth 256 encode rejected at depth 257")
+
+  # Mixed unpacked + packed repeated varints and submessage merge vs get_all_submessages
+  mix_raw = decode_hex("08010a020203")
+  dmix = must_ok_pb(wire.pb_decode_array(mix_raw), "pb mixed varint decode")
+  match dmix.get_all_varints(1)
+  when .ok(mvs)
+    t.assert_eq_u64(mvs.len.to_u64, 3, "mixed unpacked+packed len == 3")
+    t.assert_eq_u64(mvs[0], 1, "mixed[0]")
+    t.assert_eq_u64(mvs[1], 2, "mixed[1]")
+    t.assert_eq_u64(mvs[2], 3, "mixed[2]")
+  when .err(e)
+    t.fail("mixed get_all_varints err: #{e}")
+  end
+
+  sa = wire.pb_new()
+  sa.add_i32(1, 10)
+  sb = wire.pb_new()
+  sb.add_string(2, "ok")
+  sparent = wire.pb_new()
+  sparent.add_submessage(5, sa)
+  sparent.add_submessage(5, sb)
+  sp_bytes = must_ok_bytes(sparent.encode(), "sparent encode")
+  dsp = must_ok_pb(wire.pb_decode_array(sp_bytes), "sparent decode")
+  match dsp.get_submessage(5)
+  when .ok(merged_sub)
+    t.assert_eq_i64((merged_sub.get_i32(1) ?? 0).to_i64, 10, "merged sub field 1")
+    t.assert_eq_str(merged_sub.get_string(2) ?? "", "ok", "merged sub field 2")
+  when .err(e)
+    t.fail("merged sub err: #{e}")
+  end
+  match dsp.get_all_submessages(5)
+  when .ok(subs)
+    t.assert_eq_u64(subs.len.to_u64, 2, "get_all_submessages len == 2")
+  when .err(e)
+    t.fail("get_all_submessages err: #{e}")
+  end
+
+  # Pure top-level wire.w_arr_empty usage without naming val.WireVal
+  top_arr = wire.w_arr_empty()
+  top_arr.push(wire.w_i64(7))
+  top_v = wire.w_arr(top_arr)
+  t.assert_eq_i64(wire.as_i64(wire.arr_get(top_v, 0) ?? wire.w_nil()) ?? 0, 7, "w_arr_empty top-level")
+end

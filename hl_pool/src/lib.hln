@@ -765,3 +765,644 @@ def scope_with(pool: ThreadPool) -> Result[Bool, String]
   yield sc
   sc.finish()
 end
+
+# Counting semaphore supporting single and atomic multi-permit acquisition.
+class Semaphore
+  mtx: Mutex
+  cv: CondVar
+  permits: Usize
+  waiters: I64
+  closed: Bool
+  destroyed_flag: AtomicI32
+
+  def initialize(initial_permits: Usize = 0)
+    @mtx = Mutex.new()
+    @cv = CondVar.new()
+    @permits = initial_permits
+    @waiters = 0
+    @closed = false
+    @destroyed_flag = AtomicI32.new(0)
+  end
+
+  def is_destroyed() -> Bool
+    @destroyed_flag.load_acquire() != 0
+  end
+
+  def available() -> Usize
+    if self.is_destroyed()
+      return 0
+    end
+    @mtx.lock()
+    p = @permits
+    @mtx.unlock()
+    p
+  end
+
+  def try_acquire_many(n: Usize) -> Bool
+    if self.is_destroyed()
+      return false
+    end
+    @mtx.lock()
+    if @closed or self.is_destroyed()
+      @mtx.unlock()
+      return false
+    end
+    if n == 0
+      @mtx.unlock()
+      return true
+    end
+    if @permits >= n
+      @permits -= n
+      @mtx.unlock()
+      return true
+    end
+    @mtx.unlock()
+    false
+  end
+
+  def try_acquire() -> Bool
+    self.try_acquire_many(1)
+  end
+
+  def acquire_many(n: Usize) -> Bool
+    if self.is_destroyed()
+      return false
+    end
+    @mtx.lock()
+    if @closed or self.is_destroyed()
+      @mtx.unlock()
+      return false
+    end
+    if n == 0
+      @mtx.unlock()
+      return true
+    end
+    @waiters += 1
+    while @permits < n and !@closed and !self.is_destroyed()
+      @cv.wait(@mtx)
+    end
+    @waiters -= 1
+    ok = false
+    if !@closed and !self.is_destroyed() and @permits >= n
+      @permits -= n
+      ok = true
+    end
+    if self.is_destroyed() and @waiters == 0
+      @cv.broadcast()
+    end
+    @mtx.unlock()
+    ok
+  end
+
+  def acquire() -> Bool
+    self.acquire_many(1)
+  end
+
+  def release_many(n: Usize) -> Void
+    if n == 0 or self.is_destroyed()
+      return
+    end
+    @mtx.lock()
+    if !self.is_destroyed() and !@closed
+      @permits += n
+      if n == 1
+        @cv.signal()
+      else
+        @cv.broadcast()
+      end
+    end
+    @mtx.unlock()
+  end
+
+  def release() -> Void
+    self.release_many(1)
+  end
+
+  def close() -> Void
+    if self.is_destroyed()
+      return
+    end
+    @mtx.lock()
+    @closed = true
+    @cv.broadcast()
+    @mtx.unlock()
+  end
+
+  def destroy() -> Void
+    if !@destroyed_flag.cas(0, 1)
+      return
+    end
+    @mtx.lock()
+    @closed = true
+    @cv.broadcast()
+    while @waiters > 0
+      @cv.wait(@mtx)
+    end
+    @mtx.unlock()
+    @cv.destroy()
+    @mtx.destroy()
+  end
+end
+
+# Single-use countdown synchronization latch.
+class Latch
+  mtx: Mutex
+  cv: CondVar
+  rem: Usize
+  waiters: I64
+  destroyed_flag: AtomicI32
+
+  def initialize(count: Usize)
+    @mtx = Mutex.new()
+    @cv = CondVar.new()
+    @rem = count
+    @waiters = 0
+    @destroyed_flag = AtomicI32.new(0)
+  end
+
+  def is_destroyed() -> Bool
+    @destroyed_flag.load_acquire() != 0
+  end
+
+  def remaining() -> Usize
+    if self.is_destroyed()
+      return 0
+    end
+    @mtx.lock()
+    r = @rem
+    @mtx.unlock()
+    r
+  end
+
+  def try_wait() -> Bool
+    self.remaining() == 0
+  end
+
+  def count_down_n(n: Usize) -> Void
+    if n == 0 or self.is_destroyed()
+      return
+    end
+    @mtx.lock()
+    if @rem > 0
+      if n >= @rem
+        @rem = 0
+        @cv.broadcast()
+      else
+        @rem -= n
+      end
+    end
+    @mtx.unlock()
+  end
+
+  def count_down() -> Void
+    self.count_down_n(1)
+  end
+
+  def wait() -> Void
+    if self.is_destroyed()
+      return
+    end
+    @mtx.lock()
+    @waiters += 1
+    while @rem > 0 and !self.is_destroyed()
+      @cv.wait(@mtx)
+    end
+    @waiters -= 1
+    if self.is_destroyed() and @waiters == 0
+      @cv.broadcast()
+    end
+    @mtx.unlock()
+  end
+
+  def arrive_and_wait() -> Void
+    if self.is_destroyed()
+      return
+    end
+    @mtx.lock()
+    if @rem > 0
+      @rem -= 1
+      if @rem == 0
+        @cv.broadcast()
+        @mtx.unlock()
+        return
+      end
+    end
+    @waiters += 1
+    while @rem > 0 and !self.is_destroyed()
+      @cv.wait(@mtx)
+    end
+    @waiters -= 1
+    if self.is_destroyed() and @waiters == 0
+      @cv.broadcast()
+    end
+    @mtx.unlock()
+  end
+
+  def destroy() -> Void
+    if !@destroyed_flag.cas(0, 1)
+      return
+    end
+    @mtx.lock()
+    @rem = 0
+    @cv.broadcast()
+    while @waiters > 0
+      @cv.wait(@mtx)
+    end
+    @mtx.unlock()
+    @cv.destroy()
+    @mtx.destroy()
+  end
+end
+
+# Bounded FIFO MPMC channel backed by a circular ring buffer.
+class Channel[T]
+  mtx: Mutex
+  not_empty: CondVar
+  not_full: CondVar
+  slots: Array[T?]
+  cap: Usize
+  head: Usize
+  tail: Usize
+  count: Usize
+  closed: Bool
+  waiters: I64
+  destroyed_flag: AtomicI32
+
+  def initialize(capacity: Usize = 16)
+    c = capacity
+    if c < 1
+      c = 1
+    end
+    @mtx = Mutex.new()
+    @not_empty = CondVar.new()
+    @not_full = CondVar.new()
+    @slots = Array[T?].new()
+    i: Usize = 0
+    while i < c
+      @slots.push(nil)
+      i += 1
+    end
+    @cap = c
+    @head = 0
+    @tail = 0
+    @count = 0
+    @closed = false
+    @waiters = 0
+    @destroyed_flag = AtomicI32.new(0)
+  end
+
+  def is_destroyed() -> Bool
+    @destroyed_flag.load_acquire() != 0
+  end
+
+  def capacity() -> Usize
+    @cap
+  end
+
+  def len() -> Usize
+    if self.is_destroyed()
+      return 0
+    end
+    @mtx.lock()
+    c = @count
+    @mtx.unlock()
+    c
+  end
+
+  def is_closed() -> Bool
+    if self.is_destroyed()
+      return true
+    end
+    @mtx.lock()
+    cl = @closed
+    @mtx.unlock()
+    cl
+  end
+
+  def try_send(val: T) -> Bool
+    if self.is_destroyed()
+      return false
+    end
+    @mtx.lock()
+    if @closed or self.is_destroyed() or @count >= @cap
+      @mtx.unlock()
+      return false
+    end
+    @slots[@tail] = val
+    @tail = (@tail + 1) % @cap
+    @count += 1
+    @not_empty.signal()
+    @mtx.unlock()
+    true
+  end
+
+  def send(val: T) -> Bool
+    if self.is_destroyed()
+      return false
+    end
+    @mtx.lock()
+    @waiters += 1
+    while @count >= @cap and !@closed and !self.is_destroyed()
+      @not_full.wait(@mtx)
+    end
+    @waiters -= 1
+    ok = false
+    if !@closed and !self.is_destroyed() and @count < @cap
+      @slots[@tail] = val
+      @tail = (@tail + 1) % @cap
+      @count += 1
+      @not_empty.signal()
+      ok = true
+    end
+    if self.is_destroyed() and @waiters == 0
+      @not_empty.broadcast()
+      @not_full.broadcast()
+    end
+    @mtx.unlock()
+    ok
+  end
+
+  def try_recv() -> T?
+    if self.is_destroyed()
+      return nil
+    end
+    @mtx.lock()
+    if self.is_destroyed() or @count == 0
+      @mtx.unlock()
+      return nil
+    end
+    v = @slots[@head]
+    @slots[@head] = nil
+    @head = (@head + 1) % @cap
+    @count -= 1
+    @not_full.signal()
+    @mtx.unlock()
+    v
+  end
+
+  def recv() -> T?
+    if self.is_destroyed()
+      return nil
+    end
+    @mtx.lock()
+    @waiters += 1
+    while @count == 0 and !@closed and !self.is_destroyed()
+      @not_empty.wait(@mtx)
+    end
+    @waiters -= 1
+    var_out: T? = nil
+    if !self.is_destroyed() and @count > 0
+      var_out = @slots[@head]
+      @slots[@head] = nil
+      @head = (@head + 1) % @cap
+      @count -= 1
+      @not_full.signal()
+    end
+    if self.is_destroyed() and @waiters == 0
+      @not_empty.broadcast()
+    end
+    @mtx.unlock()
+    var_out
+  end
+
+  def close() -> Void
+    if self.is_destroyed()
+      return
+    end
+    @mtx.lock()
+    @closed = true
+    @not_empty.broadcast()
+    @not_full.broadcast()
+    @mtx.unlock()
+  end
+
+  def destroy() -> Void
+    if !@destroyed_flag.cas(0, 1)
+      return
+    end
+    @mtx.lock()
+    @closed = true
+    @not_empty.broadcast()
+    @not_full.broadcast()
+    while @waiters > 0
+      @not_empty.wait(@mtx)
+    end
+    @mtx.unlock()
+    @not_empty.destroy()
+    @not_full.destroy()
+    @mtx.destroy()
+  end
+end
+
+# One-shot typed future completed by a ThreadPool task.
+class Future[T]
+  mtx: Mutex
+  cv: CondVar
+  ready: Bool
+  has_val: Bool
+  val: T?
+  waiters: I64
+  destroyed_flag: AtomicI32
+
+  def initialize()
+    @mtx = Mutex.new()
+    @cv = CondVar.new()
+    @ready = false
+    @has_val = false
+    @val = nil
+    @waiters = 0
+    @destroyed_flag = AtomicI32.new(0)
+  end
+
+  def is_destroyed() -> Bool
+    @destroyed_flag.load_acquire() != 0
+  end
+
+  def is_done() -> Bool
+    if self.is_destroyed()
+      return true
+    end
+    @mtx.lock()
+    r = @ready
+    @mtx.unlock()
+    r
+  end
+
+  def complete(v: T) -> Void
+    if self.is_destroyed()
+      return
+    end
+    @mtx.lock()
+    if !@ready
+      @val = v
+      @has_val = true
+      @ready = true
+      @cv.broadcast()
+    end
+    @mtx.unlock()
+  end
+
+  def cancel() -> Void
+    if self.is_destroyed()
+      return
+    end
+    @mtx.lock()
+    if !@ready
+      @val = nil
+      @has_val = false
+      @ready = true
+      @cv.broadcast()
+    end
+    @mtx.unlock()
+  end
+
+  def try_get() -> T?
+    if self.is_destroyed()
+      return nil
+    end
+    @mtx.lock()
+    out: T? = nil
+    if @ready and @has_val
+      out = @val
+    end
+    @mtx.unlock()
+    out
+  end
+
+  def await_opt() -> T?
+    if self.is_destroyed()
+      return nil
+    end
+    @mtx.lock()
+    @waiters += 1
+    while !@ready and !self.is_destroyed()
+      @cv.wait(@mtx)
+    end
+    @waiters -= 1
+    out: T? = nil
+    if !self.is_destroyed() and @has_val
+      out = @val
+    end
+    if self.is_destroyed() and @waiters == 0
+      @cv.broadcast()
+    end
+    @mtx.unlock()
+    out
+  end
+
+  def await_or(fallback: T) -> T
+    self.await_opt() ?? fallback
+  end
+
+  def destroy() -> Void
+    if !@destroyed_flag.cas(0, 1)
+      return
+    end
+    @mtx.lock()
+    @ready = true
+    @cv.broadcast()
+    while @waiters > 0
+      @cv.wait(@mtx)
+    end
+    @mtx.unlock()
+    @cv.destroy()
+    @mtx.destroy()
+  end
+end
+
+def submit_future[T](pool: ThreadPool, task: Fn() -> T) -> Future[T]
+  fut = Future[T].new()
+  ok = pool.submit(fn() -> Void do
+      fut.complete(task())
+    end)
+  if !ok
+    fut.cancel()
+  end
+  fut
+end
+
+def parallel_map[T, U](pool: ThreadPool, items: Slice[T], mapper: Fn(T) -> U, chunk_size: Usize = 0) -> Array[U]
+  out = Array[U].new()
+  n = items.len
+  if n == 0
+    return out
+  end
+  slots = Array[U?].new()
+  i: Usize = 0
+  while i < n
+    slots.push(nil)
+    i += 1
+  end
+  pool.parallel_for(n, chunk_size, fn(s: Usize, e: Usize) -> Void do
+      k = s
+      while k < e
+        slots[k] = mapper(items[k])
+        k += 1
+      end
+    end)
+  j: Usize = 0
+  while j < n
+    v = slots[j]
+    if v != nil
+      out.push(v)
+    end
+    j += 1
+  end
+  out
+end
+
+def parallel_reduce[T](
+  pool: ThreadPool,
+  total: Usize,
+  identity: T,
+  mapper: Fn(Usize) -> T,
+  combine: Fn(T, T) -> T,
+  chunk_size: Usize = 0
+) -> T
+  if total == 0
+    return identity
+  end
+  cs = chunk_size
+  if cs == 0
+    target = pool.n_workers * 4
+    if target < 1
+      target = 1
+    end
+    cs = (total + target - 1) / target
+    if cs < 1
+      cs = 1
+    end
+  end
+  num_chunks = (total + cs - 1) / cs
+  partials = Array[T].new()
+  ci: Usize = 0
+  while ci < num_chunks
+    partials.push(identity)
+    ci += 1
+  end
+  pool.parallel_for(num_chunks, 1, fn(cs_idx: Usize, ce_idx: Usize) -> Void do
+      c = cs_idx
+      while c < ce_idx
+        start_i = c * cs
+        end_i = start_i + cs
+        if end_i > total
+          end_i = total
+        end
+        acc = identity
+        k = start_i
+        while k < end_i
+          acc = combine(acc, mapper(k))
+          k += 1
+        end
+        partials[c] = acc
+        c += 1
+      end
+    end)
+  final_acc = identity
+  pi: Usize = 0
+  while pi < num_chunks
+    final_acc = combine(final_acc, partials[pi])
+    pi += 1
+  end
+  final_acc
+end

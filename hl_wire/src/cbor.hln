@@ -1,0 +1,647 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# CBOR (RFC 8949) encoder and decoder supporting major types 0..7,
+# semantic tags, IEEE 754 f16/f32/f64, indefinite-length items,
+# and canonical deterministic encoding with bytewise key sorting.
+
+import "std/result" as result
+import "std/unicode" as unicode
+import "val" as val
+
+const cbor_major_uint: U8 = 0
+const cbor_major_nint: U8 = 1
+const cbor_major_bytes: U8 = 2
+const cbor_major_text: U8 = 3
+const cbor_major_array: U8 = 4
+const cbor_major_map: U8 = 5
+const cbor_major_tag: U8 = 6
+const cbor_major_simple: U8 = 7
+
+const cbor_tag_datetime: U64 = 0
+const cbor_tag_epoch: U64 = 1
+const cbor_tag_pos_bignum: U64 = 2
+const cbor_tag_neg_bignum: U64 = 3
+const cbor_tag_decimal_frac: U64 = 4
+const cbor_tag_bigfloat: U64 = 5
+const cbor_tag_uri: U64 = 32
+const cbor_tag_base64: U64 = 34
+const cbor_tag_self_describe: U64 = 55799
+
+class CborEncodedPair
+  key_bytes: Array[U8]
+  val_bytes: Array[U8]
+
+  def initialize(@key_bytes: Array[U8], @val_bytes: Array[U8])
+  end
+end
+
+@[nogc]
+def compare_bytes_lex(a: Slice[U8], b: Slice[U8]) -> I32
+  min_len = a.len
+  if b.len < min_len
+    min_len = b.len
+  end
+  i: Usize = 0
+  while i < min_len
+    if a[i] < b[i]
+      return -1
+    end
+    if a[i] > b[i]
+      return 1
+    end
+    i += 1
+  end
+  if a.len < b.len
+    return -1
+  end
+  if a.len > b.len
+    return 1
+  end
+  0
+end
+
+def merge_cbor_pairs(left: Array[CborEncodedPair], right: Array[CborEncodedPair]) -> Array[CborEncodedPair]
+  out = Array[CborEncodedPair].new()
+  li: Usize = 0
+  ri: Usize = 0
+  while li < left.len and ri < right.len
+    if compare_bytes_lex(left[li].key_bytes.as_slice, right[ri].key_bytes.as_slice) <= 0
+      out.push(left[li])
+      li += 1
+    else
+      out.push(right[ri])
+      ri += 1
+    end
+  end
+  while li < left.len
+    out.push(left[li])
+    li += 1
+  end
+  while ri < right.len
+    out.push(right[ri])
+    ri += 1
+  end
+  out
+end
+
+def sort_cbor_pairs(pairs: Array[CborEncodedPair]) -> Array[CborEncodedPair]
+  if pairs.len <= 1
+    return pairs
+  end
+  mid = pairs.len / 2
+  left = Array[CborEncodedPair].new()
+  right = Array[CborEncodedPair].new()
+  i: Usize = 0
+  while i < mid
+    left.push(pairs[i])
+    i += 1
+  end
+  while i < pairs.len
+    right.push(pairs[i])
+    i += 1
+  end
+  merge_cbor_pairs(sort_cbor_pairs(left), sort_cbor_pairs(right))
+end
+
+def write_head(w: val.WireWriter, major: U8, arg: U64) -> Void
+  m = (major & 0x07).to_u32 << 5
+  if arg < 24
+    w.write_u8((m | arg.to_u32).to_u8)
+  elsif arg <= 0xFF
+    w.write_u8((m | 24).to_u8)
+    w.write_u8(arg.to_u8)
+  elsif arg <= 0xFFFF
+    w.write_u8((m | 25).to_u8)
+    w.write_u16_be(arg.to_u16)
+  elsif arg <= 0xFFFFFFFF
+    w.write_u8((m | 26).to_u8)
+    w.write_u32_be(arg.to_u32)
+  else
+    w.write_u8((m | 27).to_u8)
+    w.write_u64_be(arg)
+  end
+end
+
+def encode_f64_val(w: val.WireWriter, x: F64, canonical: Bool) -> Void
+  if canonical
+    h = val.f64_to_f16_exact(x)
+    if h != nil
+      w.write_u8(0xF9)
+      w.write_f16_be(h)
+      return
+    end
+    u32 = val.f64_to_f32_exact(x)
+    if u32 != nil
+      w.write_u8(0xFA)
+      w.write_u32_be(u32)
+      return
+    end
+  end
+  w.write_u8(0xFB)
+  w.write_f64_be(x)
+end
+
+def encode_f32_val(w: val.WireWriter, x: F32, canonical: Bool) -> Void
+  if canonical
+    h = val.f64_to_f16_exact(x.to_f64)
+    if h != nil
+      w.write_u8(0xF9)
+      w.write_f16_be(h)
+      return
+    end
+  end
+  w.write_u8(0xFA)
+  w.write_f32_be(x)
+end
+
+def encode_into(w: val.WireWriter, v: val.WireVal, canonical: Bool = false) -> Result[Bool, String]
+  match v
+  when .wnil
+    w.write_u8(0xF6)
+    Result[Bool, String].ok(true)
+  when .wundefined
+    w.write_u8(0xF7)
+    Result[Bool, String].ok(true)
+  when .wsimple(s)
+    if s < 20
+      w.write_u8((0xE0 | s.to_u32).to_u8)
+    elsif s == 20
+      w.write_u8(0xF4)
+    elsif s == 21
+      w.write_u8(0xF5)
+    elsif s == 22
+      w.write_u8(0xF6)
+    elsif s == 23
+      w.write_u8(0xF7)
+    elsif s <= 31
+      return Result[Bool, String].err("reserved CBOR simple value #{s} is not well-formed")
+    else
+      w.write_u8(0xF8)
+      w.write_u8(s)
+    end
+    Result[Bool, String].ok(true)
+  when .wbool(b)
+    if b
+      w.write_u8(0xF5)
+    else
+      w.write_u8(0xF4)
+    end
+    Result[Bool, String].ok(true)
+  when .wi64(n)
+    if n >= 0
+      write_head(w, cbor_major_uint, n.to_u64)
+    else
+      arg = (-(n + 1)).to_u64
+      write_head(w, cbor_major_nint, arg)
+    end
+    Result[Bool, String].ok(true)
+  when .wu64(u)
+    write_head(w, cbor_major_uint, u)
+    Result[Bool, String].ok(true)
+  when .wnint(arg)
+    write_head(w, cbor_major_nint, arg)
+    Result[Bool, String].ok(true)
+  when .wf32(f)
+    encode_f32_val(w, f, canonical)
+    Result[Bool, String].ok(true)
+  when .wf64(f)
+    encode_f64_val(w, f, canonical)
+    Result[Bool, String].ok(true)
+  when .wstr(s)
+    if !unicode.is_valid_utf8(s)
+      return Result[Bool, String].err("CBOR text string is not valid UTF-8")
+    end
+    write_head(w, cbor_major_text, s.len.to_u64)
+    w.write_str(s)
+    Result[Bool, String].ok(true)
+  when .wbytes(bs)
+    write_head(w, cbor_major_bytes, bs.len.to_u64)
+    w.write_array(bs)
+    Result[Bool, String].ok(true)
+  when .wext(_)
+    Result[Bool, String].err("CBOR cannot encode MessagePack extension value")
+  when .wtag(t)
+    _ = w.enter()?
+    write_head(w, cbor_major_tag, t.tag)
+    res = encode_into(w, t.val, canonical)
+    w.leave()
+    res
+  when .warr(xs)
+    _ = w.enter()?
+    write_head(w, cbor_major_array, xs.len.to_u64)
+    i: Usize = 0
+    while i < xs.len
+      match encode_into(w, xs[i], canonical)
+      when .err(msg)
+        w.leave()
+        return Result[Bool, String].err(msg)
+      when .ok(_)
+      end
+      i += 1
+    end
+    w.leave()
+    Result[Bool, String].ok(true)
+  when .wmap(es)
+    _ = w.enter()?
+    if !canonical
+      write_head(w, cbor_major_map, es.len.to_u64)
+      i: Usize = 0
+      while i < es.len
+        match encode_into(w, es[i].key, false)
+        when .err(msg)
+          w.leave()
+          return Result[Bool, String].err(msg)
+        when .ok(_)
+        end
+        match encode_into(w, es[i].val, false)
+        when .err(msg)
+          w.leave()
+          return Result[Bool, String].err(msg)
+        when .ok(_)
+        end
+        i += 1
+      end
+      w.leave()
+      return Result[Bool, String].ok(true)
+    end
+
+    pairs = Array[CborEncodedPair].new()
+    i: Usize = 0
+    while i < es.len
+      kw = val.new_writer_at(w.depth, w.max_depth)
+      match encode_into(kw, es[i].key, true)
+      when .err(msg)
+        w.leave()
+        return Result[Bool, String].err(msg)
+      when .ok(_)
+      end
+      vw = val.new_writer_at(w.depth, w.max_depth)
+      match encode_into(vw, es[i].val, true)
+      when .err(msg)
+        w.leave()
+        return Result[Bool, String].err(msg)
+      when .ok(_)
+      end
+      pairs.push(CborEncodedPair.new(kw.bytes(), vw.bytes()))
+      i += 1
+    end
+    w.leave()
+
+    sorted = sort_cbor_pairs(pairs)
+    j: Usize = 1
+    while j < sorted.len
+      if compare_bytes_lex(sorted[j - 1].key_bytes.as_slice, sorted[j].key_bytes.as_slice) == 0
+        return Result[Bool, String].err("duplicate map key in canonical CBOR")
+      end
+      j += 1
+    end
+
+    write_head(w, cbor_major_map, sorted.len.to_u64)
+    k: Usize = 0
+    while k < sorted.len
+      w.write_array(sorted[k].key_bytes)
+      w.write_array(sorted[k].val_bytes)
+      k += 1
+    end
+    Result[Bool, String].ok(true)
+  end
+end
+
+def encode(v: val.WireVal, max_depth: Usize = val.default_max_depth) -> Result[Array[U8], String]
+  w = val.WireWriter.new(max_depth)
+  _ = encode_into(w, v, false)?
+  Result[Array[U8], String].ok(w.bytes())
+end
+
+def encode_canonical(v: val.WireVal, max_depth: Usize = val.default_max_depth) -> Result[Array[U8], String]
+  w = val.WireWriter.new(max_depth)
+  _ = encode_into(w, v, true)?
+  Result[Array[U8], String].ok(w.bytes())
+end
+
+# --- Decoder ---
+
+def read_arg(r: val.WireReader, ai: U8) -> Result[U64, String]
+  if ai < 24
+    return Result[U64, String].ok(ai.to_u64)
+  end
+  if ai == 24
+    v = r.read_u8()?
+    return Result[U64, String].ok(v.to_u64)
+  end
+  if ai == 25
+    v = r.read_u16_be()?
+    return Result[U64, String].ok(v.to_u64)
+  end
+  if ai == 26
+    v = r.read_u32_be()?
+    return Result[U64, String].ok(v.to_u64)
+  end
+  if ai == 27
+    v = r.read_u64_be()?
+    return Result[U64, String].ok(v)
+  end
+  Result[U64, String].err("invalid CBOR additional information #{ai} at offset #{r.position() - 1}")
+end
+
+def decode_indef_bytes(r: val.WireReader) -> Result[val.WireVal, String]
+  out = Array[U8].new()
+  while true
+    next_b = r.peek_u8()?
+    if next_b == 0xFF
+      _ = r.read_u8()?
+      return Result[val.WireVal, String].ok(val.WireVal.wbytes(out))
+    end
+    cb = r.read_u8()?
+    cmaj = cb >> 5
+    cai = cb & 0x1F
+    if cmaj != cbor_major_bytes or cai == 31
+      return Result[val.WireVal, String].err("invalid chunk in indefinite CBOR byte string at offset #{r.position() - 1}")
+    end
+    clen = read_arg(r, cai)?
+    if clen > r.remaining().to_u64
+      return Result[val.WireVal, String].err("CBOR byte chunk length #{clen} exceeds remaining #{r.remaining()} bytes")
+    end
+    sl = r.read_bytes(clen.to_usize)?
+    i: Usize = 0
+    while i < sl.len
+      out.push(sl[i])
+      i += 1
+    end
+  end
+  Result[val.WireVal, String].ok(val.WireVal.wbytes(out))
+end
+
+def decode_indef_text(r: val.WireReader) -> Result[val.WireVal, String]
+  out = Array[U8].new()
+  while true
+    next_b = r.peek_u8()?
+    if next_b == 0xFF
+      _ = r.read_u8()?
+      return Result[val.WireVal, String].ok(val.WireVal.wstr(val.slice_to_string_safe(out.as_slice)))
+    end
+    cb = r.read_u8()?
+    cmaj = cb >> 5
+    cai = cb & 0x1F
+    if cmaj != cbor_major_text or cai == 31
+      return Result[val.WireVal, String].err("invalid chunk in indefinite CBOR text string at offset #{r.position() - 1}")
+    end
+    clen = read_arg(r, cai)?
+    if clen > r.remaining().to_u64
+      return Result[val.WireVal, String].err("CBOR text chunk length #{clen} exceeds remaining #{r.remaining()} bytes")
+    end
+    sl = r.read_bytes(clen.to_usize)?
+    if !unicode.is_valid_utf8_bytes(sl)
+      return Result[val.WireVal, String].err("invalid UTF-8 in CBOR indefinite text chunk")
+    end
+    i: Usize = 0
+    while i < sl.len
+      out.push(sl[i])
+      i += 1
+    end
+  end
+  Result[val.WireVal, String].ok(val.WireVal.wstr(val.slice_to_string_safe(out.as_slice)))
+end
+
+def decode_array_items(r: val.WireReader, ai: U8) -> Result[val.WireVal, String]
+  _ = r.enter()?
+  items = Array[val.WireVal].new()
+  if ai == 31
+    while true
+      next_b = match r.peek_u8()
+      when .ok(nb)
+        nb
+      when .err(msg)
+        r.leave()
+        return Result[val.WireVal, String].err(msg)
+      end
+      if next_b == 0xFF
+        _ = r.read_u8()
+        r.leave()
+        return Result[val.WireVal, String].ok(val.WireVal.warr(items))
+      end
+      match decode_cursor(r)
+      when .ok(item)
+        items.push(item)
+      when .err(msg)
+        r.leave()
+        return Result[val.WireVal, String].err(msg)
+      end
+    end
+  end
+
+  cnt = match read_arg(r, ai)
+  when .ok(c)
+    c
+  when .err(msg)
+    r.leave()
+    return Result[val.WireVal, String].err(msg)
+  end
+  if cnt > r.remaining().to_u64
+    r.leave()
+    return Result[val.WireVal, String].err("CBOR array length #{cnt} exceeds remaining #{r.remaining()} bytes")
+  end
+  n = cnt.to_usize
+  i: Usize = 0
+  while i < n
+    match decode_cursor(r)
+    when .ok(item)
+      items.push(item)
+    when .err(msg)
+      r.leave()
+      return Result[val.WireVal, String].err(msg)
+    end
+    i += 1
+  end
+  r.leave()
+  Result[val.WireVal, String].ok(val.WireVal.warr(items))
+end
+
+def decode_map_items(r: val.WireReader, ai: U8) -> Result[val.WireVal, String]
+  _ = r.enter()?
+  entries = Array[val.WireMapEntry].new()
+  if ai == 31
+    while true
+      next_b = match r.peek_u8()
+      when .ok(nb)
+        nb
+      when .err(msg)
+        r.leave()
+        return Result[val.WireVal, String].err(msg)
+      end
+      if next_b == 0xFF
+        _ = r.read_u8()
+        r.leave()
+        return Result[val.WireVal, String].ok(val.WireVal.wmap(entries))
+      end
+      key = match decode_cursor(r)
+      when .ok(k)
+        k
+      when .err(msg)
+        r.leave()
+        return Result[val.WireVal, String].err(msg)
+      end
+      v = match decode_cursor(r)
+      when .ok(item)
+        item
+      when .err(msg)
+        r.leave()
+        return Result[val.WireVal, String].err(msg)
+      end
+      entries.push(val.WireMapEntry.new(key, v))
+    end
+  end
+
+  cnt = match read_arg(r, ai)
+  when .ok(c)
+    c
+  when .err(msg)
+    r.leave()
+    return Result[val.WireVal, String].err(msg)
+  end
+  if cnt > (r.remaining() / 2).to_u64
+    r.leave()
+    return Result[val.WireVal, String].err("CBOR map length #{cnt} exceeds remaining #{r.remaining()} bytes")
+  end
+  n = cnt.to_usize
+  i: Usize = 0
+  while i < n
+    key = match decode_cursor(r)
+    when .ok(k)
+      k
+    when .err(msg)
+      r.leave()
+      return Result[val.WireVal, String].err(msg)
+    end
+    v = match decode_cursor(r)
+    when .ok(item)
+      item
+    when .err(msg)
+      r.leave()
+      return Result[val.WireVal, String].err(msg)
+    end
+    entries.push(val.WireMapEntry.new(key, v))
+    i += 1
+  end
+  r.leave()
+  Result[val.WireVal, String].ok(val.WireVal.wmap(entries))
+end
+
+def decode_cursor(r: val.WireReader) -> Result[val.WireVal, String]
+  ib = r.read_u8()?
+  major = ib >> 5
+  ai = ib & 0x1F
+
+  match major
+  when 0
+    if ai == 31
+      return Result[val.WireVal, String].err("indefinite-length integer not permitted in CBOR")
+    end
+    arg = read_arg(r, ai)?
+    Result[val.WireVal, String].ok(val.WireVal.wu64(arg))
+  when 1
+    if ai == 31
+      return Result[val.WireVal, String].err("indefinite-length negative integer not permitted in CBOR")
+    end
+    arg = read_arg(r, ai)?
+    if arg <= 0x7FFFFFFFFFFFFFFF.to_u64
+      return Result[val.WireVal, String].ok(val.WireVal.wi64((0.to_u64 - arg - 1).to_i64))
+    end
+    Result[val.WireVal, String].ok(val.WireVal.wnint(arg))
+  when 2
+    if ai == 31
+      return decode_indef_bytes(r)
+    end
+    len = read_arg(r, ai)?
+    if len > r.remaining().to_u64
+      return Result[val.WireVal, String].err("CBOR byte string length #{len} exceeds remaining #{r.remaining()} bytes")
+    end
+    bs = r.read_bytes_array(len.to_usize)?
+    Result[val.WireVal, String].ok(val.WireVal.wbytes(bs))
+  when 3
+    if ai == 31
+      return decode_indef_text(r)
+    end
+    len = read_arg(r, ai)?
+    if len > r.remaining().to_u64
+      return Result[val.WireVal, String].err("CBOR text string length #{len} exceeds remaining #{r.remaining()} bytes")
+    end
+    sl = r.read_bytes(len.to_usize)?
+    if !unicode.is_valid_utf8_bytes(sl)
+      return Result[val.WireVal, String].err("invalid UTF-8 in CBOR text string")
+    end
+    Result[val.WireVal, String].ok(val.WireVal.wstr(val.slice_to_string_safe(sl)))
+  when 4
+    decode_array_items(r, ai)
+  when 5
+    decode_map_items(r, ai)
+  when 6
+    if ai == 31
+      return Result[val.WireVal, String].err("indefinite-length CBOR tag not permitted")
+    end
+    tag = read_arg(r, ai)?
+    _ = r.enter()?
+    inner = match decode_cursor(r)
+    when .ok(iv)
+      iv
+    when .err(msg)
+      r.leave()
+      return Result[val.WireVal, String].err(msg)
+    end
+    r.leave()
+    Result[val.WireVal, String].ok(val.WireVal.wtag(val.WireTag.new(tag, inner)))
+  else
+    if ai < 20
+      return Result[val.WireVal, String].ok(val.WireVal.wsimple(ai))
+    end
+    if ai == 20
+      return Result[val.WireVal, String].ok(val.WireVal.wbool(false))
+    end
+    if ai == 21
+      return Result[val.WireVal, String].ok(val.WireVal.wbool(true))
+    end
+    if ai == 22
+      return Result[val.WireVal, String].ok(val.WireVal.wnil)
+    end
+    if ai == 23
+      return Result[val.WireVal, String].ok(val.WireVal.wundefined)
+    end
+    if ai == 24
+      s = r.read_u8()?
+      if s < 32
+        return Result[val.WireVal, String].err("invalid 2-byte CBOR simple value #{s} (< 32)")
+      end
+      return Result[val.WireVal, String].ok(val.WireVal.wsimple(s))
+    end
+    if ai == 25
+      f = r.read_f16_be()?
+      return Result[val.WireVal, String].ok(val.WireVal.wf64(f))
+    end
+    if ai == 26
+      f = r.read_f32_be()?
+      return Result[val.WireVal, String].ok(val.WireVal.wf32(f))
+    end
+    if ai == 27
+      f = r.read_f64_be()?
+      return Result[val.WireVal, String].ok(val.WireVal.wf64(f))
+    end
+    if ai == 31
+      return Result[val.WireVal, String].err("unexpected CBOR break byte 0xFF at offset #{r.position() - 1}")
+    end
+    Result[val.WireVal, String].err("invalid CBOR major type 7 additional information #{ai}")
+  end
+end
+
+def decode(data: Slice[U8], max_depth: Usize = val.default_max_depth) -> Result[val.WireVal, String]
+  r = val.WireReader.new(data, max_depth)
+  v = decode_cursor(r)?
+  if !r.is_eof()
+    return Result[val.WireVal, String].err("trailing bytes after CBOR item at offset #{r.position()}")
+  end
+  Result[val.WireVal, String].ok(v)
+end
+
+def decode_array(data: Array[U8], max_depth: Usize = val.default_max_depth) -> Result[val.WireVal, String]
+  decode(data.as_slice, max_depth)
+end

@@ -1,0 +1,33 @@
+.TH HL_MARKDOWN 3 "December 2026" "H 0.1.0" "H Library Manual"
+.SH NAME
+hl_markdown \- CommonMark and GFM Markdown parser, safe HTML renderer, and plain-text renderer for H
+.SH SYNOPSIS
+.B hlpkg pin
+\fIhl_markdown\fR | \fIhllibs\fR
+.PP
+\fBimport "hl_markdown" as md\fR
+.br
+\fBimport "hllibs/hl_markdown" as md\fR
+.SH DESCRIPTION
+.B hl_markdown
+implements a CommonMark and GitHub Flavored Markdown parser, AST, safe HTML renderer, and plain-text renderer in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It supports ATX and Setext headings, thematic breaks, fenced and indented code blocks, nested blockquotes, tight/loose ordered and unordered lists, task list checkboxes, GFM pipe tables with column alignment, emphasis/strong/strikethrough, multi-backtick code spans, links, images, autolinks, backslash escapes, and hard/soft line breaks. Block and inline nesting depth is bounded to 128.
+.SH MODULES
+.TP
+.B hl_markdown
+Package module (\fIsrc/lib.hln\fR) exporting \fBparse\fR, \fBto_html\fR, \fBto_plain_text\fR, \fBMdDoc\fR, \fBMdBlock\fR, \fBMdInline\fR, \fBMdHeading\fR, \fBMdCodeBlock\fR, \fBMdList\fR, \fBMdListItem\fR, \fBMdTable\fR, \fBMdAlign\fR, \fBMdLink\fR, \fBMdImage\fR, \fBMdHtmlOptions\fR (\fBdefault_html_options\fR), \fBis_safe_url\fR, \fBslugify\fR, \fBescape_html\fR, and \fBinline_plain_text\fR.
+.SH INSTALL
+Pin as a dependency inside an H project (accepts \fBhl_markdown\fR or \fBhl\-markdown\fR):
+.PP
+.RS
+hlpkg pin hl_markdown
+.br
+hlpkg sync \-\-locked
+.RE
+.PP
+Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hllibs/hl_markdown"\fR, or pin a local checkout (\fBhlpkg pin ../hllibs/hl_markdown\fR).
+.SH SEE ALSO
+.BR hllibs (3),
+.BR hlpkg (1),
+.BR h-lang (7)
+.SH BUGS
+For bugs, please email hlangdev@pm.me

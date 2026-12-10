@@ -1,0 +1,34 @@
+.TH HL_ECS 3 "December 2026" "H 0.1.0" "H Library Manual"
+.SH NAME
+hl_ecs \- generational sparse-set Entity Component System for H
+.SH SYNOPSIS
+.B hlpkg pin
+\fIhl_ecs\fR | \fIhllibs\fR
+.PP
+.B import "hl_ecs" as ecs
+.br
+.B import "hllibs/hl_ecs" as ecs
+.SH DESCRIPTION
+.B hl_ecs
+provides generational entity handles, generic sparse-set component storage, smallest-set-first multi-store query helpers, deferred command buffers, tags, and world resources written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR).
+.PP
+\fBEntity\fR encodes a 32-bit slot index and a 32-bit generation counter (with \fBgen == 0\fR reserved for null handles and \fB0xFFFFFFFF\fR reserved as the internal sparse sentinel). \fBStore[T]\fR maintains contiguous dense entity and value arrays with O(1) swap-remove and validates full generational handles on lookup and removal. Multi-store queries (\fBintersect2\fR, \fBintersect3\fR, \fBquery2\fR, \fBquery3\fR) always scan the smallest sparse set first, and \fB*_into\fR variants write into caller slices such as \fBwith_arena\fR scratch allocations.
+.SH MODULES
+.TP
+.B hl_ecs
+Package module (\fIsrc/lib.hln\fR) exporting \fBEntity\fR (\fBid\fR, \fBgen\fR, \fBraw\fR, \fBis_null\fR, \fBentity_null\fR, \fBentity_from_raw\fR), \fBEntityAllocator\fR (\fBspawn\fR, \fBdespawn\fR, \fBis_alive\fR, \fBalive_count\fR, \fBcapacity\fR, \fBclear\fR), \fBStore[T]\fR (\fBinsert\fR, \fBget\fR, \fBset\fR, \fBremove\fR, \fBhas\fR, \fBclear\fR, \fBlen\fR, \fBentities\fR, \fBvalues\fR, \fBeach\fR, \fBeach_mut\fR), \fBTagSet\fR, \fBResource[T]\fR, \fBCommandBuffer\fR (\fBdefer_spawn\fR, \fBdefer_spawn_with\fR, \fBdefer_despawn\fR, \fBdefer_fn\fR, \fBflush\fR, \fBflush_allocator\fR), \fBEcsWorld\fR, \fBregister_store[T]\fR, \fBintersect2\fR, \fBintersect2_into\fR, \fBintersect3\fR, \fBintersect3_into\fR, \fBquery2\fR, and \fBquery3\fR.
+.SH INSTALL
+Pin as a dependency inside an H project (accepts \fBhl_ecs\fR or \fBhl\-ecs\fR):
+.PP
+.RS
+hlpkg pin hl_ecs
+.br
+hlpkg sync \-\-locked
+.RE
+.PP
+Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hllibs/hl_ecs"\fR, or pin a local checkout (\fBhlpkg pin ../hllibs/hl_ecs\fR).
+.SH SEE ALSO
+.BR hllibs (3),
+.BR hlpkg (1)
+.SH BUGS
+For bugs, please email hlangdev@pm.me

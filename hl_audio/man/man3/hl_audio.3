@@ -1,0 +1,46 @@
+.TH HL_AUDIO 3 "December 2026" "H 0.1.0" "H Library Manual"
+.SH NAME
+hl_audio \- audio DSP, RIFF/WAVE codecs, ring buffer, mixer, and dynamic OS sinks for H
+.SH SYNOPSIS
+.B hlpkg pin
+\fIhl_audio\fR | \fIhllibs\fR
+.PP
+\fBimport "hl_audio" as audio\fR
+.br
+\fBimport "hllibs/hl_audio" as audio\fR
+.SH DESCRIPTION
+.B hl_audio
+provides audio sample conversions, RIFF/WAVE encoding and decoding, a thread-safe ring buffer, a multi-voice software mixer, and dynamic OS playback sinks loaded at runtime via \fIstd/ffi\fR (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR).
+.PP
+RIFF/WAVE decoding supports uncompressed PCM (8, 16, 24, and 32-bit), IEEE float (32 and 64-bit), and \fBWAVE_FORMAT_EXTENSIBLE\fR PCM/float subformats up to 32 channels and 768 kHz with strict chunk bounds checks; compressed WAV formats are rejected.
+.PP
+Dynamic sinks load \fIlibpulse-simple.so.0\fR and \fIlibasound.so.2\fR on Linux, \fIwinmm.dll\fR (plus \fIole32.dll\fR/\fImmdevapi.dll\fR probe) on Windows, and probe \fIAudioToolbox.framework/AudioToolbox\fR on macOS. Missing libraries or inactive audio daemons return \fBResult.err\fR cleanly without crashing. WASAPI COM streaming and macOS \fBAudioQueue\fR runloop callbacks are not implemented; \fBNullAudioDevice\fR provides a deterministic headless sink for testing and offline mixing.
+.SH MODULES
+.TP
+.B hl_audio
+Package root (\fIsrc/lib.hln\fR) exporting \fBf32_to_s16\fR, \fBs16_to_f32\fR, \fBclamp_sample\fR, \fBclip_f32_inplace\fR, \fBclip_f32_copy\fR, \fBpan_mono_to_stereo\fR, \fBpan_stereo\fR, \fBresample_linear_f32\fR, \fBLinearResampler\fR, \fBWavData\fR, \fBwav_encode_pcm16\fR, \fBwav_encode_f32\fR, \fBwav_decode\fR, \fBAudioRing\fR, \fBAudioClip\fR, \fBAudioVoice\fR, \fBAudioMixer\fR, \fBNullAudioDevice\fR (\fBopen_null\fR, \fBwrite_frames\fR, \fBframes_written\fR), \fBAudioSink\fR, and backend probes.
+.TP
+.B hl_audio/sample
+\fB@[nogc]\fR scalar and slice/in-place sample conversion, clipping, and panning helpers, plus \fBArray\fR-returning wrappers and linear interpolation resampling.
+.TP
+.B hl_audio/wav
+RIFF/WAVE header/subchunk parser and writer.
+.TP
+.B hl_audio/sink
+Dynamic \fIstd/ffi\fR sink loaders (\fBPulseSink\fR, \fBAlsaSink\fR, \fBWinmmSink\fR) and availability probes (\fBprobe_pulse\fR, \fBprobe_alsa\fR, \fBprobe_winmm\fR, \fBprobe_wasapi\fR, \fBprobe_audiotoolbox\fR).
+.SH INSTALL
+Pin as a dependency inside an H project (accepts \fBhl_audio\fR or \fBhl\-audio\fR):
+.PP
+.RS
+hlpkg pin hl_audio
+.br
+hlpkg sync \-\-locked
+.RE
+.PP
+Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hllibs/hl_audio"\fR, or pin a local checkout (\fBhlpkg pin ../hllibs/hl_audio\fR).
+.SH SEE ALSO
+.BR hllibs (3),
+.BR hl_gamepad (3),
+.BR hlpkg (1)
+.SH BUGS
+For bugs, please email hlangdev@pm.me

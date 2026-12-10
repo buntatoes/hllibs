@@ -344,3 +344,95 @@ def test_doc_marker_roundtrip_hex_utf8_and_float_exponents() -> Void
     t.fail("float exponent parse failed: #{e}")
   end
 end
+
+def test_anchors_aliases_merge_keys_and_paths() -> Void
+  src = "
+base: &base
+  host: localhost
+  port: &p 8080
+  retries: 3
+
+override: &ovr
+  port: 9090
+  tls: true
+
+prod:
+  <<: [*ovr, *base]
+  host: api.example.com
+
+same_port: *p
+items:
+  - &first {name: alpha, count: 2}
+  - *first
+quoted_merge:
+  \"<<\": literal_val
+flow_merged: {<<: *base, host: 127.0.0.1}
+"
+  match yaml.parse(src)
+  when .ok(doc)
+    t.assert_eq_str(yaml.get_path_str(doc, "prod.host") ?? "", "api.example.com", "explicit key overrides merged bases")
+    t.assert_eq_i64(yaml.get_path_i64(doc, "prod.port") ?? 0, 9090, "earlier merge *ovr wins over *base")
+    t.assert_eq_i64(yaml.get_path_i64(doc, "prod.retries") ?? 0, 3, "later merge *base fills missing retries")
+    t.assert_eq_bool(yaml.get_path_bool(doc, "prod.tls") ?? false, true, "merge copies bool tls")
+    t.assert_eq_i64(yaml.get_path_i64(doc, "same_port") ?? 0, 8080, "scalar alias *p == 8080")
+    t.assert_eq_str(yaml.get_path_str(doc, "items[1].name") ?? "", "alpha", "seq item alias name")
+    t.assert_eq_i64(yaml.get_path_i64(doc, "items[1].count") ?? 0, 2, "seq item alias count")
+    t.assert_eq_str(yaml.get_path_str(doc, "quoted_merge.<<") ?? "", "literal_val", "quoted '<<' stays literal key")
+    t.assert_eq_str(yaml.get_path_str(doc, "flow_merged.host") ?? "", "127.0.0.1", "flow map merge explicit host")
+    t.assert_eq_i64(yaml.get_path_i64(doc, "flow_merged.port") ?? 0, 8080, "flow map merge inherited port")
+
+    # map_has, map_keys, map_set helpers
+    prod_val = yaml.get_path(doc, "prod")
+    t.assert(prod_val != nil, "get_path prod present")
+    if prod_val != nil
+      t.assert(yaml.map_has(prod_val, "retries"), "map_has retries")
+      t.assert(!yaml.map_has(prod_val, "missing"), "map_has missing false")
+      updated = yaml.map_set(prod_val, "retries", yaml.y_int(5))
+      t.assert_eq_i64(yaml.map_get_i64(updated, "retries") ?? 0, 5, "map_set updates value")
+      t.assert(yaml.map_keys(updated).len >= 4, "map_keys len >= 4")
+    end
+  when .err(e)
+    t.fail("anchors/merge parse failed: #{e}")
+  end
+
+  # Undefined alias and invalid merge key value return errors
+  t.assert(result.is_err(yaml.parse("a: *nope")), "undefined alias rejected")
+  t.assert(result.is_err(yaml.parse("<<: 123")), "non-map merge value rejected")
+end
+
+def test_multi_document_streams_and_anchor_scope() -> Void
+  stream = "---\nservice: auth\nport: 8001\n---\nservice: billing\nports:\n  - 8002\n  - 8003\n...\n---\n# null doc followed by scalar\n---\n42\n"
+  match yaml.parse_all(stream)
+  when .ok(docs)
+    t.assert_eq_i64(docs.len.to_i64, 4, "parse_all returned 4 documents")
+    t.assert_eq_str(yaml.get_path_str(docs[0], "service") ?? "", "auth", "doc 0 service")
+    t.assert_eq_i64(yaml.get_path_i64(docs[1], "ports[1]") ?? 0, 8003, "doc 1 nested seq port")
+    t.assert(yaml.is_null(docs[2]), "doc 2 empty body -> ynull")
+    t.assert_eq_i64(yaml.as_i64(docs[3]) ?? 0, 42, "doc 3 scalar 42")
+
+    # Roundtrip stringify_all -> parse_all
+    dumped = yaml.stringify_all(docs)
+    match yaml.parse_all(dumped)
+    when .ok(rt)
+      t.assert_eq_i64(rt.len.to_i64, 4, "stringify_all roundtrip len == 4")
+      t.assert_eq_str(yaml.get_path_str(rt[0], "service") ?? "", "auth", "roundtrip doc 0 service")
+      t.assert_eq_i64(yaml.as_i64(rt[3]) ?? 0, 42, "roundtrip doc 3 scalar")
+    when .err(e)
+      t.fail("parse_all roundtrip failed: #{e}")
+    end
+  when .err(e)
+    t.fail("parse_all failed: #{e}")
+  end
+
+  # Anchors MUST NOT leak across document boundaries
+  cross_doc = "---\na: &secret 99\n---\nb: *secret\n"
+  t.assert(result.is_err(yaml.parse_all(cross_doc)), "anchor does not leak across --- document boundary")
+
+  # Empty / comments stream yields 0 docs
+  match yaml.parse_all("# empty stream\n\n")
+  when .ok(empty_docs)
+    t.assert_eq_i64(empty_docs.len.to_i64, 0, "empty stream yields 0 docs")
+  when .err(e)
+    t.fail("empty stream err: #{e}")
+  end
+end

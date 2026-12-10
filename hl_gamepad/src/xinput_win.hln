@@ -1,0 +1,311 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Windows XInput dynamic DLL loader (xinput1_4.dll / xinput9_1_1.dll) via std/ffi,
+# plus portable 16-byte XINPUT_STATE and 4-byte XINPUT_VIBRATION buffer codecs.
+
+import "std/binary" as binary
+import "std/ffi" as ffi
+import "std/math" as math
+import "std/result"
+import "buttons" as btn
+
+const xinput_max_users: U32 = 4
+const xinput_error_success: U32 = 0
+const xinput_error_device_not_connected: U32 = 1167
+
+# XINPUT_GAMEPAD wButtons bitmasks
+const xinput_dpad_up: U16 = 0x0001
+const xinput_dpad_down: U16 = 0x0002
+const xinput_dpad_left: U16 = 0x0004
+const xinput_dpad_right: U16 = 0x0008
+const xinput_start: U16 = 0x0010
+const xinput_back: U16 = 0x0020
+const xinput_left_thumb: U16 = 0x0040
+const xinput_right_thumb: U16 = 0x0080
+const xinput_left_shoulder: U16 = 0x0100
+const xinput_right_shoulder: U16 = 0x0200
+const xinput_guide: U16 = 0x0400
+const xinput_a: U16 = 0x1000
+const xinput_b: U16 = 0x2000
+const xinput_x: U16 = 0x4000
+const xinput_y: U16 = 0x8000
+
+struct XInputRawState
+  packet_number: U32
+  w_buttons: U16
+  left_trigger: U8
+  right_trigger: U8
+  thumb_lx: I16
+  thumb_ly: I16
+  thumb_rx: I16
+  thumb_ry: I16
+end
+
+struct XInputVibration
+  left_motor_speed: U16
+  right_motor_speed: U16
+end
+
+struct XInputProbeInfo
+  dll_name: String
+  loaded: Bool
+  symbols_ok: Bool
+  detail: String
+end
+
+@[nogc]
+def clamp_01_f32(v: F32) -> F32
+  if math.is_nan_f32(v)
+    return 0.0.to_f32
+  end
+  if v < 0.0.to_f32
+    return 0.0.to_f32
+  end
+  if v > 1.0.to_f32
+    return 1.0.to_f32
+  end
+  v
+end
+
+@[nogc]
+def xinput_norm_stick(raw: I16) -> F32
+  if raw == 0
+    return 0.0.to_f32
+  end
+  if raw < 0
+    v = raw.to_f32 / 32768.0.to_f32
+    if v < -1.0.to_f32
+      return -1.0.to_f32
+    end
+    return v
+  end
+  v = raw.to_f32 / 32767.0.to_f32
+  if v > 1.0.to_f32
+    return 1.0.to_f32
+  end
+  v
+end
+
+@[nogc]
+def xinput_norm_trigger(raw: U8) -> F32
+  raw.to_f32 / 255.0.to_f32
+end
+
+@[nogc]
+def xinput_map_buttons(w_buttons: U16) -> U32
+  out: U32 = 0
+  if (w_buttons & xinput_a) != 0
+    out = out | btn.btn_a
+  end
+  if (w_buttons & xinput_b) != 0
+    out = out | btn.btn_b
+  end
+  if (w_buttons & xinput_x) != 0
+    out = out | btn.btn_x
+  end
+  if (w_buttons & xinput_y) != 0
+    out = out | btn.btn_y
+  end
+  if (w_buttons & xinput_left_shoulder) != 0
+    out = out | btn.btn_lb
+  end
+  if (w_buttons & xinput_right_shoulder) != 0
+    out = out | btn.btn_rb
+  end
+  if (w_buttons & xinput_back) != 0
+    out = out | btn.btn_back
+  end
+  if (w_buttons & xinput_start) != 0
+    out = out | btn.btn_start
+  end
+  if (w_buttons & xinput_guide) != 0
+    out = out | btn.btn_guide
+  end
+  if (w_buttons & xinput_left_thumb) != 0
+    out = out | btn.btn_ls
+  end
+  if (w_buttons & xinput_right_thumb) != 0
+    out = out | btn.btn_rs
+  end
+  if (w_buttons & xinput_dpad_up) != 0
+    out = out | btn.btn_dpad_up
+  end
+  if (w_buttons & xinput_dpad_down) != 0
+    out = out | btn.btn_dpad_down
+  end
+  if (w_buttons & xinput_dpad_left) != 0
+    out = out | btn.btn_dpad_left
+  end
+  if (w_buttons & xinput_dpad_right) != 0
+    out = out | btn.btn_dpad_right
+  end
+  out
+end
+
+def xinput_decode_state(bytes: Slice[U8]) -> Result[XInputRawState, String]
+  if bytes.len < 16
+    return Result[XInputRawState, String].err("XINPUT_STATE requires 16 bytes")
+  end
+  pkt = binary.get_u32_le(bytes, 0)
+  w_btns = binary.get_u16_le(bytes, 4)
+  lt = bytes[6]
+  rt = bytes[7]
+  lx = binary.get_u16_le(bytes, 8).to_i16
+  ly = binary.get_u16_le(bytes, 10).to_i16
+  rx = binary.get_u16_le(bytes, 12).to_i16
+  ry = binary.get_u16_le(bytes, 14).to_i16
+  Result[XInputRawState, String].ok(XInputRawState.new(pkt, w_btns, lt, rt, lx, ly, rx, ry))
+end
+
+@[nogc]
+def xinput_encode_state(st: XInputRawState) -> StaticArray[U8, 16]
+  out = StaticArray[U8, 16].zero()
+  binary.ptr_put_u32_le(&out[0], 0, st.packet_number)
+  binary.ptr_put_u16_le(&out[0], 4, st.w_buttons)
+  out[6] = st.left_trigger
+  out[7] = st.right_trigger
+  binary.ptr_put_u16_le(&out[0], 8, st.thumb_lx.to_u16)
+  binary.ptr_put_u16_le(&out[0], 10, st.thumb_ly.to_u16)
+  binary.ptr_put_u16_le(&out[0], 12, st.thumb_rx.to_u16)
+  binary.ptr_put_u16_le(&out[0], 14, st.thumb_ry.to_u16)
+  out
+end
+
+@[nogc]
+def xinput_encode_vibration(left_motor: F32, right_motor: F32) -> StaticArray[U8, 4]
+  l = (clamp_01_f32(left_motor) * 65535.0.to_f32).round().to_i32
+  r = (clamp_01_f32(right_motor) * 65535.0.to_f32).round().to_i32
+  if l > 65535
+    l = 65535
+  elsif l < 0
+    l = 0
+  end
+  if r > 65535
+    r = 65535
+  elsif r < 0
+    r = 0
+  end
+  out = StaticArray[U8, 4].zero()
+  binary.ptr_put_u16_le(&out[0], 0, l.to_u16)
+  binary.ptr_put_u16_le(&out[0], 2, r.to_u16)
+  out
+end
+
+def xinput_decode_vibration(bytes: Slice[U8]) -> Result[XInputVibration, String]
+  if bytes.len < 4
+    return Result[XInputVibration, String].err("XINPUT_VIBRATION requires 4 bytes")
+  end
+  l = binary.get_u16_le(bytes, 0)
+  r = binary.get_u16_le(bytes, 2)
+  Result[XInputVibration, String].ok(XInputVibration.new(l, r))
+end
+
+def xinput_probe() -> XInputProbeInfo
+  if Target.os != "windows"
+    return XInputProbeInfo.new("xinput1_4.dll", false, false, "XInput is Windows-only")
+  end
+  cands: Array[String] = ["xinput1_4.dll", "xinput9_1_1.dll", "xinput9_1_0.dll", "xinput1_3.dll"]
+  i: Usize = 0
+  while i < cands.len
+    name = cands[i]
+    lib_opt = ffi.open(name)
+    if lib_opt != nil
+      lib = lib_opt
+      ok = lib.sym("XInputGetState") != nil and lib.sym("XInputSetState") != nil
+      _ = lib.close()
+      if ok
+        return XInputProbeInfo.new(name, true, true, "ok")
+      end
+      return XInputProbeInfo.new(name, true, false, "missing XInputGetState or XInputSetState")
+    end
+    i += 1
+  end
+  XInputProbeInfo.new("xinput1_4.dll", false, false, ffi.last_error())
+end
+
+class XInputApi
+  lib: DynLib
+  dll_name: String
+  fn_get_state: Ptr[Void]?
+  fn_set_state: Ptr[Void]?
+  open_flag: Bool
+
+  def initialize(@lib: DynLib, @dll_name: String, @fn_get_state: Ptr[Void]?, @fn_set_state: Ptr[Void]?)
+    @open_flag = true
+  end
+
+  def is_open() -> Bool
+    @open_flag and @fn_get_state != nil and @fn_set_state != nil
+  end
+
+  def get_state(user_idx: U32) -> Result[XInputRawState, String]
+    if !self.is_open()
+      return Result[XInputRawState, String].err("XInput API is closed")
+    end
+    if user_idx >= xinput_max_users
+      return Result[XInputRawState, String].err("XInput user index out of range 0..3")
+    end
+    buf = StaticArray[U8, 16].zero()
+    fg = bitcast[@[nogc] @[callconv("winapi")] Fn(U32, Ptr[U8]) -> U32](@fn_get_state)
+    rc = fg(user_idx, &buf[0])
+    if rc == xinput_error_device_not_connected
+      return Result[XInputRawState, String].err("XInput controller disconnected")
+    end
+    if rc != xinput_error_success
+      return Result[XInputRawState, String].err("XInputGetState failed with code #{rc}")
+    end
+    xinput_decode_state(buf.as_slice)
+  end
+
+  def set_state(user_idx: U32, left_motor: F32, right_motor: F32) -> Result[Bool, String]
+    if !self.is_open()
+      return Result[Bool, String].err("XInput API is closed")
+    end
+    if user_idx >= xinput_max_users
+      return Result[Bool, String].err("XInput user index out of range 0..3")
+    end
+    vib = xinput_encode_vibration(left_motor, right_motor)
+    fs = bitcast[@[nogc] @[callconv("winapi")] Fn(U32, Ptr[U8]) -> U32](@fn_set_state)
+    rc = fs(user_idx, &vib[0])
+    if rc == xinput_error_device_not_connected
+      return Result[Bool, String].err("XInput controller disconnected")
+    end
+    if rc != xinput_error_success
+      return Result[Bool, String].err("XInputSetState failed with code #{rc}")
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def close() -> Void
+    if @open_flag
+      @open_flag = false
+      @fn_get_state = nil
+      @fn_set_state = nil
+      _ = @lib.close()
+    end
+  end
+end
+
+def open_xinput() -> Result[XInputApi, String]
+  if Target.os != "windows"
+    return Result[XInputApi, String].err("XInput is only supported on Windows")
+  end
+  cands: Array[String] = ["xinput1_4.dll", "xinput9_1_1.dll", "xinput9_1_0.dll", "xinput1_3.dll"]
+  i: Usize = 0
+  while i < cands.len
+    name = cands[i]
+    lib_opt = ffi.open(name)
+    if lib_opt != nil
+      lib = lib_opt
+      p_get = lib.sym("XInputGetState")
+      p_set = lib.sym("XInputSetState")
+      if p_get != nil and p_set != nil
+        return Result[XInputApi, String].ok(XInputApi.new(lib, name, p_get, p_set))
+      end
+      _ = lib.close()
+    end
+    i += 1
+  end
+  Result[XInputApi, String].err("failed to load xinput1_4.dll or xinput9_1_1.dll: #{ffi.last_error()}")
+end

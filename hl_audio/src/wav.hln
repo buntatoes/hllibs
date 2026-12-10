@@ -1,0 +1,355 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Strict RIFF/WAVE reader and writer supporting PCM8/16/24/32 and IEEE float 32/64.
+
+import "std/binary" as binary
+import "std/result"
+import "sample" as sample
+
+const wav_format_pcm: U16 = 1
+const wav_format_ieee_float: U16 = 3
+const wav_format_extensible: U16 = 0xFFFE
+const wav_max_channels: U16 = 32
+const wav_max_sample_rate: U32 = 768000
+const wav_max_riff_payload: U64 = 0xFFFFFFFF - 36
+
+struct WavParsed
+  sample_rate: U32
+  channels: U16
+  bits_per_sample: U16
+  audio_format: U16
+  samples: Array[F32]
+end
+
+@[nogc]
+def wav_tag_eq(buf: Slice[U8], off: Usize, b0: U8, b1: U8, b2: U8, b3: U8) -> Bool
+  if off + 4 > buf.len
+    return false
+  end
+  buf[off] == b0 and buf[off + 1] == b1 and buf[off + 2] == b2 and buf[off + 3] == b3
+end
+
+def wav_push_u16_le(out: Array[U8], v: U16) -> Void
+  out.push((v & 0xFF).to_u8)
+  out.push(((v >> 8) & 0xFF).to_u8)
+end
+
+def wav_push_u32_le(out: Array[U8], v: U32) -> Void
+  out.push((v & 0xFF).to_u8)
+  out.push(((v >> 8) & 0xFF).to_u8)
+  out.push(((v >> 16) & 0xFF).to_u8)
+  out.push(((v >> 24) & 0xFF).to_u8)
+end
+
+def wav_push_tag(out: Array[U8], b0: U8, b1: U8, b2: U8, b3: U8) -> Void
+  out.push(b0)
+  out.push(b1)
+  out.push(b2)
+  out.push(b3)
+end
+
+@[nogc]
+def wav_check_extensible_guid(buf: Slice[U8], guid_off: Usize) -> Bool
+  # Tail 14 bytes of KSDATAFORMAT_SUBTYPE_PCM / IEEE_FLOAT:
+  # {xxxxxxxx-0000-0010-8000-00aa00389b71}
+  expected: StaticArray[U8, 14] = [
+    0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00,
+    0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+  ]
+  if guid_off + 16 > buf.len
+    return false
+  end
+  i: Usize = 0
+  while i < 14
+    if buf[guid_off + 2 + i] != expected[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def wav_encode_pcm16(samples: Slice[F32], sample_rate: U32, channels: U16) -> Result[Array[U8], String]
+  if sample_rate == 0 or sample_rate > wav_max_sample_rate
+    return Result[Array[U8], String].err("invalid WAV sample rate")
+  end
+  if channels == 0 or channels > wav_max_channels
+    return Result[Array[U8], String].err("invalid WAV channel count")
+  end
+  if (samples.len % channels.to_usize) != 0
+    return Result[Array[U8], String].err("WAV sample count must be a multiple of channels")
+  end
+
+  data_bytes_u64 = samples.len.to_u64 * 2
+  if data_bytes_u64 > wav_max_riff_payload
+    return Result[Array[U8], String].err("WAV payload exceeds 4 GiB RIFF limit")
+  end
+  data_bytes = data_bytes_u64.to_u32
+  riff_size = 36.to_u32 + data_bytes
+  block_align = (channels.to_u32 * 2).to_u16
+  byte_rate = sample_rate * block_align.to_u32
+
+  out = Array[U8].new()
+  wav_push_tag(out, 'R', 'I', 'F', 'F')
+  wav_push_u32_le(out, riff_size)
+  wav_push_tag(out, 'W', 'A', 'V', 'E')
+
+  wav_push_tag(out, 'f', 'm', 't', ' ')
+  wav_push_u32_le(out, 16)
+  wav_push_u16_le(out, wav_format_pcm)
+  wav_push_u16_le(out, channels)
+  wav_push_u32_le(out, sample_rate)
+  wav_push_u32_le(out, byte_rate)
+  wav_push_u16_le(out, block_align)
+  wav_push_u16_le(out, 16)
+
+  wav_push_tag(out, 'd', 'a', 't', 'a')
+  wav_push_u32_le(out, data_bytes)
+
+  i: Usize = 0
+  while i < samples.len
+    s16 = sample.f32_to_s16(samples[i])
+    wav_push_u16_le(out, s16.to_u16)
+    i += 1
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def wav_encode_f32(samples: Slice[F32], sample_rate: U32, channels: U16) -> Result[Array[U8], String]
+  if sample_rate == 0 or sample_rate > wav_max_sample_rate
+    return Result[Array[U8], String].err("invalid WAV sample rate")
+  end
+  if channels == 0 or channels > wav_max_channels
+    return Result[Array[U8], String].err("invalid WAV channel count")
+  end
+  if (samples.len % channels.to_usize) != 0
+    return Result[Array[U8], String].err("WAV sample count must be a multiple of channels")
+  end
+
+  data_bytes_u64 = samples.len.to_u64 * 4
+  if data_bytes_u64 > wav_max_riff_payload
+    return Result[Array[U8], String].err("WAV payload exceeds 4 GiB RIFF limit")
+  end
+  data_bytes = data_bytes_u64.to_u32
+  riff_size = 36.to_u32 + data_bytes
+  block_align = (channels.to_u32 * 4).to_u16
+  byte_rate = sample_rate * block_align.to_u32
+
+  out = Array[U8].new()
+  wav_push_tag(out, 'R', 'I', 'F', 'F')
+  wav_push_u32_le(out, riff_size)
+  wav_push_tag(out, 'W', 'A', 'V', 'E')
+
+  wav_push_tag(out, 'f', 'm', 't', ' ')
+  wav_push_u32_le(out, 16)
+  wav_push_u16_le(out, wav_format_ieee_float)
+  wav_push_u16_le(out, channels)
+  wav_push_u32_le(out, sample_rate)
+  wav_push_u32_le(out, byte_rate)
+  wav_push_u16_le(out, block_align)
+  wav_push_u16_le(out, 32)
+
+  wav_push_tag(out, 'd', 'a', 't', 'a')
+  wav_push_u32_le(out, data_bytes)
+
+  i: Usize = 0
+  while i < samples.len
+    sv = sample.sanitize_f32(samples[i])
+    wav_push_u32_le(out, bitcast[U32](sv))
+    i += 1
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def wav_decode_raw(data: Slice[U8]) -> Result[WavParsed, String]
+  if data.len < 12
+    return Result[WavParsed, String].err("truncated RIFF/WAVE header")
+  end
+  if !wav_tag_eq(data, 0, 'R', 'I', 'F', 'F')
+    return Result[WavParsed, String].err("missing RIFF signature")
+  end
+  if !wav_tag_eq(data, 8, 'W', 'A', 'V', 'E')
+    return Result[WavParsed, String].err("missing WAVE signature")
+  end
+
+  riff_size = binary.get_u32_le(data, 4).to_u64
+  if riff_size < 4
+    return Result[WavParsed, String].err("invalid RIFF chunk size")
+  end
+  if riff_size > (data.len - 8).to_u64
+    return Result[WavParsed, String].err("truncated WAV RIFF payload")
+  end
+  riff_end = (8.to_u64 + riff_size).to_usize
+
+  has_fmt = false
+  has_data = false
+  audio_format: U16 = 0
+  channels: U16 = 0
+  sample_rate: U32 = 0
+  byte_rate: U32 = 0
+  block_align: U16 = 0
+  bits_per_sample: U16 = 0
+  data_off: Usize = 0
+  data_size: Usize = 0
+
+  pos: Usize = 12
+  while pos < riff_end
+    if riff_end - pos < 8
+      return Result[WavParsed, String].err("truncated WAV subchunk header")
+    end
+    chunk_size_u64 = binary.get_u32_le(data, pos + 4).to_u64
+    payload_start = pos + 8
+    rem = (riff_end - payload_start).to_u64
+    if chunk_size_u64 > rem
+      return Result[WavParsed, String].err("WAV subchunk size exceeds RIFF bounds")
+    end
+    chunk_size = chunk_size_u64.to_usize
+
+    if wav_tag_eq(data, pos, 'f', 'm', 't', ' ')
+      if has_fmt
+        return Result[WavParsed, String].err("duplicate fmt chunk in WAV")
+      end
+      if chunk_size < 16
+        return Result[WavParsed, String].err("WAV fmt chunk too small")
+      end
+      raw_fmt = binary.get_u16_le(data, payload_start)
+      channels = binary.get_u16_le(data, payload_start + 2)
+      sample_rate = binary.get_u32_le(data, payload_start + 4)
+      byte_rate = binary.get_u32_le(data, payload_start + 8)
+      block_align = binary.get_u16_le(data, payload_start + 12)
+      bits_per_sample = binary.get_u16_le(data, payload_start + 14)
+
+      if raw_fmt == wav_format_extensible
+        if chunk_size < 40
+          return Result[WavParsed, String].err("WAV extensible fmt chunk too small")
+        end
+        cb_size = binary.get_u16_le(data, payload_start + 16)
+        if cb_size < 22
+          return Result[WavParsed, String].err("invalid WAV extensible cbSize")
+        end
+        if !wav_check_extensible_guid(data, payload_start + 24)
+          return Result[WavParsed, String].err("unsupported WAV extensible subformat GUID")
+        end
+        audio_format = binary.get_u16_le(data, payload_start + 24)
+      else
+        audio_format = raw_fmt
+      end
+
+      if channels == 0 or channels > wav_max_channels
+        return Result[WavParsed, String].err("unsupported WAV channel count")
+      end
+      if sample_rate == 0 or sample_rate > wav_max_sample_rate
+        return Result[WavParsed, String].err("unsupported WAV sample rate")
+      end
+      if byte_rate == 0
+        return Result[WavParsed, String].err("invalid WAV byte rate")
+      end
+
+      if audio_format == wav_format_pcm
+        if bits_per_sample != 8 and bits_per_sample != 16 and bits_per_sample != 24 and bits_per_sample != 32
+          return Result[WavParsed, String].err("unsupported PCM WAV bit depth")
+        end
+      elsif audio_format == wav_format_ieee_float
+        if bits_per_sample != 32 and bits_per_sample != 64
+          return Result[WavParsed, String].err("unsupported IEEE float WAV bit depth")
+        end
+      else
+        return Result[WavParsed, String].err("unsupported WAV audio format tag")
+      end
+
+      expected_align = (channels.to_u32 * (bits_per_sample.to_u32 / 8)).to_u16
+      if block_align == 0 or block_align != expected_align
+        return Result[WavParsed, String].err("invalid WAV block alignment")
+      end
+      has_fmt = true
+    elsif wav_tag_eq(data, pos, 'd', 'a', 't', 'a')
+      if has_data
+        return Result[WavParsed, String].err("duplicate data chunk in WAV")
+      end
+      data_off = payload_start
+      data_size = chunk_size
+      has_data = true
+    end
+
+    pos = payload_start + chunk_size
+    if (chunk_size & 1) != 0
+      if pos >= riff_end
+        return Result[WavParsed, String].err("missing odd-chunk pad byte in WAV")
+      end
+      pos += 1
+    end
+  end
+
+  if !has_fmt
+    return Result[WavParsed, String].err("missing WAV fmt chunk")
+  end
+  if !has_data
+    return Result[WavParsed, String].err("missing WAV data chunk")
+  end
+  if (data_size % block_align.to_usize) != 0
+    return Result[WavParsed, String].err("WAV data chunk not aligned to frame size")
+  end
+
+  bytes_per_sample = (bits_per_sample / 8).to_usize
+  sample_count = data_size / bytes_per_sample
+  out = Array[F32].new()
+
+  si: Usize = 0
+  off = data_off
+  if audio_format == wav_format_pcm
+    if bits_per_sample == 8
+      while si < sample_count
+        v = (data[off].to_i32 - 128).to_f32 / 128.0.to_f32
+        out.push(v)
+        off += 1
+        si += 1
+      end
+    elsif bits_per_sample == 16
+      while si < sample_count
+        raw_s16 = binary.get_u16_le(data, off).to_i16
+        out.push(sample.s16_to_f32(raw_s16))
+        off += 2
+        si += 1
+      end
+    elsif bits_per_sample == 24
+      while si < sample_count
+        b0 = data[off].to_u32
+        b1 = data[off + 1].to_u32
+        b2 = data[off + 2].to_u32
+        u24 = b0 | (b1 << 8) | (b2 << 16)
+        if (u24 & 0x800000) != 0
+          u24 = u24 | 0xFF000000.to_u32
+        end
+        out.push((u24.to_i32.to_f64 / 8388608.0).to_f32)
+        off += 3
+        si += 1
+      end
+    else
+      while si < sample_count
+        s32 = binary.get_u32_le(data, off).to_i32
+        out.push((s32.to_f64 / 2147483648.0).to_f32)
+        off += 4
+        si += 1
+      end
+    end
+  else
+    if bits_per_sample == 32
+      while si < sample_count
+        bits32 = binary.get_u32_le(data, off)
+        out.push(sample.sanitize_f32(bitcast[F32](bits32)))
+        off += 4
+        si += 1
+      end
+    else
+      while si < sample_count
+        bits64 = binary.get_u64_le(data, off)
+        out.push(sample.sanitize_f32(bitcast[F64](bits64).to_f32))
+        off += 8
+        si += 1
+      end
+    end
+  end
+
+  Result[WavParsed, String].ok(WavParsed.new(sample_rate, channels, bits_per_sample, audio_format, out))
+end

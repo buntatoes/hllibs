@@ -1,0 +1,317 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Comprehensive unit tests for hl_gamepad: buttons, deadzones, evdev bytes,
+# XInput bytes, AbsInfo normalization, rumble packets, and GamepadManager.
+
+import "std/binary" as binary
+import "std/math" as math
+import "std/result" as result
+import "std/test" as t
+import "lib" as gp
+import "evdev_linux" as evdev
+import "xinput_win" as xinput
+
+def push_evdev_raw(out: Array[U8], ev_type: U16, code: U16, val: I32) -> Void
+  ev = evdev.EvdevInputEvent.new(100, 200, ev_type, code, val)
+  raw = evdev.evdev_encode_event(ev)
+  i: Usize = 0
+  while i < 24
+    out.push(raw[i])
+    i += 1
+  end
+end
+
+def test_buttons_state_edges_and_helpers() -> Void
+  t.assert_eq_u64(gp.GamepadButtons.btn_a.to_u64, gp.btn_a.to_u64, "enum btn_a matches const")
+  t.assert_eq_u64(gp.GamepadButtons.btn_dpad_right.to_u64, gp.btn_dpad_right.to_u64, "enum btn_dpad_right matches const")
+
+  # All 15 button constants must be distinct single-bit masks
+  all_btns: StaticArray[U32, 15] = [
+    gp.btn_a, gp.btn_b, gp.btn_x, gp.btn_y,
+    gp.btn_lb, gp.btn_rb, gp.btn_back, gp.btn_start,
+    gp.btn_guide, gp.btn_ls, gp.btn_rs,
+    gp.btn_dpad_up, gp.btn_dpad_down, gp.btn_dpad_left, gp.btn_dpad_right
+  ]
+  union_mask: U32 = 0
+  bi: Usize = 0
+  while bi < 15
+    b = all_btns[bi]
+    t.assert_eq_u64(b.popcount().to_u64, 1, "each button is single bit")
+    t.assert((union_mask & b) == 0, "button bits do not overlap")
+    union_mask = union_mask | b
+    bi += 1
+  end
+
+  st = gp.gamepad_state_empty()
+  t.assert(!st.connected, "empty state disconnected")
+  t.assert(!st.is_down(gp.btn_a), "empty state A not down")
+
+  # Press A + RB
+  st.prev_buttons = 0
+  st.buttons = gp.btn_a | gp.btn_rb
+  t.assert(st.is_down(gp.btn_a) and gp.is_down(st, gp.btn_rb), "is_down method and helper")
+  t.assert(st.just_pressed(gp.btn_a) and gp.just_pressed(st, gp.btn_rb), "just_pressed edge")
+  t.assert(!st.just_released(gp.btn_a), "not just_released")
+
+  # Hold A, release RB, press X
+  st.prev_buttons = st.buttons
+  st.buttons = gp.btn_a | gp.btn_x
+  t.assert(st.is_down(gp.btn_a) and !st.just_pressed(gp.btn_a), "held A is down but not just_pressed")
+  t.assert(st.just_pressed(gp.btn_x), "X just_pressed")
+  t.assert(st.just_released(gp.btn_rb) and gp.just_released(st, gp.btn_rb), "RB just_released")
+end
+
+def test_deadzone_radial_and_axial_math() -> Void
+  dz = gp.DeadzoneConfig.new(0.15.to_f32, 0.98.to_f32, 0.0.to_f32, 0.0.to_f32, 0.05.to_f32, true)
+
+  # Inside radial deadzone (mag = sqrt(0.1^2 + 0.1^2) = 0.1414 < 0.15)
+  inside = dz.apply_radial(0.1.to_f32, 0.1.to_f32)
+  t.assert(inside.x == 0.0.to_f32 and inside.y == 0.0.to_f32, "inside radial deadzone snaps to zero")
+
+  # Diagonal outside radial deadzone preserves angle & rescales magnitude smoothly
+  diag = dz.apply_radial(0.5.to_f32, 0.5.to_f32)
+  exp_mag = (0.70710678 - 0.15) / (0.98 - 0.15)
+  got_mag = (diag.x * diag.x + diag.y * diag.y).sqrt().to_f64
+  t.assert((diag.x - diag.y).fabs() < 0.0001.to_f32, "diagonal radial preserves 45-degree angle")
+  t.assert((got_mag - exp_mag).fabs() < 0.001, "diagonal radial magnitude rescaled accurately")
+
+  # Beyond outer threshold clamps cleanly to unit circle
+  outer = dz.apply_radial(1.0.to_f32, 1.0.to_f32)
+  outer_mag = (outer.x * outer.x + outer.y * outer.y).sqrt()
+  t.assert((outer_mag - 1.0.to_f32).fabs() < 0.0001.to_f32, "outer radial saturates at 1.0")
+
+  # Axial deadzone independently zeroes X/Y per axis
+  ax_cfg = gp.DeadzoneConfig.new(0.0.to_f32, 1.0.to_f32, 0.2.to_f32, 0.25.to_f32, 0.1.to_f32, false)
+  ax = ax_cfg.apply_axial(0.19.to_f32, 0.625.to_f32)
+  t.assert(ax.x == 0.0.to_f32, "axial X inside 0.2 zeroes to 0.0")
+  t.assert((ax.y - 0.5.to_f32).fabs() < 0.0001.to_f32, "axial Y=(0.625-0.25)/0.75 == 0.5")
+
+  ax_neg = ax_cfg.apply_axial(-0.6.to_f32, -1.0.to_f32)
+  t.assert((ax_neg.x + 0.5.to_f32).fabs() < 0.0001.to_f32, "axial negative X == -0.5")
+  t.assert((ax_neg.y + 1.0.to_f32).fabs() < 0.0001.to_f32, "axial negative Y == -1.0")
+
+  # Trigger threshold
+  t.assert(ax_cfg.apply_trigger(0.09.to_f32) == 0.0.to_f32, "trigger below threshold == 0.0")
+  t.assert((ax_cfg.apply_trigger(0.55.to_f32) - 0.5.to_f32).fabs() < 0.0001.to_f32, "trigger rescaled == 0.5")
+  t.assert((ax_cfg.apply_trigger(1.5.to_f32) - 1.0.to_f32).fabs() < 0.0001.to_f32, "trigger clamped to 1.0")
+
+  # NaN safety
+  nan_f = bitcast[F32](0x7FC00000.to_u32)
+  nan_v = dz.apply_stick(nan_f, 0.5.to_f32)
+  t.assert(math.is_finite_f32(nan_v.x) and math.is_finite_f32(nan_v.y), "NaN axis produces finite stick output")
+end
+
+def test_evdev_raw_bytes_ioctl_absinfo_hats_and_rumble() -> Void
+  # Verify exact Linux ioctl numbers
+  t.assert_eq_u64(evdev.eviocgid.to_u64, 0x80084502.to_u64, "EVIOCGID ioctl")
+  t.assert_eq_u64(evdev.eviocgname(256).to_u64, 0x81004506.to_u64, "EVIOCGNAME(256) ioctl")
+  t.assert_eq_u64(evdev.eviocgabs(0).to_u64, 0x80184540.to_u64, "EVIOCGABS(ABS_X) ioctl")
+  t.assert_eq_u64(evdev.eviocgabs(0x10).to_u64, 0x80184550.to_u64, "EVIOCGABS(ABS_HAT0X) ioctl")
+  t.assert_eq_u64(evdev.eviocsff.to_u64, 0x40304580.to_u64, "EVIOCSFF ioctl")
+  t.assert_eq_u64(evdev.ff_rumble.to_u64, 0x50, "FF_RUMBLE == 0x50")
+
+  # AbsInfo normalization across standard signed and custom unsigned ranges
+  st_abs = evdev.abs_info_stick()
+  t.assert((st_abs.normalize_signed(-32768) + 1.0.to_f32).fabs() < 0.0001.to_f32, "stick min -> -1.0")
+  t.assert(st_abs.normalize_signed(0) == 0.0.to_f32, "stick center -> 0.0")
+  t.assert((st_abs.normalize_signed(32767) - 1.0.to_f32).fabs() < 0.0001.to_f32, "stick max -> +1.0")
+
+  byte_abs = gp.make_abs_info(0, 255)
+  t.assert((byte_abs.normalize_signed(0) + 1.0.to_f32).fabs() < 0.0001.to_f32, "0..255 signed min -> -1.0")
+  t.assert((byte_abs.normalize_signed(255) - 1.0.to_f32).fabs() < 0.0001.to_f32, "0..255 signed max -> +1.0")
+
+  trig_abs = gp.make_abs_info(0, 1023)
+  t.assert(trig_abs.normalize_unsigned(0) == 0.0.to_f32, "0..1023 trigger min -> 0.0")
+  t.assert((trig_abs.normalize_unsigned(1023) - 1.0.to_f32).fabs() < 0.0001.to_f32, "0..1023 trigger max -> 1.0")
+
+  # 24-byte input_event encode/decode & malformed length rejection
+  raw_ev = evdev.evdev_encode_event(evdev.EvdevInputEvent.new(12345, 67890, evdev.ev_key, evdev.ev_btn_south, 1))
+  match evdev.evdev_decode_event(raw_ev.as_slice)
+  when .ok(dec)
+    t.assert_eq_i64(dec.tv_sec, 12345, "decoded tv_sec")
+    t.assert_eq_i64(dec.tv_usec, 67890, "decoded tv_usec")
+    t.assert_eq_u64(dec.ev_type.to_u64, evdev.ev_key.to_u64, "decoded ev_type == EV_KEY")
+    t.assert_eq_u64(dec.code.to_u64, evdev.ev_btn_south.to_u64, "decoded code == BTN_SOUTH")
+    t.assert_eq_i64(dec.value.to_i64, 1, "decoded value == 1")
+  when .err(e)
+    t.fail("evdev_decode_event err: #{e}")
+  end
+
+  t.assert(result.is_err(evdev.evdev_decode_event(raw_ev.as_slice.slice(0, 23))), "reject 23-byte evdev packet")
+  t.assert(result.is_err(evdev.evdev_decode_events(raw_ev.as_slice.slice(0, 12))), "reject unaligned evdev slice")
+
+  # Hat mapping
+  m0 = evdev.evdev_apply_hat_x(0, -1)
+  t.assert((m0 & gp.btn_dpad_left) != 0 and (m0 & gp.btn_dpad_right) == 0, "hat_x -1 -> left")
+  m1 = evdev.evdev_apply_hat_x(m0, 1)
+  t.assert((m1 & gp.btn_dpad_left) == 0 and (m1 & gp.btn_dpad_right) != 0, "hat_x +1 -> right")
+  m2 = evdev.evdev_apply_hat_y(m1, -1)
+  t.assert((m2 & gp.btn_dpad_up) != 0 and (m2 & gp.btn_dpad_down) == 0, "hat_y -1 -> up")
+  m3 = evdev.evdev_apply_hat_y(m2, 0)
+  t.assert((m3 & (gp.btn_dpad_up | gp.btn_dpad_down)) == 0, "hat_y 0 clears up/down")
+
+  # 48-byte ff_effect rumble packet builder & 24-byte EV_FF trigger packet
+  rumble = evdev.evdev_build_rumble_packet(-1, 0xC000.to_u16, 0x4000.to_u16, 750, 25)
+  t.assert_eq_u64(binary.get_u16_le(rumble.as_slice, 0).to_u64, 0x50, "ff_effect.type == FF_RUMBLE")
+  t.assert_eq_i64(binary.get_u16_le(rumble.as_slice, 2).to_i16.to_i64, -1, "ff_effect.id == -1")
+  t.assert_eq_u64(binary.get_u16_le(rumble.as_slice, 10).to_u64, 750, "ff_effect.replay.length == 750")
+  t.assert_eq_u64(binary.get_u16_le(rumble.as_slice, 12).to_u64, 25, "ff_effect.replay.delay == 25")
+  t.assert_eq_u64(binary.get_u16_le(rumble.as_slice, 16).to_u64, 0xC000.to_u64, "u.rumble.strong_magnitude")
+  t.assert_eq_u64(binary.get_u16_le(rumble.as_slice, 18).to_u64, 0x4000.to_u64, "u.rumble.weak_magnitude")
+
+  play_on = evdev.evdev_build_ff_play_event(3, true)
+  match evdev.evdev_decode_event(play_on.as_slice)
+  when .ok(pev)
+    t.assert_eq_u64(pev.ev_type.to_u64, evdev.ev_ff.to_u64, "EV_FF type")
+    t.assert_eq_u64(pev.code.to_u64, 3, "EV_FF effect_id == 3")
+    t.assert_eq_i64(pev.value.to_i64, 1, "EV_FF play value == 1")
+  when .err(e)
+    t.fail("decode EV_FF err: #{e}")
+  end
+
+  # Verify all mapped evdev button codes
+  t.assert_eq_u64(evdev.evdev_map_button(evdev.ev_btn_east).to_u64, gp.btn_b.to_u64, "map BTN_EAST")
+  t.assert_eq_u64(evdev.evdev_map_button(evdev.ev_btn_north).to_u64, gp.btn_x.to_u64, "map BTN_NORTH")
+  t.assert_eq_u64(evdev.evdev_map_button(evdev.ev_btn_tl).to_u64, gp.btn_lb.to_u64, "map BTN_TL")
+  t.assert_eq_u64(evdev.evdev_map_button(evdev.ev_btn_tr).to_u64, gp.btn_rb.to_u64, "map BTN_TR")
+  t.assert_eq_u64(evdev.evdev_map_button(evdev.ev_btn_select).to_u64, gp.btn_back.to_u64, "map BTN_SELECT")
+  t.assert_eq_u64(evdev.evdev_map_button(evdev.ev_btn_mode).to_u64, gp.btn_guide.to_u64, "map BTN_MODE")
+  t.assert_eq_u64(evdev.evdev_map_button(evdev.ev_btn_thumbr).to_u64, gp.btn_rs.to_u64, "map BTN_THUMBR")
+  t.assert_eq_u64(evdev.evdev_map_button(evdev.ev_btn_dpad_down).to_u64, gp.btn_dpad_down.to_u64, "map BTN_DPAD_DOWN")
+
+  # Invalid evdev index rejected cleanly
+  t.assert(result.is_err(evdev.evdev_open_index(32, false)), "evdev index >= 32 rejected")
+end
+
+def test_xinput_raw_bytes_vibration_and_probe() -> Void
+  xp = gp.probe_xinput()
+  if Target.os != "windows"
+    t.assert(!xp.loaded, "XInput probe safely reports unavailable on non-Windows")
+    t.assert(!xp.symbols_ok and xp.detail.len > 0, "XInput probe provides non-empty detail")
+    t.assert(result.is_err(xinput.open_xinput()), "open_xinput fails cleanly on non-Windows")
+  end
+
+  # Encode & decode 16-byte XINPUT_STATE packet
+  w_btns = (xinput.xinput_a | xinput.xinput_right_shoulder | xinput.xinput_start | xinput.xinput_dpad_up).to_u16
+  raw_st = xinput.XInputRawState.new(77, w_btns, 255, 128, -32768, 32767, 16384, -16384)
+  pkt = xinput.xinput_encode_state(raw_st)
+  t.assert_eq_u64(binary.get_u32_le(pkt.as_slice, 0).to_u64, 77, "dwPacketNumber == 77")
+  t.assert_eq_u64(pkt[6].to_u64, 255, "bLeftTrigger == 255")
+  t.assert_eq_u64(pkt[7].to_u64, 128, "bRightTrigger == 128")
+
+  match xinput.xinput_decode_state(pkt.as_slice)
+  when .ok(dec)
+    t.assert_eq_u64(dec.packet_number.to_u64, 77, "decoded packet_number")
+    t.assert_eq_u64(dec.w_buttons.to_u64, w_btns.to_u64, "decoded wButtons")
+    t.assert_eq_i64(dec.thumb_lx.to_i64, -32768, "decoded sThumbLX")
+    t.assert_eq_i64(dec.thumb_ly.to_i64, 32767, "decoded sThumbLY")
+    mapped = xinput.xinput_map_buttons(dec.w_buttons)
+    t.assert((mapped & gp.btn_a) != 0 and (mapped & gp.btn_rb) != 0 and (mapped & gp.btn_start) != 0 and (mapped & gp.btn_dpad_up) != 0, "XInput button mapping accurate")
+    t.assert((mapped & gp.btn_b) == 0, "unpressed XInput B clear")
+  when .err(e)
+    t.fail("xinput_decode_state err: #{e}")
+  end
+
+  t.assert(result.is_err(xinput.xinput_decode_state(pkt.as_slice.slice(0, 15))), "reject 15-byte XINPUT_STATE")
+
+  # 4-byte XINPUT_VIBRATION packet
+  vib = xinput.xinput_encode_vibration(1.0.to_f32, 0.5.to_f32)
+  match xinput.xinput_decode_vibration(vib.as_slice)
+  when .ok(vdec)
+    t.assert_eq_u64(vdec.left_motor_speed.to_u64, 65535, "left motor == 65535")
+    t.assert(vdec.right_motor_speed >= 32767 and vdec.right_motor_speed <= 32768, "right motor ~ 32768")
+  when .err(e)
+    t.fail("xinput_decode_vibration err: #{e}")
+  end
+  t.assert(result.is_err(xinput.xinput_decode_vibration(vib.as_slice.slice(0, 3))), "reject 3-byte XINPUT_VIBRATION")
+end
+
+def test_gamepad_manager_multislot_virtual_injection_and_rumble() -> Void
+  mgr = gp.GamepadManager.new(4)
+  defer mgr.close()
+  t.assert_eq_i64(mgr.slot_count().to_i64, 4, "4 controller slots")
+
+  t.assert(mgr.connect_virtual(0, "Test DualPad", 0x054C, 0x0CE6), "connect virtual slot 0")
+  t.assert(mgr.set_deadzone(0, gp.deadzone_none()), "disable deadzone on slot 0 for raw axis check")
+  t.assert(mgr.set_abs_info(0, evdev.ev_abs_x, gp.make_abs_info(0, 255)), "custom 0..255 ABS_X")
+  t.assert(mgr.set_abs_info(0, evdev.ev_abs_rz, gp.make_abs_info(0, 1023)), "custom 0..1023 ABS_RZ")
+
+  # Frame 1 on slot 0: press A, move ABS_X=255 (+1.0), ABS_Y=-16384 (-0.5), ABS_RZ=1023 (RT=1.0), HAT0X=-1 (dpad left)
+  ev_f1 = Array[U8].new()
+  push_evdev_raw(ev_f1, evdev.ev_key, evdev.ev_btn_south, 1)
+  push_evdev_raw(ev_f1, evdev.ev_abs, evdev.ev_abs_x, 255)
+  push_evdev_raw(ev_f1, evdev.ev_abs, evdev.ev_abs_y, -16384)
+  push_evdev_raw(ev_f1, evdev.ev_abs, evdev.ev_abs_rz, 1023)
+  push_evdev_raw(ev_f1, evdev.ev_abs, evdev.ev_abs_hat0x, -1)
+  push_evdev_raw(ev_f1, evdev.ev_syn, evdev.syn_report, 0)
+
+  match mgr.feed_evdev_bytes(0, ev_f1.as_slice)
+  when .ok(cnt)
+    t.assert_eq_i64(cnt.to_i64, 6, "fed 6 evdev events")
+  when .err(e)
+    t.fail("feed_evdev_bytes err: #{e}")
+  end
+
+  # Slot 1 fed via XInput bytes with default radial deadzone (0.15)
+  xi_btns = (xinput.xinput_x | xinput.xinput_left_thumb).to_u16
+  xi_pkt = xinput.xinput_encode_state(xinput.XInputRawState.new(1, xi_btns, 0, 255, 2000, 1000, 32767, 0))
+  match mgr.feed_xinput_bytes(1, xi_pkt.as_slice)
+  when .ok(pn)
+    t.assert_eq_u64(pn.to_u64, 1, "fed XInput packet 1")
+  when .err(e)
+    t.fail("feed_xinput_bytes err: #{e}")
+  end
+
+  mgr.poll()
+
+  s0 = mgr.state(0)
+  t.assert(s0.connected, "slot 0 connected")
+  t.assert_eq_u64(s0.vendor.to_u64, 0x054C, "slot 0 vendor")
+  t.assert_eq_str(s0.name, "Test DualPad", "slot 0 name")
+  t.assert(s0.just_pressed(gp.btn_a) and s0.just_pressed(gp.btn_dpad_left), "slot 0 frame 1 just_pressed A + DpadLeft")
+  t.assert((s0.lx - 1.0.to_f32).fabs() < 0.001.to_f32, "slot 0 custom AbsInfo lx == +1.0")
+  t.assert((s0.ly + 0.5.to_f32).fabs() < 0.001.to_f32, "slot 0 ly == -0.5")
+  t.assert((s0.rt - 1.0.to_f32).fabs() < 0.001.to_f32, "slot 0 custom AbsInfo rt == 1.0")
+
+  s1 = mgr.state(1)
+  t.assert(s1.connected, "slot 1 connected via XInput injection")
+  t.assert(s1.just_pressed(gp.btn_x) and s1.just_pressed(gp.btn_ls), "slot 1 X + LS just_pressed")
+  # Left stick (2000, 1000) is inside 0.15 radial deadzone -> snaps to (0, 0)
+  t.assert(s1.lx == 0.0.to_f32 and s1.ly == 0.0.to_f32, "slot 1 small drift snapped by deadzone")
+  t.assert((s1.rx - 1.0.to_f32).fabs() < 0.001.to_f32, "slot 1 full right stick rx == 1.0")
+  t.assert((s1.rt - 1.0.to_f32).fabs() < 0.001.to_f32, "slot 1 rt == 1.0")
+
+  # Frame 2 on slot 0: release A, center HAT0X, press Y
+  ev_f2 = Array[U8].new()
+  push_evdev_raw(ev_f2, evdev.ev_key, evdev.ev_btn_south, 0)
+  push_evdev_raw(ev_f2, evdev.ev_key, evdev.ev_btn_west, 1)
+  push_evdev_raw(ev_f2, evdev.ev_abs, evdev.ev_abs_hat0x, 0)
+  _ = mgr.feed_evdev_bytes(0, ev_f2.as_slice)
+  mgr.poll()
+
+  s0_f2 = mgr.state(0)
+  t.assert(s0_f2.just_released(gp.btn_a), "slot 0 frame 2 A just_released")
+  t.assert(s0_f2.just_released(gp.btn_dpad_left), "slot 0 frame 2 DpadLeft just_released")
+  t.assert(s0_f2.just_pressed(gp.btn_y), "slot 0 frame 2 Y just_pressed")
+
+  # Frame 2 on slot 1: no new packets, edges clear while held
+  s1_f2 = mgr.state(1)
+  t.assert(s1_f2.is_down(gp.btn_x) and !s1_f2.just_pressed(gp.btn_x), "slot 1 frame 2 X held without re-triggering edge")
+
+  # Rumble on connected virtual slot 0 & slot 1, and clean errors on disconnected/invalid slots
+  t.assert(result.is_ok(mgr.set_rumble(0, 0.75.to_f32, 0.25.to_f32, 300)), "set_rumble virtual slot 0")
+  ev_r = mgr.last_evdev_rumble_packet(0)
+  t.assert_eq_u64(binary.get_u16_le(ev_r.as_slice, 0).to_u64, 0x50, "stored evdev FF_RUMBLE type")
+  t.assert_eq_u64(binary.get_u16_le(ev_r.as_slice, 10).to_u64, 300, "stored evdev duration")
+  xi_v = mgr.last_xinput_vibration_packet(0)
+  t.assert(binary.get_u16_le(xi_v.as_slice, 0) > 49000, "stored XInput left rumble speed")
+
+  t.assert(result.is_err(mgr.set_rumble(2, 0.5.to_f32, 0.5.to_f32, 200)), "disconnected slot rumble rejected")
+  t.assert(result.is_err(mgr.set_rumble(99, 0.5.to_f32, 0.5.to_f32, 200)), "out-of-range slot rumble rejected")
+  t.assert(result.is_err(mgr.feed_evdev_bytes(99, ev_f2.as_slice)), "out-of-range feed_evdev_bytes rejected")
+  t.assert(result.is_err(mgr.feed_xinput_bytes(99, xi_pkt.as_slice)), "out-of-range feed_xinput_bytes rejected")
+
+  t.assert(mgr.disconnect(0), "disconnect slot 0")
+  t.assert(!mgr.state(0).connected, "slot 0 state disconnected after disconnect()")
+end

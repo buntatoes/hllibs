@@ -10,14 +10,17 @@ hl_crypto \- cryptographic hashes, MACs, KDF, AEAD, and CSPRNG helpers for H
 \fBimport "hllibs/hl_crypto" as crypto\fR
 .SH DESCRIPTION
 .B hl_crypto
-provides pure-H cryptographic primitives (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR): FIPS 180-4 SHA-512, RFC 2104 / RFC 4231 HMAC-SHA256 and HMAC-SHA512, RFC 5869 HKDF-SHA256 (up to 8160 output bytes per expand), BLAKE3 256-bit hashing, keyed hashing, and key derivation (single-chunk and multi-chunk Merkle tree), RFC 8439 ChaCha20-Poly1305 AEAD (32-byte key, 12-byte nonce, 16-byte tag with constant-time tag verification), and OS CSPRNG helpers backed by \fIstd/rand\fR.
+provides pure-H cryptographic primitives (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR): FIPS 180-4 SHA-384 and SHA-512, FIPS 202 SHA3-256, SHA3-512, SHAKE128, and SHAKE256, RFC 2104 / RFC 4231 HMAC-SHA256 and HMAC-SHA512, RFC 5869 HKDF-SHA256 and HKDF-SHA512, PBKDF2-HMAC-SHA256 and PBKDF2-HMAC-SHA512, BLAKE3 256-bit hashing, keyed hashing, and key derivation, RFC 8439 ChaCha20-Poly1305 and HChaCha20 / XChaCha20-Poly1305 AEAD, RFC 7748 constant-time X25519 key exchange, and OS CSPRNG helpers backed by \fIstd/rand\fR.
 .SH MODULES
 .TP
 .B hl_crypto
-Top-level re-exports (\fBsha512_hash\fR, \fBsha512_hash_bytes\fR, \fBhmac_sha256\fR, \fBhmac_sha512\fR, \fBhkdf_sha256_extract\fR, \fBhkdf_sha256_expand\fR, \fBhkdf_sha256\fR, \fBblake3_hash\fR, \fBblake3_keyed_hash\fR, \fBblake3_derive_key\fR, \fBseal\fR, \fBopen\fR, \fBconstant_time_eq\fR) and CSPRNG helpers (\fBrandom_bytes\fR, \fBrandom_key32\fR, \fBrandom_nonce12\fR) (\fIsrc/lib.hln\fR).
+Top-level re-exports (\fBsha384_hash*\fR, \fBsha512_hash*\fR, \fBsha3_256*\fR, \fBsha3_512*\fR, \fBshake128\fR, \fBshake256\fR, \fBhmac_sha256\fR, \fBhmac_sha512\fR, \fBhkdf_sha256*\fR, \fBhkdf_sha512*\fR, \fBpbkdf2_hmac_sha256\fR, \fBpbkdf2_hmac_sha512\fR, \fBblake3_*\fR, \fBseal\fR, \fBopen\fR, \fBhchacha20\fR, \fBxchacha20_seal\fR, \fBxchacha20_open\fR, \fBx25519_*\fR, \fBconstant_time_eq\fR) and CSPRNG helpers (\fBrandom_bytes\fR, \fBrandom_key32\fR, \fBrandom_nonce12\fR, \fBrandom_nonce24\fR) (\fIsrc/lib.hln\fR).
 .TP
 .B hl_crypto/sha512
-\fBhash\fR, \fBhash_bytes\fR, \fBhash_str\fR, \fBhash_str_bytes\fR, and \fB@[nogc]\fR streaming \fBSha512State\fR.
+\fBhash\fR, \fBhash_bytes\fR, \fBhash_str\fR, \fBhash_str_bytes\fR, \fBsha384_hash\fR, \fBsha384_hash_bytes\fR, and \fB@[nogc]\fR streaming \fBSha512State\fR.
+.TP
+.B hl_crypto/sha3
+\fBkeccak_f1600\fR, streaming \fBKeccakState\fR, \fBsha3_256*\fR, \fBsha3_512*\fR, \fBshake128\fR, and \fBshake256\fR.
 .TP
 .B hl_crypto/hmac
 \fBhmac_sha256\fR, \fBhmac_sha512\fR, \fBhmac_sha256_hex\fR, \fBhmac_sha512_hex\fR, \fB@[nogc]\fR streaming \fBHmacSha256State\fR, and \fBconstant_time_eq\fR.
@@ -25,11 +28,17 @@ Top-level re-exports (\fBsha512_hash\fR, \fBsha512_hash_bytes\fR, \fBhmac_sha256
 .B hl_crypto/hkdf
 \fBhkdf_sha256_extract\fR, \fBhkdf_sha256_expand\fR, and \fBhkdf_sha256\fR (output length bounded to 255 * 32 = 8160 bytes).
 .TP
+.B hl_crypto/kdf
+\fBhkdf_sha512*\fR, \fBpbkdf2_hmac_sha256\fR, and \fBpbkdf2_hmac_sha512\fR.
+.TP
 .B hl_crypto/blake3
 \fBhash\fR, \fBhash_hex\fR, \fBkeyed_hash\fR, \fBkeyed_hash32\fR, \fBderive_key\fR, and \fB@[nogc]\fR streaming \fBBlake3Hasher\fR.
 .TP
 .B hl_crypto/chacha20_poly1305
-\fBchacha20_block\fR, \fBchacha20_encrypt\fR, \fBPoly1305State\fR, \fBpoly1305_mac\fR, \fBseal\fR, \fBopen\fR, \fBseal_detached\fR, \fBopen_detached\fR, and \fBAeadSealed\fR.
+\fBchacha20_block\fR, \fBchacha20_encrypt\fR, \fBhchacha20\fR, \fBPoly1305State\fR, \fBpoly1305_mac\fR, \fBseal\fR, \fBopen\fR, \fBxchacha20_seal*\fR, \fBxchacha20_open*\fR, \fBseal_detached\fR, \fBopen_detached\fR, and \fBAeadSealed\fR.
+.TP
+.B hl_crypto/x25519
+\fBX25519Keypair\fR, \fBx25519\fR, \fBx25519_public_key\fR, \fBx25519_shared_secret\fR, and \fBx25519_keypair\fR.
 .SH INSTALL
 Pin as a dependency inside an H project (accepts \fBhl_crypto\fR or \fBhl\-crypto\fR):
 .PP

@@ -1,0 +1,1172 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unified dynamic value model, bounds-checked BE/LE byte cursor,
+# pure-H IEEE 754 f16/f32/f64 conversions, and recursion depth guards.
+
+import "std/binary" as binary
+import "std/math" as math
+import "std/result" as result
+
+const default_max_depth: Usize = 256
+
+# --- Pure-H IEEE 754 binary16 / binary32 / binary64 conversions ---
+
+@[nogc]
+def f16_bits_to_f32(half: U16) -> F32
+  sign = ((half.to_u32 >> 15) & 1) << 31
+  exp = (half.to_u32 >> 10) & 0x1F
+  frac = half.to_u32 & 0x3FF
+  if exp == 0
+    if frac == 0
+      return bitcast[F32](sign)
+    end
+    e: U32 = 113
+    m = frac
+    while (m & 0x400) == 0
+      m = m << 1
+      e -= 1
+    end
+    m = m & 0x3FF
+    return bitcast[F32](sign | (e << 23) | (m << 13))
+  end
+  if exp == 0x1F
+    if frac == 0
+      return bitcast[F32](sign | 0x7F800000.to_u32)
+    end
+    return bitcast[F32](sign | 0x7F800000.to_u32 | (frac << 13))
+  end
+  e32 = exp + 112
+  bitcast[F32](sign | (e32 << 23) | (frac << 13))
+end
+
+@[nogc]
+def f16_bits_to_f64(half: U16) -> F64
+  sign = ((half.to_u64 >> 15) & 1) << 63
+  exp = (half.to_u64 >> 10) & 0x1F
+  frac = half.to_u64 & 0x3FF
+  if exp == 0
+    if frac == 0
+      return bitcast[F64](sign)
+    end
+    e: U64 = 1009
+    m = frac
+    while (m & 0x400) == 0
+      m = m << 1
+      e -= 1
+    end
+    m = m & 0x3FF
+    return bitcast[F64](sign | (e << 52) | (m << 42))
+  end
+  if exp == 0x1F
+    if frac == 0
+      return bitcast[F64](sign | 0x7FF0000000000000.to_u64)
+    end
+    return bitcast[F64](sign | 0x7FF0000000000000.to_u64 | (frac << 42))
+  end
+  e64 = exp + 1008
+  bitcast[F64](sign | (e64 << 52) | (frac << 42))
+end
+
+@[nogc]
+def f32_to_f16_bits(x: F32) -> U16
+  u = bitcast[U32](x)
+  sign = ((u >> 16) & 0x8000).to_u16
+  exp = ((u >> 23) & 0xFF).to_i32
+  frac = u & 0x007FFFFF
+  if exp == 0xFF
+    if frac == 0
+      return sign | 0x7C00.to_u16
+    end
+    nan_frac = ((frac >> 13) & 0x3FF).to_u16 | 0x0200.to_u16
+    return sign | 0x7C00.to_u16 | nan_frac
+  end
+  if exp == 0
+    return sign
+  end
+  unb = exp - 127
+  if unb > 15
+    return sign | 0x7C00.to_u16
+  end
+  if unb >= -14
+    e16 = (unb + 15).to_u32
+    mant10 = frac >> 13
+    rem = frac & 0x1FFF
+    if rem > 0x1000 or (rem == 0x1000 and (mant10 & 1) != 0)
+      mant10 += 1
+      if mant10 == 0x400
+        mant10 = 0
+        e16 += 1
+      end
+    end
+    if e16 >= 31
+      return sign | 0x7C00.to_u16
+    end
+    return sign | ((e16 << 10) | mant10).to_u16
+  end
+  if unb >= -25
+    sig = 0x00800000.to_u32 | frac
+    shift = (-14 - unb).to_u32 + 13
+    mant = sig >> shift
+    half_bit = 1.to_u32 << (shift - 1)
+    rem_mask = (1.to_u32 << shift) - 1
+    rem = sig & rem_mask
+    if rem > half_bit or (rem == half_bit and (mant & 1) != 0)
+      mant += 1
+    end
+    return sign | mant.to_u16
+  end
+  sign
+end
+
+@[nogc]
+def f64_to_f16_bits(x: F64) -> U16
+  u = bitcast[U64](x)
+  sign = ((u >> 48) & 0x8000).to_u16
+  exp = ((u >> 52) & 0x7FF).to_i32
+  frac = u & 0x000FFFFFFFFFFFFF.to_u64
+  if exp == 0x7FF
+    if frac == 0
+      return sign | 0x7C00.to_u16
+    end
+    nan_frac = ((frac >> 42) & 0x3FF).to_u16 | 0x0200.to_u16
+    return sign | 0x7C00.to_u16 | nan_frac
+  end
+  if exp == 0
+    return sign
+  end
+  unb = exp - 1023
+  if unb > 15
+    return sign | 0x7C00.to_u16
+  end
+  if unb >= -14
+    e16 = (unb + 15).to_u32
+    mant10 = (frac >> 42).to_u32
+    rem = frac & 0x000003FFFFFFFFFF.to_u64
+    half = 0x0000020000000000.to_u64
+    if rem > half or (rem == half and (mant10 & 1) != 0)
+      mant10 += 1
+      if mant10 == 0x400
+        mant10 = 0
+        e16 += 1
+      end
+    end
+    if e16 >= 31
+      return sign | 0x7C00.to_u16
+    end
+    return sign | ((e16 << 10) | mant10).to_u16
+  end
+  if unb >= -25
+    sig = 0x0010000000000000.to_u64 | frac
+    shift = (-14 - unb).to_u32 + 42
+    mant = (sig >> shift).to_u32
+    half_bit = 1.to_u64 << (shift - 1)
+    rem_mask = (1.to_u64 << shift) - 1
+    rem = sig & rem_mask
+    if rem > half_bit or (rem == half_bit and (mant & 1) != 0)
+      mant += 1
+    end
+    return sign | mant.to_u16
+  end
+  sign
+end
+
+@[nogc]
+def f32_to_f64(x: F32) -> F64
+  x.to_f64
+end
+
+@[nogc]
+def f64_to_f32(x: F64) -> F32
+  x.to_f32
+end
+
+@[nogc]
+def f64_to_f16_exact(x: F64) -> U16?
+  if math.is_nan_f64(x)
+    return 0x7E00.to_u16
+  end
+  h = f64_to_f16_bits(x)
+  rt = f16_bits_to_f64(h)
+  if bitcast[U64](rt) == bitcast[U64](x)
+    return h
+  end
+  nil
+end
+
+@[nogc]
+def f64_to_f32_exact(x: F64) -> U32?
+  if math.is_nan_f64(x)
+    return 0x7FC00000.to_u32
+  end
+  f = x.to_f32
+  u = bitcast[U32](f)
+  rt = f.to_f64
+  if bitcast[U64](rt) == bitcast[U64](x)
+    return u
+  end
+  nil
+end
+
+# --- Dynamic value tree ---
+
+enum WireVal
+  wnil
+  wundefined
+  wsimple(U8)
+  wbool(Bool)
+  wi64(I64)
+  wu64(U64)
+  wnint(U64)
+  wf32(F32)
+  wf64(F64)
+  wstr(String)
+  wbytes(Array[U8])
+  wext(WireExt)
+  wtag(WireTag)
+  warr(Array[WireVal])
+  wmap(Array[WireMapEntry])
+end
+
+class WireExt
+  ext_type: I8
+  data: Array[U8]
+
+  def initialize(@ext_type: I8, @data: Array[U8])
+  end
+end
+
+class WireTag
+  tag: U64
+  val: WireVal
+
+  def initialize(@tag: U64, @val: WireVal)
+  end
+end
+
+class WireMapEntry
+  key: WireVal
+  val: WireVal
+
+  def initialize(@key: WireVal, @val: WireVal)
+  end
+end
+
+class WireMap
+  entries: Array[WireMapEntry]
+
+  def initialize()
+    @entries = Array[WireMapEntry].new()
+  end
+
+  def len() -> Usize
+    @entries.len
+  end
+
+  def put(k: WireVal, v: WireVal) -> Void
+    @entries.push(WireMapEntry.new(k, v))
+  end
+
+  def put_str(k: String, v: WireVal) -> Void
+    @entries.push(WireMapEntry.new(WireVal.wstr(k), v))
+  end
+
+  def put_i64(k: I64, v: WireVal) -> Void
+    @entries.push(WireMapEntry.new(WireVal.wi64(k), v))
+  end
+
+  def get(k: WireVal) -> WireVal?
+    i = @entries.len
+    while i > 0
+      i -= 1
+      if wire_eq(@entries[i].key, k)
+        return @entries[i].val
+      end
+    end
+    nil
+  end
+
+  def get_str(k: String) -> WireVal?
+    self.get(WireVal.wstr(k))
+  end
+
+  def to_val() -> WireVal
+    WireVal.wmap(@entries)
+  end
+end
+
+# --- Constructors ---
+
+def clone_bytes(sl: Slice[U8]) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < sl.len
+    out.push(sl[i])
+    i += 1
+  end
+  out
+end
+
+def slice_to_string_safe(sl: Slice[U8]) -> String
+  if sl.len == 0
+    return ""
+  end
+  String.from_bytes(sl.ptr, sl.len)
+end
+
+def w_nil() -> WireVal
+  WireVal.wnil
+end
+
+def w_undefined() -> WireVal
+  WireVal.wundefined
+end
+
+def w_simple(v: U8) -> WireVal
+  WireVal.wsimple(v)
+end
+
+def w_bool(b: Bool) -> WireVal
+  WireVal.wbool(b)
+end
+
+def w_i64(n: I64) -> WireVal
+  WireVal.wi64(n)
+end
+
+def w_u64(n: U64) -> WireVal
+  WireVal.wu64(n)
+end
+
+def w_nint(n: U64) -> WireVal
+  WireVal.wnint(n)
+end
+
+def w_f32(x: F32) -> WireVal
+  WireVal.wf32(x)
+end
+
+def w_f64(x: F64) -> WireVal
+  WireVal.wf64(x)
+end
+
+def w_str(s: String) -> WireVal
+  WireVal.wstr(s)
+end
+
+def w_bytes(b: Array[U8]) -> WireVal
+  WireVal.wbytes(b)
+end
+
+def w_bytes_slice(s: Slice[U8]) -> WireVal
+  WireVal.wbytes(clone_bytes(s))
+end
+
+def w_ext(ext_type: I8, data: Array[U8]) -> WireVal
+  WireVal.wext(WireExt.new(ext_type, data))
+end
+
+def w_ext_slice(ext_type: I8, data: Slice[U8]) -> WireVal
+  WireVal.wext(WireExt.new(ext_type, clone_bytes(data)))
+end
+
+def w_tag(tag: U64, inner: WireVal) -> WireVal
+  WireVal.wtag(WireTag.new(tag, inner))
+end
+
+def w_arr(items: Array[WireVal]) -> WireVal
+  WireVal.warr(items)
+end
+
+def w_arr_empty() -> Array[WireVal]
+  Array[WireVal].new()
+end
+
+def w_map(entries: Array[WireMapEntry]) -> WireVal
+  WireVal.wmap(entries)
+end
+
+def w_entries_empty() -> Array[WireMapEntry]
+  Array[WireMapEntry].new()
+end
+
+def w_map_from(m: WireMap) -> WireVal
+  WireVal.wmap(m.entries)
+end
+
+def w_entry(key: WireVal, val: WireVal) -> WireMapEntry
+  WireMapEntry.new(key, val)
+end
+
+def w_entry_str(key: String, val: WireVal) -> WireMapEntry
+  WireMapEntry.new(WireVal.wstr(key), val)
+end
+
+# --- Typed accessors ---
+
+def is_nil(v: WireVal) -> Bool
+  match v
+  when .wnil
+    true
+  else
+    false
+  end
+end
+
+def is_undefined(v: WireVal) -> Bool
+  match v
+  when .wundefined
+    true
+  else
+    false
+  end
+end
+
+def as_simple(v: WireVal) -> U8?
+  match v
+  when .wsimple(s)
+    s
+  else
+    nil
+  end
+end
+
+def as_bool(v: WireVal) -> Bool?
+  match v
+  when .wbool(b)
+    b
+  else
+    nil
+  end
+end
+
+def as_i64(v: WireVal) -> I64?
+  match v
+  when .wi64(n)
+    n
+  when .wu64(u)
+    if u <= 0x7FFFFFFFFFFFFFFF.to_u64
+      return u.to_i64
+    end
+    nil
+  when .wnint(u)
+    if u <= 0x7FFFFFFFFFFFFFFF.to_u64
+      return (0.to_u64 - u - 1).to_i64
+    end
+    nil
+  else
+    nil
+  end
+end
+
+def as_u64(v: WireVal) -> U64?
+  match v
+  when .wu64(u)
+    u
+  when .wi64(n)
+    if n >= 0
+      return n.to_u64
+    end
+    nil
+  else
+    nil
+  end
+end
+
+def as_f32(v: WireVal) -> F32?
+  match v
+  when .wf32(f)
+    f
+  else
+    nil
+  end
+end
+
+def as_f64(v: WireVal) -> F64?
+  match v
+  when .wf64(f)
+    f
+  when .wf32(f)
+    f.to_f64
+  when .wi64(n)
+    n.to_f64
+  when .wu64(u)
+    u.to_f64
+  when .wnint(u)
+    -1.0 - u.to_f64
+  else
+    nil
+  end
+end
+
+def as_str(v: WireVal) -> String?
+  match v
+  when .wstr(s)
+    s
+  else
+    nil
+  end
+end
+
+def as_bytes(v: WireVal) -> Array[U8]?
+  match v
+  when .wbytes(b)
+    b
+  else
+    nil
+  end
+end
+
+def as_ext(v: WireVal) -> WireExt?
+  match v
+  when .wext(e)
+    e
+  else
+    nil
+  end
+end
+
+def as_tag(v: WireVal) -> WireTag?
+  match v
+  when .wtag(t)
+    t
+  else
+    nil
+  end
+end
+
+def unwrap_tag(v: WireVal) -> WireVal
+  cur = v
+  guard: Usize = 0
+  while guard < 1024
+    match cur
+    when .wtag(t)
+      cur = t.val
+    else
+      return cur
+    end
+    guard += 1
+  end
+  cur
+end
+
+def as_arr(v: WireVal) -> Array[WireVal]?
+  match v
+  when .warr(xs)
+    xs
+  else
+    nil
+  end
+end
+
+def as_map(v: WireVal) -> Array[WireMapEntry]?
+  match v
+  when .wmap(es)
+    es
+  else
+    nil
+  end
+end
+
+def arr_len(v: WireVal) -> Usize
+  xs = as_arr(v)
+  if xs == nil
+    return 0
+  end
+  xs.len
+end
+
+def arr_get(v: WireVal, idx: Usize) -> WireVal?
+  xs = as_arr(v)
+  if xs == nil or idx >= xs.len
+    return nil
+  end
+  xs[idx]
+end
+
+def map_get_val(v: WireVal, key: WireVal) -> WireVal?
+  es = as_map(v)
+  if es == nil
+    return nil
+  end
+  i = es.len
+  while i > 0
+    i -= 1
+    if wire_eq(es[i].key, key)
+      return es[i].val
+    end
+  end
+  nil
+end
+
+def map_get(v: WireVal, key: String) -> WireVal?
+  map_get_val(v, WireVal.wstr(key))
+end
+
+def map_get_i64_key(v: WireVal, key: I64) -> WireVal?
+  map_get_val(v, WireVal.wi64(key))
+end
+
+def map_get_str(v: WireVal, key: String) -> String?
+  val = map_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_str(val)
+end
+
+def map_get_i64(v: WireVal, key: String) -> I64?
+  val = map_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_i64(val)
+end
+
+def map_get_u64(v: WireVal, key: String) -> U64?
+  val = map_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_u64(val)
+end
+
+def map_get_f64(v: WireVal, key: String) -> F64?
+  val = map_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_f64(val)
+end
+
+def map_get_bool(v: WireVal, key: String) -> Bool?
+  val = map_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_bool(val)
+end
+
+def map_get_bytes(v: WireVal, key: String) -> Array[U8]?
+  val = map_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_bytes(val)
+end
+
+def map_get_arr(v: WireVal, key: String) -> Array[WireVal]?
+  val = map_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_arr(val)
+end
+
+def map_get_map(v: WireVal, key: String) -> Array[WireMapEntry]?
+  val = map_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_map(val)
+end
+
+# --- Deep structural equality ---
+
+@[nogc]
+def slices_equal(a: Slice[U8], b: Slice[U8]) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    if a[i] != b[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def strs_equal(a: String, b: String) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    if a[i] != b[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def wire_int_eq(a: WireVal, b: WireVal) -> Bool
+  match a
+  when .wi64(ai)
+    match b
+    when .wi64(bi)
+      ai == bi
+    when .wu64(bu)
+      ai >= 0 and ai.to_u64 == bu
+    when .wnint(bn)
+      ai < 0 and bn <= 0x7FFFFFFFFFFFFFFF.to_u64 and (0.to_u64 - bn - 1).to_i64 == ai
+    else
+      false
+    end
+  when .wu64(au)
+    match b
+    when .wu64(bu)
+      au == bu
+    when .wi64(bi)
+      bi >= 0 and bi.to_u64 == au
+    else
+      false
+    end
+  when .wnint(an)
+    match b
+    when .wnint(bn)
+      an == bn
+    when .wi64(bi)
+      bi < 0 and an <= 0x7FFFFFFFFFFFFFFF.to_u64 and (0.to_u64 - an - 1).to_i64 == bi
+    else
+      false
+    end
+  else
+    false
+  end
+end
+
+def wire_eq(a: WireVal, b: WireVal) -> Bool
+  match a
+  when .wnil
+    is_nil(b)
+  when .wundefined
+    is_undefined(b)
+  when .wsimple(as_)
+    bs = as_simple(b)
+    bs != nil and as_ == bs
+  when .wbool(ab)
+    bb = as_bool(b)
+    bb != nil and ab == bb
+  when .wi64(_)
+    wire_int_eq(a, b)
+  when .wu64(_)
+    wire_int_eq(a, b)
+  when .wnint(_)
+    wire_int_eq(a, b)
+  when .wf32(af)
+    match b
+    when .wf32(bf)
+      if math.is_nan_f32(af) and math.is_nan_f32(bf)
+        return true
+      end
+      af == bf
+    when .wf64(bf64)
+      af64 = af.to_f64
+      if math.is_nan_f64(af64) and math.is_nan_f64(bf64)
+        return true
+      end
+      af64 == bf64
+    else
+      false
+    end
+  when .wf64(af)
+    match b
+    when .wf64(bf)
+      if math.is_nan_f64(af) and math.is_nan_f64(bf)
+        return true
+      end
+      af == bf
+    when .wf32(bf32)
+      bf64 = bf32.to_f64
+      if math.is_nan_f64(af) and math.is_nan_f64(bf64)
+        return true
+      end
+      af == bf64
+    else
+      false
+    end
+  when .wstr(as_)
+    bs = as_str(b)
+    bs != nil and strs_equal(as_, bs)
+  when .wbytes(ab)
+    bb = as_bytes(b)
+    bb != nil and slices_equal(ab.as_slice, bb.as_slice)
+  when .wext(ae)
+    be = as_ext(b)
+    be != nil and ae.ext_type == be.ext_type and slices_equal(ae.data.as_slice, be.data.as_slice)
+  when .wtag(at)
+    bt = as_tag(b)
+    bt != nil and at.tag == bt.tag and wire_eq(at.val, bt.val)
+  when .warr(axs)
+    bxs = as_arr(b)
+    if bxs == nil or axs.len != bxs.len
+      return false
+    end
+    i: Usize = 0
+    while i < axs.len
+      if !wire_eq(axs[i], bxs[i])
+        return false
+      end
+      i += 1
+    end
+    true
+  when .wmap(aes)
+    bes = as_map(b)
+    if bes == nil or aes.len != bes.len
+      return false
+    end
+    i: Usize = 0
+    while i < aes.len
+      if !wire_eq(aes[i].key, bes[i].key) or !wire_eq(aes[i].val, bes[i].val)
+        return false
+      end
+      i += 1
+    end
+    true
+  end
+end
+
+# --- Bounds-checked BE/LE byte reader & writer with depth guard ---
+
+class WireReader
+  data: Slice[U8]
+  pos: Usize
+  depth: Usize
+  max_depth: Usize
+
+  def initialize(@data: Slice[U8], @max_depth: Usize = default_max_depth)
+    @pos = 0
+    @depth = 0
+  end
+
+  def remaining() -> Usize
+    if @pos >= @data.len
+      return 0
+    end
+    @data.len - @pos
+  end
+
+  def is_eof() -> Bool
+    @pos >= @data.len
+  end
+
+  def position() -> Usize
+    @pos
+  end
+
+  def enter() -> Result[Bool, String]
+    if @depth >= @max_depth
+      return Result[Bool, String].err("maximum nesting depth #{@max_depth} exceeded at offset #{@pos}")
+    end
+    @depth += 1
+    Result[Bool, String].ok(true)
+  end
+
+  def leave() -> Void
+    if @depth > 0
+      @depth -= 1
+    end
+  end
+
+  def peek_u8() -> Result[U8, String]
+    if @pos >= @data.len
+      return Result[U8, String].err("unexpected EOF at offset #{@pos}")
+    end
+    Result[U8, String].ok(@data[@pos])
+  end
+
+  def read_u8() -> Result[U8, String]
+    if @pos >= @data.len
+      return Result[U8, String].err("unexpected EOF at offset #{@pos}")
+    end
+    b = @data[@pos]
+    @pos += 1
+    Result[U8, String].ok(b)
+  end
+
+  def read_i8() -> Result[I8, String]
+    b = self.read_u8()?
+    Result[I8, String].ok(b.to_i8)
+  end
+
+  def read_bytes(n: Usize) -> Result[Slice[U8], String]
+    rem = self.remaining()
+    if n > rem
+      return Result[Slice[U8], String].err("unexpected EOF at offset #{@pos}: need #{n} bytes, have #{rem}")
+    end
+    sl = @data.slice(@pos, @pos + n)
+    @pos += n
+    Result[Slice[U8], String].ok(sl)
+  end
+
+  def read_bytes_array(n: Usize) -> Result[Array[U8], String]
+    sl = self.read_bytes(n)?
+    Result[Array[U8], String].ok(clone_bytes(sl))
+  end
+
+  def skip(n: Usize) -> Result[Bool, String]
+    if n > self.remaining()
+      return Result[Bool, String].err("unexpected EOF at offset #{@pos}: cannot skip #{n} bytes")
+    end
+    @pos += n
+    Result[Bool, String].ok(true)
+  end
+
+  def read_u16_be() -> Result[U16, String]
+    if 2 > self.remaining()
+      return Result[U16, String].err("unexpected EOF reading u16_be at offset #{@pos}")
+    end
+    v = binary.get_u16_be(@data, @pos)
+    @pos += 2
+    Result[U16, String].ok(v)
+  end
+
+  def read_u32_be() -> Result[U32, String]
+    if 4 > self.remaining()
+      return Result[U32, String].err("unexpected EOF reading u32_be at offset #{@pos}")
+    end
+    v = binary.get_u32_be(@data, @pos)
+    @pos += 4
+    Result[U32, String].ok(v)
+  end
+
+  def read_u64_be() -> Result[U64, String]
+    if 8 > self.remaining()
+      return Result[U64, String].err("unexpected EOF reading u64_be at offset #{@pos}")
+    end
+    v = binary.get_u64_be(@data, @pos)
+    @pos += 8
+    Result[U64, String].ok(v)
+  end
+
+  def read_i16_be() -> Result[I16, String]
+    v = self.read_u16_be()?
+    Result[I16, String].ok(v.to_i16)
+  end
+
+  def read_i32_be() -> Result[I32, String]
+    v = self.read_u32_be()?
+    Result[I32, String].ok(v.to_i32)
+  end
+
+  def read_i64_be() -> Result[I64, String]
+    v = self.read_u64_be()?
+    Result[I64, String].ok(v.to_i64)
+  end
+
+  def read_f16_be() -> Result[F64, String]
+    bits = self.read_u16_be()?
+    Result[F64, String].ok(f16_bits_to_f64(bits))
+  end
+
+  def read_f32_be() -> Result[F32, String]
+    bits = self.read_u32_be()?
+    Result[F32, String].ok(bitcast[F32](bits))
+  end
+
+  def read_f64_be() -> Result[F64, String]
+    bits = self.read_u64_be()?
+    Result[F64, String].ok(bitcast[F64](bits))
+  end
+
+  def read_u16_le() -> Result[U16, String]
+    if 2 > self.remaining()
+      return Result[U16, String].err("unexpected EOF reading u16_le at offset #{@pos}")
+    end
+    v = binary.get_u16_le(@data, @pos)
+    @pos += 2
+    Result[U16, String].ok(v)
+  end
+
+  def read_u32_le() -> Result[U32, String]
+    if 4 > self.remaining()
+      return Result[U32, String].err("unexpected EOF reading u32_le at offset #{@pos}")
+    end
+    v = binary.get_u32_le(@data, @pos)
+    @pos += 4
+    Result[U32, String].ok(v)
+  end
+
+  def read_u64_le() -> Result[U64, String]
+    if 8 > self.remaining()
+      return Result[U64, String].err("unexpected EOF reading u64_le at offset #{@pos}")
+    end
+    v = binary.get_u64_le(@data, @pos)
+    @pos += 8
+    Result[U64, String].ok(v)
+  end
+
+  def read_i16_le() -> Result[I16, String]
+    v = self.read_u16_le()?
+    Result[I16, String].ok(v.to_i16)
+  end
+
+  def read_i32_le() -> Result[I32, String]
+    v = self.read_u32_le()?
+    Result[I32, String].ok(v.to_i32)
+  end
+
+  def read_i64_le() -> Result[I64, String]
+    v = self.read_u64_le()?
+    Result[I64, String].ok(v.to_i64)
+  end
+
+  def read_f32_le() -> Result[F32, String]
+    bits = self.read_u32_le()?
+    Result[F32, String].ok(bitcast[F32](bits))
+  end
+
+  def read_f64_le() -> Result[F64, String]
+    bits = self.read_u64_le()?
+    Result[F64, String].ok(bitcast[F64](bits))
+  end
+end
+
+class WireWriter
+  buf: Array[U8]
+  depth: Usize
+  max_depth: Usize
+
+  def initialize(@max_depth: Usize = default_max_depth)
+    @buf = Array[U8].new()
+    @depth = 0
+  end
+
+  def len() -> Usize
+    @buf.len
+  end
+
+  def bytes() -> Array[U8]
+    @buf
+  end
+
+  def as_slice() -> Slice[U8]
+    @buf.as_slice
+  end
+
+  def enter() -> Result[Bool, String]
+    if @depth >= @max_depth
+      return Result[Bool, String].err("maximum nesting depth #{@max_depth} exceeded during encoding")
+    end
+    @depth += 1
+    Result[Bool, String].ok(true)
+  end
+
+  def leave() -> Void
+    if @depth > 0
+      @depth -= 1
+    end
+  end
+
+  def write_u8(b: U8) -> Void
+    @buf.push(b)
+  end
+
+  def write_i8(v: I8) -> Void
+    @buf.push(v.to_u8)
+  end
+
+  def write_bytes(sl: Slice[U8]) -> Void
+    i: Usize = 0
+    while i < sl.len
+      @buf.push(sl[i])
+      i += 1
+    end
+  end
+
+  def write_array(arr: Array[U8]) -> Void
+    self.write_bytes(arr.as_slice)
+  end
+
+  def write_str(s: String) -> Void
+    self.write_bytes(s.slice(0, s.len))
+  end
+
+  def write_u16_be(v: U16) -> Void
+    @buf.push(((v >> 8) & 0xFF).to_u8)
+    @buf.push((v & 0xFF).to_u8)
+  end
+
+  def write_u32_be(v: U32) -> Void
+    @buf.push(((v >> 24) & 0xFF).to_u8)
+    @buf.push(((v >> 16) & 0xFF).to_u8)
+    @buf.push(((v >> 8) & 0xFF).to_u8)
+    @buf.push((v & 0xFF).to_u8)
+  end
+
+  def write_u64_be(v: U64) -> Void
+    self.write_u32_be(((v >> 32) & 0xFFFFFFFF).to_u32)
+    self.write_u32_be((v & 0xFFFFFFFF).to_u32)
+  end
+
+  def write_i16_be(v: I16) -> Void
+    self.write_u16_be(v.to_u16)
+  end
+
+  def write_i32_be(v: I32) -> Void
+    self.write_u32_be(v.to_u32)
+  end
+
+  def write_i64_be(v: I64) -> Void
+    self.write_u64_be(v.to_u64)
+  end
+
+  def write_f16_be(bits: U16) -> Void
+    self.write_u16_be(bits)
+  end
+
+  def write_f32_be(v: F32) -> Void
+    self.write_u32_be(bitcast[U32](v))
+  end
+
+  def write_f64_be(v: F64) -> Void
+    self.write_u64_be(bitcast[U64](v))
+  end
+
+  def write_u16_le(v: U16) -> Void
+    @buf.push((v & 0xFF).to_u8)
+    @buf.push(((v >> 8) & 0xFF).to_u8)
+  end
+
+  def write_u32_le(v: U32) -> Void
+    @buf.push((v & 0xFF).to_u8)
+    @buf.push(((v >> 8) & 0xFF).to_u8)
+    @buf.push(((v >> 16) & 0xFF).to_u8)
+    @buf.push(((v >> 24) & 0xFF).to_u8)
+  end
+
+  def write_u64_le(v: U64) -> Void
+    self.write_u32_le((v & 0xFFFFFFFF).to_u32)
+    self.write_u32_le(((v >> 32) & 0xFFFFFFFF).to_u32)
+  end
+
+  def write_i16_le(v: I16) -> Void
+    self.write_u16_le(v.to_u16)
+  end
+
+  def write_i32_le(v: I32) -> Void
+    self.write_u32_le(v.to_u32)
+  end
+
+  def write_i64_le(v: I64) -> Void
+    self.write_u64_le(v.to_u64)
+  end
+
+  def write_f32_le(v: F32) -> Void
+    self.write_u32_le(bitcast[U32](v))
+  end
+
+  def write_f64_le(v: F64) -> Void
+    self.write_u64_le(bitcast[U64](v))
+  end
+end
+
+def new_writer_at(depth: Usize, max_depth: Usize) -> WireWriter
+  w = WireWriter.new(max_depth)
+  w.depth = depth
+  w
+end

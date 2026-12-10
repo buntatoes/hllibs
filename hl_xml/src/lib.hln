@@ -1,0 +1,1743 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Streaming XML 1.0 tokenizer, DOM tree, entity codec, and serializer for H.
+
+import "std/result" as result
+
+const xml_max_depth: Usize = 512
+
+# --- UTF-8 & XML 1.0 Character Helpers ---
+
+def push_utf8_cp(out: Array[U8], cp: U32) -> Void
+  if cp <= 0x7F
+    out.push(cp.to_u8)
+  elsif cp <= 0x7FF
+    out.push((0xC0 | ((cp >> 6) & 0x1F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  elsif cp <= 0xFFFF
+    out.push((0xE0 | ((cp >> 12) & 0x0F)).to_u8)
+    out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  elsif cp <= 0x10FFFF
+    out.push((0xF0 | ((cp >> 18) & 0x07)).to_u8)
+    out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8)
+    out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+    out.push((0x80 | (cp & 0x3F)).to_u8)
+  else
+    out.push(0xEF)
+    out.push(0xBF)
+    out.push(0xBD)
+  end
+end
+
+def push_str(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+def is_ascii_alpha_byte(c: U8) -> Bool
+  (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+end
+
+def is_ascii_digit_byte(c: U8) -> Bool
+  c >= '0' and c <= '9'
+end
+
+def is_valid_xml_version(v: String) -> Bool
+  if v.len < 3 or v[0] != '1' or v[1] != '.'
+    return false
+  end
+  i: Usize = 2
+  while i < v.len
+    if !is_ascii_digit_byte(v[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def is_valid_xml_encoding(enc: String) -> Bool
+  if enc.len == 0 or !is_ascii_alpha_byte(enc[0])
+    return false
+  end
+  i: Usize = 1
+  while i < enc.len
+    c = enc[i]
+    if !is_ascii_alpha_byte(c) and !is_ascii_digit_byte(c) and c != '.' and c != '_' and c != '-'
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def push_spaces(out: Array[U8], count: I64) -> Void
+  i: I64 = 0
+  while i < count
+    out.push(' ')
+    i += 1
+  end
+end
+
+def is_xml_ws_byte(c: U8) -> Bool
+  c == ' ' or c == '\t' or c == '\n' or c == '\r'
+end
+
+def is_all_xml_ws(s: String) -> Bool
+  i: Usize = 0
+  while i < s.len
+    if !is_xml_ws_byte(s[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def is_valid_xml_char_cp(cp: U64) -> Bool
+  if cp == 0x09 or cp == 0x0A or cp == 0x0D
+    return true
+  end
+  if cp >= 0x20 and cp <= 0xD7FF
+    return true
+  end
+  if cp >= 0xE000 and cp <= 0xFFFD
+    return true
+  end
+  if cp >= 0x10000 and cp <= 0x10FFFF
+    return true
+  end
+  false
+end
+
+struct Utf8Step
+  cp: U32
+  len: Usize
+  valid: Bool
+end
+
+def decode_utf8_at(s: String, pos: Usize) -> Utf8Step
+  if pos >= s.len
+    return Utf8Step.new(0, 0, false)
+  end
+  b0 = s[pos]
+  if b0 < 0x80
+    return Utf8Step.new(b0.to_u32, 1, true)
+  end
+  if b0 >= 0xC2 and b0 <= 0xDF
+    if pos + 1 >= s.len
+      return Utf8Step.new(0, 1, false)
+    end
+    b1 = s[pos + 1]
+    if (b1 & 0xC0) != 0x80
+      return Utf8Step.new(0, 1, false)
+    end
+    cp = ((b0.to_u32 & 0x1F) << 6) | (b1.to_u32 & 0x3F)
+    return Utf8Step.new(cp, 2, true)
+  end
+  if b0 >= 0xE0 and b0 <= 0xEF
+    if pos + 2 >= s.len
+      return Utf8Step.new(0, 1, false)
+    end
+    b1 = s[pos + 1]
+    b2 = s[pos + 2]
+    if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80
+      return Utf8Step.new(0, 1, false)
+    end
+    if b0 == 0xE0 and b1 < 0xA0
+      return Utf8Step.new(0, 1, false)
+    end
+    if b0 == 0xED and b1 > 0x9F
+      return Utf8Step.new(0, 1, false)
+    end
+    cp = ((b0.to_u32 & 0x0F) << 12) | ((b1.to_u32 & 0x3F) << 6) | (b2.to_u32 & 0x3F)
+    return Utf8Step.new(cp, 3, true)
+  end
+  if b0 >= 0xF0 and b0 <= 0xF4
+    if pos + 3 >= s.len
+      return Utf8Step.new(0, 1, false)
+    end
+    b1 = s[pos + 1]
+    b2 = s[pos + 2]
+    b3 = s[pos + 3]
+    if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80
+      return Utf8Step.new(0, 1, false)
+    end
+    if b0 == 0xF0 and b1 < 0x90
+      return Utf8Step.new(0, 1, false)
+    end
+    if b0 == 0xF4 and b1 > 0x8F
+      return Utf8Step.new(0, 1, false)
+    end
+    cp = ((b0.to_u32 & 0x07) << 18) | ((b1.to_u32 & 0x3F) << 12) | ((b2.to_u32 & 0x3F) << 6) | (b3.to_u32 & 0x3F)
+    return Utf8Step.new(cp, 4, true)
+  end
+  Utf8Step.new(0, 1, false)
+end
+
+def is_xml_name_start(cp: U32) -> Bool
+  if cp == ':' or cp == '_'
+    return true
+  end
+  if cp >= 'A'.to_u32 and cp <= 'Z'.to_u32
+    return true
+  end
+  if cp >= 'a'.to_u32 and cp <= 'z'.to_u32
+    return true
+  end
+  if (cp >= 0xC0 and cp <= 0xD6) or (cp >= 0xD8 and cp <= 0xF6) or (cp >= 0xF8 and cp <= 0x2FF)
+    return true
+  end
+  if (cp >= 0x370 and cp <= 0x37D) or (cp >= 0x37F and cp <= 0x1FFF)
+    return true
+  end
+  if cp == 0x200C or cp == 0x200D or (cp >= 0x2070 and cp <= 0x218F)
+    return true
+  end
+  if (cp >= 0x2C00 and cp <= 0x2FEF) or (cp >= 0x3001 and cp <= 0xD7FF)
+    return true
+  end
+  if (cp >= 0xF900 and cp <= 0xFDCF) or (cp >= 0xFDF0 and cp <= 0xFFFD)
+    return true
+  end
+  cp >= 0x10000 and cp <= 0xEFFFF
+end
+
+def is_xml_name_char(cp: U32) -> Bool
+  if is_xml_name_start(cp)
+    return true
+  end
+  if cp == '-' or cp == '.' or (cp >= '0'.to_u32 and cp <= '9'.to_u32)
+    return true
+  end
+  if cp == 0xB7 or (cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x203F and cp <= 0x2040)
+    return true
+  end
+  false
+end
+
+# --- Entity Codec ---
+
+struct EntityStep
+  cp: U32
+  next_pos: Usize
+end
+
+def parse_entity_ref_at(s: String, amp_pos: Usize) -> Result[EntityStep, String]
+  p = amp_pos + 1
+  if p >= s.len
+    return Result[EntityStep, String].err("unterminated entity reference '&'")
+  end
+  semi: Usize = 0
+  found = false
+  i = p
+  while i < s.len
+    c = s[i]
+    if c == ';'
+      semi = i
+      found = true
+      break
+    end
+    if c == '&' or c == '<' or c == '>' or c == '"' or c == '\'' or is_xml_ws_byte(c)
+      return Result[EntityStep, String].err("unterminated entity reference near '&'")
+    end
+    i += 1
+  end
+  if !found
+    return Result[EntityStep, String].err("unterminated entity reference '&'")
+  end
+
+  name = s.slice(p, semi).to_string
+  if name == "amp"
+    return Result[EntityStep, String].ok(EntityStep.new('&'.to_u32, semi + 1))
+  elsif name == "lt"
+    return Result[EntityStep, String].ok(EntityStep.new('<'.to_u32, semi + 1))
+  elsif name == "gt"
+    return Result[EntityStep, String].ok(EntityStep.new('>'.to_u32, semi + 1))
+  elsif name == "quot"
+    return Result[EntityStep, String].ok(EntityStep.new('"'.to_u32, semi + 1))
+  elsif name == "apos"
+    return Result[EntityStep, String].ok(EntityStep.new('\''.to_u32, semi + 1))
+  end
+
+  if name.len >= 2 and name[0] == '#'
+    cp: U64 = 0
+    if name[1] == 'x'
+      if name.len < 3
+        return Result[EntityStep, String].err("empty hexadecimal character reference '&#x;'")
+      end
+      j: Usize = 2
+      while j < name.len
+        ch = name[j]
+        d: U64 = 0
+        if ch >= '0' and ch <= '9'
+          d = (ch - '0').to_u64
+        elsif ch >= 'a' and ch <= 'f'
+          d = (ch - 'a').to_u64 + 10
+        elsif ch >= 'A' and ch <= 'F'
+          d = (ch - 'A').to_u64 + 10
+        else
+          return Result[EntityStep, String].err("invalid hexadecimal character reference '&#{name};'")
+        end
+        cp = cp * 16 + d
+        if cp > 0x10FFFF
+          return Result[EntityStep, String].err("character reference out of Unicode range '&#{name};'")
+        end
+        j += 1
+      end
+    else
+      j: Usize = 1
+      while j < name.len
+        ch = name[j]
+        if ch < '0' or ch > '9'
+          return Result[EntityStep, String].err("invalid decimal character reference '&#{name};'")
+        end
+        cp = cp * 10 + (ch - '0').to_u64
+        if cp > 0x10FFFF
+          return Result[EntityStep, String].err("character reference out of Unicode range '&#{name};'")
+        end
+        j += 1
+      end
+    end
+    if !is_valid_xml_char_cp(cp)
+      return Result[EntityStep, String].err("disallowed XML character reference '&#{name};'")
+    end
+    return Result[EntityStep, String].ok(EntityStep.new(cp.to_u32, semi + 1))
+  end
+
+  Result[EntityStep, String].err("unknown XML entity reference '&#{name};'")
+end
+
+def decode_entities(s: String) -> Result[String, String]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    if s[i] == '&'
+      step = parse_entity_ref_at(s, i)?
+      push_utf8_cp(out, step.cp)
+      i = step.next_pos
+    else
+      out.push(s[i])
+      i += 1
+    end
+  end
+  Result[String, String].ok(out.as_slice.to_string)
+end
+
+def encode_entities(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '&'
+      push_str(out, "&amp;")
+    elsif c == '<'
+      push_str(out, "&lt;")
+    elsif c == '>'
+      push_str(out, "&gt;")
+    elsif c == '"'
+      push_str(out, "&quot;")
+    elsif c == '\''
+      push_str(out, "&apos;")
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def encode_text_into(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '&'
+      push_str(out, "&amp;")
+    elsif c == '<'
+      push_str(out, "&lt;")
+    elsif c == '>'
+      push_str(out, "&gt;")
+    elsif c == '\r'
+      push_str(out, "&#13;")
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+end
+
+def encode_text(s: String) -> String
+  out = Array[U8].new()
+  encode_text_into(out, s)
+  out.as_slice.to_string
+end
+
+def encode_attr_into(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '&'
+      push_str(out, "&amp;")
+    elsif c == '<'
+      push_str(out, "&lt;")
+    elsif c == '>'
+      push_str(out, "&gt;")
+    elsif c == '"'
+      push_str(out, "&quot;")
+    elsif c == '\n'
+      push_str(out, "&#10;")
+    elsif c == '\r'
+      push_str(out, "&#13;")
+    elsif c == '\t'
+      push_str(out, "&#9;")
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+end
+
+def encode_attr(s: String) -> String
+  out = Array[U8].new()
+  encode_attr_into(out, s)
+  out.as_slice.to_string
+end
+
+# --- Streaming Pull Tokenizer ---
+
+enum XmlTokenKind
+  decl
+  pi
+  start_elem
+  end_elem
+  text
+  cdata
+  comment
+  doctype
+  eof
+end
+
+class XmlAttr
+  name: String
+  value: String
+
+  def initialize(@name: String, @value: String)
+  end
+end
+
+class XmlToken
+  kind: XmlTokenKind
+  name: String
+  text: String
+  attrs: Array[XmlAttr]
+  self_closing: Bool
+  line: I64
+  col: I64
+
+  def initialize(
+      @kind: XmlTokenKind,
+      @name: String = "",
+      @text: String = "",
+      @attrs: Array[XmlAttr] = Array[XmlAttr].new(),
+      @self_closing: Bool = false,
+      @line: I64 = 1,
+      @col: I64 = 1
+    )
+  end
+
+  def is_eof() -> Bool
+    @kind == XmlTokenKind.eof
+  end
+
+  def is_start() -> Bool
+    @kind == XmlTokenKind.start_elem
+  end
+
+  def is_end() -> Bool
+    @kind == XmlTokenKind.end_elem
+  end
+
+  def attr(name: String) -> String?
+    i: Usize = 0
+    while i < @attrs.len
+      if @attrs[i].name == name
+        return @attrs[i].value
+      end
+      i += 1
+    end
+    nil
+  end
+end
+
+def is_ascii_ci_xml(s: String) -> Bool
+  if s.len != 3
+    return false
+  end
+  (s[0] == 'x' or s[0] == 'X') and (s[1] == 'm' or s[1] == 'M') and (s[2] == 'l' or s[2] == 'L')
+end
+
+class XmlLexer
+  src: String
+  pos: Usize
+  line: I64
+  col: I64
+  done: Bool
+
+  def initialize(@src: String)
+    @pos = 0
+    @line = 1
+    @col = 1
+    @done = false
+    if @src.len >= 3 and @src[0] == 0xEF and @src[1] == 0xBB and @src[2] == 0xBF
+      @pos = 3
+    end
+  end
+
+  def current_line() -> I64
+    @line
+  end
+
+  def current_col() -> I64
+    @col
+  end
+
+  def is_eof() -> Bool
+    @done or @pos >= @src.len
+  end
+
+  def starts_with_at(lit: String) -> Bool
+    if @pos + lit.len > @src.len
+      return false
+    end
+    i: Usize = 0
+    while i < lit.len
+      if @src[@pos + i] != lit[i]
+        return false
+      end
+      i += 1
+    end
+    true
+  end
+
+  def advance_one() -> U8
+    b = @src[@pos]
+    @pos += 1
+    if b == '\r'
+      if @pos < @src.len and @src[@pos] == '\n'
+        @pos += 1
+      end
+      @line += 1
+      @col = 1
+      return '\n'
+    end
+    if b == '\n'
+      @line += 1
+      @col = 1
+      return '\n'
+    end
+    if (b & 0xC0) != 0x80
+      @col += 1
+    end
+    b
+  end
+
+  def skip_ws() -> Bool
+    skipped = false
+    while @pos < @src.len and is_xml_ws_byte(@src[@pos])
+      _ = self.advance_one()
+      skipped = true
+    end
+    skipped
+  end
+
+  def read_name(ctx: String) -> Result[String, String]
+    start = @pos
+    start_line = @line
+    start_col = @col
+    if @pos >= @src.len
+      return Result[String, String].err("xml: expected #{ctx} name at line #{start_line}, col #{start_col}")
+    end
+    first = decode_utf8_at(@src, @pos)
+    if !first.valid or !is_xml_name_start(first.cp)
+      return Result[String, String].err("xml: invalid #{ctx} name at line #{start_line}, col #{start_col}")
+    end
+    k: Usize = 0
+    while k < first.len
+      _ = self.advance_one()
+      k += 1
+    end
+    while @pos < @src.len
+      step = decode_utf8_at(@src, @pos)
+      if !step.valid
+        return Result[String, String].err("xml: invalid UTF-8 in #{ctx} name at line #{@line}, col #{@col}")
+      end
+      if !is_xml_name_char(step.cp)
+        break
+      end
+      j: Usize = 0
+      while j < step.len
+        _ = self.advance_one()
+        j += 1
+      end
+    end
+    Result[String, String].ok(@src.slice(start, @pos).to_string)
+  end
+
+  def read_xml_char_into(out: Array[U8], ctx: String, normalize_ws_to_space: Bool) -> Result[U8, String]
+    b0 = @src[@pos]
+    if b0 < 0x80
+      if b0 == '\r'
+        @pos += 1
+        if @pos < @src.len and @src[@pos] == '\n'
+          @pos += 1
+        end
+        @line += 1
+        @col = 1
+        emitted: U8 = '\n'
+        if normalize_ws_to_space
+          emitted = ' '
+        end
+        out.push(emitted)
+        return Result[U8, String].ok(emitted)
+      end
+      if b0 == '\n'
+        @pos += 1
+        @line += 1
+        @col = 1
+        emitted: U8 = '\n'
+        if normalize_ws_to_space
+          emitted = ' '
+        end
+        out.push(emitted)
+        return Result[U8, String].ok(emitted)
+      end
+      if b0 == '\t'
+        @pos += 1
+        @col += 1
+        emitted: U8 = '\t'
+        if normalize_ws_to_space
+          emitted = ' '
+        end
+        out.push(emitted)
+        return Result[U8, String].ok(emitted)
+      end
+      if b0 < 0x20
+        return Result[U8, String].err("xml: disallowed control character in #{ctx} at line #{@line}, col #{@col}")
+      end
+      @pos += 1
+      @col += 1
+      out.push(b0)
+      return Result[U8, String].ok(b0)
+    end
+    step = decode_utf8_at(@src, @pos)
+    if !step.valid
+      return Result[U8, String].err("xml: invalid UTF-8 in #{ctx} at line #{@line}, col #{@col}")
+    end
+    if !is_valid_xml_char_cp(step.cp.to_u64)
+      return Result[U8, String].err("xml: disallowed XML character in #{ctx} at line #{@line}, col #{@col}")
+    end
+    j: Usize = 0
+    while j < step.len
+      out.push(@src[@pos + j])
+      j += 1
+    end
+    @pos += step.len
+    @col += 1
+    Result[U8, String].ok(b0)
+  end
+
+  def read_attr_value(attr_name: String) -> Result[String, String]
+    if @pos >= @src.len
+      return Result[String, String].err("xml: expected quoted value for attribute '#{attr_name}' at line #{@line}, col #{@col}")
+    end
+    q = @src[@pos]
+    if q != '"' and q != '\''
+      return Result[String, String].err("xml: attribute '#{attr_name}' value must be quoted at line #{@line}, col #{@col}")
+    end
+    q_line = @line
+    q_col = @col
+    _ = self.advance_one()
+
+    out = Array[U8].new()
+    while @pos < @src.len
+      c = @src[@pos]
+      if c == q
+        _ = self.advance_one()
+        return Result[String, String].ok(out.as_slice.to_string)
+      end
+      if c == '<'
+        return Result[String, String].err("xml: '<' is not allowed inside attribute '#{attr_name}' at line #{@line}, col #{@col}")
+      end
+      if c == '&'
+        ent_line = @line
+        ent_col = @col
+        step = parse_entity_ref_at(@src, @pos)
+        match step
+        when .ok(es)
+          push_utf8_cp(out, es.cp)
+          while @pos < es.next_pos
+            _ = self.advance_one()
+          end
+        when .err(msg)
+          return Result[String, String].err("xml: #{msg} at line #{ent_line}, col #{ent_col}")
+        end
+      else
+        _ = self.read_xml_char_into(out, "attribute '#{attr_name}'", true)?
+      end
+    end
+    Result[String, String].err("xml: unterminated attribute '#{attr_name}' started at line #{q_line}, col #{q_col}")
+  end
+
+  def read_comment(tok_line: I64, tok_col: I64) -> Result[XmlToken, String]
+    _ = self.advance_one()
+    _ = self.advance_one()
+    _ = self.advance_one()
+    _ = self.advance_one()
+    out = Array[U8].new()
+    while @pos < @src.len
+      if self.starts_with_at("-->")
+        _ = self.advance_one()
+        _ = self.advance_one()
+        _ = self.advance_one()
+        return Result[XmlToken, String].ok(
+          XmlToken.new(XmlTokenKind.comment, "", out.as_slice.to_string, Array[XmlAttr].new(), false, tok_line, tok_col)
+        )
+      end
+      if self.starts_with_at("--")
+        return Result[XmlToken, String].err("xml: '--' is not allowed inside comment at line #{@line}, col #{@col}")
+      end
+      _ = self.read_xml_char_into(out, "comment", false)?
+    end
+    Result[XmlToken, String].err("xml: unterminated comment started at line #{tok_line}, col #{tok_col}")
+  end
+
+  def read_cdata(tok_line: I64, tok_col: I64) -> Result[XmlToken, String]
+    i: Usize = 0
+    while i < 9
+      _ = self.advance_one()
+      i += 1
+    end
+    out = Array[U8].new()
+    while @pos < @src.len
+      if self.starts_with_at("]]>")
+        _ = self.advance_one()
+        _ = self.advance_one()
+        _ = self.advance_one()
+        return Result[XmlToken, String].ok(
+          XmlToken.new(XmlTokenKind.cdata, "", out.as_slice.to_string, Array[XmlAttr].new(), false, tok_line, tok_col)
+        )
+      end
+      _ = self.read_xml_char_into(out, "CDATA section", false)?
+    end
+    Result[XmlToken, String].err("xml: unterminated CDATA section started at line #{tok_line}, col #{tok_col}")
+  end
+
+  def read_doctype(tok_line: I64, tok_col: I64) -> Result[XmlToken, String]
+    i: Usize = 0
+    while i < 9
+      _ = self.advance_one()
+      i += 1
+    end
+    if !self.skip_ws()
+      return Result[XmlToken, String].err("xml: expected whitespace after <!DOCTYPE at line #{@line}, col #{@col}")
+    end
+    doc_name = self.read_name("DOCTYPE")?
+    out = Array[U8].new()
+    push_str(out, doc_name)
+    had_ws_after_name = self.skip_ws()
+    if @pos < @src.len and @src[@pos] != '>' and @src[@pos] != '[' and !had_ws_after_name
+      return Result[XmlToken, String].err("xml: expected whitespace after DOCTYPE name '#{doc_name}' at line #{@line}, col #{@col}")
+    end
+    if had_ws_after_name and @pos < @src.len and @src[@pos] != '>'
+      out.push(' ')
+    end
+
+    in_subset = false
+    saw_subset = false
+    quote: U8 = 0
+    while @pos < @src.len
+      if quote != 0
+        c = self.read_xml_char_into(out, "DOCTYPE", false)?
+        if c == quote
+          quote = 0
+        end
+        next
+      end
+      if in_subset and self.starts_with_at("<!--")
+        j: Usize = 0
+        while j < 4
+          out.push(self.advance_one())
+          j += 1
+        end
+        closed_c = false
+        while @pos < @src.len
+          if self.starts_with_at("-->")
+            out.push(self.advance_one())
+            out.push(self.advance_one())
+            out.push(self.advance_one())
+            closed_c = true
+            break
+          end
+          if self.starts_with_at("--")
+            return Result[XmlToken, String].err("xml: '--' is not allowed inside DOCTYPE comment at line #{@line}, col #{@col}")
+          end
+          _ = self.read_xml_char_into(out, "DOCTYPE comment", false)?
+        end
+        if !closed_c
+          return Result[XmlToken, String].err("xml: unterminated comment inside DOCTYPE at line #{tok_line}, col #{tok_col}")
+        end
+        next
+      end
+      if in_subset and self.starts_with_at("<?")
+        out.push(self.advance_one())
+        out.push(self.advance_one())
+        pi_target = self.read_name("processing instruction target")?
+        if is_ascii_ci_xml(pi_target)
+          return Result[XmlToken, String].err("xml: reserved processing instruction target '#{pi_target}' inside DOCTYPE at line #{@line}, col #{@col}")
+        end
+        push_str(out, pi_target)
+        closed_p = false
+        if self.starts_with_at("?>")
+          out.push(self.advance_one())
+          out.push(self.advance_one())
+          closed_p = true
+        else
+          if !self.skip_ws()
+            return Result[XmlToken, String].err("xml: expected whitespace after PI target '#{pi_target}' inside DOCTYPE at line #{@line}, col #{@col}")
+          end
+          out.push(' ')
+          while @pos < @src.len
+            if self.starts_with_at("?>")
+              out.push(self.advance_one())
+              out.push(self.advance_one())
+              closed_p = true
+              break
+            end
+            _ = self.read_xml_char_into(out, "DOCTYPE processing instruction", false)?
+          end
+        end
+        if !closed_p
+          return Result[XmlToken, String].err("xml: unterminated processing instruction inside DOCTYPE at line #{tok_line}, col #{tok_col}")
+        end
+        next
+      end
+      c = @src[@pos]
+      if saw_subset
+        if is_xml_ws_byte(c)
+          _ = self.read_xml_char_into(out, "DOCTYPE", false)?
+          next
+        end
+        if c == '>'
+          _ = self.advance_one()
+          return Result[XmlToken, String].ok(
+            XmlToken.new(XmlTokenKind.doctype, "DOCTYPE", out.as_slice.to_string, Array[XmlAttr].new(), false, tok_line, tok_col)
+          )
+        end
+        return Result[XmlToken, String].err("xml: unexpected token after DOCTYPE internal subset at line #{@line}, col #{@col}")
+      end
+      if c == '"' or c == '\''
+        quote = c
+        _ = self.read_xml_char_into(out, "DOCTYPE", false)?
+      elsif c == '['
+        if in_subset
+          return Result[XmlToken, String].err("xml: unexpected '[' inside DOCTYPE internal subset at line #{@line}, col #{@col}")
+        end
+        in_subset = true
+        _ = self.read_xml_char_into(out, "DOCTYPE", false)?
+      elsif c == ']'
+        if !in_subset
+          return Result[XmlToken, String].err("xml: unexpected ']' in DOCTYPE at line #{@line}, col #{@col}")
+        end
+        in_subset = false
+        saw_subset = true
+        _ = self.read_xml_char_into(out, "DOCTYPE", false)?
+      elsif c == '>' and !in_subset
+        _ = self.advance_one()
+        return Result[XmlToken, String].ok(
+          XmlToken.new(XmlTokenKind.doctype, "DOCTYPE", out.as_slice.to_string, Array[XmlAttr].new(), false, tok_line, tok_col)
+        )
+      else
+        _ = self.read_xml_char_into(out, "DOCTYPE", false)?
+      end
+    end
+    Result[XmlToken, String].err("xml: unterminated DOCTYPE started at line #{tok_line}, col #{tok_col}")
+  end
+
+  def read_decl_literal(attr_name: String) -> Result[String, String]
+    if @pos >= @src.len
+      return Result[String, String].err("xml: expected quoted value for '#{attr_name}' in XML declaration at line #{@line}, col #{@col}")
+    end
+    q = @src[@pos]
+    if q != '"' and q != '\''
+      return Result[String, String].err("xml: XML declaration '#{attr_name}' value must be quoted at line #{@line}, col #{@col}")
+    end
+    q_line = @line
+    q_col = @col
+    _ = self.advance_one()
+    out = Array[U8].new()
+    while @pos < @src.len
+      c = @src[@pos]
+      if c == q
+        _ = self.advance_one()
+        return Result[String, String].ok(out.as_slice.to_string)
+      end
+      _ = self.read_xml_char_into(out, "XML declaration '#{attr_name}'", false)?
+    end
+    Result[String, String].err("xml: unterminated '#{attr_name}' in XML declaration started at line #{q_line}, col #{q_col}")
+  end
+
+  def read_xml_decl(tok_line: I64, tok_col: I64) -> Result[XmlToken, String]
+    attrs = Array[XmlAttr].new()
+    stage: I32 = 0
+    while @pos < @src.len
+      had_ws = self.skip_ws()
+      if self.starts_with_at("?>")
+        _ = self.advance_one()
+        _ = self.advance_one()
+        if stage == 0
+          return Result[XmlToken, String].err("xml: XML declaration missing required 'version' attribute at line #{tok_line}, col #{tok_col}")
+        end
+        return Result[XmlToken, String].ok(
+          XmlToken.new(XmlTokenKind.decl, "xml", "", attrs, false, tok_line, tok_col)
+        )
+      end
+      if !had_ws
+        return Result[XmlToken, String].err("xml: expected whitespace before attribute in XML declaration at line #{@line}, col #{@col}")
+      end
+      attr_line = @line
+      attr_col = @col
+      name = self.read_name("attribute")?
+      if name == "version"
+        if stage != 0
+          return Result[XmlToken, String].err("xml: duplicate or misplaced attribute 'version' in XML declaration at line #{attr_line}, col #{attr_col}")
+        end
+      elsif name == "encoding"
+        if stage == 0
+          return Result[XmlToken, String].err("xml: XML declaration missing required 'version' attribute before 'encoding' at line #{attr_line}, col #{attr_col}")
+        end
+        if stage >= 2
+          return Result[XmlToken, String].err("xml: duplicate or misplaced attribute 'encoding' in XML declaration at line #{attr_line}, col #{attr_col}")
+        end
+      elsif name == "standalone"
+        if stage == 0
+          return Result[XmlToken, String].err("xml: XML declaration missing required 'version' attribute before 'standalone' at line #{attr_line}, col #{attr_col}")
+        end
+        if stage >= 3
+          return Result[XmlToken, String].err("xml: duplicate attribute 'standalone' in XML declaration at line #{attr_line}, col #{attr_col}")
+        end
+      else
+        return Result[XmlToken, String].err("xml: unknown attribute '#{name}' in XML declaration at line #{attr_line}, col #{attr_col}")
+      end
+      _ = self.skip_ws()
+      if @pos >= @src.len or @src[@pos] != '='
+        return Result[XmlToken, String].err("xml: expected '=' after '#{name}' in XML declaration at line #{@line}, col #{@col}")
+      end
+      _ = self.advance_one()
+      _ = self.skip_ws()
+      val = self.read_decl_literal(name)?
+      if name == "version"
+        if !is_valid_xml_version(val)
+          return Result[XmlToken, String].err("xml: invalid XML version '#{val}' in XML declaration at line #{attr_line}, col #{attr_col}")
+        end
+        stage = 1
+      elsif name == "encoding"
+        if !is_valid_xml_encoding(val)
+          return Result[XmlToken, String].err("xml: invalid encoding name '#{val}' in XML declaration at line #{attr_line}, col #{attr_col}")
+        end
+        stage = 2
+      elsif name == "standalone"
+        if val != "yes" and val != "no"
+          return Result[XmlToken, String].err("xml: XML declaration standalone must be 'yes' or 'no' at line #{attr_line}, col #{attr_col}")
+        end
+        stage = 3
+      end
+      attrs.push(XmlAttr.new(name, val))
+    end
+    Result[XmlToken, String].err("xml: unterminated XML declaration started at line #{tok_line}, col #{tok_col}")
+  end
+
+  def read_pi(tok_line: I64, tok_col: I64) -> Result[XmlToken, String]
+    _ = self.advance_one()
+    _ = self.advance_one()
+    target = self.read_name("processing instruction target")?
+    if target == "xml"
+      return self.read_xml_decl(tok_line, tok_col)
+    end
+    if is_ascii_ci_xml(target)
+      return Result[XmlToken, String].err("xml: reserved processing instruction target '#{target}' at line #{tok_line}, col #{tok_col}")
+    end
+    if self.starts_with_at("?>")
+      _ = self.advance_one()
+      _ = self.advance_one()
+      return Result[XmlToken, String].ok(
+        XmlToken.new(XmlTokenKind.pi, target, "", Array[XmlAttr].new(), false, tok_line, tok_col)
+      )
+    end
+    if !self.skip_ws()
+      return Result[XmlToken, String].err("xml: expected whitespace after PI target '#{target}' at line #{@line}, col #{@col}")
+    end
+    out = Array[U8].new()
+    while @pos < @src.len
+      if self.starts_with_at("?>")
+        _ = self.advance_one()
+        _ = self.advance_one()
+        return Result[XmlToken, String].ok(
+          XmlToken.new(XmlTokenKind.pi, target, out.as_slice.to_string, Array[XmlAttr].new(), false, tok_line, tok_col)
+        )
+      end
+      _ = self.read_xml_char_into(out, "processing instruction", false)?
+    end
+    Result[XmlToken, String].err("xml: unterminated processing instruction '<?#{target}' started at line #{tok_line}, col #{tok_col}")
+  end
+
+  def read_end_elem(tok_line: I64, tok_col: I64) -> Result[XmlToken, String]
+    _ = self.advance_one()
+    _ = self.advance_one()
+    name = self.read_name("closing tag")?
+    _ = self.skip_ws()
+    if @pos >= @src.len or @src[@pos] != '>'
+      return Result[XmlToken, String].err("xml: malformed closing tag </#{name}> at line #{@line}, col #{@col}")
+    end
+    _ = self.advance_one()
+    Result[XmlToken, String].ok(
+      XmlToken.new(XmlTokenKind.end_elem, name, "", Array[XmlAttr].new(), false, tok_line, tok_col)
+    )
+  end
+
+  def read_start_elem(tok_line: I64, tok_col: I64) -> Result[XmlToken, String]
+    _ = self.advance_one()
+    name = self.read_name("tag")?
+    attrs = Array[XmlAttr].new()
+    while @pos < @src.len
+      had_ws = self.skip_ws()
+      if @pos >= @src.len
+        return Result[XmlToken, String].err("xml: unterminated start tag <#{name}> started at line #{tok_line}, col #{tok_col}")
+      end
+      if @src[@pos] == '>'
+        _ = self.advance_one()
+        return Result[XmlToken, String].ok(
+          XmlToken.new(XmlTokenKind.start_elem, name, "", attrs, false, tok_line, tok_col)
+        )
+      end
+      if self.starts_with_at("/>")
+        _ = self.advance_one()
+        _ = self.advance_one()
+        return Result[XmlToken, String].ok(
+          XmlToken.new(XmlTokenKind.start_elem, name, "", attrs, true, tok_line, tok_col)
+        )
+      end
+      if !had_ws
+        return Result[XmlToken, String].err("xml: expected whitespace before attribute on <#{name}> at line #{@line}, col #{@col}")
+      end
+      attr_line = @line
+      attr_col = @col
+      attr_name = self.read_name("attribute")?
+      i: Usize = 0
+      while i < attrs.len
+        if attrs[i].name == attr_name
+          return Result[XmlToken, String].err("xml: duplicate attribute '#{attr_name}' on <#{name}> at line #{attr_line}, col #{attr_col}")
+        end
+        i += 1
+      end
+      _ = self.skip_ws()
+      if @pos >= @src.len or @src[@pos] != '='
+        return Result[XmlToken, String].err("xml: expected '=' after attribute '#{attr_name}' at line #{@line}, col #{@col}")
+      end
+      _ = self.advance_one()
+      _ = self.skip_ws()
+      val = self.read_attr_value(attr_name)?
+      attrs.push(XmlAttr.new(attr_name, val))
+    end
+    Result[XmlToken, String].err("xml: unterminated start tag <#{name}> started at line #{tok_line}, col #{tok_col}")
+  end
+
+  def read_text(tok_line: I64, tok_col: I64) -> Result[XmlToken, String]
+    out = Array[U8].new()
+    while @pos < @src.len and @src[@pos] != '<'
+      if self.starts_with_at("]]>")
+        return Result[XmlToken, String].err("xml: ']]>' is not allowed in text content at line #{@line}, col #{@col}")
+      end
+      if @src[@pos] == '&'
+        ent_line = @line
+        ent_col = @col
+        step = parse_entity_ref_at(@src, @pos)
+        match step
+        when .ok(es)
+          push_utf8_cp(out, es.cp)
+          while @pos < es.next_pos
+            _ = self.advance_one()
+          end
+        when .err(msg)
+          return Result[XmlToken, String].err("xml: #{msg} at line #{ent_line}, col #{ent_col}")
+        end
+      else
+        _ = self.read_xml_char_into(out, "text content", false)?
+      end
+    end
+    Result[XmlToken, String].ok(
+      XmlToken.new(XmlTokenKind.text, "", out.as_slice.to_string, Array[XmlAttr].new(), false, tok_line, tok_col)
+    )
+  end
+
+  def next_token() -> Result[XmlToken, String]
+    if @pos >= @src.len
+      @done = true
+      return Result[XmlToken, String].ok(
+        XmlToken.new(XmlTokenKind.eof, "", "", Array[XmlAttr].new(), false, @line, @col)
+      )
+    end
+    tok_line = @line
+    tok_col = @col
+    if @src[@pos] != '<'
+      return self.read_text(tok_line, tok_col)
+    end
+    if self.starts_with_at("<!--")
+      return self.read_comment(tok_line, tok_col)
+    end
+    if self.starts_with_at("<![CDATA[")
+      return self.read_cdata(tok_line, tok_col)
+    end
+    if self.starts_with_at("<!DOCTYPE")
+      return self.read_doctype(tok_line, tok_col)
+    end
+    if self.starts_with_at("<!")
+      return Result[XmlToken, String].err("xml: invalid declaration at line #{tok_line}, col #{tok_col}")
+    end
+    if self.starts_with_at("<?")
+      return self.read_pi(tok_line, tok_col)
+    end
+    if self.starts_with_at("</")
+      return self.read_end_elem(tok_line, tok_col)
+    end
+    self.read_start_elem(tok_line, tok_col)
+  end
+end
+
+# --- DOM Tree ---
+
+enum XmlNodeKind
+  element
+  text
+  cdata
+  comment
+  pi
+end
+
+class XmlNode
+  kind: XmlNodeKind
+  tag: String
+  attrs: Array[XmlAttr]
+  children: Array[XmlNode]
+  text: String
+
+  def initialize(
+      @kind: XmlNodeKind = XmlNodeKind.element,
+      @tag: String = "",
+      @attrs: Array[XmlAttr] = Array[XmlAttr].new(),
+      @children: Array[XmlNode] = Array[XmlNode].new(),
+      @text: String = ""
+    )
+  end
+
+  def is_element() -> Bool
+    @kind == XmlNodeKind.element
+  end
+
+  def is_text() -> Bool
+    @kind == XmlNodeKind.text
+  end
+
+  def is_cdata() -> Bool
+    @kind == XmlNodeKind.cdata
+  end
+
+  def is_comment() -> Bool
+    @kind == XmlNodeKind.comment
+  end
+
+  def is_pi() -> Bool
+    @kind == XmlNodeKind.pi
+  end
+
+  def attr(name: String) -> String?
+    i: Usize = 0
+    while i < @attrs.len
+      if @attrs[i].name == name
+        return @attrs[i].value
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def has_attr(name: String) -> Bool
+    self.attr(name) != nil
+  end
+
+  def set_attr(name: String, value: String) -> Void
+    i: Usize = 0
+    while i < @attrs.len
+      if @attrs[i].name == name
+        @attrs[i].value = value
+        return
+      end
+      i += 1
+    end
+    @attrs.push(XmlAttr.new(name, value))
+  end
+
+  def add_child(node: XmlNode) -> Void
+    @children.push(node)
+  end
+
+  def add_text(s: String) -> Void
+    @children.push(XmlNode.new(XmlNodeKind.text, "", Array[XmlAttr].new(), Array[XmlNode].new(), s))
+  end
+
+  def child(tag: String) -> XmlNode?
+    i: Usize = 0
+    while i < @children.len
+      ch = @children[i]
+      if ch.kind == XmlNodeKind.element and ch.tag == tag
+        return ch
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def children_named(tag: String) -> Array[XmlNode]
+    out = Array[XmlNode].new()
+    i: Usize = 0
+    while i < @children.len
+      ch = @children[i]
+      if ch.kind == XmlNodeKind.element and ch.tag == tag
+        out.push(ch)
+      end
+      i += 1
+    end
+    out
+  end
+
+  def find_all_into(tag: String, out: Array[XmlNode]) -> Void
+    i: Usize = 0
+    while i < @children.len
+      ch = @children[i]
+      if ch.kind == XmlNodeKind.element
+        if ch.tag == tag
+          out.push(ch)
+        end
+        ch.find_all_into(tag, out)
+      end
+      i += 1
+    end
+  end
+
+  def find_all(tag: String) -> Array[XmlNode]
+    out = Array[XmlNode].new()
+    self.find_all_into(tag, out)
+    out
+  end
+
+  def collect_text_into(out: Array[U8]) -> Void
+    if @kind == XmlNodeKind.text or @kind == XmlNodeKind.cdata
+      push_str(out, @text)
+      return
+    end
+    if @kind != XmlNodeKind.element
+      return
+    end
+    if @children.len == 0 and @text.len > 0
+      push_str(out, @text)
+      return
+    end
+    i: Usize = 0
+    while i < @children.len
+      @children[i].collect_text_into(out)
+      i += 1
+    end
+  end
+
+  def text_content() -> String
+    out = Array[U8].new()
+    self.collect_text_into(out)
+    out.as_slice.to_string
+  end
+end
+
+def element(tag: String) -> XmlNode
+  XmlNode.new(XmlNodeKind.element, tag, Array[XmlAttr].new(), Array[XmlNode].new(), "")
+end
+
+def text_node(text: String) -> XmlNode
+  XmlNode.new(XmlNodeKind.text, "", Array[XmlAttr].new(), Array[XmlNode].new(), text)
+end
+
+def cdata_node(text: String) -> XmlNode
+  XmlNode.new(XmlNodeKind.cdata, "", Array[XmlAttr].new(), Array[XmlNode].new(), text)
+end
+
+def comment_node(text: String) -> XmlNode
+  XmlNode.new(XmlNodeKind.comment, "", Array[XmlAttr].new(), Array[XmlNode].new(), text)
+end
+
+def pi_node(target: String, data: String = "") -> XmlNode
+  XmlNode.new(XmlNodeKind.pi, target, Array[XmlAttr].new(), Array[XmlNode].new(), data)
+end
+
+class XmlDoc
+  version: String
+  encoding: String
+  standalone: String
+  has_decl: Bool
+  prologue: Array[XmlNode]
+  root: XmlNode
+  epilogue: Array[XmlNode]
+
+  def initialize(
+      @root: XmlNode,
+      @version: String = "1.0",
+      @encoding: String = "",
+      @standalone: String = "",
+      @has_decl: Bool = false
+    )
+    @prologue = Array[XmlNode].new()
+    @epilogue = Array[XmlNode].new()
+  end
+
+  def attr(name: String) -> String?
+    @root.attr(name)
+  end
+
+  def child(tag: String) -> XmlNode?
+    @root.child(tag)
+  end
+
+  def children_named(tag: String) -> Array[XmlNode]
+    @root.children_named(tag)
+  end
+
+  def find_all(tag: String) -> Array[XmlNode]
+    out = Array[XmlNode].new()
+    if @root.kind == XmlNodeKind.element and @root.tag == tag
+      out.push(@root)
+    end
+    @root.find_all_into(tag, out)
+    out
+  end
+
+  def text_content() -> String
+    @root.text_content()
+  end
+end
+
+def parse(src: String) -> Result[XmlDoc, String]
+  lex = XmlLexer.new(src)
+  stack = Array[XmlNode].new()
+  open_lines = Array[I64].new()
+  open_cols = Array[I64].new()
+
+  has_decl = false
+  version = "1.0"
+  encoding = ""
+  standalone = ""
+  saw_doctype = false
+  saw_non_decl = false
+  has_root = false
+  root_node: XmlNode? = nil
+  prologue = Array[XmlNode].new()
+  epilogue = Array[XmlNode].new()
+
+  while true
+    tok = lex.next_token()?
+    match tok.kind
+    when .eof
+      break
+    when .decl
+      if saw_non_decl or has_root or has_decl or tok.line != 1 or tok.col != 1
+        return Result[XmlDoc, String].err(
+          "xml: XML declaration must appear at start of document (line #{tok.line}, col #{tok.col})"
+        )
+      end
+      has_decl = true
+      v = tok.attr("version")
+      if v != nil
+        version = v
+      end
+      enc = tok.attr("encoding")
+      if enc != nil
+        encoding = enc
+      end
+      sa = tok.attr("standalone")
+      if sa != nil
+        standalone = sa
+      end
+    when .doctype
+      saw_non_decl = true
+      if stack.len > 0 or has_root or saw_doctype
+        return Result[XmlDoc, String].err("xml: misplaced or duplicate DOCTYPE at line #{tok.line}, col #{tok.col}")
+      end
+      saw_doctype = true
+    when .pi
+      saw_non_decl = true
+      n = pi_node(tok.name, tok.text)
+      if stack.len > 0
+        stack[stack.len - 1].add_child(n)
+      elsif !has_root
+        prologue.push(n)
+      else
+        epilogue.push(n)
+      end
+    when .comment
+      saw_non_decl = true
+      n = comment_node(tok.text)
+      if stack.len > 0
+        stack[stack.len - 1].add_child(n)
+      elsif !has_root
+        prologue.push(n)
+      else
+        epilogue.push(n)
+      end
+    when .text
+      saw_non_decl = true
+      if stack.len == 0
+        if !is_all_xml_ws(tok.text)
+          return Result[XmlDoc, String].err("xml: character data outside root element at line #{tok.line}, col #{tok.col}")
+        end
+      else
+        parent = stack[stack.len - 1]
+        if parent.children.len > 0 and parent.children[parent.children.len - 1].kind == XmlNodeKind.text
+          prev = parent.children[parent.children.len - 1]
+          prev.text = prev.text + tok.text
+        else
+          parent.add_child(text_node(tok.text))
+        end
+      end
+    when .cdata
+      saw_non_decl = true
+      if stack.len == 0
+        return Result[XmlDoc, String].err("xml: CDATA section outside root element at line #{tok.line}, col #{tok.col}")
+      end
+      stack[stack.len - 1].add_child(cdata_node(tok.text))
+    when .start_elem
+      saw_non_decl = true
+      if stack.len == 0 and has_root
+        return Result[XmlDoc, String].err("xml: multiple root elements (<#{tok.name}>) at line #{tok.line}, col #{tok.col}")
+      end
+      if stack.len >= xml_max_depth
+        return Result[XmlDoc, String].err("xml: maximum nesting depth (#{xml_max_depth}) exceeded at line #{tok.line}, col #{tok.col}")
+      end
+      elem = XmlNode.new(XmlNodeKind.element, tok.name, tok.attrs, Array[XmlNode].new(), "")
+      if stack.len > 0
+        stack[stack.len - 1].add_child(elem)
+      else
+        has_root = true
+        root_node = elem
+      end
+      if !tok.self_closing
+        stack.push(elem)
+        open_lines.push(tok.line)
+        open_cols.push(tok.col)
+      end
+    when .end_elem
+      saw_non_decl = true
+      if stack.len == 0
+        return Result[XmlDoc, String].err("xml: unexpected closing tag </#{tok.name}> at line #{tok.line}, col #{tok.col}")
+      end
+      top = stack[stack.len - 1]
+      ol = open_lines[open_lines.len - 1]
+      oc = open_cols[open_cols.len - 1]
+      if top.tag != tok.name
+        return Result[XmlDoc, String].err(
+          "xml: mismatched closing tag </#{tok.name}> at line #{tok.line}, col #{tok.col}; expected </#{top.tag}> (opened at line #{ol}, col #{oc})"
+        )
+      end
+      _ = stack.pop()
+      _ = open_lines.pop()
+      _ = open_cols.pop()
+    end
+  end
+
+  if stack.len > 0
+    top = stack[stack.len - 1]
+    ol = open_lines[open_lines.len - 1]
+    oc = open_cols[open_cols.len - 1]
+    return Result[XmlDoc, String].err("xml: unclosed tag <#{top.tag}> opened at line #{ol}, col #{oc}")
+  end
+  if !has_root or root_node == nil
+    return Result[XmlDoc, String].err("xml: missing root element")
+  end
+
+  doc = XmlDoc.new(root_node, version, encoding, standalone, has_decl)
+  doc.prologue = prologue
+  doc.epilogue = epilogue
+  Result[XmlDoc, String].ok(doc)
+end
+
+# --- Serializer ---
+
+def emit_cdata(out: Array[U8], data: String) -> Void
+  push_str(out, "<![CDATA[")
+  i: Usize = 0
+  while i < data.len
+    if i + 2 < data.len and data[i] == ']' and data[i + 1] == ']' and data[i + 2] == '>'
+      push_str(out, "]]]]><![CDATA[>")
+      i += 3
+    else
+      out.push(data[i])
+      i += 1
+    end
+  end
+  push_str(out, "]]>")
+end
+
+def emit_comment(out: Array[U8], data: String) -> Void
+  push_str(out, "<!--")
+  push_str(out, data)
+  push_str(out, "-->")
+end
+
+def emit_pi(out: Array[U8], target: String, data: String) -> Void
+  push_str(out, "<?")
+  push_str(out, target)
+  if data.len > 0
+    out.push(' ')
+    push_str(out, data)
+  end
+  push_str(out, "?>")
+end
+
+def emit_attrs(out: Array[U8], attrs: Array[XmlAttr]) -> Void
+  i: Usize = 0
+  while i < attrs.len
+    out.push(' ')
+    push_str(out, attrs[i].name)
+    push_str(out, "=\"")
+    encode_attr_into(out, attrs[i].value)
+    out.push('"')
+    i += 1
+  end
+end
+
+def emit_decl(out: Array[U8], doc: XmlDoc) -> Void
+  ver = doc.version
+  if ver.len == 0
+    ver = "1.0"
+  end
+  push_str(out, "<?xml version=\"")
+  encode_attr_into(out, ver)
+  out.push('"')
+  if doc.encoding.len > 0
+    push_str(out, " encoding=\"")
+    encode_attr_into(out, doc.encoding)
+    out.push('"')
+  end
+  if doc.standalone.len > 0
+    push_str(out, " standalone=\"")
+    encode_attr_into(out, doc.standalone)
+    out.push('"')
+  end
+  push_str(out, "?>")
+end
+
+def emit_node_compact(out: Array[U8], node: XmlNode) -> Void
+  match node.kind
+  when .text
+    encode_text_into(out, node.text)
+  when .cdata
+    emit_cdata(out, node.text)
+  when .comment
+    emit_comment(out, node.text)
+  when .pi
+    emit_pi(out, node.tag, node.text)
+  when .element
+    out.push('<')
+    push_str(out, node.tag)
+    emit_attrs(out, node.attrs)
+    if node.children.len == 0 and node.text.len == 0
+      push_str(out, "/>")
+      return
+    end
+    out.push('>')
+    if node.children.len == 0
+      encode_text_into(out, node.text)
+    else
+      i: Usize = 0
+      while i < node.children.len
+        emit_node_compact(out, node.children[i])
+        i += 1
+      end
+    end
+    push_str(out, "</")
+    push_str(out, node.tag)
+    out.push('>')
+  end
+end
+
+def has_inline_text_or_cdata(node: XmlNode) -> Bool
+  i: Usize = 0
+  while i < node.children.len
+    ch = node.children[i]
+    if ch.kind == XmlNodeKind.cdata
+      return true
+    end
+    if ch.kind == XmlNodeKind.text and !is_all_xml_ws(ch.text)
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def has_non_text_child(node: XmlNode) -> Bool
+  i: Usize = 0
+  while i < node.children.len
+    ch = node.children[i]
+    if ch.kind != XmlNodeKind.text
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def emit_node_pretty(out: Array[U8], node: XmlNode, depth: I32, indent_size: I32) -> Void
+  push_spaces(out, depth.to_i64 * indent_size.to_i64)
+  match node.kind
+  when .text
+    encode_text_into(out, node.text)
+  when .cdata
+    emit_cdata(out, node.text)
+  when .comment
+    emit_comment(out, node.text)
+  when .pi
+    emit_pi(out, node.tag, node.text)
+  when .element
+    out.push('<')
+    push_str(out, node.tag)
+    emit_attrs(out, node.attrs)
+    if node.children.len == 0 and node.text.len == 0
+      push_str(out, "/>")
+      return
+    end
+    if node.children.len == 0
+      out.push('>')
+      encode_text_into(out, node.text)
+      push_str(out, "</")
+      push_str(out, node.tag)
+      out.push('>')
+      return
+    end
+    if has_inline_text_or_cdata(node) or !has_non_text_child(node)
+      out.push('>')
+      i: Usize = 0
+      while i < node.children.len
+        emit_node_compact(out, node.children[i])
+        i += 1
+      end
+      push_str(out, "</")
+      push_str(out, node.tag)
+      out.push('>')
+      return
+    end
+    out.push('>')
+    emitted_any = false
+    i: Usize = 0
+    while i < node.children.len
+      ch = node.children[i]
+      if ch.kind == XmlNodeKind.text and is_all_xml_ws(ch.text)
+        i += 1
+        next
+      end
+      out.push('\n')
+      emit_node_pretty(out, ch, depth + 1, indent_size)
+      emitted_any = true
+      i += 1
+    end
+    if emitted_any
+      out.push('\n')
+      push_spaces(out, depth.to_i64 * indent_size.to_i64)
+    end
+    push_str(out, "</")
+    push_str(out, node.tag)
+    out.push('>')
+  end
+end
+
+def clamp_indent(indent_size: I32) -> I32
+  if indent_size < 0
+    return 0
+  end
+  if indent_size > 256
+    return 256
+  end
+  indent_size
+end
+
+def node_to_xml(node: XmlNode) -> String
+  out = Array[U8].new()
+  emit_node_compact(out, node)
+  out.as_slice.to_string
+end
+
+def node_to_pretty_xml(node: XmlNode, indent_size: I32 = 2) -> String
+  step = clamp_indent(indent_size)
+  out = Array[U8].new()
+  emit_node_pretty(out, node, 0, step)
+  out.as_slice.to_string
+end
+
+def to_xml(doc: XmlDoc) -> String
+  out = Array[U8].new()
+  if doc.has_decl
+    emit_decl(out, doc)
+  end
+  i: Usize = 0
+  while i < doc.prologue.len
+    emit_node_compact(out, doc.prologue[i])
+    i += 1
+  end
+  emit_node_compact(out, doc.root)
+  i = 0
+  while i < doc.epilogue.len
+    emit_node_compact(out, doc.epilogue[i])
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def to_pretty_xml(doc: XmlDoc, indent_size: I32 = 2) -> String
+  step = clamp_indent(indent_size)
+  out = Array[U8].new()
+  need_nl = false
+  if doc.has_decl
+    emit_decl(out, doc)
+    need_nl = true
+  end
+  i: Usize = 0
+  while i < doc.prologue.len
+    if need_nl
+      out.push('\n')
+    end
+    emit_node_pretty(out, doc.prologue[i], 0, step)
+    need_nl = true
+    i += 1
+  end
+  if need_nl
+    out.push('\n')
+  end
+  emit_node_pretty(out, doc.root, 0, step)
+  i = 0
+  while i < doc.epilogue.len
+    out.push('\n')
+    emit_node_pretty(out, doc.epilogue[i], 0, step)
+    i += 1
+  end
+  out.push('\n')
+  out.as_slice.to_string
+end

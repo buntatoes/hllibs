@@ -1,0 +1,878 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Protobuf binary wire format encoder, decoder, LEB128 varints, zigzag,
+# and dynamic PbMessage preserving unknown fields across round-trips.
+
+import "std/result" as result
+import "std/unicode" as unicode
+import "val" as val
+
+const pb_max_field_num: U32 = 0x1FFFFFFF
+
+@[repr(U8)]
+enum PbWireType
+  varint = 0
+  fixed64 = 1
+  length_delimited = 2
+  fixed32 = 5
+end
+
+def wire_type_code(wt: PbWireType) -> U64
+  match wt
+  when .varint
+    0
+  when .fixed64
+    1
+  when .length_delimited
+    2
+  when .fixed32
+    5
+  end
+end
+
+def wire_type_from_u8(wt: U8) -> Result[PbWireType, String]
+  match wt
+  when 0
+    Result[PbWireType, String].ok(PbWireType.varint)
+  when 1
+    Result[PbWireType, String].ok(PbWireType.fixed64)
+  when 2
+    Result[PbWireType, String].ok(PbWireType.length_delimited)
+  when 3
+    Result[PbWireType, String].err("deprecated protobuf start-group wire type 3 is not supported")
+  when 4
+    Result[PbWireType, String].err("deprecated protobuf end-group wire type 4 is not supported")
+  when 5
+    Result[PbWireType, String].ok(PbWireType.fixed32)
+  else
+    Result[PbWireType, String].err("invalid protobuf wire type #{wt}")
+  end
+end
+
+# --- LEB128 varint and ZigZag helpers ---
+
+def encode_varint_u64(w: val.WireWriter, val_u: U64) -> Void
+  v = val_u
+  while true
+    b = (v & 0x7F).to_u8
+    v = v >> 7
+    if v != 0
+      w.write_u8(b | 0x80)
+    else
+      w.write_u8(b)
+      break
+    end
+  end
+end
+
+def encode_varint_u32(w: val.WireWriter, val_u: U32) -> Void
+  encode_varint_u64(w, val_u.to_u64)
+end
+
+def decode_varint_u64(r: val.WireReader) -> Result[U64, String]
+  res: U64 = 0
+  i: Usize = 0
+  while i < 10
+    b = r.read_u8()?
+    if i == 9
+      if (b & 0x80) != 0
+        return Result[U64, String].err("protobuf varint exceeds 10 bytes at offset #{r.position() - 1}")
+      end
+      if b > 1
+        return Result[U64, String].err("protobuf 64-bit varint overflow in 10th byte at offset #{r.position() - 1}")
+      end
+    end
+    res |= (b & 0x7F).to_u64 << (i * 7).to_u32
+    if (b & 0x80) == 0
+      return Result[U64, String].ok(res)
+    end
+    i += 1
+  end
+  Result[U64, String].err("protobuf varint exceeds 10 bytes")
+end
+
+def decode_varint_u32(r: val.WireReader) -> Result[U32, String]
+  v = decode_varint_u64(r)?
+  if v > 0xFFFFFFFF.to_u64
+    return Result[U32, String].err("protobuf varint value #{v} exceeds U32 range")
+  end
+  Result[U32, String].ok(v.to_u32)
+end
+
+@[nogc]
+def zigzag_encode32(n: I32) -> U32
+  u = n.to_u32
+  mask: U32 = 0
+  if n < 0
+    mask = 0xFFFFFFFF.to_u32
+  end
+  (u << 1) ^ mask
+end
+
+@[nogc]
+def zigzag_decode32(u: U32) -> I32
+  ((u >> 1) ^ (0.to_u32 - (u & 1))).to_i32
+end
+
+@[nogc]
+def zigzag_encode64(n: I64) -> U64
+  u = n.to_u64
+  mask: U64 = 0
+  if n < 0
+    mask = 0xFFFFFFFFFFFFFFFF.to_u64
+  end
+  (u << 1) ^ mask
+end
+
+@[nogc]
+def zigzag_decode64(u: U64) -> I64
+  ((u >> 1) ^ (0.to_u64 - (u & 1))).to_i64
+end
+
+# --- Dynamic field and message representation ---
+
+class PbField
+  field_num: U32
+  wire_type: PbWireType
+  u64_val: U64
+  u32_val: U32
+  bytes_val: Array[U8]
+
+  def initialize(@field_num: U32, @wire_type: PbWireType, @u64_val: U64, @u32_val: U32, @bytes_val: Array[U8])
+  end
+end
+
+def make_varint_field(field_num: U32, v: U64) -> PbField
+  PbField.new(field_num, PbWireType.varint, v, 0, Array[U8].new())
+end
+
+def make_fixed64_field(field_num: U32, v: U64) -> PbField
+  PbField.new(field_num, PbWireType.fixed64, v, 0, Array[U8].new())
+end
+
+def make_fixed32_field(field_num: U32, v: U32) -> PbField
+  PbField.new(field_num, PbWireType.fixed32, 0, v, Array[U8].new())
+end
+
+def make_bytes_field(field_num: U32, data: Array[U8]) -> PbField
+  PbField.new(field_num, PbWireType.length_delimited, 0, 0, data)
+end
+
+def valid_field_num(field_num: U32) -> Bool
+  field_num >= 1 and field_num <= pb_max_field_num
+end
+
+class PbMessage
+  fields: Array[PbField]
+  depth: Usize
+  max_depth: Usize
+  nest_depth: Usize
+  build_err: String?
+
+  def initialize(@max_depth: Usize = val.default_max_depth)
+    @fields = Array[PbField].new()
+    @depth = 0
+    @nest_depth = 0
+    @build_err = nil
+  end
+
+  def record_err(msg: String) -> Void
+    if @build_err == nil
+      @build_err = msg
+    end
+  end
+
+  def check_field_num(field_num: U32) -> Bool
+    if !valid_field_num(field_num)
+      self.record_err("invalid protobuf field number #{field_num}")
+      return false
+    end
+    true
+  end
+
+  def field_count() -> Usize
+    @fields.len
+  end
+
+  def field_at(idx: Usize) -> PbField?
+    if idx >= @fields.len
+      return nil
+    end
+    @fields[idx]
+  end
+
+  def has_field(field_num: U32) -> Bool
+    i: Usize = 0
+    while i < @fields.len
+      if @fields[i].field_num == field_num
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  # --- Builders ---
+
+  def add_varint(field_num: U32, v: U64) -> Void
+    if self.check_field_num(field_num)
+      @fields.push(make_varint_field(field_num, v))
+    end
+  end
+
+  def add_i32(field_num: U32, v: I32) -> Void
+    self.add_varint(field_num, v.to_i64.to_u64)
+  end
+
+  def add_i64(field_num: U32, v: I64) -> Void
+    self.add_varint(field_num, v.to_u64)
+  end
+
+  def add_u32(field_num: U32, v: U32) -> Void
+    self.add_varint(field_num, v.to_u64)
+  end
+
+  def add_u64(field_num: U32, v: U64) -> Void
+    self.add_varint(field_num, v)
+  end
+
+  def add_bool(field_num: U32, v: Bool) -> Void
+    if v
+      self.add_varint(field_num, 1)
+    else
+      self.add_varint(field_num, 0)
+    end
+  end
+
+  def add_sint32(field_num: U32, v: I32) -> Void
+    self.add_varint(field_num, zigzag_encode32(v).to_u64)
+  end
+
+  def add_sint64(field_num: U32, v: I64) -> Void
+    self.add_varint(field_num, zigzag_encode64(v))
+  end
+
+  def add_fixed32(field_num: U32, v: U32) -> Void
+    if self.check_field_num(field_num)
+      @fields.push(make_fixed32_field(field_num, v))
+    end
+  end
+
+  def add_sfixed32(field_num: U32, v: I32) -> Void
+    self.add_fixed32(field_num, v.to_u32)
+  end
+
+  def add_fixed64(field_num: U32, v: U64) -> Void
+    if self.check_field_num(field_num)
+      @fields.push(make_fixed64_field(field_num, v))
+    end
+  end
+
+  def add_sfixed64(field_num: U32, v: I64) -> Void
+    self.add_fixed64(field_num, v.to_u64)
+  end
+
+  def add_float(field_num: U32, v: F32) -> Void
+    self.add_fixed32(field_num, bitcast[U32](v))
+  end
+
+  def add_double(field_num: U32, v: F64) -> Void
+    self.add_fixed64(field_num, bitcast[U64](v))
+  end
+
+  def add_bytes(field_num: U32, data: Slice[U8]) -> Void
+    if self.check_field_num(field_num)
+      @fields.push(make_bytes_field(field_num, val.clone_bytes(data)))
+    end
+  end
+
+  def add_bytes_array(field_num: U32, data: Array[U8]) -> Void
+    self.add_bytes(field_num, data.as_slice)
+  end
+
+  def add_string(field_num: U32, s: String) -> Void
+    if !unicode.is_valid_utf8(s)
+      self.record_err("protobuf string for field #{field_num} is not valid UTF-8")
+      return
+    end
+    self.add_bytes(field_num, s.slice(0, s.len))
+  end
+
+  def add_submessage(field_num: U32, sub: PbMessage) -> Void
+    if !self.check_field_num(field_num)
+      return
+    end
+    next_nest = sub.nest_depth + 1
+    if next_nest > @nest_depth
+      @nest_depth = next_nest
+    end
+    if next_nest > @max_depth
+      self.record_err("protobuf maximum recursion depth #{@max_depth} exceeded while adding submessage")
+      return
+    end
+    match sub.encode()
+    when .ok(encoded)
+      @fields.push(make_bytes_field(field_num, encoded))
+    when .err(msg)
+      self.record_err(msg)
+    end
+  end
+
+  def add_packed_varints(field_num: U32, vals: Slice[U64]) -> Void
+    if !self.check_field_num(field_num)
+      return
+    end
+    if vals.len == 0
+      return
+    end
+    pw = val.WireWriter.new(@max_depth)
+    i: Usize = 0
+    while i < vals.len
+      encode_varint_u64(pw, vals[i])
+      i += 1
+    end
+    @fields.push(make_bytes_field(field_num, pw.bytes()))
+  end
+
+  def add_packed_i32(field_num: U32, vals: Slice[I32]) -> Void
+    if !self.check_field_num(field_num) or vals.len == 0
+      return
+    end
+    pw = val.WireWriter.new(@max_depth)
+    i: Usize = 0
+    while i < vals.len
+      encode_varint_u64(pw, vals[i].to_i64.to_u64)
+      i += 1
+    end
+    @fields.push(make_bytes_field(field_num, pw.bytes()))
+  end
+
+  def add_packed_sint32(field_num: U32, vals: Slice[I32]) -> Void
+    if !self.check_field_num(field_num) or vals.len == 0
+      return
+    end
+    pw = val.WireWriter.new(@max_depth)
+    i: Usize = 0
+    while i < vals.len
+      encode_varint_u64(pw, zigzag_encode32(vals[i]).to_u64)
+      i += 1
+    end
+    @fields.push(make_bytes_field(field_num, pw.bytes()))
+  end
+
+  def add_packed_sint64(field_num: U32, vals: Slice[I64]) -> Void
+    if !self.check_field_num(field_num) or vals.len == 0
+      return
+    end
+    pw = val.WireWriter.new(@max_depth)
+    i: Usize = 0
+    while i < vals.len
+      encode_varint_u64(pw, zigzag_encode64(vals[i]))
+      i += 1
+    end
+    @fields.push(make_bytes_field(field_num, pw.bytes()))
+  end
+
+  def add_packed_fixed32(field_num: U32, vals: Slice[U32]) -> Void
+    if !self.check_field_num(field_num) or vals.len == 0
+      return
+    end
+    pw = val.WireWriter.new(@max_depth)
+    i: Usize = 0
+    while i < vals.len
+      pw.write_u32_le(vals[i])
+      i += 1
+    end
+    @fields.push(make_bytes_field(field_num, pw.bytes()))
+  end
+
+  def add_packed_fixed64(field_num: U32, vals: Slice[U64]) -> Void
+    if !self.check_field_num(field_num) or vals.len == 0
+      return
+    end
+    pw = val.WireWriter.new(@max_depth)
+    i: Usize = 0
+    while i < vals.len
+      pw.write_u64_le(vals[i])
+      i += 1
+    end
+    @fields.push(make_bytes_field(field_num, pw.bytes()))
+  end
+
+  def add_packed_float(field_num: U32, vals: Slice[F32]) -> Void
+    if !self.check_field_num(field_num) or vals.len == 0
+      return
+    end
+    pw = val.WireWriter.new(@max_depth)
+    i: Usize = 0
+    while i < vals.len
+      pw.write_f32_le(vals[i])
+      i += 1
+    end
+    @fields.push(make_bytes_field(field_num, pw.bytes()))
+  end
+
+  def add_packed_double(field_num: U32, vals: Slice[F64]) -> Void
+    if !self.check_field_num(field_num) or vals.len == 0
+      return
+    end
+    pw = val.WireWriter.new(@max_depth)
+    i: Usize = 0
+    while i < vals.len
+      pw.write_f64_le(vals[i])
+      i += 1
+    end
+    @fields.push(make_bytes_field(field_num, pw.bytes()))
+  end
+
+  # --- Encoding ---
+
+  def encode_into(w: val.WireWriter) -> Result[Bool, String]
+    err_msg = @build_err
+    if err_msg != nil
+      return Result[Bool, String].err(err_msg)
+    end
+    if @nest_depth > @max_depth
+      return Result[Bool, String].err("protobuf maximum recursion depth #{@max_depth} exceeded")
+    end
+    i: Usize = 0
+    while i < @fields.len
+      f = @fields[i]
+      if !valid_field_num(f.field_num)
+        return Result[Bool, String].err("invalid protobuf field number #{f.field_num}")
+      end
+      tag = (f.field_num.to_u64 << 3) | wire_type_code(f.wire_type)
+      encode_varint_u64(w, tag)
+      match f.wire_type
+      when .varint
+        encode_varint_u64(w, f.u64_val)
+      when .fixed64
+        w.write_u64_le(f.u64_val)
+      when .fixed32
+        w.write_u32_le(f.u32_val)
+      when .length_delimited
+        encode_varint_u64(w, f.bytes_val.len.to_u64)
+        w.write_array(f.bytes_val)
+      end
+      i += 1
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def encode() -> Result[Array[U8], String]
+    w = val.WireWriter.new(@max_depth)
+    _ = self.encode_into(w)?
+    Result[Array[U8], String].ok(w.bytes())
+  end
+
+  # --- Readers ---
+
+  def get_varint(field_num: U32) -> U64?
+    i = @fields.len
+    while i > 0
+      i -= 1
+      f = @fields[i]
+      if f.field_num == field_num
+        match f.wire_type
+        when .varint
+          return f.u64_val
+        else
+          return nil
+        end
+      end
+    end
+    nil
+  end
+
+  def get_i32(field_num: U32) -> I32?
+    v = self.get_varint(field_num)
+    if v == nil
+      return nil
+    end
+    v.to_u32.to_i32
+  end
+
+  def get_i64(field_num: U32) -> I64?
+    v = self.get_varint(field_num)
+    if v == nil
+      return nil
+    end
+    v.to_i64
+  end
+
+  def get_u32(field_num: U32) -> U32?
+    v = self.get_varint(field_num)
+    if v == nil
+      return nil
+    end
+    v.to_u32
+  end
+
+  def get_u64(field_num: U32) -> U64?
+    self.get_varint(field_num)
+  end
+
+  def get_bool(field_num: U32) -> Bool?
+    v = self.get_varint(field_num)
+    if v == nil
+      return nil
+    end
+    v != 0
+  end
+
+  def get_sint32(field_num: U32) -> I32?
+    v = self.get_varint(field_num)
+    if v == nil
+      return nil
+    end
+    zigzag_decode32(v.to_u32)
+  end
+
+  def get_sint64(field_num: U32) -> I64?
+    v = self.get_varint(field_num)
+    if v == nil
+      return nil
+    end
+    zigzag_decode64(v)
+  end
+
+  def get_fixed32(field_num: U32) -> U32?
+    i = @fields.len
+    while i > 0
+      i -= 1
+      f = @fields[i]
+      if f.field_num == field_num
+        match f.wire_type
+        when .fixed32
+          return f.u32_val
+        else
+          return nil
+        end
+      end
+    end
+    nil
+  end
+
+  def get_sfixed32(field_num: U32) -> I32?
+    v = self.get_fixed32(field_num)
+    if v == nil
+      return nil
+    end
+    v.to_i32
+  end
+
+  def get_float(field_num: U32) -> F32?
+    v = self.get_fixed32(field_num)
+    if v == nil
+      return nil
+    end
+    bitcast[F32](v)
+  end
+
+  def get_fixed64(field_num: U32) -> U64?
+    i = @fields.len
+    while i > 0
+      i -= 1
+      f = @fields[i]
+      if f.field_num == field_num
+        match f.wire_type
+        when .fixed64
+          return f.u64_val
+        else
+          return nil
+        end
+      end
+    end
+    nil
+  end
+
+  def get_sfixed64(field_num: U32) -> I64?
+    v = self.get_fixed64(field_num)
+    if v == nil
+      return nil
+    end
+    v.to_i64
+  end
+
+  def get_double(field_num: U32) -> F64?
+    v = self.get_fixed64(field_num)
+    if v == nil
+      return nil
+    end
+    bitcast[F64](v)
+  end
+
+  def get_bytes(field_num: U32) -> Array[U8]?
+    i = @fields.len
+    while i > 0
+      i -= 1
+      f = @fields[i]
+      if f.field_num == field_num
+        match f.wire_type
+        when .length_delimited
+          return f.bytes_val
+        else
+          return nil
+        end
+      end
+    end
+    nil
+  end
+
+  def get_string(field_num: U32) -> String?
+    bs = self.get_bytes(field_num)
+    if bs == nil
+      return nil
+    end
+    sl = bs.as_slice
+    if !unicode.is_valid_utf8_bytes(sl)
+      return nil
+    end
+    val.slice_to_string_safe(sl)
+  end
+
+  def get_all_varints(field_num: U32) -> Result[Array[U64], String]
+    out = Array[U64].new()
+    i: Usize = 0
+    while i < @fields.len
+      f = @fields[i]
+      if f.field_num == field_num
+        match f.wire_type
+        when .varint
+          out.push(f.u64_val)
+        when .length_delimited
+          pr = val.WireReader.new(f.bytes_val.as_slice, @max_depth)
+          while !pr.is_eof()
+            v = decode_varint_u64(pr)?
+            out.push(v)
+          end
+        else
+          return Result[Array[U64], String].err("protobuf field #{field_num} has incompatible wire type for repeated varint")
+        end
+      end
+      i += 1
+    end
+    Result[Array[U64], String].ok(out)
+  end
+
+  def get_all_sint32(field_num: U32) -> Result[Array[I32], String]
+    raw = self.get_all_varints(field_num)?
+    out = Array[I32].new()
+    i: Usize = 0
+    while i < raw.len
+      out.push(zigzag_decode32(raw[i].to_u32))
+      i += 1
+    end
+    Result[Array[I32], String].ok(out)
+  end
+
+  def get_all_sint64(field_num: U32) -> Result[Array[I64], String]
+    raw = self.get_all_varints(field_num)?
+    out = Array[I64].new()
+    i: Usize = 0
+    while i < raw.len
+      out.push(zigzag_decode64(raw[i]))
+      i += 1
+    end
+    Result[Array[I64], String].ok(out)
+  end
+
+  def get_all_fixed32(field_num: U32) -> Result[Array[U32], String]
+    out = Array[U32].new()
+    i: Usize = 0
+    while i < @fields.len
+      f = @fields[i]
+      if f.field_num == field_num
+        match f.wire_type
+        when .fixed32
+          out.push(f.u32_val)
+        when .length_delimited
+          if (f.bytes_val.len % 4) != 0
+            return Result[Array[U32], String].err("protobuf packed fixed32 field #{field_num} length not divisible by 4")
+          end
+          pr = val.WireReader.new(f.bytes_val.as_slice, @max_depth)
+          while !pr.is_eof()
+            v = pr.read_u32_le()?
+            out.push(v)
+          end
+        else
+          return Result[Array[U32], String].err("protobuf field #{field_num} has incompatible wire type for fixed32")
+        end
+      end
+      i += 1
+    end
+    Result[Array[U32], String].ok(out)
+  end
+
+  def get_all_fixed64(field_num: U32) -> Result[Array[U64], String]
+    out = Array[U64].new()
+    i: Usize = 0
+    while i < @fields.len
+      f = @fields[i]
+      if f.field_num == field_num
+        match f.wire_type
+        when .fixed64
+          out.push(f.u64_val)
+        when .length_delimited
+          if (f.bytes_val.len % 8) != 0
+            return Result[Array[U64], String].err("protobuf packed fixed64 field #{field_num} length not divisible by 8")
+          end
+          pr = val.WireReader.new(f.bytes_val.as_slice, @max_depth)
+          while !pr.is_eof()
+            v = pr.read_u64_le()?
+            out.push(v)
+          end
+        else
+          return Result[Array[U64], String].err("protobuf field #{field_num} has incompatible wire type for fixed64")
+        end
+      end
+      i += 1
+    end
+    Result[Array[U64], String].ok(out)
+  end
+
+  def get_all_bytes(field_num: U32) -> Array[Array[U8]]
+    out = Array[Array[U8]].new()
+    i: Usize = 0
+    while i < @fields.len
+      f = @fields[i]
+      if f.field_num == field_num
+        match f.wire_type
+        when .length_delimited
+          out.push(f.bytes_val)
+        else
+        end
+      end
+      i += 1
+    end
+    out
+  end
+
+  def get_all_strings(field_num: U32) -> Result[Array[String], String]
+    out = Array[String].new()
+    i: Usize = 0
+    while i < @fields.len
+      f = @fields[i]
+      if f.field_num == field_num
+        match f.wire_type
+        when .length_delimited
+          sl = f.bytes_val.as_slice
+          if !unicode.is_valid_utf8_bytes(sl)
+            return Result[Array[String], String].err("invalid UTF-8 in protobuf string field #{field_num}")
+          end
+          out.push(val.slice_to_string_safe(sl))
+        else
+          return Result[Array[String], String].err("protobuf field #{field_num} is not length-delimited")
+        end
+      end
+      i += 1
+    end
+    Result[Array[String], String].ok(out)
+  end
+
+  def get_submessage(field_num: U32) -> Result[PbMessage, String]
+    if @depth >= @max_depth
+      return Result[PbMessage, String].err("protobuf maximum recursion depth #{@max_depth} exceeded")
+    end
+    merged = PbMessage.new(@max_depth)
+    merged.depth = @depth + 1
+    found = false
+    i: Usize = 0
+    while i < @fields.len
+      f = @fields[i]
+      if f.field_num == field_num
+        match f.wire_type
+        when .length_delimited
+          found = true
+          sub = decode_at_depth(f.bytes_val.as_slice, @depth + 1, @max_depth)?
+          j: Usize = 0
+          while j < sub.fields.len
+            merged.fields.push(sub.fields[j])
+            j += 1
+          end
+        else
+          return Result[PbMessage, String].err("protobuf field #{field_num} is not length-delimited")
+        end
+      end
+      i += 1
+    end
+    if !found
+      return Result[PbMessage, String].err("protobuf submessage field #{field_num} not found")
+    end
+    Result[PbMessage, String].ok(merged)
+  end
+
+  def get_all_submessages(field_num: U32) -> Result[Array[PbMessage], String]
+    if @depth >= @max_depth
+      return Result[Array[PbMessage], String].err("protobuf maximum recursion depth #{@max_depth} exceeded")
+    end
+    out = Array[PbMessage].new()
+    i: Usize = 0
+    while i < @fields.len
+      f = @fields[i]
+      if f.field_num == field_num
+        match f.wire_type
+        when .length_delimited
+          sub = decode_at_depth(f.bytes_val.as_slice, @depth + 1, @max_depth)?
+          out.push(sub)
+        else
+          return Result[Array[PbMessage], String].err("protobuf field #{field_num} is not length-delimited")
+        end
+      end
+      i += 1
+    end
+    Result[Array[PbMessage], String].ok(out)
+  end
+end
+
+def decode_at_depth(data: Slice[U8], depth: Usize, max_depth: Usize) -> Result[PbMessage, String]
+  if depth > max_depth
+    return Result[PbMessage, String].err("protobuf maximum recursion depth #{max_depth} exceeded")
+  end
+  msg = PbMessage.new(max_depth)
+  msg.depth = depth
+  r = val.WireReader.new(data, max_depth)
+  while !r.is_eof()
+    tag = decode_varint_u64(r)?
+    if tag > 0xFFFFFFFF.to_u64
+      return Result[PbMessage, String].err("protobuf tag #{tag} exceeds 32-bit range")
+    end
+    field_num = (tag >> 3).to_u32
+    if !valid_field_num(field_num)
+      return Result[PbMessage, String].err("invalid protobuf field number #{field_num}")
+    end
+    wt = wire_type_from_u8((tag & 7).to_u8)?
+    match wt
+    when .varint
+      v = decode_varint_u64(r)?
+      msg.fields.push(make_varint_field(field_num, v))
+    when .fixed64
+      v = r.read_u64_le()?
+      msg.fields.push(make_fixed64_field(field_num, v))
+    when .fixed32
+      v = r.read_u32_le()?
+      msg.fields.push(make_fixed32_field(field_num, v))
+    when .length_delimited
+      len_u = decode_varint_u64(r)?
+      if len_u > r.remaining().to_u64
+        return Result[PbMessage, String].err("protobuf field #{field_num} length #{len_u} exceeds remaining #{r.remaining()} bytes")
+      end
+      bs = r.read_bytes_array(len_u.to_usize)?
+      msg.fields.push(make_bytes_field(field_num, bs))
+    end
+  end
+  Result[PbMessage, String].ok(msg)
+end
+
+def decode(data: Slice[U8], max_depth: Usize = val.default_max_depth) -> Result[PbMessage, String]
+  decode_at_depth(data, 0, max_depth)
+end
+
+def decode_array(data: Array[U8], max_depth: Usize = val.default_max_depth) -> Result[PbMessage, String]
+  decode(data.as_slice, max_depth)
+end
+
+def pb_new(max_depth: Usize = val.default_max_depth) -> PbMessage
+  PbMessage.new(max_depth)
+end

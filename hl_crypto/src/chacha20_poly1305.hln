@@ -477,3 +477,134 @@ def open(key: Slice[U8], nonce: Slice[U8], ciphertext_and_tag: Slice[U8], aad: S
   tag = ciphertext_and_tag.slice(ct_len, ciphertext_and_tag.len)
   open_detached(key, nonce, ct, tag, aad)
 end
+
+@[nogc]
+def hchacha20_raw(key: Slice[U8], nonce16: Slice[U8]) -> StaticArray[U8, 32]
+  state = StaticArray[U32, 16].zero()
+  state[0] = 0x61707865
+  state[1] = 0x3320646e
+  state[2] = 0x79622d32
+  state[3] = 0x6b206574
+  i: Usize = 0
+  while i < 8
+    state[4 + i] = binary.get_u32_le(key, i * 4)
+    i += 1
+  end
+  state[12] = binary.get_u32_le(nonce16, 0)
+  state[13] = binary.get_u32_le(nonce16, 4)
+  state[14] = binary.get_u32_le(nonce16, 8)
+  state[15] = binary.get_u32_le(nonce16, 12)
+
+  r: Usize = 0
+  while r < 10
+    chacha20_qr(&state[0], 0, 4, 8, 12)
+    chacha20_qr(&state[0], 1, 5, 9, 13)
+    chacha20_qr(&state[0], 2, 6, 10, 14)
+    chacha20_qr(&state[0], 3, 7, 11, 15)
+    chacha20_qr(&state[0], 0, 5, 10, 15)
+    chacha20_qr(&state[0], 1, 6, 11, 12)
+    chacha20_qr(&state[0], 2, 7, 8, 13)
+    chacha20_qr(&state[0], 3, 4, 9, 14)
+    r += 1
+  end
+
+  out = StaticArray[U8, 32].zero()
+  binary.put_u32_le(out.as_slice, 0, state[0])
+  binary.put_u32_le(out.as_slice, 4, state[1])
+  binary.put_u32_le(out.as_slice, 8, state[2])
+  binary.put_u32_le(out.as_slice, 12, state[3])
+  binary.put_u32_le(out.as_slice, 16, state[12])
+  binary.put_u32_le(out.as_slice, 20, state[13])
+  binary.put_u32_le(out.as_slice, 24, state[14])
+  binary.put_u32_le(out.as_slice, 28, state[15])
+  out
+end
+
+def hchacha20(key: Slice[U8], nonce16: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  if key.len != chacha20_key_len
+    return Result[StaticArray[U8, 32], String].err("hchacha20: key must be 32 bytes")
+  end
+  if nonce16.len != 16
+    return Result[StaticArray[U8, 32], String].err("hchacha20: nonce must be 16 bytes")
+  end
+  Result[StaticArray[U8, 32], String].ok(hchacha20_raw(key, nonce16))
+end
+
+def xchacha20_sub_nonce(key: Slice[U8], nonce24: Slice[U8], out_sub: Ptr[StaticArray[U8, 32]], out_n12: Ptr[StaticArray[U8, 12]]) -> String?
+  if key.len != chacha20_key_len
+    return "xchacha20_poly1305: key must be 32 bytes"
+  end
+  if nonce24.len != 24
+    return "xchacha20_poly1305: nonce must be 24 bytes"
+  end
+  out_sub.* = hchacha20_raw(key, nonce24.slice(0, 16))
+  n12 = StaticArray[U8, 12].zero()
+  i: Usize = 0
+  while i < 8
+    n12[4 + i] = nonce24[16 + i]
+    i += 1
+  end
+  out_n12.* = n12
+  nil
+end
+
+def xchacha20_seal_detached(
+  key: Slice[U8],
+  nonce24: Slice[U8],
+  plaintext: Slice[U8],
+  aad: Slice[U8]
+) -> Result[AeadSealed, String]
+  sub = StaticArray[U8, 32].zero()
+  n12 = StaticArray[U8, 12].zero()
+  err = xchacha20_sub_nonce(key, nonce24, &sub, &n12)
+  if err != nil
+    return Result[AeadSealed, String].err(err)
+  end
+  seal_detached(sub.as_slice, n12.as_slice, plaintext, aad)
+end
+
+def xchacha20_open_detached(
+  key: Slice[U8],
+  nonce24: Slice[U8],
+  ciphertext: Slice[U8],
+  tag: Slice[U8],
+  aad: Slice[U8]
+) -> Result[Array[U8], String]
+  sub = StaticArray[U8, 32].zero()
+  n12 = StaticArray[U8, 12].zero()
+  err = xchacha20_sub_nonce(key, nonce24, &sub, &n12)
+  if err != nil
+    return Result[Array[U8], String].err(err)
+  end
+  open_detached(sub.as_slice, n12.as_slice, ciphertext, tag, aad)
+end
+
+def xchacha20_seal(
+  key: Slice[U8],
+  nonce24: Slice[U8],
+  plaintext: Slice[U8],
+  aad: Slice[U8]
+) -> Result[Array[U8], String]
+  sub = StaticArray[U8, 32].zero()
+  n12 = StaticArray[U8, 12].zero()
+  err = xchacha20_sub_nonce(key, nonce24, &sub, &n12)
+  if err != nil
+    return Result[Array[U8], String].err(err)
+  end
+  seal(sub.as_slice, n12.as_slice, plaintext, aad)
+end
+
+def xchacha20_open(
+  key: Slice[U8],
+  nonce24: Slice[U8],
+  ciphertext_and_tag: Slice[U8],
+  aad: Slice[U8]
+) -> Result[Array[U8], String]
+  sub = StaticArray[U8, 32].zero()
+  n12 = StaticArray[U8, 12].zero()
+  err = xchacha20_sub_nonce(key, nonce24, &sub, &n12)
+  if err != nil
+    return Result[Array[U8], String].err(err)
+  end
+  open(sub.as_slice, n12.as_slice, ciphertext_and_tag, aad)
+end

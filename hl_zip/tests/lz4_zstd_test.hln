@@ -1,0 +1,1056 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "std/test" as test
+import "std/fs" as fs
+import "std/path" as path
+import "std/process" as proc
+import "../src/lib" as lib
+import "../src/lz4" as lz4
+import "../src/zstd" as zstd
+
+def next_rng_u8(state: Ptr[U64]) -> U8
+  x = state.*
+  x ^= x << 13
+  x ^= x >> 7
+  x ^= x << 17
+  state.* = x
+  (x >> 24).to_u8
+end
+
+def fill_prng_buf(buf: Slice[U8], seed: U64) -> Void
+  st: U64 = seed
+  i: Usize = 0
+  while i < buf.len
+    buf[i] = next_rng_u8(&st)
+    i += 1
+  end
+end
+
+def buf_equal(a: Slice[U8], b: Slice[U8]) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    if a[i] != b[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def fill_structured_corpus(buf: Slice[U8]) -> Void
+  phrase = "func encode_block(idx: Usize, flags: U32, src: Slice[U8]) -> Result[Usize, String] { return ok(idx + flags); }\n"
+  ps = phrase.slice(0, phrase.len)
+  st: U64 = 0xDEADBEEFCAFE1234.to_u64
+  i: Usize = 0
+  while i < buf.len
+    if i >= 70000 and i < 95000
+      buf[i] = buf[i - 66000]
+      i += 1
+    elsif (i % 192) < 160
+      j: Usize = 0
+      while j < ps.len and i < buf.len
+        buf[i] = ps[j]
+        i += 1
+        j += 1
+      end
+    else
+      buf[i] = next_rng_u8(&st)
+      i += 1
+    end
+  end
+end
+
+def write_slice_file(p: String, data: Slice[U8]) -> Bool
+  fres = fs.open_create(p)
+  match fres
+  when .err(_)
+    return false
+  when .ok(f)
+    defer f.close()
+    if data.len > 0
+      wres = f.write_all(data)
+      match wres
+      when .err(_)
+        return false
+      when .ok(n)
+        return n == data.len
+      end
+    end
+    return true
+  end
+end
+
+def read_slice_file(p: String) -> Slice[U8]?
+  fres = fs.open_read(p)
+  match fres
+  when .err(_)
+    return nil
+  when .ok(f)
+    defer f.close()
+    sres = f.size()
+    match sres
+    when .err(_)
+      return nil
+    when .ok(sz64)
+      if sz64 < 0
+        return nil
+      end
+      sz = sz64.to_usize
+      if sz == 0
+        return "".slice(0, 0)
+      end
+      buf = Heap.alloc_slice[U8](sz)
+      rres = f.read_full(buf)
+      match rres
+      when .err(_)
+        Heap.free_slice(buf)
+        return nil
+      when .ok(got)
+        if got != sz
+          Heap.free_slice(buf)
+          return nil
+        end
+        return buf
+      end
+    end
+  end
+end
+
+def test_xxhash_vectors() -> Void
+  # Verified reference vectors from xxh32sum and xxh64sum
+  e = "".slice(0, 0)
+  test.assert_eq_u64(lz4.xxh32(e, 0).to_u64, 0x02CC5D05.to_u64, "xxh32 empty")
+  test.assert_eq_u64(zstd.xxh64(e, 0), 0xEF46DB3751D8E999.to_u64, "xxh64 empty")
+
+  s_a = "a"
+  test.assert_eq_u64(lz4.xxh32(s_a.slice(0, s_a.len), 0).to_u64, 0x550D7456.to_u64, "xxh32 'a'")
+  test.assert_eq_u64(zstd.xxh64(s_a.slice(0, s_a.len), 0), 0xD24EC4F1A98C6E5B.to_u64, "xxh64 'a'")
+
+  s_abc = "abc"
+  test.assert_eq_u64(lz4.xxh32(s_abc.slice(0, s_abc.len), 0).to_u64, 0x32D153FF.to_u64, "xxh32 'abc'")
+  test.assert_eq_u64(zstd.xxh64(s_abc.slice(0, s_abc.len), 0), 0x44BC2CF5AD770999.to_u64, "xxh64 'abc'")
+
+  s_hw = "hello world"
+  test.assert_eq_u64(lz4.xxh32(s_hw.slice(0, s_hw.len), 0).to_u64, 0xCEBB6622.to_u64, "xxh32 'hello world'")
+  test.assert_eq_u64(zstd.xxh64(s_hw.slice(0, s_hw.len), 0), 0x45AB6734B21E6968.to_u64, "xxh64 'hello world'")
+
+  # 16, 100, 256 byte sequential patterns
+  b256 = Heap.alloc_slice[U8](256)
+  defer Heap.free_slice(b256)
+  i: Usize = 0
+  while i < 256
+    b256[i] = i.to_u8
+    i += 1
+  end
+  test.assert_eq_u64(lz4.xxh32(b256.slice(0, 16), 0).to_u64, 0xB72837F4.to_u64, "xxh32 16B")
+  test.assert_eq_u64(zstd.xxh64(b256.slice(0, 16), 0), 0x44B6EF2FB84169F7.to_u64, "xxh64 16B")
+  test.assert_eq_u64(lz4.xxh32(b256.slice(0, 100), 0).to_u64, 0x7F89BA44.to_u64, "xxh32 100B")
+  test.assert_eq_u64(zstd.xxh64(b256.slice(0, 100), 0), 0x6AC1E58032166597.to_u64, "xxh64 100B")
+  test.assert_eq_u64(lz4.xxh32(b256, 0).to_u64, 0x59441253.to_u64, "xxh32 256B")
+  test.assert_eq_u64(zstd.xxh64(b256, 0), 0x1FACBE8406CD904B.to_u64, "xxh64 256B")
+
+  # Boundary sizes for 32B/8B/4B/1B stripes: (i * 37 + 13) & 0xFF
+  p64 = Heap.alloc_slice[U8](64)
+  defer Heap.free_slice(p64)
+  i = 0
+  while i < 64
+    p64[i] = ((i * 37 + 13) & 0xFF).to_u8
+    i += 1
+  end
+  test.assert_eq_u64(lz4.xxh32(p64.slice(0, 17), 0).to_u64, 0x8B7C6EA1.to_u64, "xxh32 17B")
+  test.assert_eq_u64(zstd.xxh64(p64.slice(0, 17), 0), 0xFE8461E558861331.to_u64, "xxh64 17B")
+  test.assert_eq_u64(lz4.xxh32(p64.slice(0, 32), 0).to_u64, 0xA08E74F0.to_u64, "xxh32 32B")
+  test.assert_eq_u64(zstd.xxh64(p64.slice(0, 32), 0), 0xF1F274CEAEEE9C72.to_u64, "xxh64 32B")
+  test.assert_eq_u64(lz4.xxh32(p64.slice(0, 63), 0).to_u64, 0xC717CBC8.to_u64, "xxh32 63B")
+  test.assert_eq_u64(zstd.xxh64(p64.slice(0, 63), 0), 0x698DA44733533244.to_u64, "xxh64 63B")
+end
+
+def test_lz4_raw_block() -> Void
+  # 0-byte block
+  comp = Heap.alloc_slice[U8](8192)
+  dec = Heap.alloc_slice[U8](8192)
+  defer Heap.free_slice(comp)
+  defer Heap.free_slice(dec)
+
+  c0 = lz4.compress_block("".slice(0, 0).ptr, 0, comp.ptr, comp.len, 1)
+  test.assert(c0 > 0, "lz4 raw compress empty")
+  d0 = lz4.decompress_block(comp.ptr, c0.to_usize, dec.ptr, dec.len)
+  test.assert_eq_i64(d0, 0, "lz4 raw decompress empty")
+
+  # Boundary lengths 1..20 (MFLIMIT = 12)
+  small_src = Heap.alloc_slice[U8](32)
+  defer Heap.free_slice(small_src)
+  fill_prng_buf(small_src, 0x1122334455667788.to_u64)
+  sizes = [1, 4, 5, 11, 12, 13, 15, 20, 32]
+  si: Usize = 0
+  while si < sizes.len
+    sz = sizes[si].to_usize
+    cs = lz4.compress_block(small_src.ptr, sz, comp.ptr, comp.len, 1)
+    test.assert(cs > 0, "lz4 block compress sz=#{sz}")
+    ds = lz4.decompress_block(comp.ptr, cs.to_usize, dec.ptr, sz)
+    test.assert_eq_i64(ds, sz.to_i64, "lz4 block decompress sz=#{sz}")
+    test.assert(buf_equal(small_src.slice(0, sz), dec.slice(0, sz)), "lz4 block roundtrip sz=#{sz}")
+    si += 1
+  end
+
+  # Overlap match copy: offset 1 (RLE), offset 2, offset 3
+  rle = Heap.alloc_slice[U8](4096)
+  defer Heap.free_slice(rle)
+  i: Usize = 0
+  while i < 4096
+    rle[i] = 0x5A
+    i += 1
+  end
+  cr1 = lz4.compress_block(rle.ptr, 4096, comp.ptr, comp.len, 1)
+  test.assert(cr1 > 0 and cr1 < 64, "lz4 RLE block compacts sharply (got #{cr1})")
+  dr1 = lz4.decompress_block(comp.ptr, cr1.to_usize, dec.ptr, 4096)
+  test.assert_eq_i64(dr1, 4096, "lz4 RLE block len == 4096")
+  test.assert(buf_equal(rle, dec.slice(0, 4096)), "lz4 RLE block roundtrip")
+
+  # 3-byte repeating pattern (offset == 3 overlap)
+  pat3 = Heap.alloc_slice[U8](3000)
+  defer Heap.free_slice(pat3)
+  i = 0
+  while i < 3000
+    pat3[i] = ('A' + (i % 3).to_u8)
+    i += 1
+  end
+  cp3 = lz4.compress_block(pat3.ptr, 3000, comp.ptr, comp.len, 9)
+  test.assert(cp3 > 0 and cp3 < 64, "lz4 pat3 HC compacts (got #{cp3})")
+  dp3 = lz4.decompress_block(comp.ptr, cp3.to_usize, dec.ptr, 3000)
+  test.assert_eq_i64(dp3, 3000, "lz4 pat3 len == 3000")
+  test.assert(buf_equal(pat3, dec.slice(0, 3000)), "lz4 pat3 roundtrip")
+
+  # Safety rejections on malformed raw LZ4 blocks
+  test.assert_eq_i64(lz4.decompress_block(comp.ptr, cp3.to_usize, dec.ptr, 100), -1, "rejects max_out too small")
+
+  bad = Heap.alloc_slice[U8](32)
+  defer Heap.free_slice(bad)
+  # 1) offset == 0
+  bad[0] = 0x40
+  bad[1] = 1
+  bad[2] = 2
+  bad[3] = 3
+  bad[4] = 4
+  bad[5] = 0
+  bad[6] = 0
+  test.assert_eq_i64(lz4.decompress_block(bad.ptr, 7, dec.ptr, 64), -1, "rejects offset == 0")
+
+  # 2) offset > op
+  bad[5] = 10
+  bad[6] = 0
+  test.assert_eq_i64(lz4.decompress_block(bad.ptr, 7, dec.ptr, 64), -1, "rejects offset > op")
+
+  # 3) literal length overflow past src_len
+  bad[0] = 0xF0
+  bad[1] = 255
+  test.assert_eq_i64(lz4.decompress_block(bad.ptr, 2, dec.ptr, 64), -1, "rejects truncated extra literal len")
+
+  # 4) truncated offset (1 byte after literals)
+  bad[0] = 0x20
+  bad[1] = 65
+  bad[2] = 66
+  bad[3] = 1
+  test.assert_eq_i64(lz4.decompress_block(bad.ptr, 4, dec.ptr, 64), -1, "rejects truncated 1-byte offset")
+
+  # 5) dst_cap too small in compress_block
+  test.assert_eq_i64(lz4.compress_block(pat3.ptr, 3000, comp.ptr, 4, 1), -1, "compress_block rejects tiny dst_cap")
+end
+
+def test_lz4_frames_and_errors() -> Void
+  # Empty
+  er = lib.compress_lz4("".slice(0, 0), 1, true)
+  match er
+  when .err(e)
+    test.fail("lz4 empty compress err: #{e}")
+  when .ok(eb)
+    defer eb.free_buf()
+    dr = lib.decompress_lz4(eb.as_slice())
+    match dr
+    when .err(de)
+      test.fail("lz4 empty decompress err: #{de}")
+    when .ok(db)
+      defer db.free_buf()
+      test.assert_eq_i64(db.len.to_i64, 0, "lz4 empty roundtrip")
+    end
+  end
+
+  # 1-byte + RLE + multi-block (>128 KiB and >1 MiB)
+  big_n: Usize = 1200000
+  big = Heap.alloc_slice[U8](big_n)
+  defer Heap.free_slice(big)
+  fill_structured_corpus(big)
+
+  levels = [1, 5, 9]
+  li: Usize = 0
+  while li < levels.len
+    lv = levels[li].to_i32
+    cres = lib.compress_lz4(big, lv, true)
+    match cres
+    when .err(e)
+      test.fail("lz4 big compress lv=#{lv}: #{e}")
+    when .ok(cb)
+      test.assert(cb.len < big_n / 2, "lz4 lv=#{lv} compresses structured 1.2MB >2x (got #{cb.len})")
+      mres = lib.parse_lz4_header(cb.as_slice())
+      match mres
+      when .err(me)
+        test.fail("lz4 parse_header err: #{me}")
+      when .ok(m)
+        test.assert_eq_u64(m.content_size, big_n.to_u64, "lz4 header content_size matches")
+        test.assert(m.content_checksum, "lz4 content checksum flag set")
+      end
+      dres = lib.decompress_lz4(cb.as_slice())
+      match dres
+      when .err(de)
+        cb.free_buf()
+        test.fail("lz4 big decompress lv=#{lv}: #{de}")
+      when .ok(db)
+        ok_eq = buf_equal(big, db.as_slice())
+        db.free_buf()
+        cb.free_buf()
+        test.assert(ok_eq, "lz4 big roundtrip exact lv=#{lv}")
+      end
+    end
+    li += 1
+  end
+
+  # Block checksums enabled + no content size
+  sub = big.slice(0, 150000)
+  bres = lz4.compress_frame(sub, 4, true, true, false)
+  match bres
+  when .err(e)
+    test.fail("lz4 block_checksum compress err: #{e}")
+  when .ok(cb)
+    defer cb.free_buf()
+    dres = lz4.decompress_frame(cb.as_slice())
+    match dres
+    when .err(de)
+      test.fail("lz4 block_checksum decompress err: #{de}")
+    when .ok(db)
+      defer db.free_buf()
+      test.assert(buf_equal(sub, db.as_slice()), "lz4 block_checksum roundtrip")
+    end
+
+    # Tamper content checksum -> reject
+    sl = cb.as_slice()
+    bad = Heap.alloc_slice[U8](sl.len)
+    defer Heap.free_slice(bad)
+    i: Usize = 0
+    while i < sl.len
+      bad[i] = sl[i]
+      i += 1
+    end
+    bad[sl.len - 1] = bad[sl.len - 1] ^ 0xFF
+    match lib.decompress_lz4(bad)
+    when .ok(_)
+      test.fail("lz4 accepted bad content checksum")
+    when .err(_)
+      test.assert(true, "lz4 rejected bad content checksum")
+    end
+    bad[sl.len - 1] = sl[sl.len - 1]
+
+    # Tamper header checksum -> reject
+    bad[6] = bad[6] ^ 1
+    match lib.decompress_lz4(bad)
+    when .ok(_)
+      test.fail("lz4 accepted bad header checksum")
+    when .err(_)
+      test.assert(true, "lz4 rejected bad header checksum")
+    end
+    bad[6] = sl[6]
+
+    # Truncated -> reject
+    match lib.decompress_lz4(sl.slice(0, sl.len - 5))
+    when .ok(_)
+      test.fail("lz4 accepted truncated frame")
+    when .err(_)
+      test.assert(true, "lz4 rejected truncated frame")
+    end
+  end
+
+  # Incompressible data falls back cleanly without bloat
+  rnd = Heap.alloc_slice[U8](30000)
+  defer Heap.free_slice(rnd)
+  fill_prng_buf(rnd, 0x9988776655443322.to_u64)
+  match lib.compress_lz4(rnd, 1, true)
+  when .err(e)
+    test.fail("lz4 random compress err: #{e}")
+  when .ok(rc)
+    defer rc.free_buf()
+    test.assert(rc.len <= rnd.len + 64, "lz4 incompressible does not bloat (got #{rc.len})")
+    match lib.decompress_lz4(rc.as_slice())
+    when .err(de)
+      test.fail("lz4 random decompress err: #{de}")
+    when .ok(rd)
+      defer rd.free_buf()
+      test.assert(buf_equal(rnd, rd.as_slice()), "lz4 incompressible roundtrip")
+    end
+  end
+
+  # Skippable frame + concatenated frames
+  p1 = "FirstFramePayload-"
+  p2 = "SecondFramePayload!"
+  f1_res = lib.compress_lz4(p1.slice(0, p1.len), 1, true)
+  f2_res = lib.compress_lz4(p2.slice(0, p2.len), 1, true)
+  match f1_res
+  when .err(e)
+    test.fail("lz4 f1 err: #{e}")
+  when .ok(f1)
+    defer f1.free_buf()
+    match f2_res
+    when .err(e)
+      test.fail("lz4 f2 err: #{e}")
+    when .ok(f2)
+      defer f2.free_buf()
+      # 12B skippable frame (magic 0x184D2A54, len 4, "SKIP") + f1 + f2
+      comb = Heap.alloc_slice[U8](12 + f1.len + f2.len)
+      defer Heap.free_slice(comb)
+      lz4.lz4_put_u32_le(comb.ptr, 0, 0x184D2A54)
+      lz4.lz4_put_u32_le(comb.ptr, 4, 4)
+      comb[8] = 'S'
+      comb[9] = 'K'
+      comb[10] = 'I'
+      comb[11] = 'P'
+      i: Usize = 0
+      while i < f1.len
+        comb[12 + i] = f1.data[i]
+        i += 1
+      end
+      i = 0
+      while i < f2.len
+        comb[12 + f1.len + i] = f2.data[i]
+        i += 1
+      end
+      match lib.decompress_lz4(comb)
+      when .err(de)
+        test.fail("lz4 skip+concat err: #{de}")
+      when .ok(db)
+        defer db.free_buf()
+        expected = p1 + p2
+        test.assert(buf_equal(expected.slice(0, expected.len), db.as_slice()), "lz4 skippable + concatenated roundtrip")
+      end
+    end
+  end
+end
+
+def test_zstd_frames_and_errors() -> Void
+  # Empty & 1-byte & RLE
+  match lib.compress_zstd("".slice(0, 0), 3, true)
+  when .err(e)
+    test.fail("zstd empty compress err: #{e}")
+  when .ok(eb)
+    defer eb.free_buf()
+    match lib.decompress_zstd(eb.as_slice())
+    when .err(de)
+      test.fail("zstd empty decompress err: #{de}")
+    when .ok(db)
+      defer db.free_buf()
+      test.assert_eq_i64(db.len.to_i64, 0, "zstd empty roundtrip")
+    end
+  end
+
+  one = Heap.alloc_slice[U8](1)
+  defer Heap.free_slice(one)
+  one[0] = 0x7E
+  match lib.compress_zstd(one, 3, true)
+  when .err(e)
+    test.fail("zstd 1B compress err: #{e}")
+  when .ok(ob)
+    defer ob.free_buf()
+    match lib.decompress_zstd(ob.as_slice())
+    when .err(de)
+      test.fail("zstd 1B decompress err: #{de}")
+    when .ok(db)
+      defer db.free_buf()
+      test.assert(buf_equal(one, db.as_slice()), "zstd 1B roundtrip")
+    end
+  end
+
+  rle = Heap.alloc_slice[U8](16384)
+  defer Heap.free_slice(rle)
+  i: Usize = 0
+  while i < 16384
+    rle[i] = 0xCC
+    i += 1
+  end
+  match lib.compress_zstd(rle, 3, true)
+  when .err(e)
+    test.fail("zstd RLE compress err: #{e}")
+  when .ok(rb)
+    defer rb.free_buf()
+    test.assert(rb.len < 32, "zstd RLE uses RLE_Block (got #{rb.len})")
+    match lib.decompress_zstd(rb.as_slice())
+    when .err(de)
+      test.fail("zstd RLE decompress err: #{de}")
+    when .ok(db)
+      defer db.free_buf()
+      test.assert(buf_equal(rle, db.as_slice()), "zstd RLE roundtrip")
+    end
+  end
+
+  # Multi-block (> 128 KiB, e.g. 320 KiB) structured corpus across levels 1, 3, 6, 9
+  big_n: Usize = 320000
+  big = Heap.alloc_slice[U8](big_n)
+  defer Heap.free_slice(big)
+  fill_structured_corpus(big)
+
+  levels = [1, 3, 6, 9]
+  li: Usize = 0
+  while li < levels.len
+    lv = levels[li].to_i32
+    match lib.compress_zstd(big, lv, true)
+    when .err(e)
+      test.fail("zstd big compress lv=#{lv}: #{e}")
+    when .ok(cb)
+      test.assert(cb.len < big_n / 2, "zstd lv=#{lv} compresses 320KB >2x (got #{cb.len})")
+      match lib.parse_zstd_header(cb.as_slice())
+      when .err(me)
+        test.fail("zstd parse_header err: #{me}")
+      when .ok(m)
+        test.assert_eq_u64(m.content_size, big_n.to_u64, "zstd content_size matches")
+        test.assert(m.content_checksum, "zstd content_checksum flag set")
+      end
+      match lib.decompress_zstd(cb.as_slice())
+      when .err(de)
+        cb.free_buf()
+        test.fail("zstd big decompress lv=#{lv}: #{de}")
+      when .ok(db)
+        ok_eq = buf_equal(big, db.as_slice())
+        db.free_buf()
+        cb.free_buf()
+        test.assert(ok_eq, "zstd big roundtrip exact lv=#{lv}")
+      end
+    end
+    li += 1
+  end
+
+  # Incompressible data fallback to Raw_Block
+  rnd = Heap.alloc_slice[U8](30000)
+  defer Heap.free_slice(rnd)
+  fill_prng_buf(rnd, 0xF0E1D2C3B4A59687.to_u64)
+  match lib.compress_zstd(rnd, 3, true)
+  when .err(e)
+    test.fail("zstd random compress err: #{e}")
+  when .ok(rc)
+    defer rc.free_buf()
+    test.assert(rc.len <= rnd.len + 32, "zstd incompressible does not bloat (got #{rc.len})")
+    match lib.decompress_zstd(rc.as_slice())
+    when .err(de)
+      test.fail("zstd random decompress err: #{de}")
+    when .ok(rd)
+      defer rd.free_buf()
+      test.assert(buf_equal(rnd, rd.as_slice()), "zstd incompressible roundtrip")
+    end
+
+    # Corruption & truncation checks
+    sl = rc.as_slice()
+    bad = Heap.alloc_slice[U8](sl.len)
+    defer Heap.free_slice(bad)
+    i = 0
+    while i < sl.len
+      bad[i] = sl[i]
+      i += 1
+    end
+
+    # 1) Bad checksum
+    bad[sl.len - 1] = bad[sl.len - 1] ^ 0xFF
+    match lib.decompress_zstd(bad)
+    when .ok(_)
+      test.fail("zstd accepted bad checksum")
+    when .err(_)
+      test.assert(true, "zstd rejected bad checksum")
+    end
+    bad[sl.len - 1] = sl[sl.len - 1]
+
+    # 2) Reserved bit in FHD
+    bad[4] = bad[4] | 0x08
+    match lib.decompress_zstd(bad)
+    when .ok(_)
+      test.fail("zstd accepted reserved FHD bit")
+    when .err(_)
+      test.assert(true, "zstd rejected reserved FHD bit")
+    end
+    bad[4] = sl[4]
+
+    # 3) Truncated frame
+    match lib.decompress_zstd(sl.slice(0, sl.len - 3))
+    when .ok(_)
+      test.fail("zstd accepted truncated frame")
+    when .err(_)
+      test.assert(true, "zstd rejected truncated frame")
+    end
+  end
+
+  # > 8 MiB input to exercise non-Single_Segment Window_Descriptor encoding & decoding
+  huge_n: Usize = 8500000
+  huge = Heap.alloc_slice[U8](huge_n)
+  defer Heap.free_slice(huge)
+  pat = "zstd-window-descriptor-8mb-boundary-check-0123456789ABCDEF;"
+  ps_h = pat.slice(0, pat.len)
+  hi: Usize = 0
+  while hi < huge_n
+    huge[hi] = ps_h[hi % ps_h.len]
+    hi += 1
+  end
+  match lib.compress_zstd(huge, 1, true)
+  when .err(e)
+    test.fail("zstd >8MiB compress err: #{e}")
+  when .ok(hb)
+    defer hb.free_buf()
+    match lib.parse_zstd_header(hb.as_slice())
+    when .err(me)
+      test.fail("zstd >8MiB parse_header err: #{me}")
+    when .ok(hm)
+      test.assert(!hm.single_segment, "zstd >8MiB uses Window_Descriptor")
+      test.assert_eq_u64(hm.content_size, huge_n.to_u64, "zstd >8MiB content_size matches")
+    end
+    match lib.decompress_zstd(hb.as_slice())
+    when .err(de)
+      test.fail("zstd >8MiB decompress err: #{de}")
+    when .ok(hdb)
+      defer hdb.free_buf()
+      test.assert(buf_equal(huge, hdb.as_slice()), "zstd >8MiB roundtrip exact")
+    end
+  end
+
+  # Skippable + concatenated Zstd frames
+  s1 = "ZstdFrameOne-"
+  s2 = "ZstdFrameTwo!"
+  z1r = lib.compress_zstd(s1.slice(0, s1.len), 3, true)
+  z2r = lib.compress_zstd(s2.slice(0, s2.len), 3, false)
+  match z1r
+  when .err(e)
+    test.fail("zstd z1 err: #{e}")
+  when .ok(z1)
+    defer z1.free_buf()
+    match z2r
+    when .err(e)
+      test.fail("zstd z2 err: #{e}")
+    when .ok(z2)
+      defer z2.free_buf()
+      comb = Heap.alloc_slice[U8](10 + z1.len + z2.len)
+      defer Heap.free_slice(comb)
+      zstd.zstd_put_u32_le(comb.ptr, 0, 0x184D2A5F)
+      zstd.zstd_put_u32_le(comb.ptr, 4, 2)
+      comb[8] = 0xAA
+      comb[9] = 0xBB
+      i = 0
+      while i < z1.len
+        comb[10 + i] = z1.data[i]
+        i += 1
+      end
+      i = 0
+      while i < z2.len
+        comb[10 + z1.len + i] = z2.data[i]
+        i += 1
+      end
+      match lib.decompress_zstd(comb)
+      when .err(de)
+        test.fail("zstd skip+concat err: #{de}")
+      when .ok(db)
+        defer db.free_buf()
+        exp = s1 + s2
+        test.assert(buf_equal(exp.slice(0, exp.len), db.as_slice()), "zstd skippable + concatenated roundtrip")
+      end
+    end
+  end
+end
+
+def hex_nibble(c: U8) -> U8
+  if c >= '0' and c <= '9'
+    return c - '0'
+  elsif c >= 'a' and c <= 'f'
+    return c - 'a' + 10
+  end
+  c - 'A' + 10
+end
+
+def hex_to_slice(h: String) -> Slice[U8]
+  n = h.len / 2
+  out = Heap.alloc_slice[U8](n)
+  i: Usize = 0
+  while i < n
+    hi = hex_nibble(h[i * 2])
+    lo = hex_nibble(h[i * 2 + 1])
+    out[i] = (hi << 4) | lo
+    i += 1
+  end
+  out
+end
+
+def test_zstd_ll0_repeat_offsets() -> Void
+  # Golden 2-block RFC 8878 frame verified against reference zstd -d:
+  # Block 0: direct 4-bit Huffman weights, HuffmanSingle, Predefined FSE,
+  #          ll==0 with ov=1 (rep1), ov=2 (rep2), ov=3 (rep0 - 1).
+  # Block 1: Treeless_Literals_Block (ltype=3) + Sequence Repeat_Mode (0xFC).
+  frame_hex = "28b52ffd243f2c010082c1048a111111112220bfdd9277665544332211000106006f801b000250190c33102c4a185d000043c00011000101fc012002068852a8"
+  exp_hex = "00000101020203030404050506060707080804050506060707080809090a0a040505060b0b0a040505060b0a040505040505060a040505000001010a040505"
+  frame = hex_to_slice(frame_hex)
+  exp = hex_to_slice(exp_hex)
+  defer Heap.free_slice(frame)
+  defer Heap.free_slice(exp)
+
+  match lib.decompress_zstd(frame)
+  when .err(e)
+    test.fail("zstd golden ll0/treeless/repeat frame err: #{e}")
+  when .ok(db)
+    defer db.free_buf()
+    test.assert(buf_equal(exp, db.as_slice()), "zstd golden ll0/treeless/repeat roundtrip exact")
+  end
+
+  parts = "01234567" + "ABCDEFGH" + "IJKLMNOP" + "QRSTUVWX" + "ABCDEFGH" + "IJKLMNOP" + "01234567" + "12345670"
+  buf = Heap.alloc_slice[U8](4096)
+  defer Heap.free_slice(buf)
+  ps = parts.slice(0, parts.len)
+  i: Usize = 0
+  while i < buf.len
+    buf[i] = ps[i % ps.len]
+    i += 1
+  end
+  match lib.compress_zstd(buf, 5, true)
+  when .err(e)
+    test.fail("zstd ll0 compress err: #{e}")
+  when .ok(cb)
+    defer cb.free_buf()
+    match lib.decompress_zstd(cb.as_slice())
+    when .err(de)
+      test.fail("zstd ll0 decompress err: #{de}")
+    when .ok(db)
+      defer db.free_buf()
+      test.assert(buf_equal(buf, db.as_slice()), "zstd ll0 roundtrip exact")
+    end
+  end
+end
+
+def make_skewed_corpus(n: Usize, distinct_syms: Usize) -> Slice[U8]
+  buf = Heap.alloc_slice[U8](n)
+  st: U64 = 0xCAFE123456789ABC.to_u64
+  i: Usize = 0
+  while i < n
+    r = next_rng_u8(&st).to_usize
+    # Skew distribution toward lower symbol indices so Huffman weights span 1..11
+    sym = (r * r) % distinct_syms
+    buf[i] = sym.to_u8
+    i += 1
+  end
+  buf
+end
+
+def run_cmd_checked(prog: String, args: Array[String], label: String) -> Bool
+  res = proc.capture(prog, args)
+  match res
+  when .err(e)
+    test.fail("#{label}: spawn error: #{e}")
+    return false
+  when .ok(out)
+    if out.status != 0
+      test.fail("#{label}: exit status #{out.status}, stderr=#{out.stderr}")
+      return false
+    end
+    return true
+  end
+end
+
+def cleanup_tmp_file(p: String) -> Void
+  _ = fs.remove(p)
+end
+
+def test_real_tool_interop() -> Void
+  td = fs.temp_dir()
+  pid = proc.pid()
+  in_path = path.join(td, "hlz_interop_in_#{pid}.bin")
+  cmp_path = path.join(td, "hlz_interop_cmp_#{pid}.bin")
+  dec_path = path.join(td, "hlz_interop_dec_#{pid}.bin")
+  defer cleanup_tmp_file(in_path)
+  defer cleanup_tmp_file(cmp_path)
+  defer cleanup_tmp_file(dec_path)
+
+  # Build 5 diverse test corpora:
+  # 0: empty (0B)
+  # 1: single byte (1B)
+  # 2: skewed 15-symbol corpus (exercises direct 4-bit Huffman weights + 4-stream)
+  # 3: skewed 160-symbol corpus (exercises FSE-compressed Huffman weights + custom FSE seqs)
+  # 4: structured 190 KiB corpus (exercises multi-block > 128 KiB, long matches, repeat offsets)
+  # 5: incompressible 24 KiB corpus (exercises raw/uncompressed block fallback)
+  c0 = "".slice(0, 0)
+  c1 = Heap.alloc_slice[U8](1)
+  c1[0] = 0x3A
+  defer Heap.free_slice(c1)
+  c2 = make_skewed_corpus(4096, 15)
+  defer Heap.free_slice(c2)
+  c3 = make_skewed_corpus(16384, 160)
+  defer Heap.free_slice(c3)
+  c4 = Heap.alloc_slice[U8](195000)
+  fill_structured_corpus(c4)
+  defer Heap.free_slice(c4)
+  c5 = Heap.alloc_slice[U8](24000)
+  fill_prng_buf(c5, 0x0102030405060708.to_u64)
+  defer Heap.free_slice(c5)
+  # 6: 300 KiB skewed semi-random corpus (exercises zstd Treeless + Repeat + sf=3 multi-block)
+  c6 = make_skewed_corpus(300000, 48)
+  defer Heap.free_slice(c6)
+
+  corpora = Array[Slice[U8]].new()
+  corpora.push(c0)
+  corpora.push(c1)
+  corpora.push(c2)
+  corpora.push(c3)
+  corpora.push(c4)
+  corpora.push(c5)
+  corpora.push(c6)
+
+  lz4_bin = proc.look_path("lz4")
+  if lz4_bin != nil
+    ci: Usize = 0
+    while ci < corpora.len
+      cur = corpora[ci]
+      test.assert(write_slice_file(in_path, cur), "write interop corpus #{ci}")
+
+      # 1) System lz4 -> hl_zip decompress_lz4 (test -1, -9, -BD, -BX, -B4, --content-size, --no-frame-crc)
+      lz4_flags = Array[String].new()
+      lz4_flags.push("-1")
+      lz4_flags.push("-9")
+      lz4_flags.push("-BD")
+      lz4_flags.push("-BX")
+      lz4_flags.push("-B4")
+      lz4_flags.push("--content-size")
+      lz4_flags.push("--no-frame-crc")
+      fi: Usize = 0
+      while fi < lz4_flags.len
+        args = Array[String].new()
+        args.push(lz4_flags[fi])
+        args.push("-f")
+        args.push("-q")
+        args.push(in_path)
+        args.push(cmp_path)
+        if run_cmd_checked(lz4_bin, args, "lz4 #{lz4_flags[fi]} corpus=#{ci}")
+          csl_opt = read_slice_file(cmp_path)
+          if csl_opt == nil
+            test.fail("read lz4 output failed corpus=#{ci}")
+          else
+            csl = csl_opt
+            match lib.decompress_lz4(csl)
+            when .err(de)
+              test.fail("hl_zip decompress_lz4 failed on lz4 #{lz4_flags[fi]} corpus=#{ci}: #{de}")
+            when .ok(db)
+              ok_eq = buf_equal(cur, db.as_slice())
+              db.free_buf()
+              test.assert(ok_eq, "lz4 #{lz4_flags[fi]} -> hl_zip exact corpus=#{ci}")
+            end
+            if csl.len > 0
+              Heap.free_slice(csl)
+            end
+          end
+        end
+        fi += 1
+      end
+
+      # 2) hl_zip compress_lz4 (levels 1, 5, 9) -> system lz4 -d
+      hl_lvs = [1, 5, 9]
+      li: Usize = 0
+      while li < hl_lvs.len
+        lv = hl_lvs[li].to_i32
+        match lib.compress_lz4(cur, lv, true)
+        when .err(ce)
+          test.fail("hl_zip compress_lz4 lv=#{lv} corpus=#{ci}: #{ce}")
+        when .ok(cb)
+          ok_wr = write_slice_file(cmp_path, cb.as_slice())
+          cb.free_buf()
+          test.assert(ok_wr, "write hl_zip lz4 file")
+          dargs = Array[String].new()
+          dargs.push("-d")
+          dargs.push("-f")
+          dargs.push("-q")
+          dargs.push(cmp_path)
+          dargs.push(dec_path)
+          if run_cmd_checked(lz4_bin, dargs, "lz4 -d of hl_zip lv=#{lv} corpus=#{ci}")
+            dsl_opt = read_slice_file(dec_path)
+            if dsl_opt == nil
+              test.fail("read lz4 -d output failed")
+            else
+              dsl = dsl_opt
+              ok_eq = buf_equal(cur, dsl)
+              if dsl.len > 0
+                Heap.free_slice(dsl)
+              end
+              test.assert(ok_eq, "hl_zip lv=#{lv} -> lz4 -d exact corpus=#{ci}")
+            end
+          end
+        end
+        li += 1
+      end
+      ci += 1
+    end
+  end
+
+  zstd_bin = proc.look_path("zstd")
+  if zstd_bin != nil
+    ci: Usize = 0
+    while ci < corpora.len
+      cur = corpora[ci]
+      test.assert(write_slice_file(in_path, cur), "write zstd interop corpus #{ci}")
+
+      # 1) System zstd -> hl_zip decompress_zstd (-1, -3, -9, -19, --single-thread, --no-check)
+      zflags = Array[String].new()
+      zflags.push("-1")
+      zflags.push("-3")
+      zflags.push("-9")
+      zflags.push("-19")
+      zflags.push("--single-thread")
+      zflags.push("--no-check")
+      fi: Usize = 0
+      while fi < zflags.len
+        args = Array[String].new()
+        args.push(zflags[fi])
+        args.push("-f")
+        args.push("-q")
+        args.push(in_path)
+        args.push("-o")
+        args.push(cmp_path)
+        if run_cmd_checked(zstd_bin, args, "zstd #{zflags[fi]} corpus=#{ci}")
+          csl_opt = read_slice_file(cmp_path)
+          if csl_opt == nil
+            test.fail("read zstd output failed corpus=#{ci}")
+          else
+            csl = csl_opt
+            match lib.decompress_zstd(csl)
+            when .err(de)
+              test.fail("hl_zip decompress_zstd failed on zstd #{zflags[fi]} corpus=#{ci}: #{de}")
+            when .ok(db)
+              ok_eq = buf_equal(cur, db.as_slice())
+              db.free_buf()
+              test.assert(ok_eq, "zstd #{zflags[fi]} -> hl_zip exact corpus=#{ci}")
+            end
+            if csl.len > 0
+              Heap.free_slice(csl)
+            end
+          end
+        end
+        fi += 1
+      end
+
+      # 2) hl_zip compress_zstd (levels 1, 3, 6, 9) -> system zstd -d
+      zlvs = [1, 3, 6, 9]
+      li: Usize = 0
+      while li < zlvs.len
+        lv = zlvs[li].to_i32
+        match lib.compress_zstd(cur, lv, true)
+        when .err(ce)
+          test.fail("hl_zip compress_zstd lv=#{lv} corpus=#{ci}: #{ce}")
+        when .ok(cb)
+          ok_wr = write_slice_file(cmp_path, cb.as_slice())
+          cb.free_buf()
+          test.assert(ok_wr, "write hl_zip zstd file")
+          dargs = Array[String].new()
+          dargs.push("-d")
+          dargs.push("-f")
+          dargs.push("-q")
+          dargs.push(cmp_path)
+          dargs.push("-o")
+          dargs.push(dec_path)
+          if run_cmd_checked(zstd_bin, dargs, "zstd -d of hl_zip lv=#{lv} corpus=#{ci}")
+            dsl_opt = read_slice_file(dec_path)
+            if dsl_opt == nil
+              test.fail("read zstd -d output failed")
+            else
+              dsl = dsl_opt
+              ok_eq = buf_equal(cur, dsl)
+              if dsl.len > 0
+                Heap.free_slice(dsl)
+              end
+              test.assert(ok_eq, "hl_zip lv=#{lv} -> zstd -d exact corpus=#{ci}")
+            end
+          end
+        end
+        li += 1
+      end
+      ci += 1
+    end
+  end
+end
+
+def test_cli_formats() -> Void
+  hlz_bin = "build/hlz"
+  if !fs.is_executable(hlz_bin)
+    return
+  end
+
+  td = fs.temp_dir()
+  pid = proc.pid()
+  raw_p = path.join(td, "hlz_cli_raw_#{pid}.bin")
+  hlz_p = path.join(td, "hlz_cli_raw_#{pid}.bin.hlz")
+  lz4_p = path.join(td, "hlz_cli_raw_#{pid}.bin.lz4")
+  zst_p = path.join(td, "hlz_cli_raw_#{pid}.bin.zst")
+  dec_p = path.join(td, "hlz_cli_dec_#{pid}.bin")
+  defer cleanup_tmp_file(raw_p)
+  defer cleanup_tmp_file(hlz_p)
+  defer cleanup_tmp_file(lz4_p)
+  defer cleanup_tmp_file(zst_p)
+  defer cleanup_tmp_file(dec_p)
+
+  corpus = make_skewed_corpus(32768, 32)
+  defer Heap.free_slice(corpus)
+  test.assert(write_slice_file(raw_p, corpus), "write cli corpus")
+
+  fmts = Array[String].new()
+  fmts.push("hlz")
+  fmts.push("lz4")
+  fmts.push("zstd")
+
+  outs = Array[String].new()
+  outs.push(hlz_p)
+  outs.push(lz4_p)
+  outs.push(zst_p)
+
+  fi: Usize = 0
+  while fi < fmts.len
+    fmt = fmts[fi]
+    out_p = outs[fi]
+
+    cargs = Array[String].new()
+    cargs.push("--format")
+    cargs.push(fmt)
+    cargs.push("-5")
+    cargs.push("-f")
+    cargs.push("-q")
+    cargs.push(raw_p)
+    test.assert(run_cmd_checked(hlz_bin, cargs, "hlz --format #{fmt}"), "cli compress #{fmt}")
+
+    targs = Array[String].new()
+    targs.push("-t")
+    targs.push("-q")
+    targs.push(out_p)
+    test.assert(run_cmd_checked(hlz_bin, targs, "hlz -t #{fmt}"), "cli test autodetect #{fmt}")
+
+    largs = Array[String].new()
+    largs.push("-l")
+    largs.push(out_p)
+    test.assert(run_cmd_checked(hlz_bin, largs, "hlz -l #{fmt}"), "cli list autodetect #{fmt}")
+
+    dargs = Array[String].new()
+    dargs.push("-d")
+    dargs.push("-f")
+    dargs.push("-q")
+    dargs.push(out_p)
+    dargs.push("-o")
+    dargs.push(dec_p)
+    test.assert(run_cmd_checked(hlz_bin, dargs, "hlz -d #{fmt}"), "cli decompress autodetect #{fmt}")
+
+    dsl_opt = read_slice_file(dec_p)
+    if dsl_opt == nil
+      test.fail("read cli decompressed failed for #{fmt}")
+    else
+      dsl = dsl_opt
+      ok_eq = buf_equal(corpus, dsl)
+      if dsl.len > 0
+        Heap.free_slice(dsl)
+      end
+      test.assert(ok_eq, "cli roundtrip exact #{fmt}")
+    end
+    fi += 1
+  end
+end

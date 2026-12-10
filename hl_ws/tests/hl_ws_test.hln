@@ -288,3 +288,166 @@ def test_tcp_loopback_handshake_text_binary_ping_fragment_and_close() -> Void
     t.fail("tcp_listen err: #{e}")
   end
 end
+
+def test_utf8_close_codes_wss_urls_and_subprotocol_parsing() -> Void
+  # Valid UTF-8 sequences: ASCII, 2-byte 'é', 3-byte '€', 4-byte '🚀'
+  valid = [0x48.to_u8, 0xC3.to_u8, 0xA9.to_u8, 0xE2.to_u8, 0x82.to_u8, 0xAC.to_u8, 0xF0.to_u8, 0x9F.to_u8, 0x9A.to_u8, 0x80.to_u8]
+  t.assert(ws.is_valid_utf8(valid.as_slice), "valid 1/2/3/4-byte UTF-8 accepted")
+  t.assert(ws.is_valid_utf8(Array[U8].new().as_slice), "empty UTF-8 valid")
+
+  # Reject overlong, surrogate, > U+10FFFF, truncated, stray continuation
+  overlong2 = [0xC0.to_u8, 0x80.to_u8]
+  overlong3 = [0xE0.to_u8, 0x80.to_u8, 0xAF.to_u8]
+  surrogate = [0xED.to_u8, 0xA0.to_u8, 0x80.to_u8]
+  too_big = [0xF4.to_u8, 0x90.to_u8, 0x80.to_u8, 0x80.to_u8]
+  trunc = [0xE2.to_u8, 0x82.to_u8]
+  cont_lead = [0x80.to_u8]
+  t.assert(!ws.is_valid_utf8(overlong2.as_slice), "reject overlong C0 80")
+  t.assert(!ws.is_valid_utf8(overlong3.as_slice), "reject overlong E0 80 AF")
+  t.assert(!ws.is_valid_utf8(surrogate.as_slice), "reject UTF-16 surrogate ED A0 80")
+  t.assert(!ws.is_valid_utf8(too_big.as_slice), "reject > U+10FFFF")
+  t.assert(!ws.is_valid_utf8(trunc.as_slice), "reject truncated UTF-8")
+  t.assert(!ws.is_valid_utf8(cont_lead.as_slice), "reject stray continuation byte")
+
+  # RFC 6455 close code validation
+  t.assert(ws.is_valid_close_code(1000), "1000 valid")
+  t.assert(ws.is_valid_close_code(1008), "1008 valid")
+  t.assert(ws.is_valid_close_code(4001), "4001 app code valid")
+  t.assert(!ws.is_valid_close_code(999), "999 invalid")
+  t.assert(!ws.is_valid_close_code(1004), "1004 reserved")
+  t.assert(!ws.is_valid_close_code(1005), "1005 wire-forbidden")
+  t.assert(!ws.is_valid_close_code(1006), "1006 wire-forbidden")
+  t.assert(!ws.is_valid_close_code(1015), "1015 wire-forbidden")
+  t.assert(!ws.is_valid_close_code(5000), "5000 out of range")
+
+  # wss:// URL parsing
+  match ws.parse_ws_url("wss://api.example.com/live?v=1")
+  when .ok(wu)
+    t.assert(wu.use_tls, "wss sets use_tls == true")
+    t.assert_eq(wu.port.to_i64, 443, "wss default port 443")
+    t.assert_eq_str(wu.host_header(), "api.example.com", "wss default port omitted in Host header")
+    t.assert_eq_str(wu.request_target(), "/live?v=1", "wss request target")
+  when .err(e)
+    t.fail("parse wss:// err: #{e}")
+  end
+
+  match ws.parse_ws_url("wss://[::1]:8443/sock")
+  when .ok(w6)
+    t.assert(w6.use_tls, "wss IPv6 use_tls")
+    t.assert_eq(w6.port.to_i64, 8443, "wss IPv6 custom port")
+    t.assert_eq_str(w6.host_header(), "[::1]:8443", "wss IPv6 bracketed Host")
+  when .err(e)
+    t.fail("parse wss IPv6 err: #{e}")
+  end
+
+  # Subprotocol negotiation & CRLF injection guard
+  sup = Array[String].new()
+  sup.push("json.v2")
+  sup.push("chat")
+  t.assert_eq_str(ws.negotiate_protocol("binary, chat, json.v2", sup), "chat", "negotiate selects first matching offered protocol")
+  t.assert_eq_str(ws.negotiate_protocol("other", sup), "", "negotiate empty when unmatched")
+  t.assert(result.is_err(ws.format_upgrade_request_with("host", "/ws\r\nX-Inject: 1", "k")), "reject CRLF injection in path")
+
+  k = "dGhlIHNhbXBsZSBub25jZQ=="
+  resp_chat = ws.format_upgrade_response(ws.compute_accept_key(k), "chat")
+  match ws.parse_upgrade_response_proto(resp_chat, k, "superchat, chat")
+  when .ok(chosen)
+    t.assert_eq_str(chosen, "chat", "parse_upgrade_response_proto accepted matched protocol")
+  when .err(e)
+    t.fail("proto accept err: #{e}")
+  end
+  t.assert(result.is_err(ws.parse_upgrade_response_proto(resp_chat, k, "")), "reject unsolicited Sec-WebSocket-Protocol")
+  t.assert(result.is_err(ws.parse_upgrade_response_proto(resp_chat, k, "mqtt")), "reject unoffered Sec-WebSocket-Protocol")
+end
+
+def test_loopback_subprotocol_custom_headers_recv_message_and_validation() -> Void
+  ln_r = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(ln_r), "tcp_listen ok")
+  match ln_r
+  when .ok(srv)
+    defer srv.close()
+    port = srv.local_port()
+
+    server_th = thread.spawn(fn() -> Void do
+      acc_r = srv.accept()
+      match acc_r
+      when .ok(peer)
+        _ = peer.set_timeout_ms(5000)
+        protos = Array[String].new()
+        protos.push("cbor.v1")
+        protos.push("json.v1")
+        match ws.accept_conn_with_protocols(peer, protos)
+        when .ok(acc)
+          sconn = acc.conn
+          defer sconn.close()
+          hdr_tok = acc.request.headers.get("x-client-token") ?? ""
+          if hdr_tok == "secret-42" and sconn.protocol_name() == "json.v1"
+            _ = sconn.send_text("ok:" + sconn.protocol_name())
+            # Send standalone Ping then valid UTF-8 text; client calls recv_message() so Pong returns cleanly.
+            _ = sconn.send_ping("hb".slice(0, 2))
+            _ = sconn.send_text("after-hb")
+            # Wait for client close_handshake
+            mr = sconn.recv_message()
+            match mr
+            when .ok(mc)
+              if mc.opcode == WsOpcode.close
+                _ = sconn.send_close(mc.close_code() ?? 1000, mc.close_reason())
+              end
+            when .err(_)
+            end
+          end
+        when .err(_)
+          peer.close()
+        end
+      when .err(_)
+      end
+    end)
+
+    match ws.connect_with("ws://127.0.0.1:#{port}/rpc", "msgpack, json.v1", "X-Client-Token: secret-42", 5000, false)
+    when .ok(c)
+      defer c.close()
+      t.assert(!c.is_tls(), "ws:// is_tls == false")
+      t.assert_eq_str(c.protocol_name(), "json.v1", "client negotiated json.v1")
+
+      m1 = c.recv_message()
+      t.assert(result.is_ok(m1), "recv_message 1")
+      match m1
+      when .ok(f1)
+        t.assert_eq_str(f1.as_text(), "ok:json.v1", "custom header + subprotocol verified")
+      when .err(e)
+        t.fail("m1 err: #{e}")
+      end
+
+      # recv_message() absorbs standalone server Ping, auto-replies Pong, and delivers "after-hb"
+      m2 = c.recv_message()
+      t.assert(result.is_ok(m2), "recv_message 2 after auto-pong")
+      match m2
+      when .ok(f2)
+        t.assert_eq_str(f2.as_text(), "after-hb", "recv_message delivered text past Ping")
+      when .err(e)
+        t.fail("m2 err: #{e}")
+      end
+
+      t.assert(result.is_ok(c.close_handshake(1000, "done")), "close_handshake 1000")
+    when .err(e)
+      t.fail("ws.connect_with err: #{e}")
+    end
+
+    t.assert(server_th.join(), "server thread 2 joined")
+  when .err(e)
+    t.fail("tcp_listen 2 err: #{e}")
+  end
+
+  # Verify invalid UTF-8 text and invalid close code rejected by validate_data_frame
+  bad_txt = Array[U8].new()
+  bad_txt.push(0xFF.to_u8)
+  fr_bad_utf8 = WsFrame.new(true, WsOpcode.text, false, bad_txt)
+  dummy = WsConn.new(net.TcpStream.new(-1), true, Array[U8].new().as_slice)
+  t.assert(result.is_err(dummy.validate_data_frame(fr_bad_utf8)), "validate_data_frame rejects invalid UTF-8 text")
+
+  bad_close = Array[U8].new()
+  bad_close.push(0x03.to_u8)
+  bad_close.push(0xED.to_u8) # 1005
+  fr_bad_close = WsFrame.new(true, WsOpcode.close, false, bad_close)
+  t.assert(result.is_err(dummy.validate_data_frame(fr_bad_close)), "validate_data_frame rejects close code 1005")
+end

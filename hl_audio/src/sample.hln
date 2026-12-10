@@ -1,0 +1,316 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# @[nogc] scalar/slice sample format conversions, clipping, and panning helpers,
+# plus Array-allocating wrappers and linear interpolation resampling for hl_audio.
+
+import "std/math" as math
+import "std/result"
+
+const quarter_pi_f64: F64 = 0.78539816339744830962
+
+struct PanGains
+  left: F32
+  right: F32
+end
+
+@[nogc]
+def is_nan_f32(x: F32) -> Bool
+  math.is_nan_f32(x)
+end
+
+@[nogc]
+def sanitize_f32(x: F32) -> F32
+  if !math.is_finite_f32(x)
+    return 0.0.to_f32
+  end
+  x
+end
+
+@[nogc]
+def clamp_f32(x: F32, lo: F32, hi: F32) -> F32
+  min_v = lo
+  max_v = hi
+  if min_v > max_v
+    min_v = hi
+    max_v = lo
+  end
+  if math.is_nan_f32(x)
+    if 0.0.to_f32 < min_v
+      return min_v
+    end
+    if 0.0.to_f32 > max_v
+      return max_v
+    end
+    return 0.0.to_f32
+  end
+  if x < min_v
+    return min_v
+  end
+  if x > max_v
+    return max_v
+  end
+  x
+end
+
+@[nogc]
+def clamp_sample(x: F32) -> F32
+  clamp_f32(x, -1.0.to_f32, 1.0.to_f32)
+end
+
+@[nogc]
+def clip_f32_inplace(samples: Slice[F32]) -> Void
+  i: Usize = 0
+  while i < samples.len
+    samples[i] = clamp_sample(samples[i])
+    i += 1
+  end
+end
+
+def clip_f32_copy(samples: Slice[F32]) -> Array[F32]
+  out = Array[F32].new()
+  i: Usize = 0
+  while i < samples.len
+    out.push(clamp_sample(samples[i]))
+    i += 1
+  end
+  out
+end
+
+@[nogc]
+def f32_to_s16(sample: F32) -> I16
+  s = clamp_sample(sample)
+  if s >= 1.0.to_f32
+    return 32767.to_i16
+  end
+  if s <= -1.0.to_f32
+    return (-32768).to_i16
+  end
+  scaled: F32 = 0.0.to_f32
+  if s >= 0.0.to_f32
+    scaled = (s * 32767.0.to_f32).round()
+  else
+    scaled = (s * 32768.0.to_f32).round()
+  end
+  iv = scaled.to_i32
+  if iv > 32767
+    iv = 32767
+  elsif iv < -32768
+    iv = -32768
+  end
+  iv.to_i16
+end
+
+@[nogc]
+def s16_to_f32(sample: I16) -> F32
+  if sample < 0
+    return sample.to_f32 / 32768.0.to_f32
+  end
+  sample.to_f32 / 32767.0.to_f32
+end
+
+@[nogc]
+def f32_slice_to_s16(src: Slice[F32], dst: Slice[I16]) -> Usize
+  n = src.len
+  if dst.len < n
+    n = dst.len
+  end
+  i: Usize = 0
+  while i < n
+    dst[i] = f32_to_s16(src[i])
+    i += 1
+  end
+  n
+end
+
+@[nogc]
+def s16_slice_to_f32(src: Slice[I16], dst: Slice[F32]) -> Usize
+  n = src.len
+  if dst.len < n
+    n = dst.len
+  end
+  i: Usize = 0
+  while i < n
+    dst[i] = s16_to_f32(src[i])
+    i += 1
+  end
+  n
+end
+
+def f32_to_s16_array(src: Slice[F32]) -> Array[I16]
+  out = Array[I16].new()
+  i: Usize = 0
+  while i < src.len
+    out.push(f32_to_s16(src[i]))
+    i += 1
+  end
+  out
+end
+
+def s16_to_f32_array(src: Slice[I16]) -> Array[F32]
+  out = Array[F32].new()
+  i: Usize = 0
+  while i < src.len
+    out.push(s16_to_f32(src[i]))
+    i += 1
+  end
+  out
+end
+
+# Constant-power pan for mono sources in [-1.0, 1.0]:
+# pan = -1.0 -> (1, 0), pan = 0.0 -> (~0.7071, ~0.7071), pan = +1.0 -> (0, 1).
+@[nogc]
+def pan_gains_constant_power(pan: F32) -> PanGains
+  p = clamp_f32(pan, -1.0.to_f32, 1.0.to_f32)
+  angle = (p.to_f64 + 1.0) * quarter_pi_f64
+  left = math.cos_f64(angle).to_f32
+  right = math.sin_f64(angle).to_f32
+  PanGains.new(left, right)
+end
+
+# Linear stereo balance in [-1.0, 1.0]:
+# pan = 0.0 -> (1.0, 1.0), pan = -1.0 -> (1.0, 0.0), pan = +1.0 -> (0.0, 1.0).
+@[nogc]
+def pan_gains_balance(pan: F32) -> PanGains
+  p = clamp_f32(pan, -1.0.to_f32, 1.0.to_f32)
+  left = (1.0.to_f32 - p).min(1.0.to_f32).max(0.0.to_f32)
+  right = (1.0.to_f32 + p).min(1.0.to_f32).max(0.0.to_f32)
+  PanGains.new(left, right)
+end
+
+@[nogc]
+def pan_mono_to_stereo_into(mono: Slice[F32], pan: F32, dst_stereo: Slice[F32]) -> Usize
+  gains = pan_gains_constant_power(pan)
+  max_frames = dst_stereo.len / 2
+  n = mono.len
+  if max_frames < n
+    n = max_frames
+  end
+  i: Usize = 0
+  while i < n
+    s = sanitize_f32(mono[i])
+    dst_stereo[i * 2] = s * gains.left
+    dst_stereo[i * 2 + 1] = s * gains.right
+    i += 1
+  end
+  n
+end
+
+def pan_mono_to_stereo(mono: Slice[F32], pan: F32) -> Array[F32]
+  out = Array[F32].new()
+  gains = pan_gains_constant_power(pan)
+  i: Usize = 0
+  while i < mono.len
+    s = sanitize_f32(mono[i])
+    out.push(s * gains.left)
+    out.push(s * gains.right)
+    i += 1
+  end
+  out
+end
+
+@[nogc]
+def pan_stereo_into(stereo: Slice[F32], pan: F32, dst_stereo: Slice[F32]) -> Usize
+  gains = pan_gains_balance(pan)
+  src_frames = stereo.len / 2
+  dst_frames = dst_stereo.len / 2
+  n = src_frames
+  if dst_frames < n
+    n = dst_frames
+  end
+  i: Usize = 0
+  while i < n
+    idx = i * 2
+    dst_stereo[idx] = sanitize_f32(stereo[idx]) * gains.left
+    dst_stereo[idx + 1] = sanitize_f32(stereo[idx + 1]) * gains.right
+    i += 1
+  end
+  n
+end
+
+def pan_stereo(stereo: Slice[F32], pan: F32) -> Result[Array[F32], String]
+  if (stereo.len & 1) != 0
+    return Result[Array[F32], String].err("stereo buffer length must be even")
+  end
+  out = Array[F32].new()
+  gains = pan_gains_balance(pan)
+  i: Usize = 0
+  while i < stereo.len
+    out.push(sanitize_f32(stereo[i]) * gains.left)
+    out.push(sanitize_f32(stereo[i + 1]) * gains.right)
+    i += 2
+  end
+  Result[Array[F32], String].ok(out)
+end
+
+def resample_linear_f32(src: Slice[F32], channels: U32, src_rate: U32, dst_rate: U32) -> Result[Array[F32], String]
+  if channels == 0 or channels > 32
+    return Result[Array[F32], String].err("channels must be in 1..32")
+  end
+  if src_rate == 0 or dst_rate == 0
+    return Result[Array[F32], String].err("sample rates must be non-zero")
+  end
+  ch = channels.to_usize
+  if (src.len % ch) != 0
+    return Result[Array[F32], String].err("source sample count must be a multiple of channels")
+  end
+
+  out = Array[F32].new()
+  src_frames = src.len / ch
+  if src_frames == 0
+    return Result[Array[F32], String].ok(out)
+  end
+  if src_rate == dst_rate
+    i: Usize = 0
+    while i < src.len
+      out.push(sanitize_f32(src[i]))
+      i += 1
+    end
+    return Result[Array[F32], String].ok(out)
+  end
+
+  src_u64 = src_frames.to_u64
+  dst_u64 = dst_rate.to_u64
+  src_r64 = src_rate.to_u64
+  half_src = src_r64 / 2
+  if src_u64 > (0xFFFFFFFFFFFFFFFF.to_u64 - half_src) / dst_u64
+    return Result[Array[F32], String].err("resampled output frame count overflow")
+  end
+  dst_frames_u64 = (src_u64 * dst_u64 + half_src) / src_r64
+  if dst_frames_u64 == 0
+    dst_frames_u64 = 1
+  end
+  if Target.ptr_bits == 32 and dst_frames_u64 > (0xFFFFFFFF.to_u64 / ch.to_u64)
+    return Result[Array[F32], String].err("resampled output exceeds 32-bit address space")
+  elsif dst_frames_u64 > (0xFFFFFFFFFFFFFFFF.to_u64 / ch.to_u64)
+    return Result[Array[F32], String].err("resampled output sample count overflow")
+  end
+  dst_frames = dst_frames_u64.to_usize
+  step = src_rate.to_f64 / dst_rate.to_f64
+
+  fi: Usize = 0
+  while fi < dst_frames
+    pos = fi.to_f64 * step
+    idx0 = pos.floor().to_usize
+    frac = (pos - idx0.to_f64).to_f32
+    idx1 = idx0 + 1
+    if idx0 >= src_frames - 1
+      idx0 = src_frames - 1
+      idx1 = idx0
+      frac = 0.0.to_f32
+    end
+
+    base0 = idx0 * ch
+    base1 = idx1 * ch
+    c: Usize = 0
+    while c < ch
+      s0 = sanitize_f32(src[base0 + c])
+      s1 = sanitize_f32(src[base1 + c])
+      out.push(s0 + (s1 - s0) * frac)
+      c += 1
+    end
+    fi += 1
+  end
+
+  Result[Array[F32], String].ok(out)
+end

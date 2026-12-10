@@ -1,0 +1,47 @@
+.TH HL_WIRE 3 "December 2026" "H 0.1.0" "H Library Manual"
+.SH NAME
+hl_wire \- unified binary serialization for H (MessagePack, CBOR, Protobuf wire format)
+.SH SYNOPSIS
+.B hlpkg pin
+\fIhl_wire\fR | \fIhllibs\fR
+.PP
+\fBimport "hl_wire" as wire\fR
+.br
+\fBimport "hllibs/hl_wire" as wire\fR
+.SH DESCRIPTION
+.B hl_wire
+provides a unified dynamic value model and binary codecs written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR) for MessagePack, CBOR (RFC 8949), and the Protobuf binary wire format. Default nesting depth is bounded to 256 levels across all codecs (configurable per call).
+.PP
+MessagePack supports all core scalar, binary, extension (\fBfixext\fR and \fBext\fR), string, array, and map formats, rejecting \fB0xC1\fR, invalid UTF-8 strings, truncated inputs, and trailing bytes in strict \fBdecode\fR mode. CBOR supports RFC 8949 major types 0..7, semantic tags, negative integers down to \-2^64, IEEE 754 \fBf16\fR/\fBf32\fR/\fBf64\fR, indefinite-length streams with \fB0xFF\fR breaks, and RFC 8949 Section 4.2.1 deterministic encoding via \fBcbor_encode_canonical\fR. Protobuf supports LEB128 varints (10-byte guard), ZigZag 32/64, wire types 0, 1, 2, and 5 (rejecting deprecated groups 3/4 and invalid types 6/7), packed repeated fields, and dynamic \fBPbMessage\fR round-trips that preserve unknown fields verbatim. \fB.proto\fR IDL parsing and code generation are not included.
+.SH MODULES
+.TP
+.B hl_wire
+Top-level package module (\fIsrc/lib.hln\fR) re-exporting \fBWireVal\fR constructors and accessors, IEEE 754 \fBf16\fR/\fBf32\fR/\fBf64\fR helpers, \fBreader_new\fR/\fBwriter_new\fR, \fBmsgpack_*\fR, \fBcbor_*\fR, and \fBpb_*\fR entrypoints.
+.TP
+.B hl_wire/val
+\fBWireVal\fR, \fBWireMap\fR, \fBWireMapEntry\fR, \fBWireExt\fR, \fBWireTag\fR, \fBWireReader\fR, \fBWireWriter\fR, pure-H \fBf16\fR conversions, and depth guards.
+.TP
+.B hl_wire/msgpack
+MessagePack \fBencode\fR, \fBencode_into\fR, \fBdecode\fR, \fBdecode_array\fR, and \fBdecode_cursor\fR.
+.TP
+.B hl_wire/cbor
+CBOR \fBencode\fR, \fBencode_canonical\fR, \fBencode_into\fR, \fBdecode\fR, \fBdecode_array\fR, \fBdecode_cursor\fR, and \fBcbor_tag_*\fR constants.
+.TP
+.B hl_wire/protobuf
+Protobuf \fBPbMessage\fR, \fBPbField\fR, \fBPbWireType\fR, \fBencode_varint_u64\fR, \fBdecode_varint_u64\fR, \fBzigzag_encode32\fR/\fB64\fR, \fBzigzag_decode32\fR/\fB64\fR, and \fBdecode\fR.
+.SH INSTALL
+Pin as a dependency inside an H project (accepts \fBhl_wire\fR or \fBhl\-wire\fR):
+.PP
+.RS
+hlpkg pin hl_wire
+.br
+hlpkg sync \-\-locked
+.RE
+.PP
+Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hllibs/hl_wire"\fR, or pin a local checkout (\fBhlpkg pin ../hllibs/hl_wire\fR).
+.SH SEE ALSO
+.BR hllibs (3),
+.BR hl_yaml (3),
+.BR hlpkg (1)
+.SH BUGS
+For bugs, please email hlangdev@pm.me

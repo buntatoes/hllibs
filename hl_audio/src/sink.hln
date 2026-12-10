@@ -1,0 +1,625 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Dynamic OS audio output sinks loaded at runtime via std/ffi:
+#   - Linux PulseAudio simple API (libpulse-simple.so.0)
+#   - Linux ALSA PCM (libasound.so.2)
+#   - Windows winmm waveOut + WASAPI probe (winmm.dll / mmdevapi.dll / ole32.dll)
+#   - macOS AudioToolbox framework probe (AudioToolbox.framework/AudioToolbox)
+
+import "std/ffi" as ffi
+import "std/result"
+import "std/time" as time
+import "sample" as sample
+
+const pa_stream_playback: I32 = 1
+const pa_sample_s16le: I32 = 3
+const pa_sample_float32le: I32 = 5
+
+const snd_pcm_stream_playback: I32 = 0
+const snd_pcm_access_rw_interleaved: I32 = 3
+const snd_pcm_format_s16_le: I32 = 2
+const snd_pcm_format_float_le: I32 = 14
+
+const win_wave_mapper: U32 = 0xFFFFFFFF
+const win_wave_format_pcm: U16 = 1
+const win_whdr_done: U32 = 1
+
+enum AudioBackend
+  auto_backend
+  null_dev
+  pulse
+  alsa
+  winmm
+  wasapi
+  audiotoolbox
+end
+
+struct SinkProbeInfo
+  backend: AudioBackend
+  library_name: String
+  lib_loaded: Bool
+  symbols_ok: Bool
+  detail: String
+end
+
+@[repr(C)]
+struct PaSampleSpec
+  format: I32
+  rate: U32
+  channels: U8
+end
+
+static_assert(sizeof[PaSampleSpec]() == 12, "pa_sample_spec must be 12 bytes")
+static_assert(offsetof[PaSampleSpec, rate]() == 4, "pa_sample_spec.rate offset must be 4")
+static_assert(offsetof[PaSampleSpec, channels]() == 8, "pa_sample_spec.channels offset must be 8")
+
+@[packed]
+struct WinWaveFormatEx
+  w_format_tag: U16
+  n_channels: U16
+  n_samples_per_sec: U32
+  n_avg_bytes_per_sec: U32
+  n_block_align: U16
+  w_bits_per_sample: U16
+  cb_size: U16
+end
+
+static_assert(sizeof[WinWaveFormatEx]() == 18, "WAVEFORMATEX must be 18 bytes")
+
+@[repr(C)]
+struct WinWaveHdr
+  lp_data: Ptr[U8]?
+  dw_buffer_length: U32
+  dw_bytes_recorded: U32
+  dw_user: Usize
+  dw_flags: U32
+  dw_loops: U32
+  lp_next: Ptr[Void]?
+  reserved: Usize
+end
+
+static_assert(sizeof[WinWaveHdr]() == 16 + 4 * sizeof[Usize](), "WAVEHDR size mismatch")
+
+def open_first_lib(names: Slice[String]) -> DynLib?
+  i: Usize = 0
+  while i < names.len
+    h = ffi.open(names[i], ffi.rtld_lazy)
+    if h != nil
+      return h
+    end
+    i += 1
+  end
+  nil
+end
+
+def pulse_err_msg(fn_strerror: Ptr[Void]?, err_code: I32) -> String
+  if fn_strerror != nil
+    f = bitcast[@[nogc] Fn(I32) -> Ptr[U8]?](fn_strerror)
+    p = f(err_code)
+    if p != nil
+      return String.from_cstr(p)
+    end
+  end
+  "PulseAudio error code #{err_code}"
+end
+
+def alsa_err_msg(fn_strerror: Ptr[Void]?, err_code: I32) -> String
+  if fn_strerror != nil
+    f = bitcast[@[nogc] Fn(I32) -> Ptr[U8]?](fn_strerror)
+    p = f(err_code)
+    if p != nil
+      return String.from_cstr(p)
+    end
+  end
+  "ALSA error code #{err_code}"
+end
+
+def probe_pulse() -> SinkProbeInfo
+  if Target.os != "linux"
+    return SinkProbeInfo.new(AudioBackend.pulse, "libpulse-simple.so.0", false, false, "PulseAudio sink is Linux-only")
+  end
+  cands: Array[String] = ["libpulse-simple.so.0", "libpulse-simple.so"]
+  lib_opt = open_first_lib(cands.as_slice)
+  if lib_opt == nil
+    return SinkProbeInfo.new(AudioBackend.pulse, "libpulse-simple.so.0", false, false, ffi.last_error())
+  end
+  lib = lib_opt
+  defer lib.close()
+
+  ok = lib.sym("pa_simple_new") != nil and lib.sym("pa_simple_write") != nil and lib.sym("pa_simple_drain") != nil and lib.sym("pa_simple_free") != nil
+  if !ok
+    return SinkProbeInfo.new(AudioBackend.pulse, "libpulse-simple.so.0", true, false, "missing required pa_simple_* symbols")
+  end
+  SinkProbeInfo.new(AudioBackend.pulse, "libpulse-simple.so.0", true, true, "ok")
+end
+
+def probe_alsa() -> SinkProbeInfo
+  if Target.os != "linux"
+    return SinkProbeInfo.new(AudioBackend.alsa, "libasound.so.2", false, false, "ALSA sink is Linux-only")
+  end
+  cands: Array[String] = ["libasound.so.2", "libasound.so"]
+  lib_opt = open_first_lib(cands.as_slice)
+  if lib_opt == nil
+    return SinkProbeInfo.new(AudioBackend.alsa, "libasound.so.2", false, false, ffi.last_error())
+  end
+  lib = lib_opt
+  defer lib.close()
+
+  ok = lib.sym("snd_pcm_open") != nil and lib.sym("snd_pcm_set_params") != nil and lib.sym("snd_pcm_writei") != nil and lib.sym("snd_pcm_close") != nil
+  if !ok
+    return SinkProbeInfo.new(AudioBackend.alsa, "libasound.so.2", true, false, "missing required snd_pcm_* symbols")
+  end
+  SinkProbeInfo.new(AudioBackend.alsa, "libasound.so.2", true, true, "ok")
+end
+
+def probe_winmm() -> SinkProbeInfo
+  if Target.os != "windows"
+    return SinkProbeInfo.new(AudioBackend.winmm, "winmm.dll", false, false, "winmm sink is Windows-only")
+  end
+  lib_opt = ffi.open("winmm.dll")
+  if lib_opt == nil
+    return SinkProbeInfo.new(AudioBackend.winmm, "winmm.dll", false, false, ffi.last_error())
+  end
+  lib = lib_opt
+  defer lib.close()
+
+  ok = lib.sym("waveOutOpen") != nil and lib.sym("waveOutPrepareHeader") != nil and lib.sym("waveOutWrite") != nil and lib.sym("waveOutUnprepareHeader") != nil and lib.sym("waveOutClose") != nil
+  if !ok
+    return SinkProbeInfo.new(AudioBackend.winmm, "winmm.dll", true, false, "missing required waveOut* symbols")
+  end
+  SinkProbeInfo.new(AudioBackend.winmm, "winmm.dll", true, true, "ok")
+end
+
+def probe_wasapi() -> SinkProbeInfo
+  if Target.os != "windows"
+    return SinkProbeInfo.new(AudioBackend.wasapi, "mmdevapi.dll", false, false, "WASAPI probe is Windows-only")
+  end
+  ole_opt = ffi.open("ole32.dll")
+  if ole_opt == nil
+    return SinkProbeInfo.new(AudioBackend.wasapi, "ole32.dll", false, false, ffi.last_error())
+  end
+  ole = ole_opt
+  defer ole.close()
+
+  mm_opt = ffi.open("mmdevapi.dll")
+  if mm_opt == nil
+    return SinkProbeInfo.new(AudioBackend.wasapi, "mmdevapi.dll", false, false, ffi.last_error())
+  end
+  mm = mm_opt
+  defer mm.close()
+
+  has_ole = ole.sym("CoInitializeEx") != nil and ole.sym("CoCreateInstance") != nil
+  has_mm = mm.sym("ActivateAudioInterfaceAsync") != nil or mm.sym("DllGetClassObject") != nil
+  if !has_ole or !has_mm
+    return SinkProbeInfo.new(AudioBackend.wasapi, "mmdevapi.dll", true, false, "missing expected WASAPI/COM entrypoints")
+  end
+  SinkProbeInfo.new(AudioBackend.wasapi, "mmdevapi.dll", true, true, "ok (COM endpoint probe)")
+end
+
+def probe_audiotoolbox() -> SinkProbeInfo
+  if Target.os != "macos"
+    return SinkProbeInfo.new(AudioBackend.audiotoolbox, "AudioToolbox.framework/AudioToolbox", false, false, "AudioToolbox is macOS-only")
+  end
+  cands: Array[String] = [
+    "AudioToolbox.framework/AudioToolbox",
+    "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox",
+    "/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox"
+  ]
+  lib_opt = open_first_lib(cands.as_slice)
+  if lib_opt == nil
+    return SinkProbeInfo.new(AudioBackend.audiotoolbox, "AudioToolbox.framework/AudioToolbox", false, false, ffi.last_error())
+  end
+  lib = lib_opt
+  defer lib.close()
+
+  ok = lib.sym("AudioQueueNewOutput") != nil and lib.sym("AudioQueueAllocateBuffer") != nil and lib.sym("AudioQueueEnqueueBuffer") != nil and lib.sym("AudioQueueStart") != nil and lib.sym("AudioQueueDispose") != nil
+  if !ok
+    return SinkProbeInfo.new(AudioBackend.audiotoolbox, "AudioToolbox.framework/AudioToolbox", true, false, "missing AudioQueue* symbols")
+  end
+  SinkProbeInfo.new(AudioBackend.audiotoolbox, "AudioToolbox.framework/AudioToolbox", true, true, "ok (AudioQueue framework probe)")
+end
+
+class PulseSink
+  lib: DynLib
+  handle: Ptr[Void]?
+  fn_write: Ptr[Void]?
+  fn_drain: Ptr[Void]?
+  fn_free: Ptr[Void]?
+  fn_strerror: Ptr[Void]?
+  sample_rate: U32
+  channels: U32
+
+  def initialize(@lib: DynLib, @handle: Ptr[Void]?, @fn_write: Ptr[Void]?, @fn_drain: Ptr[Void]?, @fn_free: Ptr[Void]?, @fn_strerror: Ptr[Void]?, @sample_rate: U32, @channels: U32)
+  end
+
+  def is_open() -> Bool
+    @handle != nil
+  end
+
+  def write_frames(frames: Slice[F32]) -> Result[Usize, String]
+    h = @handle
+    if h == nil or @fn_write == nil
+      return Result[Usize, String].err("PulseAudio sink is closed")
+    end
+    ch = @channels.to_usize
+    if ch == 0 or (frames.len % ch) != 0
+      return Result[Usize, String].err("audio buffer length must be a multiple of channels")
+    end
+    if frames.len == 0
+      return Result[Usize, String].ok(0)
+    end
+    f_write = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Void], Usize, Ptr[I32]?) -> I32](@fn_write)
+    err_code: I32 = 0
+    bytes = frames.len * 4
+    rc = f_write(h, bitcast[Ptr[Void]](frames.ptr), bytes, &err_code)
+    if rc < 0
+      return Result[Usize, String].err(pulse_err_msg(@fn_strerror, err_code))
+    end
+    Result[Usize, String].ok(frames.len / ch)
+  end
+
+  def drain() -> Result[Bool, String]
+    h = @handle
+    if h == nil or @fn_drain == nil
+      return Result[Bool, String].err("PulseAudio sink is closed")
+    end
+    f_drain = bitcast[@[nogc] Fn(Ptr[Void], Ptr[I32]?) -> I32](@fn_drain)
+    err_code: I32 = 0
+    rc = f_drain(h, &err_code)
+    if rc < 0
+      return Result[Bool, String].err(pulse_err_msg(@fn_strerror, err_code))
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def close() -> Void
+    h = @handle
+    if h != nil
+      @handle = nil
+      if @fn_free != nil
+        f_free = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](@fn_free)
+        f_free(h)
+      end
+    end
+    _ = @lib.close()
+  end
+end
+
+def open_pulse(sample_rate: U32 = 48000, channels: U32 = 2, app_name: String = "hl_audio", stream_name: String = "playback") -> Result[PulseSink, String]
+  if Target.os != "linux"
+    return Result[PulseSink, String].err("PulseAudio sink is only supported on Linux")
+  end
+  if sample_rate == 0 or sample_rate > 768000 or channels == 0 or channels > 32
+    return Result[PulseSink, String].err("invalid PulseAudio sample rate or channel count")
+  end
+
+  cands: Array[String] = ["libpulse-simple.so.0", "libpulse-simple.so"]
+  lib_opt = open_first_lib(cands.as_slice)
+  if lib_opt == nil
+    return Result[PulseSink, String].err("failed to load libpulse-simple.so.0: #{ffi.last_error()}")
+  end
+  lib = lib_opt
+
+  p_new = lib.sym("pa_simple_new")
+  p_write = lib.sym("pa_simple_write")
+  p_drain = lib.sym("pa_simple_drain")
+  p_free = lib.sym("pa_simple_free")
+  p_strerror = lib.sym("pa_strerror")
+  if p_new == nil or p_write == nil or p_drain == nil or p_free == nil
+    _ = lib.close()
+    return Result[PulseSink, String].err("libpulse-simple.so.0 missing required pa_simple_* symbols")
+  end
+
+  ss = PaSampleSpec.new(pa_sample_float32le, sample_rate, channels.to_u8)
+  err_code: I32 = 0
+  f_new = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U8], I32, Ptr[U8]?, Ptr[U8], Ptr[PaSampleSpec], Ptr[Void]?, Ptr[Void]?, Ptr[I32]?) -> Ptr[Void]?](p_new)
+  pa_ptr = f_new(nil, app_name.cstr, pa_stream_playback, nil, stream_name.cstr, &ss, nil, nil, &err_code)
+  if pa_ptr == nil
+    msg = pulse_err_msg(p_strerror, err_code)
+    _ = lib.close()
+    return Result[PulseSink, String].err("pa_simple_new failed: #{msg}")
+  end
+
+  Result[PulseSink, String].ok(PulseSink.new(lib, pa_ptr, p_write, p_drain, p_free, p_strerror, sample_rate, channels))
+end
+
+class AlsaSink
+  lib: DynLib
+  handle: Ptr[Void]?
+  fn_writei: Ptr[Void]?
+  fn_close: Ptr[Void]?
+  fn_prepare: Ptr[Void]?
+  fn_recover: Ptr[Void]?
+  fn_strerror: Ptr[Void]?
+  sample_rate: U32
+  channels: U32
+  use_s16: Bool
+
+  def initialize(@lib: DynLib, @handle: Ptr[Void]?, @fn_writei: Ptr[Void]?, @fn_close: Ptr[Void]?, @fn_prepare: Ptr[Void]?, @fn_recover: Ptr[Void]?, @fn_strerror: Ptr[Void]?, @sample_rate: U32, @channels: U32, @use_s16: Bool)
+  end
+
+  def is_open() -> Bool
+    @handle != nil
+  end
+
+  def write_frames(frames: Slice[F32]) -> Result[Usize, String]
+    h = @handle
+    if h == nil or @fn_writei == nil
+      return Result[Usize, String].err("ALSA sink is closed")
+    end
+    ch = @channels.to_usize
+    if ch == 0 or (frames.len % ch) != 0
+      return Result[Usize, String].err("audio buffer length must be a multiple of channels")
+    end
+    total_frames = frames.len / ch
+    if total_frames == 0
+      return Result[Usize, String].ok(0)
+    end
+
+    f_writei = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Void], Usize) -> Isize](@fn_writei)
+
+    s16_buf = Array[I16].new()
+    if @use_s16
+      i: Usize = 0
+      while i < frames.len
+        s16_buf.push(sample.f32_to_s16(frames[i]))
+        i += 1
+      end
+    end
+
+    written: Usize = 0
+    recover_retries: I32 = 0
+    while written < total_frames
+      rem = total_frames - written
+      sample_off = written * ch
+      rc: Isize = 0
+      if @use_s16
+        rc = f_writei(h, bitcast[Ptr[Void]](&s16_buf.as_slice.ptr[sample_off]), rem)
+      else
+        rc = f_writei(h, bitcast[Ptr[Void]](&frames.ptr[sample_off]), rem)
+      end
+
+      if rc < 0
+        err_i32 = rc.to_i32
+        recovered = false
+        if recover_retries < 8
+          if @fn_recover != nil
+            f_rec = bitcast[@[nogc] Fn(Ptr[Void], I32, I32) -> I32](@fn_recover)
+            if f_rec(h, err_i32, 1) >= 0
+              recovered = true
+            end
+          elsif err_i32 == -32 and @fn_prepare != nil
+            f_prep = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](@fn_prepare)
+            if f_prep(h) >= 0
+              recovered = true
+            end
+          end
+        end
+        if !recovered
+          return Result[Usize, String].err(alsa_err_msg(@fn_strerror, err_i32))
+        end
+        recover_retries += 1
+      elsif rc == 0
+        break
+      else
+        recover_retries = 0
+        written += rc.to_usize
+      end
+    end
+
+    Result[Usize, String].ok(written)
+  end
+
+  def close() -> Void
+    h = @handle
+    if h != nil
+      @handle = nil
+      if @fn_close != nil
+        f_close = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](@fn_close)
+        _ = f_close(h)
+      end
+    end
+    _ = @lib.close()
+  end
+end
+
+def open_alsa(sample_rate: U32 = 48000, channels: U32 = 2, device: String = "default", latency_us: U32 = 50000) -> Result[AlsaSink, String]
+  if Target.os != "linux"
+    return Result[AlsaSink, String].err("ALSA sink is only supported on Linux")
+  end
+  if sample_rate == 0 or sample_rate > 768000 or channels == 0 or channels > 32
+    return Result[AlsaSink, String].err("invalid ALSA sample rate or channel count")
+  end
+
+  cands: Array[String] = ["libasound.so.2", "libasound.so"]
+  lib_opt = open_first_lib(cands.as_slice)
+  if lib_opt == nil
+    return Result[AlsaSink, String].err("failed to load libasound.so.2: #{ffi.last_error()}")
+  end
+  lib = lib_opt
+
+  p_open = lib.sym("snd_pcm_open")
+  p_set_params = lib.sym("snd_pcm_set_params")
+  p_writei = lib.sym("snd_pcm_writei")
+  p_close = lib.sym("snd_pcm_close")
+  p_prepare = lib.sym("snd_pcm_prepare")
+  p_recover = lib.sym("snd_pcm_recover")
+  p_strerror = lib.sym("snd_strerror")
+  if p_open == nil or p_set_params == nil or p_writei == nil or p_close == nil
+    _ = lib.close()
+    return Result[AlsaSink, String].err("libasound.so.2 missing required snd_pcm_* symbols")
+  end
+
+  f_open = bitcast[@[nogc] Fn(Ptr[Ptr[Void]?], Ptr[U8], I32, I32) -> I32](p_open)
+  f_set = bitcast[@[nogc] Fn(Ptr[Void], I32, I32, U32, U32, I32, U32) -> I32](p_set_params)
+  f_close = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](p_close)
+
+  pcm_ptr: Ptr[Void]? = nil
+  rc = f_open(&pcm_ptr, device.cstr, snd_pcm_stream_playback, 0)
+  if rc < 0 or pcm_ptr == nil
+    msg = alsa_err_msg(p_strerror, rc)
+    _ = lib.close()
+    return Result[AlsaSink, String].err("snd_pcm_open failed: #{msg}")
+  end
+
+  use_s16 = false
+  rc_set = f_set(pcm_ptr, snd_pcm_format_float_le, snd_pcm_access_rw_interleaved, channels, sample_rate, 1, latency_us)
+  if rc_set < 0
+    rc_set = f_set(pcm_ptr, snd_pcm_format_s16_le, snd_pcm_access_rw_interleaved, channels, sample_rate, 1, latency_us)
+    if rc_set < 0
+      msg = alsa_err_msg(p_strerror, rc_set)
+      _ = f_close(pcm_ptr)
+      _ = lib.close()
+      return Result[AlsaSink, String].err("snd_pcm_set_params failed: #{msg}")
+    end
+    use_s16 = true
+  end
+
+  Result[AlsaSink, String].ok(AlsaSink.new(lib, pcm_ptr, p_writei, p_close, p_prepare, p_recover, p_strerror, sample_rate, channels, use_s16))
+end
+
+class WinmmSink
+  lib: DynLib
+  handle: Ptr[Void]?
+  fn_prepare: Ptr[Void]?
+  fn_write: Ptr[Void]?
+  fn_unprepare: Ptr[Void]?
+  fn_reset: Ptr[Void]?
+  fn_close: Ptr[Void]?
+  sample_rate: U32
+  channels: U32
+
+  def initialize(@lib: DynLib, @handle: Ptr[Void]?, @fn_prepare: Ptr[Void]?, @fn_write: Ptr[Void]?, @fn_unprepare: Ptr[Void]?, @fn_reset: Ptr[Void]?, @fn_close: Ptr[Void]?, @sample_rate: U32, @channels: U32)
+  end
+
+  def is_open() -> Bool
+    @handle != nil
+  end
+
+  def write_frames(frames: Slice[F32]) -> Result[Usize, String]
+    h = @handle
+    if h == nil or @fn_prepare == nil or @fn_write == nil or @fn_unprepare == nil
+      return Result[Usize, String].err("winmm sink is closed")
+    end
+    ch = @channels.to_usize
+    if ch == 0 or (frames.len % ch) != 0
+      return Result[Usize, String].err("audio buffer length must be a multiple of channels")
+    end
+    if frames.len == 0
+      return Result[Usize, String].ok(0)
+    end
+    if frames.len > 0x3FFFFFFF
+      return Result[Usize, String].err("winmm audio buffer exceeds 32-bit byte limit")
+    end
+
+    pcm_bytes = Array[U8].new()
+    i: Usize = 0
+    while i < frames.len
+      s16 = sample.f32_to_s16(frames[i]).to_u16
+      pcm_bytes.push((s16 & 0xFF).to_u8)
+      pcm_bytes.push(((s16 >> 8) & 0xFF).to_u8)
+      i += 1
+    end
+
+    hdr = WinWaveHdr.zero()
+    hdr.lp_data = pcm_bytes.as_slice.ptr
+    hdr.dw_buffer_length = pcm_bytes.len.to_u32
+
+    f_prep = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[WinWaveHdr], U32) -> U32](@fn_prepare)
+    f_write = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[WinWaveHdr], U32) -> U32](@fn_write)
+    f_unprep = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[WinWaveHdr], U32) -> U32](@fn_unprepare)
+
+    hdr_sz = sizeof[WinWaveHdr]().to_u32
+    rc_p = f_prep(h, &hdr, hdr_sz)
+    if rc_p != 0
+      return Result[Usize, String].err("waveOutPrepareHeader failed with code #{rc_p}")
+    end
+    rc_w = f_write(h, &hdr, hdr_sz)
+    if rc_w != 0
+      _ = f_unprep(h, &hdr, hdr_sz)
+      return Result[Usize, String].err("waveOutWrite failed with code #{rc_w}")
+    end
+
+    frame_count = frames.len / ch
+    rate = @sample_rate
+    if rate == 0
+      rate = 48000
+    end
+    dur_ms = ((frame_count.to_u64 * 1000) / rate.to_u64) + 5000
+    waited: U64 = 0
+    while ((&hdr.dw_flags).volatile_load() & win_whdr_done) == 0 and waited < dur_ms
+      time.sleep_ms(1)
+      waited += 1
+    end
+    if ((&hdr.dw_flags).volatile_load() & win_whdr_done) == 0
+      if @fn_reset != nil
+        f_reset = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32](@fn_reset)
+        _ = f_reset(h)
+      end
+      _ = f_unprep(h, &hdr, hdr_sz)
+      return Result[Usize, String].err("winmm waveOutWrite timed out")
+    end
+    _ = f_unprep(h, &hdr, hdr_sz)
+    Result[Usize, String].ok(frame_count)
+  end
+
+  def close() -> Void
+    h = @handle
+    if h != nil
+      @handle = nil
+      if @fn_close != nil
+        f_close = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32](@fn_close)
+        _ = f_close(h)
+      end
+    end
+    _ = @lib.close()
+  end
+end
+
+def open_winmm(sample_rate: U32 = 48000, channels: U32 = 2) -> Result[WinmmSink, String]
+  if Target.os != "windows"
+    return Result[WinmmSink, String].err("winmm sink is only supported on Windows")
+  end
+  if sample_rate == 0 or sample_rate > 768000 or channels == 0 or channels > 32
+    return Result[WinmmSink, String].err("invalid winmm sample rate or channel count")
+  end
+
+  lib_opt = ffi.open("winmm.dll")
+  if lib_opt == nil
+    return Result[WinmmSink, String].err("failed to load winmm.dll: #{ffi.last_error()}")
+  end
+  lib = lib_opt
+
+  p_open = lib.sym("waveOutOpen")
+  p_prep = lib.sym("waveOutPrepareHeader")
+  p_write = lib.sym("waveOutWrite")
+  p_unprep = lib.sym("waveOutUnprepareHeader")
+  p_reset = lib.sym("waveOutReset")
+  p_close = lib.sym("waveOutClose")
+  if p_open == nil or p_prep == nil or p_write == nil or p_unprep == nil or p_close == nil
+    _ = lib.close()
+    return Result[WinmmSink, String].err("winmm.dll missing required waveOut* symbols")
+  end
+
+  block_align = (channels * 2).to_u16
+  wfx = WinWaveFormatEx.new(
+    win_wave_format_pcm,
+    channels.to_u16,
+    sample_rate,
+    sample_rate * block_align.to_u32,
+    block_align,
+    16,
+    0
+  )
+
+  hwo: Ptr[Void]? = nil
+  f_open = bitcast[@[nogc] @[callconv("winapi")] Fn(Ptr[Ptr[Void]?], U32, Ptr[WinWaveFormatEx], Usize, Usize, U32) -> U32](p_open)
+  rc = f_open(&hwo, win_wave_mapper, &wfx, 0, 0, 0)
+  if rc != 0 or hwo == nil
+    _ = lib.close()
+    return Result[WinmmSink, String].err("waveOutOpen failed with code #{rc}")
+  end
+
+  Result[WinmmSink, String].ok(WinmmSink.new(lib, hwo, p_prep, p_write, p_unprep, p_reset, p_close, sample_rate, channels))
+end

@@ -6,10 +6,13 @@
 import "std/rand" as rand
 import "std/result" as result
 import "sha512" as sha512
+import "sha3" as sha3
 import "hmac" as hmac
 import "hkdf" as hkdf
+import "kdf" as kdf
 import "blake3" as blake3
 import "chacha20_poly1305" as aead
+import "x25519" as x25519
 
 def random_bytes(n: Usize) -> Result[Array[U8], String]
   rand.bytes(n)
@@ -88,4 +91,95 @@ end
 
 def open(key: Slice[U8], nonce: Slice[U8], ciphertext_and_tag: Slice[U8], aad: Slice[U8]) -> Result[Array[U8], String]
   aead.open(key, nonce, ciphertext_and_tag, aad)
+end
+
+def random_nonce24() -> Result[StaticArray[U8, 24], String]
+  out = StaticArray[U8, 24].zero()
+  if !rand.fill_bytes(out.as_slice)
+    return Result[StaticArray[U8, 24], String].err("OS CSPRNG failed")
+  end
+  Result[StaticArray[U8, 24], String].ok(out)
+end
+
+@[nogc]
+def sha384_hash_bytes(data: Slice[U8]) -> StaticArray[U8, 48]
+  sha512.sha384_hash_bytes(data)
+end
+
+def sha384_hash(data: Slice[U8]) -> String
+  sha512.sha384_hash(data)
+end
+
+@[nogc]
+def sha3_256(data: Slice[U8]) -> StaticArray[U8, 32]
+  sha3.sha3_256(data)
+end
+
+def sha3_256_hex(data: Slice[U8]) -> String
+  sha3.sha3_256_hex(data)
+end
+
+@[nogc]
+def sha3_512(data: Slice[U8]) -> StaticArray[U8, 64]
+  sha3.sha3_512(data)
+end
+
+def sha3_512_hex(data: Slice[U8]) -> String
+  sha3.sha3_512_hex(data)
+end
+
+def shake128(data: Slice[U8], out_len: Usize) -> Array[U8]
+  sha3.shake128(data, out_len)
+end
+
+def shake256(data: Slice[U8], out_len: Usize) -> Array[U8]
+  sha3.shake256(data, out_len)
+end
+
+def hkdf_sha512_extract(salt: Slice[U8], ikm: Slice[U8]) -> StaticArray[U8, 64]
+  kdf.hkdf_sha512_extract(salt, ikm)
+end
+
+def hkdf_sha512_expand(prk: Slice[U8], info: Slice[U8], okm_len: Usize) -> Result[Array[U8], String]
+  kdf.hkdf_sha512_expand(prk, info, okm_len)
+end
+
+def hkdf_sha512(salt: Slice[U8], ikm: Slice[U8], info: Slice[U8], okm_len: Usize) -> Result[Array[U8], String]
+  kdf.hkdf_sha512(salt, ikm, info, okm_len)
+end
+
+def pbkdf2_hmac_sha256(password: Slice[U8], salt: Slice[U8], iterations: U32, dk_len: Usize) -> Result[Array[U8], String]
+  kdf.pbkdf2_hmac_sha256(password, salt, iterations, dk_len)
+end
+
+def pbkdf2_hmac_sha512(password: Slice[U8], salt: Slice[U8], iterations: U32, dk_len: Usize) -> Result[Array[U8], String]
+  kdf.pbkdf2_hmac_sha512(password, salt, iterations, dk_len)
+end
+
+def hchacha20(key: Slice[U8], nonce16: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  aead.hchacha20(key, nonce16)
+end
+
+def xchacha20_seal(key: Slice[U8], nonce24: Slice[U8], plaintext: Slice[U8], aad: Slice[U8]) -> Result[Array[U8], String]
+  aead.xchacha20_seal(key, nonce24, plaintext, aad)
+end
+
+def xchacha20_open(key: Slice[U8], nonce24: Slice[U8], ciphertext_and_tag: Slice[U8], aad: Slice[U8]) -> Result[Array[U8], String]
+  aead.xchacha20_open(key, nonce24, ciphertext_and_tag, aad)
+end
+
+def x25519_fn(scalar: Slice[U8], u_coord: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  x25519.x25519(scalar, u_coord)
+end
+
+def x25519_public_key(secret_key: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  x25519.x25519_public_key(secret_key)
+end
+
+def x25519_shared_secret(my_secret: Slice[U8], peer_public: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  x25519.x25519_shared_secret(my_secret, peer_public)
+end
+
+def x25519_keypair() -> Result[x25519.X25519Keypair, String]
+  x25519.x25519_keypair()
 end

@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Password-based & hash-based key derivation: PBKDF2-HMAC-SHA256,
+# PBKDF2-HMAC-SHA512, and HKDF-SHA512.
+
+import "std/binary" as binary
+import "std/result" as result
+import "hmac" as hmac
+
+def hkdf_sha512_extract(salt: Slice[U8], ikm: Slice[U8]) -> StaticArray[U8, 64]
+  if salt.len == 0
+    zeros = StaticArray[U8, 64].zero()
+    return hmac.hmac_sha512(zeros.as_slice, ikm)
+  end
+  hmac.hmac_sha512(salt, ikm)
+end
+
+def hkdf_sha512_expand(prk: Slice[U8], info: Slice[U8], okm_len: Usize) -> Result[Array[U8], String]
+  if okm_len > 255 * 64
+    return Result[Array[U8], String].err("hkdf_sha512_expand: okm_len exceeds 255 * 64 bytes")
+  end
+  out = Array[U8].new()
+  if okm_len == 0
+    return Result[Array[U8], String].ok(out)
+  end
+
+  n_blocks = (okm_len + 63) / 64
+  prev = Array[U8].new()
+  counter: U32 = 1
+  while counter.to_usize <= n_blocks
+    msg = Array[U8].new()
+    i: Usize = 0
+    while i < prev.len
+      msg.push(prev[i])
+      i += 1
+    end
+    j: Usize = 0
+    while j < info.len
+      msg.push(info[j])
+      j += 1
+    end
+    msg.push(counter.to_u8)
+
+    t = hmac.hmac_sha512(prk, msg.as_slice)
+    prev = Array[U8].new()
+    k: Usize = 0
+    while k < 64
+      prev.push(t[k])
+      if out.len < okm_len
+        out.push(t[k])
+      end
+      k += 1
+    end
+    counter += 1
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def hkdf_sha512(salt: Slice[U8], ikm: Slice[U8], info: Slice[U8], okm_len: Usize) -> Result[Array[U8], String]
+  prk = hkdf_sha512_extract(salt, ikm)
+  hkdf_sha512_expand(prk.as_slice, info, okm_len)
+end
+
+def pbkdf2_hmac_sha256(
+  password: Slice[U8],
+  salt: Slice[U8],
+  iterations: U32,
+  dk_len: Usize
+) -> Result[Array[U8], String]
+  if iterations == 0
+    return Result[Array[U8], String].err("pbkdf2: iterations must be >= 1")
+  end
+  if dk_len == 0
+    return Result[Array[U8], String].err("pbkdf2: dk_len must be >= 1")
+  end
+  n_blocks = (dk_len + 31) / 32
+  out = Array[U8].new()
+  blk_idx: U32 = 1
+  while blk_idx.to_usize <= n_blocks
+    seed = Heap.alloc_slice[U8](salt.len + 4)
+    i: Usize = 0
+    while i < salt.len
+      seed[i] = salt[i]
+      i += 1
+    end
+    binary.put_u32_be(seed, salt.len, blk_idx)
+    u = hmac.hmac_sha256(password, seed)
+    Heap.free_slice(seed)
+
+    acc = u
+    it: U32 = 1
+    while it < iterations
+      u = hmac.hmac_sha256(password, u.as_slice)
+      k: Usize = 0
+      while k < 32
+        acc[k] ^= u[k]
+        k += 1
+      end
+      it += 1
+    end
+    k2: Usize = 0
+    while k2 < 32 and out.len < dk_len
+      out.push(acc[k2])
+      k2 += 1
+    end
+    blk_idx += 1
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def pbkdf2_hmac_sha512(
+  password: Slice[U8],
+  salt: Slice[U8],
+  iterations: U32,
+  dk_len: Usize
+) -> Result[Array[U8], String]
+  if iterations == 0
+    return Result[Array[U8], String].err("pbkdf2: iterations must be >= 1")
+  end
+  if dk_len == 0
+    return Result[Array[U8], String].err("pbkdf2: dk_len must be >= 1")
+  end
+  n_blocks = (dk_len + 63) / 64
+  out = Array[U8].new()
+  blk_idx: U32 = 1
+  while blk_idx.to_usize <= n_blocks
+    seed = Heap.alloc_slice[U8](salt.len + 4)
+    i: Usize = 0
+    while i < salt.len
+      seed[i] = salt[i]
+      i += 1
+    end
+    binary.put_u32_be(seed, salt.len, blk_idx)
+    u = hmac.hmac_sha512(password, seed)
+    Heap.free_slice(seed)
+
+    acc = u
+    it: U32 = 1
+    while it < iterations
+      u = hmac.hmac_sha512(password, u.as_slice)
+      k: Usize = 0
+      while k < 64
+        acc[k] ^= u[k]
+        k += 1
+      end
+      it += 1
+    end
+    k2: Usize = 0
+    while k2 < 64 and out.len < dk_len
+      out.push(acc[k2])
+      k2 += 1
+    end
+    blk_idx += 1
+  end
+  Result[Array[U8], String].ok(out)
+end

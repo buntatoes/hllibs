@@ -12,6 +12,9 @@ import "hmac" as hmac
 import "hkdf" as hkdf
 import "blake3" as blake3
 import "chacha20_poly1305" as aead
+import "sha3" as sha3
+import "kdf" as kdf
+import "x25519" as x25519
 
 def decode_hex(s: String) -> Array[U8]
   match hex.decode(s)
@@ -497,4 +500,231 @@ def test_lib_top_level_api_and_chacha20_vector() -> Void
   )
   t.assert(result.is_ok(crypto.blake3_keyed_hash(k.as_slice, abc.slice(0, 3))), "crypto.blake3_keyed_hash")
   t.assert_eq_i64(crypto.blake3_derive_key("ctx", abc.slice(0, 3)).len.to_i64, 32, "crypto.blake3_derive_key")
+end
+
+def test_sha384_sha3_and_shake_nist_vectors() -> Void
+  empty = "".slice(0, 0)
+  abc = "abc".slice(0, 3)
+
+  # FIPS 180-4 SHA-384
+  t.assert_eq_str(
+    crypto.sha384_hash(empty),
+    "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b",
+    "SHA-384 empty"
+  )
+  t.assert_eq_str(
+    crypto.sha384_hash(abc),
+    "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+    "SHA-384 abc"
+  )
+
+  # FIPS 202 SHA3-256 & SHA3-512
+  t.assert_eq_str(
+    crypto.sha3_256_hex(empty),
+    "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+    "SHA3-256 empty"
+  )
+  t.assert_eq_str(
+    crypto.sha3_256_hex(abc),
+    "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532",
+    "SHA3-256 abc"
+  )
+  t.assert_eq_str(
+    crypto.sha3_512_hex(abc),
+    "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0",
+    "SHA3-512 abc"
+  )
+
+  # Streaming SHA3-256 matches one-shot across multiple blocks (> 136 bytes)
+  long_msg = repeat_byte(0xA3, 300)
+  ks = sha3.new_sha3_256_state()
+  ks.update(long_msg.as_slice.slice(0, 70))
+  ks.update(long_msg.as_slice.slice(70, 200))
+  ks.update(long_msg.as_slice.slice(200, 300))
+  d_stream = StaticArray[U8, 32].zero()
+  ks.squeeze(d_stream.as_slice)
+  d_oneshot = crypto.sha3_256(long_msg.as_slice)
+  t.assert(crypto.constant_time_eq(d_stream.as_slice, d_oneshot.as_slice), "SHA3-256 streaming matches one-shot")
+
+  # FIPS 202 SHAKE128 & multi-block SHAKE256 XOF
+  x128 = crypto.shake128(empty, 32)
+  t.assert_eq_str(
+    hex.encode(x128.as_slice),
+    "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26",
+    "SHAKE128 empty 32 bytes"
+  )
+  x256 = crypto.shake256(abc, 200)
+  t.assert_eq_i64(x256.len.to_i64, 200, "SHAKE256 len 200")
+  t.assert_eq_str(
+    hex.encode(x256.as_slice.slice(184, 200)),
+    "e6f3b5d710ed3b677513771af6bfe119",
+    "SHAKE256(abc) bytes [184..200]"
+  )
+end
+
+def test_pbkdf2_hkdf512_and_xchacha20_poly1305() -> Void
+  pw = "password"
+  salt = "salt"
+  match crypto.pbkdf2_hmac_sha256(pw.slice(0, pw.len), salt.slice(0, salt.len), 1, 32)
+  when .ok(dk1)
+    t.assert_eq_str(hex.encode(dk1.as_slice), "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b", "PBKDF2-SHA256 c=1")
+  when .err(e)
+    t.fail("pbkdf2 sha256 c=1 err: #{e}")
+  end
+
+  match crypto.pbkdf2_hmac_sha256(pw.slice(0, pw.len), salt.slice(0, salt.len), 2, 32)
+  when .ok(dk2)
+    t.assert_eq_str(hex.encode(dk2.as_slice), "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43", "PBKDF2-SHA256 c=2")
+  when .err(e)
+    t.fail("pbkdf2 sha256 c=2 err: #{e}")
+  end
+
+  match crypto.pbkdf2_hmac_sha512(pw.slice(0, pw.len), salt.slice(0, salt.len), 1, 64)
+  when .ok(dk512)
+    t.assert_eq_str(
+      hex.encode(dk512.as_slice),
+      "867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce",
+      "PBKDF2-SHA512 c=1"
+    )
+  when .err(e)
+    t.fail("pbkdf2 sha512 c=1 err: #{e}")
+  end
+
+  t.assert(result.is_err(crypto.pbkdf2_hmac_sha256(pw.slice(0, pw.len), salt.slice(0, salt.len), 0, 32)), "pbkdf2 rejects 0 iterations")
+  t.assert(result.is_err(crypto.pbkdf2_hmac_sha256(pw.slice(0, pw.len), salt.slice(0, salt.len), 1, 0)), "pbkdf2 rejects 0 dk_len")
+
+  # HKDF-SHA512 sanity + 100-byte expansion
+  ikm = repeat_byte(0x0B, 22)
+  match crypto.hkdf_sha512("".slice(0, 0), ikm.as_slice, "info".slice(0, 4), 100)
+  when .ok(okm512)
+    t.assert_eq_i64(okm512.len.to_i64, 100, "hkdf_sha512 len 100")
+  when .err(e)
+    t.fail("hkdf_sha512 err: #{e}")
+  end
+
+  # HChaCha20 draft vector
+  hk = Array[U8].new()
+  ki: Usize = 0
+  while ki < 32
+    hk.push(ki.to_u8)
+    ki += 1
+  end
+  hn16 = decode_hex("000000090000004a0000000031415927")
+  match crypto.hchacha20(hk.as_slice, hn16.as_slice)
+  when .ok(sub)
+    t.assert_eq_str(hex.encode(sub.as_slice), "82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc", "HChaCha20 vector")
+  when .err(e)
+    t.fail("hchacha20 err: #{e}")
+  end
+
+  # XChaCha20-Poly1305 AEAD seal/open + tamper checks
+  rn24 = crypto.random_nonce24()
+  t.assert(result.is_ok(rn24), "random_nonce24 ok")
+  match rn24
+  when .ok(n24)
+    msg = "extended-nonce-secret-payload"
+    aad = "hdr-v1"
+    match crypto.xchacha20_seal(hk.as_slice, n24.as_slice, msg.slice(0, msg.len), aad.slice(0, aad.len))
+    when .ok(sealed)
+      match crypto.xchacha20_open(hk.as_slice, n24.as_slice, sealed.as_slice, aad.slice(0, aad.len))
+      when .ok(plain)
+        t.assert_eq_str(plain.as_slice.to_string, msg, "XChaCha20-Poly1305 roundtrip")
+      when .err(e)
+        t.fail("xchacha20_open err: #{e}")
+      end
+      t.assert(result.is_err(crypto.xchacha20_open(hk.as_slice, n24.as_slice, sealed.as_slice, "wrong".slice(0, 5))), "XChaCha20 tamper AAD fails")
+      t.assert(result.is_err(crypto.xchacha20_seal(hk.as_slice, hn16.as_slice, msg.slice(0, msg.len), "".slice(0, 0))), "XChaCha20 rejects 16B nonce")
+    when .err(e)
+      t.fail("xchacha20_seal err: #{e}")
+    end
+  when .err(e)
+    t.fail("random_nonce24 err: #{e}")
+  end
+end
+
+def test_rfc7748_x25519_vectors_and_ecdh() -> Void
+  alice_sk = decode_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+  alice_pk_exp = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+  bob_sk = decode_hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+  bob_pk_exp = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+  shared_exp = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+
+  a_pk = crypto.x25519_public_key(alice_sk.as_slice)
+  b_pk = crypto.x25519_public_key(bob_sk.as_slice)
+  t.assert(result.is_ok(a_pk) and result.is_ok(b_pk), "X25519 public key gen")
+  match a_pk
+  when .ok(apk)
+    t.assert_eq_str(hex.encode(apk.as_slice), alice_pk_exp, "RFC 7748 Alice public key")
+    match b_pk
+    when .ok(bpk)
+      t.assert_eq_str(hex.encode(bpk.as_slice), bob_pk_exp, "RFC 7748 Bob public key")
+      match crypto.x25519_shared_secret(alice_sk.as_slice, bpk.as_slice)
+      when .ok(ss_ab)
+        t.assert_eq_str(hex.encode(ss_ab.as_slice), shared_exp, "RFC 7748 Alice->Bob shared secret")
+      when .err(e)
+        t.fail("Alice->Bob shared err: #{e}")
+      end
+      match crypto.x25519_shared_secret(bob_sk.as_slice, apk.as_slice)
+      when .ok(ss_ba)
+        t.assert_eq_str(hex.encode(ss_ba.as_slice), shared_exp, "RFC 7748 Bob->Alice shared secret")
+      when .err(e)
+        t.fail("Bob->Alice shared err: #{e}")
+      end
+    when .err(_)
+    end
+  when .err(_)
+  end
+
+  # Low-order point (all zeros) must fail x25519_shared_secret
+  zero_pt = StaticArray[U8, 32].zero()
+  t.assert(result.is_err(crypto.x25519_shared_secret(alice_sk.as_slice, zero_pt.as_slice)), "X25519 rejects all-zero low-order shared secret")
+
+  # RFC 7748 Section 5.2 iterated self-ratcheting check (1 and 1000 iterations)
+  iter_k = StaticArray[U8, 32].zero()
+  iter_u = StaticArray[U8, 32].zero()
+  iter_k[0] = 9
+  iter_u[0] = 9
+  step_i: I32 = 0
+  while step_i < 1000
+    r_step = crypto.x25519_fn(iter_k.as_slice, iter_u.as_slice)
+    match r_step
+    when .ok(next_k)
+      iter_u = iter_k
+      iter_k = next_k
+      if step_i == 0
+        t.assert_eq_str(hex.encode(iter_k.as_slice), "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079", "RFC 7748 X25519 iter 1")
+      end
+    when .err(e)
+      t.fail("x25519 iter err: #{e}")
+    end
+    step_i += 1
+  end
+  t.assert_eq_str(hex.encode(iter_k.as_slice), "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51", "RFC 7748 X25519 iter 1000")
+
+  # Random keypairs agree cleanly
+  kp1_r = crypto.x25519_keypair()
+  kp2_r = crypto.x25519_keypair()
+  match kp1_r
+  when .ok(kp1)
+    match kp2_r
+    when .ok(kp2)
+      s1 = crypto.x25519_shared_secret(kp1.secret_key.as_slice, kp2.public_key.as_slice)
+      s2 = crypto.x25519_shared_secret(kp2.secret_key.as_slice, kp1.public_key.as_slice)
+      match s1
+      when .ok(v1)
+        match s2
+        when .ok(v2)
+          t.assert(crypto.constant_time_eq(v1.as_slice, v2.as_slice), "random X25519 keypairs agree")
+        when .err(e)
+          t.fail("kp2 shared err: #{e}")
+        end
+      when .err(e)
+        t.fail("kp1 shared err: #{e}")
+      end
+    when .err(e)
+      t.fail("kp2 err: #{e}")
+    end
+  when .err(e)
+    t.fail("kp1 err: #{e}")
+  end
 end

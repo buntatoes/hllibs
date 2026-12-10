@@ -1,0 +1,427 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Comprehensive tests for hl_xml: streaming lexer, line/col tracking,
+# entity codec, DOM navigation, serialization round-trips, and strict errors.
+
+import "std/result" as result
+import "std/str" as str
+import "std/test" as t
+import "lib" as xml
+
+def assert_parse_err(src: String, needle: String, msg: String) -> Void
+  match xml.parse(src)
+  when .ok(_)
+    t.fail("#{msg}: expected error, got ok")
+  when .err(e)
+    t.assert(str.contains(e, needle), "#{msg}: error '#{e}' missing '#{needle}'")
+  end
+end
+
+def assert_lex_err(src: String, needle: String, msg: String) -> Void
+  lex = xml.XmlLexer.new(src)
+  steps: I64 = 0
+  while steps < 256
+    match lex.next_token()
+    when .ok(tok)
+      if tok.is_eof()
+        t.fail("#{msg}: lexer reached EOF without error")
+        return
+      end
+    when .err(e)
+      t.assert(str.contains(e, needle), "#{msg}: error '#{e}' missing '#{needle}'")
+      return
+    end
+    steps += 1
+  end
+  t.fail("#{msg}: lexer step limit reached")
+end
+
+def test_streaming_lexer_tokens_and_positions() -> Void
+  src = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n" + \
+    "<?app mode=\"fast\"?>\n" + \
+    "<!-- top comment -->\n" + \
+    "<!DOCTYPE root [ <!ENTITY unused \"x\"> ]>\n" + \
+    "<root id=\"1\" flag='ok'>\n" + \
+    "  <item key=\"a &amp; b\"/>\n" + \
+    "  <raw><![CDATA[<x>&amp;</x>]]></raw>\n" + \
+    "  <msg>hi &lt;world&gt;</msg>\n" + \
+    "</root>"
+
+  lex = xml.XmlLexer.new(src)
+  kinds = Array[XmlTokenKind].new()
+  lines = Array[I64].new()
+  cols = Array[I64].new()
+  seen_decl_enc = ""
+  seen_pi_target = ""
+  seen_pi_data = ""
+  seen_comment = ""
+  seen_item_key = ""
+  seen_item_sc = false
+  seen_cdata = ""
+  seen_msg = ""
+
+  while true
+    match lex.next_token()
+    when .ok(tok)
+      if tok.is_eof()
+        break
+      end
+      kinds.push(tok.kind)
+      lines.push(tok.line)
+      cols.push(tok.col)
+      match tok.kind
+      when .decl
+        seen_decl_enc = tok.attr("encoding") ?? ""
+      when .pi
+        seen_pi_target = tok.name
+        seen_pi_data = tok.text
+      when .comment
+        seen_comment = tok.text
+      when .start_elem
+        if tok.name == "item"
+          seen_item_key = tok.attr("key") ?? ""
+          seen_item_sc = tok.self_closing
+        end
+      when .cdata
+        seen_cdata = tok.text
+      when .text
+        if !str.contains(tok.text, "\n") and tok.text.len > 0
+          seen_msg = tok.text
+        end
+      else
+      end
+    when .err(e)
+      t.fail("unexpected lexer error: #{e}")
+      return
+    end
+  end
+
+  t.assert_eq_str(seen_decl_enc, "UTF-8", "decl encoding attribute")
+  t.assert_eq_str(seen_pi_target, "app", "pi target")
+  t.assert_eq_str(seen_pi_data, "mode=\"fast\"", "pi data")
+  t.assert_eq_str(seen_comment, " top comment ", "comment body")
+  t.assert_eq_str(seen_item_key, "a & b", "item attr decoded")
+  t.assert_eq_bool(seen_item_sc, true, "item self-closing")
+  t.assert_eq_str(seen_cdata, "<x>&amp;</x>", "cdata preserves raw literal")
+  t.assert_eq_str(seen_msg, "hi <world>", "text decoded")
+
+  # Verify 1-based line and col tracking on structural tokens
+  t.assert(kinds.len >= 12, "token count")
+  t.assert(kinds[0] == XmlTokenKind.decl, "token 0 is decl")
+  t.assert_eq_i64(lines[0], 1, "decl line 1")
+  t.assert_eq_i64(cols[0], 1, "decl col 1")
+  t.assert(kinds[1] == XmlTokenKind.text, "token 1 is CRLF text")
+  t.assert_eq_i64(lines[1], 1, "CRLF text starts line 1")
+  t.assert_eq_i64(cols[1], 56, "CRLF text starts col 56")
+  t.assert(kinds[2] == XmlTokenKind.pi, "token 2 is pi")
+  t.assert_eq_i64(lines[2], 2, "pi line 2 after CRLF")
+  t.assert_eq_i64(cols[2], 1, "pi col 1")
+  t.assert(kinds[4] == XmlTokenKind.comment, "token 4 is comment")
+  t.assert_eq_i64(lines[4], 3, "comment line 3")
+  t.assert_eq_i64(cols[4], 1, "comment col 1")
+  t.assert(kinds[6] == XmlTokenKind.doctype, "token 6 is doctype")
+  t.assert_eq_i64(lines[6], 4, "doctype line 4")
+  t.assert(kinds[8] == XmlTokenKind.start_elem, "token 8 is root start_elem")
+  t.assert_eq_i64(lines[8], 5, "root start line 5")
+  t.assert_eq_i64(cols[8], 1, "root start col 1")
+
+  # Check 1-based column after indentation on <item .../> (line 6, col 3)
+  item_idx: Usize = 0
+  found_item = false
+  i: Usize = 0
+  while i < kinds.len
+    if kinds[i] == XmlTokenKind.start_elem and lines[i] == 6
+      item_idx = i
+      found_item = true
+      break
+    end
+    i += 1
+  end
+  t.assert(found_item, "found <item> on line 6")
+  if found_item
+    t.assert_eq_i64(cols[item_idx], 3, "<item> starts at 1-based col 3")
+  end
+
+  # Subsequent next_token() stays at EOF
+  match lex.next_token()
+  when .ok(eof_tok)
+    t.assert(eof_tok.is_eof(), "repeated EOF token")
+  when .err(e)
+    t.fail("unexpected error after EOF: #{e}")
+  end
+end
+
+def test_entity_codec_and_utf8() -> Void
+  raw = "<tag attr=\"a&b\" quote='x'>"
+  enc = xml.encode_entities(raw)
+  t.assert_eq_str(enc, "&lt;tag attr=&quot;a&amp;b&quot; quote=&apos;x&apos;&gt;", "encode_entities")
+
+  match xml.decode_entities(enc)
+  when .ok(dec)
+    t.assert_eq_str(dec, raw, "decode_entities round-trip")
+  when .err(e)
+    t.fail("decode_entities round-trip failed: #{e}")
+  end
+
+  # Decimal & hex numeric entities -> UTF-8
+  num_src = "&#65;&#x42;&#233;&#x00E9;&#9731;&#x20AC;&#128640;&#x1F680;"
+  match xml.decode_entities(num_src)
+  when .ok(u)
+    t.assert_eq_str(u, "ABéé☃€🚀🚀", "numeric UTF-8 entities")
+  when .err(e)
+    t.fail("numeric UTF-8 entity decode failed: #{e}")
+  end
+
+  # Invalid entities
+  t.assert(result.is_err(xml.decode_entities("abc &")), "trailing ampersand")
+  t.assert(result.is_err(xml.decode_entities("&amp")), "unterminated named entity")
+  t.assert(result.is_err(xml.decode_entities("&nbsp;")), "unknown named entity")
+  t.assert(result.is_err(xml.decode_entities("&#;")), "empty decimal entity")
+  t.assert(result.is_err(xml.decode_entities("&#x;")), "empty hex entity")
+  t.assert(result.is_err(xml.decode_entities("&#12a;")), "bad decimal char")
+  t.assert(result.is_err(xml.decode_entities("&#x12g;")), "bad hex char")
+  t.assert(result.is_err(xml.decode_entities("&#0;")), "NUL character entity rejected")
+  t.assert(result.is_err(xml.decode_entities("&#xD800;")), "surrogate entity rejected")
+  t.assert(result.is_err(xml.decode_entities("&#x110000;")), "out-of-range entity rejected")
+  t.assert(result.is_err(xml.decode_entities("&#1;")), "disallowed control char rejected")
+end
+
+def test_dom_navigation_and_mixed_content() -> Void
+  # Include UTF-8 BOM at start
+  bom_bytes: Array[U8] = [0xEF, 0xBB, 0xBF]
+  bom = bom_bytes.as_slice.to_string
+  src = bom + \
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + \
+    "<catalog version=\"2\">\n" + \
+    "  <book id=\"b1\" lang=\"en\">\n" + \
+    "    <title>H &amp; Systems</title>\n" + \
+    "    <summary>Fast <!-- ignore -->and <![CDATA[<safe>]]>!</summary>\n" + \
+    "    <tags><tag>sys</tag><tag>xml</tag></tags>\n" + \
+    "  </book>\n" + \
+    "  <book id=\"b2\" lang=\"fr\">\n" + \
+    "    <title>Café</title>\n" + \
+    "    <tags><tag>lang</tag></tags>\n" + \
+    "  </book>\n" + \
+    "</catalog>"
+
+  match xml.parse(src)
+  when .ok(doc)
+    t.assert_eq_bool(doc.has_decl, true, "has_decl true")
+    t.assert_eq_str(doc.version, "1.0", "doc version")
+    t.assert_eq_str(doc.encoding, "UTF-8", "doc encoding")
+    t.assert_eq_str(doc.root.tag, "catalog", "root tag")
+    t.assert_eq_str(doc.attr("version") ?? "", "2", "root attr")
+
+    first_book = doc.child("book")
+    t.assert(first_book != nil, "first book found")
+    if first_book != nil
+      t.assert_eq_str(first_book.attr("id") ?? "", "b1", "first book id")
+      t.assert_eq_bool(first_book.has_attr("lang"), true, "has_attr lang")
+      t.assert(first_book.attr("missing") == nil, "missing attr nil")
+
+      title = first_book.child("title")
+      t.assert(title != nil, "title child")
+      if title != nil
+        t.assert_eq_str(title.text_content(), "H & Systems", "title text_content")
+      end
+
+      summary = first_book.child("summary")
+      t.assert(summary != nil, "summary child")
+      if summary != nil
+        t.assert_eq_str(summary.text_content(), "Fast and <safe>!", "mixed text + comment + CDATA text_content")
+      end
+    end
+
+    books = doc.children_named("book")
+    t.assert_eq_i64(books.len.to_i64, 2, "children_named book count")
+
+    all_tags = doc.find_all("tag")
+    t.assert_eq_i64(all_tags.len.to_i64, 3, "find_all descendant tag count")
+    t.assert_eq_str(all_tags[0].text_content(), "sys", "tag 0")
+    t.assert_eq_str(all_tags[1].text_content(), "xml", "tag 1")
+    t.assert_eq_str(all_tags[2].text_content(), "lang", "tag 2")
+
+    self_match = doc.find_all("catalog")
+    t.assert_eq_i64(self_match.len.to_i64, 1, "doc.find_all matches root")
+    t.assert_eq_i64(doc.root.find_all("catalog").len.to_i64, 0, "node.find_all searches descendants only")
+  when .err(e)
+    t.fail("DOM parse failed: #{e}")
+  end
+end
+
+def test_unicode_names_and_utf8_col() -> Void
+  src = "<café thème=\"été\">\n  <item>€</item>\n</café>"
+  match xml.parse(src)
+  when .ok(doc)
+    t.assert_eq_str(doc.root.tag, "café", "UTF-8 tag name")
+    t.assert_eq_str(doc.attr("thème") ?? "", "été", "UTF-8 attr name and value")
+    t.assert_eq_str(doc.child("item")&.text_content() ?? "", "€", "UTF-8 text")
+  when .err(e)
+    t.fail("Unicode XML failed: #{e}")
+  end
+
+  # Verify 1-based UTF-8 codepoint column tracking after multi-byte characters
+  lex = xml.XmlLexer.new("<a>é<b/></a>")
+  _ = lex.next_token() # <a> at col 1
+  _ = lex.next_token() # "é" at col 4
+  match lex.next_token()
+  when .ok(b_tok)
+    t.assert_eq_str(b_tok.name, "b", "b token")
+    t.assert_eq_i64(b_tok.line, 1, "b line 1")
+    t.assert_eq_i64(b_tok.col, 5, "b col 5 after 1-codepoint UTF-8 char")
+  when .err(e)
+    t.fail("UTF-8 col check failed: #{e}")
+  end
+end
+
+def test_roundtrip_compact_pretty_and_manual_dom() -> Void
+  src = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + \
+    "<?style href=\"a.xsl\"?>\n" + \
+    "<!-- header -->\n" + \
+    "<root k=\"line1&#10;line2&#9;tab\">\n" + \
+    "  <empty a=\"1&amp;2\" b=\"&quot;hi&quot;\"/>\n" + \
+    "  <mixed>alpha <b>beta</b> gamma</mixed>\n" + \
+    "  <blob><![CDATA[x < y && z > 0]]></blob>\n" + \
+    "</root>"
+
+  match xml.parse(src)
+  when .ok(doc)
+    compact = xml.to_xml(doc)
+    pretty = xml.to_pretty_xml(doc, 2)
+
+    t.assert(str.contains(pretty, "  <empty "), "pretty indent present")
+    t.assert(str.contains(pretty, "  <mixed>alpha <b>beta</b> gamma</mixed>"), "mixed content kept inline")
+    t.assert(str.contains(compact, "k=\"line1&#10;line2&#9;tab\""), "attr newline/tab preserved as char refs")
+
+    match xml.parse(compact)
+    when .ok(doc2)
+      t.assert_eq_str(doc2.attr("k") ?? "", "line1\nline2\ttab", "roundtrip attr newline/tab")
+      t.assert_eq_str(doc2.child("mixed")&.text_content() ?? "", "alpha beta gamma", "compact roundtrip mixed text")
+      t.assert_eq_str(doc2.child("blob")&.text_content() ?? "", "x < y && z > 0", "compact roundtrip cdata")
+      t.assert_eq_str(doc2.child("empty")&.attr("b") ?? "", "\"hi\"", "compact roundtrip quotes")
+    when .err(e)
+      t.fail("compact re-parse failed: #{e}")
+    end
+
+    match xml.parse(pretty)
+    when .ok(doc3)
+      t.assert_eq_str(doc3.child("mixed")&.text_content() ?? "", "alpha beta gamma", "pretty roundtrip mixed text")
+      t.assert_eq_str(doc3.child("blob")&.text_content() ?? "", "x < y && z > 0", "pretty roundtrip cdata")
+      t.assert_eq_str(xml.to_pretty_xml(doc3, 2), pretty, "pretty output idempotent")
+    when .err(e)
+      t.fail("pretty re-parse failed: #{e}")
+    end
+  when .err(e)
+    t.fail("initial parse failed: #{e}")
+  end
+
+  # Manual DOM construction including CDATA containing ']]>'
+  root = xml.element("data")
+  root.set_attr("v", "1")
+  root.set_attr("v", "2")
+  item = xml.element("code")
+  item.add_child(xml.cdata_node("a]]>b"))
+  root.add_child(item)
+  leaf = xml.element("leaf")
+  leaf.text = "direct & <safe>"
+  root.add_child(leaf)
+  doc_manual = xml.XmlDoc.new(root)
+  serialized = xml.to_xml(doc_manual)
+  t.assert(str.contains(serialized, "]]]]><![CDATA[>"), "CDATA ]]> split safely")
+  match xml.parse(serialized)
+  when .ok(rt)
+    t.assert_eq_str(rt.attr("v") ?? "", "2", "set_attr overwrote existing")
+    t.assert_eq_str(rt.child("code")&.text_content() ?? "", "a]]>b", "split CDATA round-trips")
+    t.assert_eq_str(rt.child("leaf")&.text_content() ?? "", "direct & <safe>", "manual leaf text round-trips")
+  when .err(e)
+    t.fail("manual DOM roundtrip failed: #{e}")
+  end
+end
+
+def test_well_formedness_errors() -> Void
+  assert_parse_err("", "missing root", "empty document")
+  assert_parse_err("   \n\t  ", "missing root", "whitespace only")
+  assert_parse_err("<!-- only comment -->", "missing root", "comment only")
+  assert_parse_err("<a/><b/>", "multiple root", "two root elements")
+  assert_parse_err("hello<a/>", "outside root", "text before root")
+  assert_parse_err("<a/>trailing", "outside root", "text after root")
+  assert_parse_err("<a><b></a></b>", "mismatched closing tag", "mismatched tags")
+  assert_parse_err("</a>", "unexpected closing tag", "stray close tag")
+  assert_parse_err("<a><b></b>", "unclosed tag", "unclosed root tag")
+  assert_parse_err("<a k=\"1\" k=\"2\"/>", "duplicate attribute", "duplicate attrs")
+  assert_parse_err("<a k=\"1\"m=\"2\"/>", "expected whitespace", "missing space between attrs")
+  assert_parse_err("<a k=\"unterminated/>", "unterminated attribute", "unterminated attr quote")
+  assert_parse_err("<a k=bare/>", "must be quoted", "unquoted attr")
+  assert_parse_err("<a k=\"x<y\"/>", "'<' is not allowed", "< inside attr value")
+  assert_parse_err("<a><!-- open", "unterminated comment", "unterminated comment")
+  assert_parse_err("<a><!-- bad -- comment --></a>", "'--' is not allowed", "-- inside comment")
+  assert_parse_err("<a><!-- bad ---></a>", "'--' is not allowed", "--- at end of comment")
+  assert_parse_err("<a><![CDATA[unclosed</a>", "unterminated CDATA", "unterminated CDATA")
+  assert_parse_err("<a>bad]]>text</a>", "']]>' is not allowed", "]]> in text content")
+  assert_parse_err("<a><?pi unclosed", "unterminated processing", "unterminated PI")
+  assert_parse_err("<?XML version=\"1.0\"?><a/>", "reserved processing", "uppercase <?XML?>")
+  assert_parse_err("<a><?xml version=\"1.0\"?></a>", "start of document", "nested <?xml?>")
+  assert_parse_err("<!-- c --><?xml version=\"1.0\"?><a/>", "start of document", "<?xml?> after comment")
+  assert_parse_err("<!DOCTYPE foo", "unterminated DOCTYPE", "unterminated DOCTYPE")
+  assert_parse_err("<a>&bogus;</a>", "unknown XML entity", "bad named entity in text")
+  assert_parse_err("<a x=\"&#xD800;\"/>", "disallowed XML character", "bad char ref in attr")
+  assert_lex_err("<1bad/>", "invalid tag name", "digit tag start")
+  assert_lex_err("</>", "invalid closing tag name", "empty close tag")
+end
+
+def test_depth_limits_cr_doctype_and_decl_validation() -> Void
+  # Deep nesting: 100 levels succeeds, 513 exceeds limit cleanly
+  ok_open = ""
+  ok_close = ""
+  i: I32 = 0
+  while i < 100
+    ok_open = ok_open + "<n>"
+    ok_close = "</n>" + ok_close
+    i += 1
+  end
+  t.assert(result.is_ok(xml.parse(ok_open + "leaf" + ok_close)), "100 levels nested ok")
+
+  deep_open = ""
+  deep_close = ""
+  i = 0
+  while i < 513
+    deep_open = deep_open + "<n>"
+    deep_close = "</n>" + deep_close
+    i += 1
+  end
+  assert_parse_err(deep_open + "x" + deep_close, "maximum nesting depth", "513 levels exceeds max depth")
+
+  # Lone CR normalization and 1-based line tracking
+  cr_src = "<a k='x \"y\"\rz'>\r  <b>c\rd</b>\r</a>"
+  match xml.parse(cr_src)
+  when .ok(doc)
+    t.assert_eq_str(doc.attr("k") ?? "", "x \"y\" z", "single-quoted attr normalizes literal CR to space")
+    t.assert_eq_str(doc.child("b")&.text_content() ?? "", "c\nd", "CR normalized to LF in text")
+  when .err(e)
+    t.fail("CR xml failed: #{e}")
+  end
+
+  # DOCTYPE variants & errors
+  t.assert(result.is_ok(xml.parse("<!DOCTYPE html><html/>")), "simple DOCTYPE skipped")
+  t.assert(result.is_ok(xml.parse("<!DOCTYPE note SYSTEM \"Note.dtd\"><note/>")), "SYSTEM DOCTYPE skipped")
+  assert_parse_err("<!DOCTYPE a><!DOCTYPE b><a/>", "duplicate DOCTYPE", "duplicate DOCTYPE rejected")
+  assert_parse_err("<a><!DOCTYPE b></a>", "misplaced or duplicate DOCTYPE", "DOCTYPE inside root rejected")
+
+  # XML declaration rules
+  t.assert(result.is_ok(xml.parse("<?xml version=\"1.1\" standalone=\"no\"?><root/>")), "XML 1.1 decl valid")
+  assert_parse_err("<?xml encoding=\"UTF-8\"?><a/>", "missing required 'version'", "decl without version")
+  assert_parse_err("<?xml version=\"1.0\" foo=\"bar\"?><a/>", "unknown attribute 'foo'", "decl unknown attr")
+  assert_parse_err("<?xml version=\"1.0\" standalone=\"maybe\"?><a/>", "'yes' or 'no'", "decl invalid standalone")
+
+  # Namespaced tags and attributes
+  ns_src = "<svg:svg xmlns:svg=\"http://www.w3.org/2000/svg\"><svg:rect svg:width=\"10\"/></svg:svg>"
+  match xml.parse(ns_src)
+  when .ok(doc)
+    t.assert_eq_str(doc.root.tag, "svg:svg", "namespaced root tag")
+    t.assert_eq_str(doc.attr("xmlns:svg") ?? "", "http://www.w3.org/2000/svg", "xmlns attr")
+    t.assert_eq_str(doc.child("svg:rect")&.attr("svg:width") ?? "", "10", "namespaced child and attr")
+  when .err(e)
+    t.fail("namespaced xml failed: #{e}")
+  end
+end

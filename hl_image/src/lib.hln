@@ -9,6 +9,7 @@ import "image"
 import "ppm"
 import "qoi"
 import "png"
+import "bmp"
 
 def new_image(width: U32, height: U32) -> Result[Image, String]
   image.create_image(width, height)
@@ -104,4 +105,56 @@ end
 
 def encode_png_with_filter(img: Image, filter_mode: I32) -> Result[Array[U8], String]
   png.encode_with_filter(img, filter_mode)
+end
+
+def flip_h(img: Image) -> Result[Image, String]
+  img.flip_h()
+end
+
+def flip_v(img: Image) -> Result[Image, String]
+  img.flip_v()
+end
+
+def rotate_90_cw(img: Image) -> Result[Image, String]
+  img.rotate_90_cw()
+end
+
+def rotate_180(img: Image) -> Result[Image, String]
+  img.rotate_180()
+end
+
+def rotate_270_cw(img: Image) -> Result[Image, String]
+  img.rotate_270_cw()
+end
+
+def blend_over(dst: Image, src: Image, dst_x: I64, dst_y: I64) -> Void
+  dst.blend_over(src, dst_x, dst_y)
+end
+
+def adjust_brightness(img: Image, delta: I32) -> Result[Image, String]
+  img.adjust_brightness(delta)
+end
+
+def convolve_3x3(img: Image, kernel: Slice[F64], scale: F64 = 1.0, bias: F64 = 0.0) -> Result[Image, String]
+  img.convolve_3x3(kernel, scale, bias)
+end
+
+def gaussian_blur_3x3(img: Image) -> Result[Image, String]
+  img.gaussian_blur_3x3()
+end
+
+def sharpen_3x3(img: Image) -> Result[Image, String]
+  img.sharpen_3x3()
+end
+
+def decode_bmp(data: Slice[U8]) -> Result[Image, String]
+  bmp.decode(data)
+end
+
+def encode_bmp(img: Image) -> Result[Array[U8], String]
+  bmp.encode(img)
+end
+
+def encode_bmp_rgb24(img: Image) -> Result[Array[U8], String]
+  bmp.encode_rgb24(img)
 end

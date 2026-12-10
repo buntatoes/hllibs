@@ -1,0 +1,600 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Comprehensive unit, sparse-set, CommandBuffer, query, Arena, and stress tests for hl_ecs.
+
+import "std/test" as t
+import "lib" as ecs
+
+struct Pos
+  x: F32
+  y: F32
+end
+
+struct Vel
+  dx: F32
+  dy: F32
+end
+
+struct Health
+  hp: I32
+  max_hp: I32
+end
+
+def test_entity_and_generational_allocator() -> Void
+  n0 = Entity.zero()
+  n1 = ecs.entity_null()
+  t.assert(n0.is_null(), "Entity.zero() is null")
+  t.assert(n1.is_null(), "entity_null() is null")
+  t.assert_eq_u64(n0.raw(), 0, "null raw() == 0")
+
+  alloc = ecs.EntityAllocator.new()
+  t.assert_eq_i64(alloc.alive_count().to_i64, 0, "initial alive_count == 0")
+  t.assert(!alloc.is_alive(n0), "null entity not alive")
+  t.assert(!alloc.despawn(n0), "despawn null returns false")
+
+  e1 = alloc.spawn()
+  e2 = alloc.spawn()
+  e3 = alloc.spawn()
+  t.assert(!e1.is_null(), "spawned entity not null")
+  t.assert_eq_i64(e1.id.to_i64, 0, "first id == 0")
+  t.assert_eq_i64(e1.gen.to_i64, 1, "first gen == 1")
+  t.assert_eq_i64(e2.id.to_i64, 1, "second id == 1")
+  t.assert_eq_i64(e3.id.to_i64, 2, "third id == 2")
+  t.assert_eq_i64(alloc.alive_count().to_i64, 3, "alive_count == 3")
+
+  # Raw U64 roundtrip
+  rt = ecs.entity_from_raw(e2.raw())
+  t.assert(rt == e2, "entity_from_raw roundtrip")
+  t.assert(alloc.is_alive(rt), "roundtripped entity is alive")
+
+  # Despawn and recycle slot with incremented generation
+  t.assert(alloc.despawn(e2), "despawn e2 succeeds")
+  t.assert(!alloc.despawn(e2), "double despawn rejected")
+  t.assert(!alloc.is_alive(e2), "despawned handle not alive")
+  t.assert_eq_i64(alloc.alive_count().to_i64, 2, "alive_count == 2 after despawn")
+
+  e2_recycled = alloc.spawn()
+  t.assert_eq_i64(e2_recycled.id.to_i64, e2.id.to_i64, "recycled slot keeps same id")
+  t.assert_eq_i64(e2_recycled.gen.to_i64, e2.gen.to_i64 + 1, "recycled slot increments generation")
+  t.assert(!alloc.is_alive(e2), "stale handle rejected after slot reuse")
+  t.assert(alloc.is_alive(e2_recycled), "new generation handle is alive")
+  t.assert(!alloc.despawn(e2), "despawn with stale handle rejected")
+  t.assert(alloc.is_alive(e2_recycled), "live entity untouched by stale despawn")
+
+  # Clear invalidates all handles and bumps generations
+  alloc.clear()
+  t.assert_eq_i64(alloc.alive_count().to_i64, 0, "alive_count == 0 after clear")
+  t.assert(!alloc.is_alive(e1), "e1 invalidated by clear")
+  t.assert(!alloc.is_alive(e2_recycled), "e2_recycled invalidated by clear")
+  t.assert(!alloc.is_alive(e3), "e3 invalidated by clear")
+  e_after = alloc.spawn()
+  t.assert(e_after.gen >= 2, "spawn after clear has bumped generation")
+end
+
+def test_sparse_set_store_swap_remove_and_stale_handles() -> Void
+  alloc = ecs.EntityAllocator.new()
+  positions = ecs.Store[Pos].new()
+  names = ecs.Store[String].new()
+
+  t.assert(positions.is_empty(), "new store is empty")
+  t.assert(!positions.insert(ecs.entity_null(), Pos.new(1.0.to_f32, 2.0.to_f32)), "insert null rejected")
+
+  e0 = alloc.spawn()
+  e1 = alloc.spawn()
+  e2 = alloc.spawn()
+  e3 = alloc.spawn()
+  e4 = alloc.spawn()
+
+  t.assert(positions.insert(e0, Pos.new(0.0.to_f32, 10.0.to_f32)), "insert e0")
+  t.assert(positions.insert(e1, Pos.new(1.0.to_f32, 11.0.to_f32)), "insert e1")
+  t.assert(positions.insert(e2, Pos.new(2.0.to_f32, 12.0.to_f32)), "insert e2")
+  t.assert(positions.insert(e3, Pos.new(3.0.to_f32, 13.0.to_f32)), "insert e3")
+  t.assert(positions.insert(e4, Pos.new(4.0.to_f32, 14.0.to_f32)), "insert e4")
+  t.assert(names.insert(e2, "knight"), "insert String component")
+  t.assert_eq_i64(positions.len().to_i64, 5, "store len == 5")
+
+  # Upsert existing entity updates in-place without growing dense array
+  t.assert(positions.insert(e2, Pos.new(20.0.to_f32, 22.0.to_f32)), "upsert e2")
+  t.assert_eq_i64(positions.len().to_i64, 5, "upsert keeps len == 5")
+  t.assert(positions.set(e3, Pos.new(30.0.to_f32, 33.0.to_f32)), "set e3")
+
+  # Swap-remove middle (e1), first (e0), and last (e4)
+  t.assert(positions.remove(e1), "remove middle e1")
+  t.assert(!positions.remove(e1), "double remove e1 returns false")
+  t.assert(!positions.has(e1), "has(e1) false after remove")
+  t.assert(positions.get(e1) == nil, "get(e1) nil after remove")
+  t.assert_eq_i64(positions.len().to_i64, 4, "len == 4 after remove e1")
+
+  # Dense contiguous packing invariant
+  t.assert_eq_i64(positions.entities().len.to_i64, 4, "entities len == 4")
+  t.assert_eq_i64(positions.values().len.to_i64, 4, "values len == 4")
+
+  t.assert(positions.remove(e0), "remove first e0")
+  t.assert(positions.remove(e4), "remove last e4")
+  t.assert_eq_i64(positions.len().to_i64, 2, "len == 2 after 3 removals")
+
+  g2 = positions.get(e2)
+  g3 = positions.get(e3)
+  t.assert(g2 != nil and g2.x == 20.0.to_f32 and g2.y == 22.0.to_f32, "e2 value preserved after swap-removes")
+  t.assert(g3 != nil and g3.x == 30.0.to_f32 and g3.y == 33.0.to_f32, "e3 value preserved after swap-removes")
+
+  s2 = names.get(e2)
+  t.assert(s2 != nil, "String component retrieved")
+  if s2 != nil
+    t.assert_eq_str(s2, "knight", "String component value intact")
+  end
+
+  # Stale handle check when slot is reused in store
+  _ = alloc.despawn(e2)
+  e2_new = alloc.spawn()
+  t.assert(e2_new.id == e2.id and e2_new.gen != e2.gen, "slot reused with new gen")
+  t.assert(positions.insert(e2_new, Pos.new(99.0.to_f32, 100.0.to_f32)), "insert recycled entity")
+  t.assert(!positions.has(e2), "store rejects stale e2 after e2_new inserted")
+  t.assert(positions.get(e2) == nil, "store get rejects stale e2")
+  t.assert(!positions.set(e2, Pos.new(0.0.to_f32, 0.0.to_f32)), "store set rejects stale e2")
+  t.assert(!positions.remove(e2), "store remove rejects stale e2")
+  t.assert(positions.has(e2_new), "store keeps e2_new")
+
+  # each and each_mut iteration
+  sum_x = 0.0.to_f32
+  sum_p = &sum_x
+  positions.each(fn(_e: Entity, p: Pos) -> Void do
+      sum_p.* = sum_p.* + p.x
+    end)
+  t.assert((sum_x - 129.0.to_f32).fabs() < 0.001.to_f32, "each visited all dense elements")
+
+  positions.each_mut(fn(_e: Entity, p: Pos) -> Pos do
+      Pos.new(p.x + 1.0.to_f32, p.y)
+    end)
+  g3_mut = positions.get(e3)
+  t.assert(g3_mut != nil and g3_mut.x == 31.0.to_f32, "each_mut updated element in-place")
+
+  positions.clear()
+  t.assert(positions.is_empty(), "clear empties store")
+  t.assert(!positions.has(e3), "has false after clear")
+  t.assert(positions.insert(e3, Pos.new(5.0.to_f32, 6.0.to_f32)), "re-insert after clear succeeds")
+  t.assert_eq_i64(positions.len().to_i64, 1, "len == 1 after re-insert")
+end
+
+def test_ecs_world_command_buffer_tags_and_resources() -> Void
+  world = ecs.EcsWorld.new()
+  positions = ecs.Store[Pos].new()
+  velocities = ecs.Store[Vel].new()
+  ecs.register_store[Pos](world, positions)
+  ecs.register_store[Vel](world, velocities)
+
+  # Direct spawn + tag + resource
+  hero = world.spawn()
+  _ = positions.insert(hero, Pos.new(0.0.to_f32, 0.0.to_f32))
+  _ = velocities.insert(hero, Vel.new(1.0.to_f32, 2.0.to_f32))
+  t.assert(world.add_tag("player", hero), "add_tag on live entity")
+  t.assert(world.has_tag("player", hero), "has_tag true")
+  t.assert_eq_i64(world.tag_count("player").to_i64, 1, "tag_count == 1")
+
+  world.set_i64("score", 420)
+  world.set_f64("dt", 0.016)
+  world.set_str("level", "citadel")
+  t.assert(world.has_i64("score"), "has_i64 true")
+  sc_opt = world.get_i64("score")
+  dt_opt = world.get_f64("dt")
+  lv_opt = world.get_str("level")
+  t.assert(sc_opt != nil and sc_opt == 420, "get_i64 == 420")
+  t.assert(dt_opt != nil and (dt_opt - 0.016).fabs() < 0.000001, "get_f64 == 0.016")
+  t.assert(lv_opt != nil, "get_str present")
+  if lv_opt != nil
+    t.assert_eq_str(lv_opt, "citadel", "get_str == citadel")
+  end
+
+  res_slot = ecs.Resource[Pos].new()
+  t.assert(!res_slot.has(), "empty Resource[T] has() false")
+  res_slot.set(Pos.new(7.0.to_f32, 8.0.to_f32))
+  t.assert(res_slot.has(), "Resource[T] has() true after set")
+  rg = res_slot.get()
+  t.assert(rg != nil and rg.x == 7.0.to_f32, "Resource[T] get() matches")
+
+  # CommandBuffer deferred spawn, spawn_with, despawn during live iteration
+  world.defer_spawn()
+  world.defer_spawn_with(fn(e: Entity) -> Void do
+      _ = positions.insert(e, Pos.new(5.0.to_f32, 5.0.to_f32))
+      _ = world.add_tag("enemy", e)
+    end)
+  world.defer_spawn_with(fn(e: Entity) -> Void do
+      _ = positions.insert(e, Pos.new(10.0.to_f32, 10.0.to_f32))
+      _ = velocities.insert(e, Vel.new(-1.0.to_f32, 0.0.to_f32))
+      _ = world.add_tag("enemy", e)
+    end)
+  t.assert_eq_i64(world.pending_commands().to_i64, 3, "3 pending commands queued")
+  t.assert_eq_i64(world.alive_count().to_i64, 1, "spawns not applied before flush")
+
+  flushed = world.flush()
+  t.assert_eq_i64(flushed.to_i64, 3, "flushed 3 commands")
+  t.assert_eq_i64(world.pending_commands().to_i64, 0, "0 pending commands after flush")
+  t.assert_eq_i64(world.alive_count().to_i64, 4, "4 alive entities after flush")
+  t.assert_eq_i64(world.last_spawned().len.to_i64, 3, "last_spawned tracks 3 spawned entities")
+  t.assert_eq_i64(world.tag_count("enemy").to_i64, 2, "2 enemies tagged via defer_spawn_with")
+
+  # Iterate positions and queue deferred despawn for x >= 5.0 (also queue re-entrant defer_fn)
+  reentrant_ran = false
+  ran_p = &reentrant_ran
+  positions.each(fn(e: Entity, p: Pos) -> Void do
+      if p.x >= 5.0.to_f32
+        world.defer_despawn(e)
+      end
+    end)
+  world.defer_fn(fn() -> Void do
+      world.defer_fn(fn() -> Void do
+          ran_p.* = true
+        end)
+    end)
+
+  t.assert_eq_i64(world.alive_count().to_i64, 4, "entities still alive prior to despawn flush")
+  _ = world.flush()
+  t.assert_eq_i64(world.alive_count().to_i64, 2, "2 entities despawned on flush (hero + plain spawn remain)")
+  t.assert_eq_i64(positions.len().to_i64, 1, "registered Pos store auto-removed despawned entities")
+  t.assert_eq_i64(velocities.len().to_i64, 1, "registered Vel store auto-removed despawned enemy")
+  t.assert_eq_i64(world.tag_count("enemy").to_i64, 0, "enemy tag auto-cleared on despawn")
+  t.assert(!reentrant_ran, "re-entrant command deferred for next flush")
+  t.assert_eq_i64(world.pending_commands().to_i64, 1, "1 re-entrant command pending")
+  _ = world.flush()
+  t.assert(reentrant_ran, "re-entrant command executed on second flush")
+
+  # World clear resets stores, tags, resources, and invalidates hero
+  world.clear()
+  t.assert(!world.is_alive(hero), "hero dead after world.clear")
+  t.assert_eq_i64(positions.len().to_i64, 0, "positions cleared")
+  t.assert_eq_i64(world.tag_count("player").to_i64, 0, "tags cleared")
+  t.assert(!world.has_i64("score"), "resources cleared")
+end
+
+def test_multi_store_queries_smallest_set_and_with_arena() -> Void
+  alloc = ecs.EntityAllocator.new()
+  sa = ecs.Store[Pos].new()
+  sb = ecs.Store[Vel].new()
+  sc = ecs.Store[Health].new()
+
+  # Populate sa with 1,000 entities, sb with 12, sc with 4 (overlap only on 2 specific entities).
+  ents = Array[Entity].new()
+  i: Usize = 0
+  while i < 1000
+    e = alloc.spawn()
+    ents.push(e)
+    _ = sa.insert(e, Pos.new(i.to_f32, 0.0.to_f32))
+    i += 1
+  end
+
+  k: Usize = 0
+  while k < 12
+    e = ents[k * 50]
+    _ = sb.insert(e, Vel.new(1.0.to_f32, 2.0.to_f32))
+    k += 1
+  end
+
+  _ = sc.insert(ents[0], Health.new(100, 100))
+  _ = sc.insert(ents[150], Health.new(80, 100))
+  _ = sc.insert(ents[17], Health.new(50, 100))
+  _ = sc.insert(ents[999], Health.new(10, 100))
+
+  # intersect2 in both argument orders (sa > sb and sb < sa)
+  i2_ab = ecs.intersect2[Pos, Vel](sa, sb)
+  i2_ba = ecs.intersect2[Vel, Pos](sb, sa)
+  t.assert_eq_i64(i2_ab.len.to_i64, 12, "intersect2(large, small) == 12")
+  t.assert_eq_i64(i2_ba.len.to_i64, 12, "intersect2(small, large) == 12")
+
+  # intersect3 in all 3 smallest-set permutations: sc smallest, sb smallest, sa smallest
+  i3_abc = ecs.intersect3[Pos, Vel, Health](sa, sb, sc)
+  i3_cab = ecs.intersect3[Health, Pos, Vel](sc, sa, sb)
+  i3_acb = ecs.intersect3[Pos, Health, Vel](sa, sc, sb)
+  t.assert_eq_i64(i3_abc.len.to_i64, 2, "intersect3(A, B, C) == 2")
+  t.assert_eq_i64(i3_cab.len.to_i64, 2, "intersect3(C, A, B) == 2")
+  t.assert_eq_i64(i3_acb.len.to_i64, 2, "intersect3(A, C, B) == 2")
+
+  # query2 and query3 callbacks
+  q2_sum: F32 = 0.0.to_f32
+  q2_p = &q2_sum
+  ecs.query2[Pos, Vel](sa, sb, fn(_e: Entity, p: Pos, v: Vel) -> Void do
+      q2_p.* = q2_p.* + p.x + v.dx
+    end)
+  # sum of k*50 for k=0..11 is 50*66 = 3300, plus 12 * 1.0 = 3312
+  t.assert((q2_sum - 3312.0.to_f32).fabs() < 0.01.to_f32, "query2 summed exact matched values")
+
+  q3_hp: I64 = 0
+  q3_hp_p = &q3_hp
+  ecs.query3[Pos, Vel, Health](sa, sb, sc, fn(_e: Entity, _p: Pos, _v: Vel, h: Health) -> Void do
+      q3_hp_p.* += h.hp.to_i64
+    end)
+  t.assert_eq_i64(q3_hp, 180, "query3 summed exact matched health (100 + 80)")
+
+  # Also test query3 when sa is smallest
+  sa_tiny = ecs.Store[Pos].new()
+  _ = sa_tiny.insert(ents[150], Pos.new(150.0.to_f32, 0.0.to_f32))
+  q3_tiny_hp: I64 = 0
+  q3_tiny_p = &q3_tiny_hp
+  ecs.query3[Pos, Vel, Health](sa_tiny, sb, sc, fn(_e: Entity, _p: Pos, _v: Vel, h: Health) -> Void do
+      q3_tiny_p.* += h.hp.to_i64
+    end)
+  t.assert_eq_i64(q3_tiny_hp, 80, "query3 with sa smallest matches exact entity")
+
+  # with_arena scratch integration: zero-GC multi-store query into arena slice
+  with_arena(4096) do |a|
+    scratch = a.alloc_slice[Entity](64)
+    cnt2 = ecs.intersect2_into[Pos, Vel](sa, sb, scratch)
+    t.assert_eq_i64(cnt2.to_i64, 12, "with_arena intersect2_into == 12")
+    idx: Usize = 0
+    while idx < cnt2
+      cur_p = sa.get(scratch[idx])
+      if cur_p != nil
+        _ = sa.set(scratch[idx], Pos.new(cur_p.x + 1.0.to_f32, cur_p.y))
+      end
+      idx += 1
+    end
+
+    # Test truncated buffer behavior (returns total count without overflow)
+    tiny_buf = a.alloc_slice[Entity](4)
+    cnt2_trunc = ecs.intersect2_into[Pos, Vel](sa, sb, tiny_buf)
+    t.assert_eq_i64(cnt2_trunc.to_i64, 12, "intersect2_into reports full total even when slice smaller")
+
+    cnt3 = ecs.intersect3_into[Pos, Vel, Health](sa, sb, sc, scratch)
+    t.assert_eq_i64(cnt3.to_i64, 2, "with_arena intersect3_into == 2")
+  end
+  p150 = sa.get(ents[150])
+  t.assert(p150 != nil and p150.x == 151.0.to_f32, "arena scratch iteration mutated component safely")
+end
+
+def test_stress_1500_entities_spawn_despawn_cycles() -> Void
+  world = ecs.EcsWorld.new()
+  positions = ecs.Store[Pos].new()
+  velocities = ecs.Store[Vel].new()
+  healths = ecs.Store[Health].new()
+  ecs.register_store[Pos](world, positions)
+  ecs.register_store[Vel](world, velocities)
+  ecs.register_store[Health](world, healths)
+
+  initial = Array[Entity].new()
+  stale = Array[Entity].new()
+  kept = Array[Entity].new()
+
+  # Batch 1: spawn 1,500 entities with components
+  i: Usize = 0
+  while i < 1500
+    e = world.spawn()
+    initial.push(e)
+    _ = positions.insert(e, Pos.new(i.to_f32, (i * 2).to_f32))
+    if (i & 1) == 0
+      _ = velocities.insert(e, Vel.new(1.0.to_f32, 0.5.to_f32))
+    end
+    if (i % 3) == 0
+      _ = healths.insert(e, Health.new(100, 100))
+    end
+    i += 1
+  end
+  t.assert_eq_i64(world.alive_count().to_i64, 1500, "1500 entities spawned")
+  t.assert_eq_i64(positions.len().to_i64, 1500, "1500 Pos components")
+  t.assert_eq_i64(velocities.len().to_i64, 750, "750 Vel components")
+  t.assert_eq_i64(healths.len().to_i64, 500, "500 Health components")
+
+  # Batch 2: despawn all 750 even-indexed entities
+  i = 0
+  while i < 1500
+    e = initial[i]
+    if (i & 1) == 0
+      t.assert(world.despawn(e), "despawn even entity")
+      stale.push(e)
+    else
+      kept.push(e)
+    end
+    i += 1
+  end
+  t.assert_eq_i64(world.alive_count().to_i64, 750, "750 entities alive after even despawn")
+  t.assert_eq_i64(positions.len().to_i64, 750, "750 Pos dense after swap-removes")
+  t.assert_eq_i64(velocities.len().to_i64, 0, "0 Vel dense after removing all even entities")
+  t.assert_eq_i64(healths.len().to_i64, 250, "250 odd-indexed Health components remain")
+
+  # Batch 3: spawn 1,000 new entities (reusing 750 slots with gen == 2 + 250 fresh slots)
+  recycled = Array[Entity].new()
+  i = 0
+  while i < 1000
+    e = world.spawn()
+    recycled.push(e)
+    _ = positions.insert(e, Pos.new((2000 + i).to_f32, 1.0.to_f32))
+    _ = velocities.insert(e, Vel.new(2.0.to_f32, 3.0.to_f32))
+    if (i & 1) == 0
+      _ = healths.insert(e, Health.new(50, 50))
+    end
+    i += 1
+  end
+  t.assert_eq_i64(world.alive_count().to_i64, 1750, "1750 alive after batch 3")
+  t.assert_eq_i64(positions.len().to_i64, 1750, "1750 Pos components")
+  t.assert_eq_i64(velocities.len().to_i64, 1000, "1000 Vel components")
+  t.assert_eq_i64(healths.len().to_i64, 750, "750 Health components")
+
+  # Verify ALL 750 stale handles are rejected by world AND all 3 stores
+  si: Usize = 0
+  while si < stale.len
+    se = stale[si]
+    t.assert(!world.is_alive(se), "stale handle rejected by world")
+    t.assert(!positions.has(se), "stale handle rejected by Pos store")
+    t.assert(!velocities.has(se), "stale handle rejected by Vel store")
+    t.assert(!healths.has(se), "stale handle rejected by Health store")
+    si += 1
+  end
+
+  # Verify ALL 750 kept entities still have exact Pos
+  ki: Usize = 0
+  while ki < kept.len
+    ke = kept[ki]
+    t.assert(world.is_alive(ke), "kept entity still alive")
+    p = positions.get(ke)
+    t.assert(p != nil, "kept entity still has Pos")
+    ki += 1
+  end
+
+  # Batch 4: deferred despawn of 500 entities via CommandBuffer + dense invariant check
+  i = 0
+  while i < 500
+    world.defer_despawn(recycled[i])
+    i += 1
+  end
+  t.assert_eq_i64(world.flush().to_i64, 500, "flushed 500 deferred despawns")
+  t.assert_eq_i64(world.alive_count().to_i64, 1250, "1250 alive after deferred despawns")
+  t.assert_eq_i64(positions.len().to_i64, 1250, "Pos len == 1250")
+  t.assert_eq_i64(positions.entities().len.to_i64, positions.values().len.to_i64, "Pos entities/values aligned")
+
+  q3_cnt: Usize = 0
+  q3_cnt_p = &q3_cnt
+  ecs.query3[Pos, Vel, Health](positions, velocities, healths, fn(e: Entity, _p: Pos, _v: Vel, h: Health) -> Void do
+      if world.is_alive(e) and h.hp == 50
+        q3_cnt_p.* += 1
+      end
+    end)
+  t.assert_eq_i64(q3_cnt.to_i64, 250, "query3 finds exact 250 remaining batch-3 entities with all 3 components")
+end
+
+def test_tagset_and_standalone_command_buffer() -> Void
+  alloc = ecs.EntityAllocator.new()
+  cb = ecs.CommandBuffer.new()
+  tags = ecs.TagSet.new()
+
+  cb.defer_spawn()
+  cb.defer_spawn_with(fn(e: Entity) -> Void do
+      _ = tags.add(e)
+    end)
+  cb.defer_spawn_with(fn(e: Entity) -> Void do
+      _ = tags.add(e)
+    end)
+  t.assert_eq_i64(cb.pending_count().to_i64, 3, "standalone CommandBuffer pending == 3")
+  _ = cb.flush_allocator(alloc)
+  t.assert_eq_i64(alloc.alive_count().to_i64, 3, "flush_allocator spawned 3 entities")
+  t.assert_eq_i64(tags.len().to_i64, 2, "TagSet has 2 tagged entities")
+
+  sp = cb.last_spawned()
+  t.assert_eq_i64(sp.len.to_i64, 3, "last_spawned has 3")
+  t.assert(!tags.has(sp[0]), "first entity untagged")
+  t.assert(tags.has(sp[1]), "second entity tagged")
+  t.assert(tags.has(sp[2]), "third entity tagged")
+
+  t.assert(tags.remove(sp[1]), "TagSet swap-remove middle")
+  t.assert(!tags.has(sp[1]), "removed entity no longer tagged")
+  t.assert(tags.has(sp[2]), "remaining entity still tagged after swap-remove")
+  t.assert_eq_i64(tags.len().to_i64, 1, "TagSet len == 1")
+
+  cb.defer_despawn(sp[0])
+  cb.defer_despawn(sp[2])
+  _ = cb.flush_allocator(alloc)
+  t.assert_eq_i64(alloc.alive_count().to_i64, 1, "2 entities despawned by flush_allocator")
+
+  tags.clear()
+  t.assert_eq_i64(tags.len().to_i64, 0, "TagSet clear empties set")
+end
+
+def test_adversarial_edge_cases() -> Void
+  # 1. Sentinel 0xFFFFFFFF collision & dead/stale entity operations
+  sentinel_ent = Entity.new(0xFFFFFFFF.to_u32, 1)
+  t.assert(sentinel_ent.is_null(), "0xFFFFFFFF id treated as null")
+
+  world = ecs.EcsWorld.new()
+  sa = ecs.Store[Pos].new()
+  sb = ecs.Store[Vel].new()
+  sc = ecs.Store[Health].new()
+  tags = ecs.TagSet.new()
+  ecs.register_store[Pos](world, sa)
+  ecs.register_store[Vel](world, sb)
+  world.register_tag_set(tags)
+
+  t.assert(!world.is_alive(sentinel_ent), "0xFFFFFFFF sentinel not alive")
+  t.assert(!world.despawn(sentinel_ent), "despawn 0xFFFFFFFF returns false")
+  t.assert(!sa.insert(sentinel_ent, Pos.new(1.0.to_f32, 2.0.to_f32)), "Store rejects 0xFFFFFFFF insert")
+  t.assert(!tags.add(sentinel_ent), "TagSet rejects 0xFFFFFFFF add")
+  t.assert(!world.add_tag("vip", sentinel_ent), "world.add_tag rejects 0xFFFFFFFF")
+
+  # 2. Removing the ONLY element and LAST element in Store & TagSet
+  solo = world.spawn()
+  t.assert(sa.insert(solo, Pos.new(7.0.to_f32, 8.0.to_f32)), "insert solo")
+  t.assert(sa.remove(solo), "remove ONLY element in Store")
+  t.assert(sa.is_empty() and !sa.has(solo), "Store empty after removing only element")
+  t.assert(tags.add(solo), "add solo to TagSet")
+  t.assert(tags.remove(solo), "remove ONLY element in TagSet")
+  t.assert_eq_i64(tags.len().to_i64, 0, "TagSet empty after removing only element")
+
+  e_a = world.spawn()
+  e_b = world.spawn()
+  _ = sa.insert(e_a, Pos.new(1.0.to_f32, 1.0.to_f32))
+  _ = sa.insert(e_b, Pos.new(2.0.to_f32, 2.0.to_f32))
+  t.assert(sa.remove(e_b), "remove LAST element when len == 2")
+  t.assert_eq_i64(sa.len().to_i64, 1, "len == 1 after removing last")
+  ga = sa.get(e_a)
+  t.assert(ga != nil and ga.x == 1.0.to_f32, "first element intact after removing last")
+  t.assert(sa.remove(e_a), "remove remaining solo element")
+  t.assert(sa.is_empty(), "Store empty after removing remaining")
+
+  # 3. Stale handle insert/add MUST NOT overwrite newer generation in Store & TagSet
+  _ = world.despawn(solo)
+  reused = world.spawn()
+  t.assert(reused.id == solo.id and reused.gen == solo.gen + 1, "slot recycled with bumped gen")
+  t.assert(sa.insert(reused, Pos.new(55.0.to_f32, 66.0.to_f32)), "insert newer generation")
+  t.assert(!sa.insert(solo, Pos.new(999.0.to_f32, 999.0.to_f32)), "stale insert rejected and does not overwrite live")
+  gr = sa.get(reused)
+  t.assert(gr != nil and gr.x == 55.0.to_f32, "live component untouched after stale insert attempt")
+  t.assert(!sa.has(solo), "stale entity still not present")
+
+  t.assert(tags.add(reused), "TagSet add newer generation")
+  t.assert(!tags.add(solo), "TagSet rejects stale add over newer generation")
+  t.assert(tags.has(reused) and !tags.has(solo), "TagSet keeps newer generation intact")
+
+  # Wrap-around generation check on standalone Store/TagSet: gen 0xFFFFFFFF -> 1
+  wrap_old = Entity.new(4096, 0xFFFFFFFF.to_u32)
+  wrap_new = Entity.new(4096, 1)
+  t.assert(sa.insert(wrap_old, Pos.new(10.0.to_f32, 0.0.to_f32)), "insert high id (> initial sparse cap) gen=0xFFFFFFFF")
+  t.assert(sa.insert(wrap_new, Pos.new(20.0.to_f32, 0.0.to_f32)), "wrapped gen=1 replaces gen=0xFFFFFFFF")
+  t.assert(!sa.insert(wrap_old, Pos.new(30.0.to_f32, 0.0.to_f32)), "stale gen=0xFFFFFFFF rejected after wrap to gen=1")
+  gw = sa.get(wrap_new)
+  t.assert(gw != nil and gw.x == 20.0.to_f32, "wrapped gen=1 value preserved")
+  _ = sa.remove(wrap_new)
+
+  # 4. CommandBuffer: double defer_despawn and despawn->spawn->stale-despawn in single flush
+  victim = world.spawn()
+  _ = sa.insert(victim, Pos.new(11.0.to_f32, 22.0.to_f32))
+  _ = world.add_tag("target", victim)
+  world.defer_despawn(victim)
+  world.defer_despawn(victim)
+  world.defer_spawn_with(fn(ne: Entity) -> Void do
+      _ = sa.insert(ne, Pos.new(33.0.to_f32, 44.0.to_f32))
+    end)
+  # Queue another despawn with the stale handle AFTER the spawn in the same batch
+  world.defer_despawn(victim)
+  flushed_cnt = world.flush()
+  t.assert_eq_i64(flushed_cnt.to_i64, 4, "flushed all 4 commands")
+  t.assert(!world.is_alive(victim), "victim is dead")
+  sp_list = world.last_spawned()
+  t.assert_eq_i64(sp_list.len.to_i64, 1, "1 entity spawned during mixed flush")
+  new_ent = sp_list[0]
+  t.assert(new_ent.id == victim.id and new_ent.gen == victim.gen + 1, "spawned entity recycled victim slot")
+  t.assert(world.is_alive(new_ent), "recycled entity survived trailing stale defer_despawn")
+  g_new = sa.get(new_ent)
+  t.assert(g_new != nil and g_new.x == 33.0.to_f32, "recycled entity component intact")
+  t.assert_eq_i64(world.tag_count("target").to_i64, 0, "old tag cleaned up")
+
+  # 5. Query edge cases: empty pools, duplicate pools, zero-len output slice, stale mismatch
+  empty_a = ecs.Store[Pos].new()
+  empty_b = ecs.Store[Vel].new()
+  empty_c = ecs.Store[Health].new()
+  t.assert_eq_i64(ecs.intersect2[Pos, Vel](empty_a, sb).len.to_i64, 0, "intersect2 empty first")
+  t.assert_eq_i64(ecs.intersect2[Pos, Vel](sa, empty_b).len.to_i64, 0, "intersect2 empty second")
+  t.assert_eq_i64(ecs.intersect3[Pos, Vel, Health](sa, empty_b, sc).len.to_i64, 0, "intersect3 empty middle")
+
+  _ = sb.insert(new_ent, Vel.new(1.0.to_f32, 2.0.to_f32))
+  _ = sc.insert(victim, Health.new(10, 10))
+  # sc holds stale victim (same id, old gen), sa & sb hold new_ent
+  t.assert_eq_i64(ecs.intersect3[Pos, Vel, Health](sa, sb, sc).len.to_i64, 0, "intersect3 rejects stale generation across stores")
+  t.assert_eq_i64(ecs.intersect2[Pos, Pos](sa, sa).len.to_i64, sa.len().to_i64, "intersect2 duplicate store returns all")
+
+  with_arena(256) do |a|
+    zero_sl = a.alloc_slice[Entity](0)
+    cnt0 = ecs.intersect2_into[Pos, Vel](sa, sb, zero_sl)
+    t.assert_eq_i64(cnt0.to_i64, 1, "intersect2_into with 0-len slice reports count without OOB")
+  end
+
+  # world.clear() clears last_spawned() too
+  world.clear()
+  t.assert_eq_i64(world.last_spawned().len.to_i64, 0, "world.clear clears last_spawned")
+end

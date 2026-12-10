@@ -1,0 +1,538 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Linux evdev (/dev/input/event0..event31) input_event decoder, ioctl constants,
+# AbsInfo axis normalization, button/hat mapping, and FF_RUMBLE packet builder.
+
+import "std/binary" as binary
+import "std/result"
+import "buttons" as btn
+
+const evdev_max_devices: Usize = 32
+
+const ev_o_rdonly: I32 = 0
+const ev_o_rdwr: I32 = 2
+const ev_o_nonblock: I32 = 0x800
+const ev_eintr: I32 = 4
+const ev_eagain: I32 = 11
+
+# Linux input event types
+const ev_syn: U16 = 0x00
+const ev_key: U16 = 0x01
+const ev_abs: U16 = 0x03
+const ev_ff: U16 = 0x15
+const syn_report: U16 = 0
+
+# Linux evdev gamepad button codes (input-event-codes.h)
+const ev_btn_south: U16 = 0x130
+const ev_btn_east: U16 = 0x131
+const ev_btn_north: U16 = 0x133
+const ev_btn_west: U16 = 0x134
+const ev_btn_tl: U16 = 0x136
+const ev_btn_tr: U16 = 0x137
+const ev_btn_tl2: U16 = 0x138
+const ev_btn_tr2: U16 = 0x139
+const ev_btn_select: U16 = 0x13A
+const ev_btn_start: U16 = 0x13B
+const ev_btn_mode: U16 = 0x13C
+const ev_btn_thumbl: U16 = 0x13D
+const ev_btn_thumbr: U16 = 0x13E
+const ev_btn_dpad_up: U16 = 0x220
+const ev_btn_dpad_down: U16 = 0x221
+const ev_btn_dpad_left: U16 = 0x222
+const ev_btn_dpad_right: U16 = 0x223
+
+# Linux evdev absolute axis codes
+const ev_abs_x: U16 = 0x00
+const ev_abs_y: U16 = 0x01
+const ev_abs_z: U16 = 0x02
+const ev_abs_rx: U16 = 0x03
+const ev_abs_ry: U16 = 0x04
+const ev_abs_rz: U16 = 0x05
+const ev_abs_hat0x: U16 = 0x10
+const ev_abs_hat0y: U16 = 0x11
+
+# Linux evdev ioctl request constants (_IOC encoding on asm-generic/ioctl.h)
+const eviocgid: U32 = 0x80084502
+const eviocgname_256: U32 = 0x81004506
+const eviocgabs_base: U32 = 0x80184540
+const eviocsff: U32 = 0x40304580
+const eviocrmff: U32 = 0x40044581
+const ff_rumble: U16 = 0x50
+
+@[nogc]
+def eviocgname(buf_len: U32) -> U32
+  0x80004506.to_u32 | ((buf_len & 0x3FFF) << 16)
+end
+
+@[nogc]
+def eviocgabs(abs_code: U16) -> U32
+  eviocgabs_base | (abs_code.to_u32 & 0x3F)
+end
+
+@[nogc]
+def eviocgbit(ev_type: U16, buf_len: U32) -> U32
+  0x80004520.to_u32 | ((buf_len & 0x3FFF) << 16) | (ev_type.to_u32 & 0x1F)
+end
+
+@[repr(C)]
+struct EvdevInputEvent
+  tv_sec: I64
+  tv_usec: I64
+  ev_type: U16
+  code: U16
+  value: I32
+end
+
+static_assert(sizeof[EvdevInputEvent]() == 24, "Linux input_event must be 24 bytes")
+
+@[repr(C)]
+struct EvdevInputId
+  bustype: U16
+  vendor: U16
+  product: U16
+  version: U16
+end
+
+static_assert(sizeof[EvdevInputId]() == 8, "Linux input_id must be 8 bytes")
+
+@[repr(C)]
+struct AbsInfo
+  value: I32
+  minimum: I32
+  maximum: I32
+  fuzz: I32
+  flat: I32
+  resolution: I32
+
+  @[nogc]
+  def normalize_signed(raw: I32) -> F32
+    if @maximum <= @minimum
+      return 0.0.to_f32
+    end
+    if @minimum == -32768 and @maximum == 32767
+      if raw == 0
+        return 0.0.to_f32
+      end
+      if raw < 0
+        v = raw.to_f32 / 32768.0.to_f32
+        if v < -1.0.to_f32
+          return -1.0.to_f32
+        end
+        return v
+      end
+      v = raw.to_f32 / 32767.0.to_f32
+      if v > 1.0.to_f32
+        return 1.0.to_f32
+      end
+      return v
+    end
+    span = @maximum.to_f64 - @minimum.to_f64
+    center = (@minimum.to_f64 + @maximum.to_f64) * 0.5
+    half = span * 0.5
+    if half <= 0.0
+      return 0.0.to_f32
+    end
+    norm = ((raw.to_f64 - center) / half).to_f32
+    if norm < -1.0.to_f32
+      return -1.0.to_f32
+    end
+    if norm > 1.0.to_f32
+      return 1.0.to_f32
+    end
+    norm
+  end
+
+  @[nogc]
+  def normalize_unsigned(raw: I32) -> F32
+    if @maximum <= @minimum
+      return 0.0.to_f32
+    end
+    span = @maximum.to_f64 - @minimum.to_f64
+    norm = ((raw.to_f64 - @minimum.to_f64) / span).to_f32
+    if norm < 0.0.to_f32
+      return 0.0.to_f32
+    end
+    if norm > 1.0.to_f32
+      return 1.0.to_f32
+    end
+    norm
+  end
+end
+
+static_assert(sizeof[AbsInfo]() == 24, "Linux input_absinfo must be 24 bytes")
+
+@[nogc]
+def abs_info_stick() -> AbsInfo
+  AbsInfo.new(0, -32768, 32767, 16, 128, 0)
+end
+
+@[nogc]
+def abs_info_trigger() -> AbsInfo
+  AbsInfo.new(0, 0, 255, 0, 0, 0)
+end
+
+@[nogc]
+def abs_info_hat() -> AbsInfo
+  AbsInfo.new(0, -1, 1, 0, 0, 0)
+end
+
+def evdev_decode_event(bytes: Slice[U8]) -> Result[EvdevInputEvent, String]
+  if bytes.len < 24
+    return Result[EvdevInputEvent, String].err("evdev input_event requires 24 bytes")
+  end
+  sec = binary.get_u64_le(bytes, 0).to_i64
+  usec = binary.get_u64_le(bytes, 8).to_i64
+  ev_type = binary.get_u16_le(bytes, 16)
+  code = binary.get_u16_le(bytes, 18)
+  value = binary.get_u32_le(bytes, 20).to_i32
+  Result[EvdevInputEvent, String].ok(EvdevInputEvent.new(sec, usec, ev_type, code, value))
+end
+
+def evdev_decode_events(bytes: Slice[U8]) -> Result[Array[EvdevInputEvent], String]
+  if bytes.len == 0 or (bytes.len % 24) != 0
+    return Result[Array[EvdevInputEvent], String].err("evdev buffer length must be a positive multiple of 24 bytes")
+  end
+  out = Array[EvdevInputEvent].new()
+  off: Usize = 0
+  while off < bytes.len
+    ev = evdev_decode_event(bytes.slice(off, off + 24))?
+    out.push(ev)
+    off += 24
+  end
+  Result[Array[EvdevInputEvent], String].ok(out)
+end
+
+@[nogc]
+def evdev_encode_event(ev: EvdevInputEvent) -> StaticArray[U8, 24]
+  out = StaticArray[U8, 24].zero()
+  binary.ptr_put_u64_le(&out[0], 0, ev.tv_sec.to_u64)
+  binary.ptr_put_u64_le(&out[0], 8, ev.tv_usec.to_u64)
+  binary.ptr_put_u16_le(&out[0], 16, ev.ev_type)
+  binary.ptr_put_u16_le(&out[0], 18, ev.code)
+  binary.ptr_put_u32_le(&out[0], 20, ev.value.to_u32)
+  out
+end
+
+@[nogc]
+def evdev_map_button(code: U16) -> U32
+  match code
+  when 0x130
+    btn.btn_a
+  when 0x131
+    btn.btn_b
+  when 0x133
+    btn.btn_x
+  when 0x134
+    btn.btn_y
+  when 0x136
+    btn.btn_lb
+  when 0x137
+    btn.btn_rb
+  when 0x13A
+    btn.btn_back
+  when 0x13B
+    btn.btn_start
+  when 0x13C
+    btn.btn_guide
+  when 0x13D
+    btn.btn_ls
+  when 0x13E
+    btn.btn_rs
+  when 0x220
+    btn.btn_dpad_up
+  when 0x221
+    btn.btn_dpad_down
+  when 0x222
+    btn.btn_dpad_left
+  when 0x223
+    btn.btn_dpad_right
+  else
+    0
+  end
+end
+
+@[nogc]
+def evdev_apply_hat_x(buttons_mask: U32, val: I32) -> U32
+  m = buttons_mask & (~(btn.btn_dpad_left | btn.btn_dpad_right))
+  if val < 0
+    m = m | btn.btn_dpad_left
+  elsif val > 0
+    m = m | btn.btn_dpad_right
+  end
+  m
+end
+
+@[nogc]
+def evdev_apply_hat_y(buttons_mask: U32, val: I32) -> U32
+  m = buttons_mask & (~(btn.btn_dpad_up | btn.btn_dpad_down))
+  if val < 0
+    m = m | btn.btn_dpad_up
+  elsif val > 0
+    m = m | btn.btn_dpad_down
+  end
+  m
+end
+
+# Builds the 48-byte Linux struct ff_effect payload for EVIOCSFF (FF_RUMBLE = 0x50).
+# Union u.rumble sits at offset 16 on 64-bit Linux ABI.
+@[nogc]
+def evdev_build_rumble_packet(effect_id: I16, strong_mag: U16, weak_mag: U16, length_ms: U16 = 500, delay_ms: U16 = 0) -> StaticArray[U8, 48]
+  pkt = StaticArray[U8, 48].zero()
+  binary.ptr_put_u16_le(&pkt[0], 0, ff_rumble)
+  binary.ptr_put_u16_le(&pkt[0], 2, effect_id.to_u16)
+  binary.ptr_put_u16_le(&pkt[0], 4, 0)
+  binary.ptr_put_u16_le(&pkt[0], 6, 0)
+  binary.ptr_put_u16_le(&pkt[0], 8, 0)
+  binary.ptr_put_u16_le(&pkt[0], 10, length_ms)
+  binary.ptr_put_u16_le(&pkt[0], 12, delay_ms)
+  binary.ptr_put_u16_le(&pkt[0], 16, strong_mag)
+  binary.ptr_put_u16_le(&pkt[0], 18, weak_mag)
+  pkt
+end
+
+@[nogc]
+def evdev_build_ff_play_event(effect_id: I16, play: Bool) -> StaticArray[U8, 24]
+  val: I32 = 0
+  if play
+    val = 1
+  end
+  evdev_encode_event(EvdevInputEvent.new(0, 0, ev_ff, effect_id.to_u16, val))
+end
+
+# --- Linux POSIX syscalls (guarded cleanly for cross-platform compilation) ---
+
+@[cfg(os = "linux")]
+extern "C" def os_ev_open(path: Ptr[U8], flags: I32) -> I32 = "open"
+@[cfg(os = "linux")]
+extern "C" def os_ev_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
+@[cfg(os = "linux")]
+extern "C" def os_ev_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+@[cfg(os = "linux")]
+extern "C" def os_ev_close(fd: I32) -> I32 = "close"
+@[cfg(os = "linux")]
+extern "C" def os_ev_ioctl(fd: I32, req: U64, arg: Ptr[Void]?) -> I32 = "ioctl"
+@[cfg(os = "linux")]
+extern "C" def os_ev_errno() -> Ptr[I32] = "__errno_location"
+
+@[cfg(not(os = "linux"))]
+def os_ev_open(path: Ptr[U8], flags: I32) -> I32
+  _ = path
+  _ = flags
+  -1
+end
+
+@[cfg(not(os = "linux"))]
+def os_ev_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize
+  _ = fd
+  _ = buf
+  _ = count
+  -1
+end
+
+@[cfg(not(os = "linux"))]
+def os_ev_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize
+  _ = fd
+  _ = buf
+  _ = count
+  -1
+end
+
+@[cfg(not(os = "linux"))]
+def os_ev_close(fd: I32) -> I32
+  _ = fd
+  -1
+end
+
+@[cfg(not(os = "linux"))]
+def os_ev_ioctl(fd: I32, req: U64, arg: Ptr[Void]?) -> I32
+  _ = fd
+  _ = req
+  _ = arg
+  -1
+end
+
+@[cfg(not(os = "linux"))]
+def os_ev_errno_val() -> I32
+  0
+end
+
+@[cfg(os = "linux")]
+def os_ev_errno_val() -> I32
+  os_ev_errno().*
+end
+
+struct EvdevDeviceInfo
+  index: Usize
+  fd: I32
+  vendor: U16
+  product: U16
+  name: String
+  is_gamepad: Bool
+  has_rumble: Bool
+  abs_x: AbsInfo
+  abs_y: AbsInfo
+  abs_z: AbsInfo
+  abs_rx: AbsInfo
+  abs_ry: AbsInfo
+  abs_rz: AbsInfo
+  abs_hat0x: AbsInfo
+  abs_hat0y: AbsInfo
+end
+
+@[nogc]
+def ev_test_bit(bits: Slice[U8], code: Usize) -> Bool
+  byte_idx = code / 8
+  if byte_idx >= bits.len
+    return false
+  end
+  bit_mask = (1 << (code % 8)).to_u8
+  (bits[byte_idx] & bit_mask) != 0
+end
+
+def evdev_query_abs(fd: I32, abs_code: U16, fallback: AbsInfo) -> AbsInfo
+  info = AbsInfo.zero()
+  rc = os_ev_ioctl(fd, eviocgabs(abs_code).to_u64, bitcast[Ptr[Void]?](&info))
+  if rc < 0
+    return fallback
+  end
+  if info.maximum <= info.minimum
+    return fallback
+  end
+  info
+end
+
+def evdev_open_index(index: Usize, read_write: Bool = false) -> Result[EvdevDeviceInfo, String]
+  if Target.os != "linux"
+    return Result[EvdevDeviceInfo, String].err("evdev is only supported on Linux")
+  end
+  if index >= evdev_max_devices
+    return Result[EvdevDeviceInfo, String].err("evdev device index out of range 0..31")
+  end
+  path = "/dev/input/event#{index}"
+  flags = ev_o_rdonly | ev_o_nonblock
+  if read_write
+    flags = ev_o_rdwr | ev_o_nonblock
+  end
+  fd = os_ev_open(path.cstr, flags)
+  if fd < 0
+    return Result[EvdevDeviceInfo, String].err("failed to open #{path}")
+  end
+
+  id = EvdevInputId.zero()
+  _ = os_ev_ioctl(fd, eviocgid.to_u64, bitcast[Ptr[Void]?](&id))
+
+  name_buf = StaticArray[U8, 256].zero()
+  nr = os_ev_ioctl(fd, eviocgname(256).to_u64, bitcast[Ptr[Void]?](&name_buf[0]))
+  dev_name = ""
+  if nr > 0
+    name_buf[255] = 0
+    dev_name = String.from_cstr(&name_buf[0])
+  end
+
+  key_bits = StaticArray[U8, 96].zero()
+  abs_bits = StaticArray[U8, 8].zero()
+  ff_bits = StaticArray[U8, 16].zero()
+  _ = os_ev_ioctl(fd, eviocgbit(ev_key, 96).to_u64, bitcast[Ptr[Void]?](&key_bits[0]))
+  _ = os_ev_ioctl(fd, eviocgbit(ev_abs, 8).to_u64, bitcast[Ptr[Void]?](&abs_bits[0]))
+  _ = os_ev_ioctl(fd, eviocgbit(ev_ff, 16).to_u64, bitcast[Ptr[Void]?](&ff_bits[0]))
+
+  has_gamepad_btn = ev_test_bit(key_bits.as_slice, ev_btn_south.to_usize) or ev_test_bit(key_bits.as_slice, ev_btn_start.to_usize)
+  has_xy = ev_test_bit(abs_bits.as_slice, ev_abs_x.to_usize) and ev_test_bit(abs_bits.as_slice, ev_abs_y.to_usize)
+  is_gp = has_gamepad_btn and has_xy
+  has_ff = ev_test_bit(ff_bits.as_slice, ff_rumble.to_usize)
+
+  ax = evdev_query_abs(fd, ev_abs_x, abs_info_stick())
+  ay = evdev_query_abs(fd, ev_abs_y, abs_info_stick())
+  az = evdev_query_abs(fd, ev_abs_z, abs_info_trigger())
+  arx = evdev_query_abs(fd, ev_abs_rx, abs_info_stick())
+  ary = evdev_query_abs(fd, ev_abs_ry, abs_info_stick())
+  arz = evdev_query_abs(fd, ev_abs_rz, abs_info_trigger())
+  ahx = evdev_query_abs(fd, ev_abs_hat0x, abs_info_hat())
+  ahy = evdev_query_abs(fd, ev_abs_hat0y, abs_info_hat())
+
+  Result[EvdevDeviceInfo, String].ok(EvdevDeviceInfo.new(
+      index,
+      fd,
+      id.vendor,
+      id.product,
+      dev_name,
+      is_gp,
+      has_ff,
+      ax,
+      ay,
+      az,
+      arx,
+      ary,
+      arz,
+      ahx,
+      ahy
+    ))
+end
+
+def evdev_close_fd(fd: I32) -> Void
+  if fd >= 0
+    _ = os_ev_close(fd)
+  end
+end
+
+def evdev_read_events(fd: I32, max_events: Usize = 64) -> Result[Array[EvdevInputEvent], String]
+  out = Array[EvdevInputEvent].new()
+  if fd < 0
+    return Result[Array[EvdevInputEvent], String].err("invalid evdev descriptor")
+  end
+  buf = StaticArray[U8, 1536].zero()
+  cap_ev = max_events
+  if cap_ev == 0 or cap_ev > 64
+    cap_ev = 64
+  end
+  req_bytes = cap_ev * 24
+
+  while true
+    n = os_ev_read(fd, &buf[0], req_bytes)
+    if n < 0
+      err = os_ev_errno_val()
+      if err == ev_eintr
+        next
+      end
+      if err == ev_eagain
+        break
+      end
+      return Result[Array[EvdevInputEvent], String].err("evdev read failed (errno #{err})")
+    end
+    if n == 0
+      break
+    end
+    cnt = n.to_usize / 24
+    i: Usize = 0
+    while i < cnt
+      off = i * 24
+      ev = evdev_decode_event(buf.as_slice.slice(off, off + 24))?
+      out.push(ev)
+      i += 1
+    end
+    if cnt < cap_ev
+      break
+    end
+  end
+  Result[Array[EvdevInputEvent], String].ok(out)
+end
+
+def evdev_send_rumble(fd: I32, effect_id: Ptr[I16], strong_mag: U16, weak_mag: U16, duration_ms: U16 = 500) -> Result[Bool, String]
+  if fd < 0
+    return Result[Bool, String].err("invalid evdev descriptor for rumble")
+  end
+  pkt = evdev_build_rumble_packet(effect_id.*, strong_mag, weak_mag, duration_ms, 0)
+  rc = os_ev_ioctl(fd, eviocsff.to_u64, bitcast[Ptr[Void]?](&pkt[0]))
+  if rc < 0
+    return Result[Bool, String].err("EVIOCSFF rumble upload failed (errno #{os_ev_errno_val()})")
+  end
+  new_id = binary.ptr_get_u16_le(&pkt[0], 2).to_i16
+  effect_id.* = new_id
+  play_ev = evdev_build_ff_play_event(new_id, strong_mag > 0 or weak_mag > 0)
+  wn = os_ev_write(fd, &play_ev[0], 24)
+  if wn != 24
+    return Result[Bool, String].err("EV_FF play write failed")
+  end
+  Result[Bool, String].ok(true)
+end
