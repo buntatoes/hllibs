@@ -1,0 +1,767 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Thread pool, synchronization primitives, and structured concurrency for H.
+
+import "std/cpu" as cpu
+import "std/result" as result
+import "std/sync" as sync
+import "std/thread" as thread
+
+const default_max_auto_workers: Usize = 64
+const i64_max_val: I64 = 9223372036854775807
+
+g_next_pool_id: AtomicU64 = AtomicU64.zero()
+
+@[thread_local]
+g_active_pool_id: U64 = 0
+
+def pool_noop_task() -> Void
+end
+
+def resolve_worker_count(num_threads: Usize) -> Usize
+  if num_threads == 0
+    n = cpu.logical_count().to_usize
+    if n < 1
+      return 1
+    end
+    if n > default_max_auto_workers
+      return default_max_auto_workers
+    end
+    return n
+  end
+  if num_threads < 1
+    return 1
+  end
+  num_threads
+end
+
+class WaitGroup
+  mtx: Mutex
+  cv: CondVar
+  count: I64
+  waiters: I64
+  destroyed: Bool
+  destroyed_flag: AtomicI32
+
+  def initialize()
+    @mtx = Mutex.new()
+    @cv = CondVar.new()
+    @count = 0
+    @waiters = 0
+    @destroyed = false
+    @destroyed_flag = AtomicI32.new(0)
+  end
+
+  def add(n: I64) -> Bool
+    if @destroyed_flag.load_acquire() != 0
+      return false
+    end
+    @mtx.lock()
+    if @destroyed
+      @mtx.unlock()
+      return false
+    end
+    if n > 0 and @count > (i64_max_val - n)
+      @mtx.unlock()
+      return false
+    end
+    next_count = @count + n
+    if next_count < 0
+      @mtx.unlock()
+      return false
+    end
+    @count = next_count
+    if next_count == 0
+      @cv.broadcast()
+    end
+    @mtx.unlock()
+    true
+  end
+
+  def done() -> Bool
+    self.add(-1)
+  end
+
+  def count_value() -> I64
+    if @destroyed_flag.load_acquire() != 0
+      return 0
+    end
+    @mtx.lock()
+    if @destroyed
+      @mtx.unlock()
+      return 0
+    end
+    v = @count
+    @mtx.unlock()
+    v
+  end
+
+  def wait() -> Void
+    if @destroyed_flag.load_acquire() != 0
+      return
+    end
+    @mtx.lock()
+    if @destroyed
+      @mtx.unlock()
+      return
+    end
+    @waiters += 1
+    while @count > 0 and !@destroyed
+      @cv.wait(@mtx)
+    end
+    @waiters -= 1
+    if @destroyed and @waiters == 0
+      @cv.broadcast()
+    end
+    @mtx.unlock()
+  end
+
+  def destroy() -> Void
+    if @destroyed_flag.cas(0, 1)
+      @mtx.lock()
+      @destroyed = true
+      @cv.broadcast()
+      while @waiters > 0
+        @cv.wait(@mtx)
+      end
+      @mtx.unlock()
+      @cv.destroy()
+      @mtx.destroy()
+    end
+  end
+end
+
+class Barrier
+  mtx: Mutex
+  cv: CondVar
+  parties_count: I64
+  arrived: I64
+  generation: U64
+  waiters: I64
+  destroyed: Bool
+  destroyed_flag: AtomicI32
+
+  def initialize(parties: I64)
+    p = parties
+    if p < 1
+      p = 1
+    end
+    @mtx = Mutex.new()
+    @cv = CondVar.new()
+    @parties_count = p
+    @arrived = 0
+    @generation = 0
+    @waiters = 0
+    @destroyed = false
+    @destroyed_flag = AtomicI32.new(0)
+  end
+
+  def parties() -> I64
+    @parties_count
+  end
+
+  def wait() -> Bool
+    if @destroyed_flag.load_acquire() != 0
+      return false
+    end
+    @mtx.lock()
+    if @destroyed
+      @mtx.unlock()
+      return false
+    end
+    gen = @generation
+    @arrived += 1
+    if @arrived >= @parties_count
+      @arrived = 0
+      @generation += 1
+      @cv.broadcast()
+      @mtx.unlock()
+      return true
+    end
+    @waiters += 1
+    while gen == @generation and !@destroyed
+      @cv.wait(@mtx)
+    end
+    @waiters -= 1
+    if @destroyed and @waiters == 0
+      @cv.broadcast()
+    end
+    @mtx.unlock()
+    false
+  end
+
+  def destroy() -> Void
+    if @destroyed_flag.cas(0, 1)
+      @mtx.lock()
+      @destroyed = true
+      @cv.broadcast()
+      while @waiters > 0
+        @cv.wait(@mtx)
+      end
+      @mtx.unlock()
+      @cv.destroy()
+      @mtx.destroy()
+    end
+  end
+end
+
+class Once
+  state: AtomicI32
+  mtx: Mutex
+  destroyed_flag: AtomicI32
+
+  def initialize()
+    @state = AtomicI32.new(0)
+    @mtx = Mutex.new()
+    @destroyed_flag = AtomicI32.new(0)
+  end
+
+  def call(f: Fn() -> Void) -> Void
+    if @state.load_acquire() == 2
+      return
+    end
+    if @destroyed_flag.load_acquire() != 0
+      return
+    end
+    @mtx.lock()
+    if @state.load_acquire() == 0 and @destroyed_flag.load_acquire() == 0
+      @state.store_release(1)
+      f()
+      @state.store_release(2)
+    end
+    @mtx.unlock()
+  end
+
+  def is_done() -> Bool
+    @state.load_acquire() == 2
+  end
+
+  def state_value() -> I32
+    @state.load_acquire()
+  end
+
+  def destroy() -> Void
+    if @destroyed_flag.cas(0, 1)
+      @mtx.lock()
+      @mtx.unlock()
+      @mtx.destroy()
+    end
+  end
+end
+
+class RwLock
+  mtx: Mutex
+  read_cv: CondVar
+  write_cv: CondVar
+  readers: I64
+  writers_waiting: I64
+  writer_active: Bool
+  waiters: I64
+  destroyed: Bool
+  destroyed_flag: AtomicI32
+
+  def initialize()
+    @mtx = Mutex.new()
+    @read_cv = CondVar.new()
+    @write_cv = CondVar.new()
+    @readers = 0
+    @writers_waiting = 0
+    @writer_active = false
+    @waiters = 0
+    @destroyed = false
+    @destroyed_flag = AtomicI32.new(0)
+  end
+
+  def read_lock() -> Void
+    if @destroyed_flag.load_acquire() != 0
+      return
+    end
+    @mtx.lock()
+    if @destroyed
+      @mtx.unlock()
+      return
+    end
+    @waiters += 1
+    while (@writer_active or @writers_waiting > 0) and !@destroyed
+      @read_cv.wait(@mtx)
+    end
+    @waiters -= 1
+    if !@destroyed
+      @readers += 1
+    elsif @waiters == 0
+      @write_cv.broadcast()
+    end
+    @mtx.unlock()
+  end
+
+  def try_read_lock() -> Bool
+    if @destroyed_flag.load_acquire() != 0
+      return false
+    end
+    @mtx.lock()
+    if @destroyed or @writer_active or @writers_waiting > 0
+      @mtx.unlock()
+      return false
+    end
+    @readers += 1
+    @mtx.unlock()
+    true
+  end
+
+  def read_unlock() -> Void
+    if @destroyed_flag.load_acquire() != 0
+      return
+    end
+    @mtx.lock()
+    if @readers > 0
+      @readers -= 1
+      if @readers == 0 and @writers_waiting > 0
+        @write_cv.signal()
+      end
+    end
+    @mtx.unlock()
+  end
+
+  def write_lock() -> Void
+    if @destroyed_flag.load_acquire() != 0
+      return
+    end
+    @mtx.lock()
+    if @destroyed
+      @mtx.unlock()
+      return
+    end
+    @writers_waiting += 1
+    @waiters += 1
+    while (@writer_active or @readers > 0) and !@destroyed
+      @write_cv.wait(@mtx)
+    end
+    @waiters -= 1
+    @writers_waiting -= 1
+    if !@destroyed
+      @writer_active = true
+    elsif @waiters == 0
+      @write_cv.broadcast()
+    end
+    @mtx.unlock()
+  end
+
+  def try_write_lock() -> Bool
+    if @destroyed_flag.load_acquire() != 0
+      return false
+    end
+    @mtx.lock()
+    if @destroyed or @writer_active or @readers > 0
+      @mtx.unlock()
+      return false
+    end
+    @writer_active = true
+    @mtx.unlock()
+    true
+  end
+
+  def write_unlock() -> Void
+    if @destroyed_flag.load_acquire() != 0
+      return
+    end
+    @mtx.lock()
+    @writer_active = false
+    if @writers_waiting > 0
+      @write_cv.signal()
+    else
+      @read_cv.broadcast()
+    end
+    @mtx.unlock()
+  end
+
+  def destroy() -> Void
+    if @destroyed_flag.cas(0, 1)
+      @mtx.lock()
+      @destroyed = true
+      @read_cv.broadcast()
+      @write_cv.broadcast()
+      while @waiters > 0
+        @write_cv.wait(@mtx)
+      end
+      @mtx.unlock()
+      @read_cv.destroy()
+      @write_cv.destroy()
+      @mtx.destroy()
+    end
+  end
+end
+
+class CancelToken
+  cancelled: AtomicI32
+
+  def initialize()
+    @cancelled = AtomicI32.new(0)
+  end
+
+  def cancel() -> Void
+    @cancelled.store_release(1)
+  end
+
+  def is_cancelled() -> Bool
+    @cancelled.load_acquire() != 0
+  end
+
+  def reset() -> Void
+    @cancelled.store_release(0)
+  end
+end
+
+class TaskScope
+  pool: ThreadPool
+  tok: CancelToken
+  wg: WaitGroup
+  mtx: Mutex
+  err_msg: String?
+  closed: Bool
+  cleaned_up: AtomicI32
+
+  def initialize(@pool: ThreadPool)
+    @tok = CancelToken.new()
+    @wg = WaitGroup.new()
+    @mtx = Mutex.new()
+    @err_msg = nil
+    @closed = false
+    @cleaned_up = AtomicI32.new(0)
+  end
+
+  def token() -> CancelToken
+    @tok
+  end
+
+  def cancel() -> Void
+    @tok.cancel()
+  end
+
+  def is_cancelled() -> Bool
+    @tok.is_cancelled()
+  end
+
+  def fail(err: String) -> Void
+    if @cleaned_up.load_acquire() != 0
+      @tok.cancel()
+      return
+    end
+    @mtx.lock()
+    if @err_msg == nil
+      @err_msg = err
+    end
+    @mtx.unlock()
+    @tok.cancel()
+  end
+
+  def error() -> String?
+    if @cleaned_up.load_acquire() != 0
+      return nil
+    end
+    @mtx.lock()
+    e = @err_msg
+    @mtx.unlock()
+    e
+  end
+
+  def spawn(task: Fn(CancelToken) -> Void) -> Bool
+    if @cleaned_up.load_acquire() != 0
+      return false
+    end
+    @mtx.lock()
+    is_closed = @closed
+    @mtx.unlock()
+    if is_closed
+      return false
+    end
+    if !@wg.add(1)
+      return false
+    end
+    tok = @tok
+    wg = @wg
+    ok = @pool.submit(fn() -> Void do
+        task(tok)
+        _ = wg.done()
+      end)
+    if !ok
+      _ = wg.done()
+      return false
+    end
+    true
+  end
+
+  def finish() -> Result[Bool, String]
+    @wg.wait()
+    err = self.error()
+    if err != nil
+      return Result[Bool, String].err(err)
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def join_and_close() -> Void
+    if @cleaned_up.cas(0, 1)
+      @mtx.lock()
+      @closed = true
+      @mtx.unlock()
+      @wg.wait()
+      @wg.destroy()
+      @mtx.destroy()
+    end
+  end
+end
+
+def pool_worker_loop(pool: ThreadPool) -> Void
+  prev_pool = g_active_pool_id
+  g_active_pool_id = pool.pool_id
+  while true
+    pool.mtx.lock()
+    while pool.head >= pool.queue.len and !pool.stopping
+      pool.work_cv.wait(pool.mtx)
+    end
+    if pool.head >= pool.queue.len and pool.stopping
+      pool.mtx.unlock()
+      g_active_pool_id = prev_pool
+      return
+    end
+    idx = pool.head
+    task = pool.queue[idx]
+    pool.queue[idx] = &pool_noop_task
+    pool.head = idx + 1
+    pool.active_tasks += 1
+    if pool.head >= pool.queue.len
+      pool.queue = Array[Fn() -> Void].new()
+      pool.head = 0
+    elsif pool.head >= 64 and pool.head * 2 >= pool.queue.len
+      compacted = Array[Fn() -> Void].new()
+      ci = pool.head
+      while ci < pool.queue.len
+        compacted.push(pool.queue[ci])
+        ci += 1
+      end
+      pool.queue = compacted
+      pool.head = 0
+    end
+    pool.mtx.unlock()
+
+    task()
+
+    pool.mtx.lock()
+    if pool.active_tasks > 0
+      pool.active_tasks -= 1
+    end
+    if pool.active_tasks == 0 and pool.head >= pool.queue.len
+      pool.idle_cv.broadcast()
+    end
+    pool.mtx.unlock()
+  end
+end
+
+class ThreadPool
+  pool_id: U64
+  mtx: Mutex
+  work_cv: CondVar
+  idle_cv: CondVar
+  queue: Array[Fn() -> Void]
+  head: Usize
+  active_tasks: Usize
+  stopping: Bool
+  shut_down: Bool
+  shutdown_flag: AtomicI32
+  workers: Array[Thread]
+  n_workers: Usize
+
+  def initialize(num_threads: Usize = 0)
+    nw = resolve_worker_count(num_threads)
+    @pool_id = g_next_pool_id.fetch_add(1) + 1
+    @mtx = Mutex.new()
+    @work_cv = CondVar.new()
+    @idle_cv = CondVar.new()
+    @queue = Array[Fn() -> Void].new()
+    @head = 0
+    @active_tasks = 0
+    @stopping = false
+    @shut_down = false
+    @shutdown_flag = AtomicI32.new(0)
+    @workers = Array[Thread].new()
+    @n_workers = nw
+
+    pool_ref = self
+    wi: Usize = 0
+    while wi < nw
+      th = thread.spawn(fn() -> Void do
+          pool_worker_loop(pool_ref)
+        end)
+      if th.handle != 0
+        @workers.push(th)
+      end
+      wi += 1
+    end
+    @n_workers = @workers.len
+  end
+
+  def worker_count() -> Usize
+    @n_workers
+  end
+
+  def is_shutdown() -> Bool
+    @shutdown_flag.load_acquire() != 0
+  end
+
+  def submit(task: Fn() -> Void) -> Bool
+    if @shutdown_flag.load_acquire() != 0
+      return false
+    end
+    @mtx.lock()
+    if @stopping or @shut_down
+      @mtx.unlock()
+      return false
+    end
+    if @workers.len == 0
+      @mtx.unlock()
+      task()
+      return true
+    end
+    @queue.push(task)
+    @work_cv.signal()
+    @mtx.unlock()
+    true
+  end
+
+  def parallel_for(total: Usize, chunk_size: Usize, body: Fn(Usize, Usize) -> Void) -> Void
+    if total == 0
+      return
+    end
+    cs = chunk_size
+    if cs == 0
+      target_chunks = @n_workers * 4
+      if target_chunks < 1
+        target_chunks = 1
+      end
+      cs = (total + target_chunks - 1) / target_chunks
+      if cs < 1
+        cs = 1
+      end
+    end
+    num_chunks = (total + cs - 1) / cs
+    if num_chunks <= 1 or @n_workers <= 1 or @shutdown_flag.load_acquire() != 0 or g_active_pool_id == @pool_id
+      body(0, total)
+      return
+    end
+
+    next_chunk = AtomicUsize.new(0)
+    nc_ptr = &next_chunk
+    wg = WaitGroup.new()
+
+    n_helpers = num_chunks - 1
+    if n_helpers > @n_workers
+      n_helpers = @n_workers
+    end
+
+    hi: Usize = 0
+    while hi < n_helpers
+      if wg.add(1)
+        ok = self.submit(fn() -> Void do
+            while true
+              ci = nc_ptr.fetch_add(1)
+              if ci >= num_chunks
+                break
+              end
+              s = ci * cs
+              e = s + cs
+              if e > total
+                e = total
+              end
+              body(s, e)
+            end
+            _ = wg.done()
+          end)
+        if !ok
+          _ = wg.done()
+          break
+        end
+      end
+      hi += 1
+    end
+
+    while true
+      ci = nc_ptr.fetch_add(1)
+      if ci >= num_chunks
+        break
+      end
+      s = ci * cs
+      e = s + cs
+      if e > total
+        e = total
+      end
+      body(s, e)
+    end
+
+    wg.wait()
+    wg.destroy()
+  end
+
+  def scope() -> Result[Bool, String]
+    sc = TaskScope.new(self)
+    defer sc.join_and_close()
+    yield sc
+    sc.finish()
+  end
+
+  def wait_idle() -> Void
+    st = @shutdown_flag.load_acquire()
+    if st == 2
+      return
+    end
+    if st == 1
+      while @shutdown_flag.load_acquire() == 1
+        sync.cpu_pause()
+      end
+      return
+    end
+    @mtx.lock()
+    while (@head < @queue.len or @active_tasks > 0) and !@shut_down
+      @idle_cv.wait(@mtx)
+    end
+    @mtx.unlock()
+  end
+
+  def shutdown() -> Void
+    if !@shutdown_flag.cas(0, 1)
+      while @shutdown_flag.load_acquire() == 1
+        sync.cpu_pause()
+      end
+      return
+    end
+    @mtx.lock()
+    @stopping = true
+    @work_cv.broadcast()
+    @mtx.unlock()
+
+    wi: Usize = 0
+    while wi < @workers.len
+      _ = @workers[wi].join()
+      wi += 1
+    end
+
+    @mtx.lock()
+    @shut_down = true
+    @queue = Array[Fn() -> Void].new()
+    @head = 0
+    @idle_cv.broadcast()
+    @mtx.unlock()
+
+    @work_cv.destroy()
+    @idle_cv.destroy()
+    @mtx.destroy()
+    @shutdown_flag.store_release(2)
+  end
+end
+
+def scope_with(pool: ThreadPool) -> Result[Bool, String]
+  sc = TaskScope.new(pool)
+  defer sc.join_and_close()
+  yield sc
+  sc.finish()
+end

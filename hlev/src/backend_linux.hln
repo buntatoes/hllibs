@@ -109,8 +109,8 @@ def hlev_backend_open(lp: Ptr[HlevLoop]) -> I32
     _ = os.lin_close(ep)
     return types.hlev_err_io
   end
-  lp.backend_fd = ep.to_i64
-  lp.wake_rx = efd.to_i64
+  (&lp.backend_fd).atomic_store(ep.to_i64, 2)
+  (&lp.wake_rx).atomic_store(efd.to_i64, 2)
   lp.wake_tx = types.hlev_invalid_fd
   types.hlev_ok
 end
@@ -118,26 +118,29 @@ end
 @[cfg(os = "linux")]
 @[nogc]
 def hlev_backend_close(lp: Ptr[HlevLoop]) -> Void
-  if lp.wake_rx >= 0
-    _ = os.lin_close(lp.wake_rx.to_i32)
-    lp.wake_rx = types.hlev_invalid_fd
+  rx = (&lp.wake_rx).atomic_load(1)
+  if rx >= 0
+    (&lp.wake_rx).atomic_store(types.hlev_invalid_fd, 2)
+    _ = os.lin_close(rx.to_i32)
   end
-  if lp.backend_fd >= 0
-    _ = os.lin_close(lp.backend_fd.to_i32)
-    lp.backend_fd = types.hlev_invalid_fd
+  bfd = (&lp.backend_fd).atomic_load(1)
+  if bfd >= 0
+    (&lp.backend_fd).atomic_store(types.hlev_invalid_fd, 2)
+    _ = os.lin_close(bfd.to_i32)
   end
 end
 
 @[cfg(os = "linux")]
 @[nogc]
 def hlev_backend_notify(lp: Ptr[HlevLoop]) -> I32
-  if lp.wake_rx < 0
+  rx = (&lp.wake_rx).atomic_load(1)
+  if rx < 0
     return types.hlev_err_closed
   end
   val: U64 = 1
   p = (&val).as_ptr[U8]()
   while true
-    n = os.lin_write(lp.wake_rx.to_i32, p, 8)
+    n = os.lin_write(rx.to_i32, p, 8)
     if n == 8
       return types.hlev_ok
     end
@@ -218,16 +221,18 @@ def hlev_backend_wait(lp: Ptr[HlevLoop], timeout_ms: I32) -> I32
     tmo = 0
   end
   lp.time_ms = os.hlev_os_now_ms()
+  lp.dispatch_depth += 1
   i: I32 = 0
   while i < nfds
     ev = evs[i]
     if ev.data == 0
-      if lp.wake_rx >= 0
-        lin_drain_wake(lp.wake_rx.to_i32)
+      rx = (&lp.wake_rx).atomic_load(1)
+      if rx >= 0
+        lin_drain_wake(rx.to_i32)
       end
     else
       poll = bitcast[Ptr[HlevPoll]](ev.data.to_usize)
-      active_ok = (poll.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed)) == types.hlev_flag_active
+      active_ok = (poll.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed | types.hlev_flag_free_pending)) == types.hlev_flag_active
       if active_ok and poll.cb.to_usize != 0
         rev = hlev_mask_from_lin(ev.events)
         if rev != 0
@@ -238,5 +243,6 @@ def hlev_backend_wait(lp: Ptr[HlevLoop], timeout_ms: I32) -> I32
     end
     i += 1
   end
+  lp.dispatch_depth -= 1
   types.hlev_ok
 end

@@ -22,6 +22,7 @@ const mode_fp32_tans: U8 = 5
 
 const zblk_elems: Usize = 32
 const zblk_bytes: Usize = 64
+const max_hlt1_raw_len: U64 = 2147483648.to_u64
 
 extern "C" def hlt_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
 extern "C" def hlt_memset(dst: Ptr[U8], val: I32, n: Usize) -> Ptr[U8] = "memset"
@@ -654,10 +655,14 @@ def bf16_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
   end
 
   mode = src[4]
-  raw_len = read_u64_le(src.ptr, 5).to_usize
+  raw_len_u64 = read_u64_le(src.ptr, 5)
+  if raw_len_u64 > max_hlt1_raw_len
+    return Result[Slice[U8], String].err("HLT1 raw length exceeds maximum")
+  end
+  raw_len = raw_len_u64.to_usize
 
   if mode == mode_raw
-    if src.len != 13 + raw_len
+    if raw_len != src.len - 13
       return Result[Slice[U8], String].err("HLT1 raw length mismatch")
     end
     dst = Heap.alloc_slice[U8](raw_len)
@@ -999,20 +1004,100 @@ def pack_planes_tans_st(src: Slice[U8], mode: U8, stride: Usize) -> Slice[U8]
   final_out
 end
 
+def tans_chunk_bound(n_elems: Usize, ci: Usize, n_chunks: Usize) -> Usize
+  (n_elems / n_chunks) * ci + ((n_elems % n_chunks) * ci) / n_chunks
+end
+
+def preflight_planes_tans(src: Slice[U8], mode: U8, raw_len: Usize, stride: Usize, n_elems: Usize, tail: Usize, norm: Ptr[U16]) -> Result[Bool, String]
+  if src.len < 13
+    return Result[Bool, String].err("truncated HLT1 header")
+  end
+  if src[0] != hlt_magic0 or src[1] != hlt_magic1 or src[2] != hlt_magic2 or src[3] != hlt_magic3
+    return Result[Bool, String].err("invalid HLT1 magic")
+  end
+  if mode != mode_fp16_tans and mode != mode_fp32_tans
+    return Result[Bool, String].err("unknown HLT1 plane mode")
+  end
+  if raw_len == 0 or raw_len.to_u64 > max_hlt1_raw_len or n_elems == 0
+    return Result[Bool, String].err("invalid HLT1 plane element count")
+  end
+  if src.len < 13 + stride * 2
+    return Result[Bool, String].err("truncated HLT1 plane header")
+  end
+
+  pos: Usize = 13
+  p: Usize = 0
+  while p < stride
+    if pos >= src.len
+      return Result[Bool, String].err("truncated HLT1 plane header")
+    end
+    subm = src[pos]
+    pos += 1
+    if subm == tans.tans_sub_raw
+      if n_elems > src.len - pos
+        return Result[Bool, String].err("truncated HLT1 raw plane")
+      end
+      pos += n_elems
+    elsif subm == tans.tans_sub_const
+      if pos >= src.len
+        return Result[Bool, String].err("truncated HLT1 const plane")
+      end
+      pos += 1
+    elsif subm == tans.tans_sub_table
+      if src.len - pos < 2
+        return Result[Bool, String].err("truncated HLT1 tANS plane chunks")
+      end
+      n_chunks = read_u16_le(src.ptr, pos).to_usize
+      pos += 2
+      if n_chunks == 0 or n_chunks > 64
+        return Result[Bool, String].err("invalid HLT1 tANS plane chunk count")
+      end
+      hdr_used = tans.read_norm_header(&src.ptr[pos], src.len - pos, norm)
+      if hdr_used < 0
+        return Result[Bool, String].err("invalid HLT1 tANS plane table")
+      end
+      pos += hdr_used.to_usize
+      if src.len - pos < n_chunks * 4
+        return Result[Bool, String].err("truncated HLT1 tANS plane chunk lengths")
+      end
+      lens_off = pos
+      pos += n_chunks * 4
+      ci: Usize = 0
+      while ci < n_chunks
+        clen = read_u32_le(src.ptr, lens_off + ci * 4).to_usize
+        if clen > src.len - pos
+          return Result[Bool, String].err("truncated HLT1 tANS plane chunk bitstream")
+        end
+        pos += clen
+        ci += 1
+      end
+    else
+      return Result[Bool, String].err("unknown HLT1 plane submode")
+    end
+    p += 1
+  end
+
+  if src.len - pos != tail
+    return Result[Bool, String].err("HLT1 plane payload length mismatch")
+  end
+  Result[Bool, String].ok(true)
+end
+
 def unpack_planes_tans_st(src: Slice[U8], mode: U8, raw_len: Usize) -> Result[Slice[U8], String]
+  if mode != mode_fp16_tans and mode != mode_fp32_tans
+    return Result[Slice[U8], String].err("unknown HLT1 plane mode")
+  end
   stride: Usize = 4
   if mode == mode_fp16_tans
     stride = 2
   end
   n_elems = raw_len / stride
   tail = raw_len - n_elems * stride
-  if n_elems == 0
-    return Result[Slice[U8], String].err("invalid HLT1 plane element count")
-  end
+  norm = StaticArray[U16, 256].zero()
+  _ = preflight_planes_tans(src, mode, raw_len, stride, n_elems, tail, &norm[0])?
 
   planes = Heap.alloc_slice[U8](stride * n_elems)
   defer Heap.free_slice(planes)
-  norm = StaticArray[U16, 256].zero()
   dec_tbl = StaticArray[U32, 2048].zero()
   sd0: I32 = 0
   nb0: U8 = 0
@@ -1022,52 +1107,31 @@ def unpack_planes_tans_st(src: Slice[U8], mode: U8, raw_len: Usize) -> Result[Sl
   pos: Usize = 13
   p: Usize = 0
   while p < stride
-    if pos >= src.len
-      return Result[Slice[U8], String].err("truncated HLT1 plane header")
-    end
     subm = src[pos]
     pos += 1
     dst_plane = &planes.ptr[p * n_elems]
     if subm == tans.tans_sub_raw
-      if pos + n_elems > src.len
-        return Result[Slice[U8], String].err("truncated HLT1 raw plane")
-      end
       _ = hlt_memcpy(dst_plane, &src.ptr[pos], n_elems)
       pos += n_elems
     elsif subm == tans.tans_sub_const
-      if pos >= src.len
-        return Result[Slice[U8], String].err("truncated HLT1 const plane")
-      end
       _ = hlt_memset(dst_plane, src[pos].to_i32, n_elems)
       pos += 1
-    elsif subm == tans.tans_sub_table
-      if pos + 2 > src.len
-        return Result[Slice[U8], String].err("truncated HLT1 tANS plane chunks")
-      end
+    else
       n_chunks = read_u16_le(src.ptr, pos).to_usize
       pos += 2
-      if n_chunks == 0 or n_chunks > 64
-        return Result[Slice[U8], String].err("invalid HLT1 tANS plane chunk count")
-      end
       hdr_used = tans.read_norm_header(&src.ptr[pos], src.len - pos, &norm[0])
       if hdr_used < 0
         return Result[Slice[U8], String].err("invalid HLT1 tANS plane table")
       end
       pos += hdr_used.to_usize
-      if pos + n_chunks * 4 > src.len
-        return Result[Slice[U8], String].err("truncated HLT1 tANS plane chunk lengths")
-      end
       lens_off = pos
       pos += n_chunks * 4
       tans.build_tans_tables(&norm[0], &dec_tbl[0], &sd0, &nb0, &sp0, &st0, false)
       ci: Usize = 0
       while ci < n_chunks
         clen = read_u32_le(src.ptr, lens_off + ci * 4).to_usize
-        if pos + clen > src.len
-          return Result[Slice[U8], String].err("truncated HLT1 tANS plane chunk bitstream")
-        end
-        e0 = (n_elems * ci) / n_chunks
-        e1 = (n_elems * (ci + 1)) / n_chunks
+        e0 = tans_chunk_bound(n_elems, ci, n_chunks)
+        e1 = tans_chunk_bound(n_elems, ci + 1, n_chunks)
         rc = tans.tans_decode_bytes_chunk(&src.ptr[pos], clen, e1 - e0, &dec_tbl[0], &dst_plane[e0])
         if rc != 0
           return Result[Slice[U8], String].err("corrupt HLT1 tANS plane bitstream")
@@ -1075,14 +1139,8 @@ def unpack_planes_tans_st(src: Slice[U8], mode: U8, raw_len: Usize) -> Result[Sl
         pos += clen
         ci += 1
       end
-    else
-      return Result[Slice[U8], String].err("unknown HLT1 plane submode")
     end
     p += 1
-  end
-
-  if pos + tail != src.len
-    return Result[Slice[U8], String].err("HLT1 plane payload length mismatch")
   end
 
   dst = Heap.alloc_slice[U8](raw_len)
@@ -1113,7 +1171,11 @@ def hlt1_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
     return Result[Slice[U8], String].err("invalid HLT1 magic")
   end
   mode = src[4]
-  raw_len = read_u64_le(src.ptr, 5).to_usize
+  raw_len_u64 = read_u64_le(src.ptr, 5)
+  if raw_len_u64 > max_hlt1_raw_len
+    return Result[Slice[U8], String].err("HLT1 raw length exceeds maximum")
+  end
+  raw_len = raw_len_u64.to_usize
   if mode == mode_fp16_tans or mode == mode_fp32_tans
     return unpack_planes_tans_st(src, mode, raw_len)
   end
@@ -1223,18 +1285,18 @@ end
 
 @[nogc]
 def hlt_nib_sm_emit_range(
-  src: Ptr[U8],
-  exp_buf: Ptr[U8],
-  start_elem: Usize,
-  end_elem: Usize,
-  sym_to_code: Ptr[U8],
-  buf: Ptr[U8],
-  nib_off: Usize,
-  esc_off: Usize,
-  esc_start: Usize,
-  sm_off: Usize,
-  has_esc: Bool
-) -> Void
+    src: Ptr[U8],
+    exp_buf: Ptr[U8],
+    start_elem: Usize,
+    end_elem: Usize,
+    sym_to_code: Ptr[U8],
+    buf: Ptr[U8],
+    nib_off: Usize,
+    esc_off: Usize,
+    esc_start: Usize,
+    sm_off: Usize,
+    has_esc: Bool
+  ) -> Void
   p = start_elem / 2
   j = start_elem
   if !has_esc
@@ -1306,18 +1368,18 @@ end
 
 @[nogc]
 def hlt_unpack_nib_range(
-  src: Ptr[U8],
-  nib_off: Usize,
-  esc_off: Usize,
-  esc_count: Usize,
-  sm_off: Usize,
-  dst: Ptr[U8],
-  lut: Ptr[U32],
-  start_elem: Usize,
-  end_elem: Usize,
-  esc_start: Usize,
-  has_esc: Bool
-) -> Bool
+    src: Ptr[U8],
+    nib_off: Usize,
+    esc_off: Usize,
+    esc_count: Usize,
+    sm_off: Usize,
+    dst: Ptr[U8],
+    lut: Ptr[U32],
+    start_elem: Usize,
+    end_elem: Usize,
+    esc_start: Usize,
+    has_esc: Bool
+  ) -> Bool
   p = start_elem / 2
   i = start_elem
   if !has_esc
@@ -1458,8 +1520,8 @@ end
 
 def spawn_plane_worker(pool: PlanePool, wid: I32) -> Thread
   thread.spawn(fn() do
-    pool.worker_loop(wid)
-  end)
+      pool.worker_loop(wid)
+    end)
 end
 
 # Reusable worker pool accelerating tensor byte-plane separation, reassembly, and HLT1 pack/unpack.
@@ -2271,10 +2333,14 @@ class PlanePool
       return Result[Slice[U8], String].err("invalid HLT1 magic")
     end
     mode = src[4]
-    raw_len = read_u64_le(src.ptr, 5).to_usize
+    raw_len_u64 = read_u64_le(src.ptr, 5)
+    if raw_len_u64 > max_hlt1_raw_len
+      return Result[Slice[U8], String].err("HLT1 raw length exceeds maximum")
+    end
+    raw_len = raw_len_u64.to_usize
 
     if mode == mode_raw
-      if src.len != 13 + raw_len
+      if raw_len != src.len - 13
         return Result[Slice[U8], String].err("HLT1 raw length mismatch")
       end
       dst = Heap.alloc_slice[U8](raw_len)
@@ -2422,7 +2488,7 @@ class PlanePool
       return Result[Slice[U8], String].ok(dst)
     end
 
-  if mode != mode_bf16_nib
+    if mode != mode_bf16_nib
       return Result[Slice[U8], String].err("unknown HLT1 mode")
     end
     if src.len < 32 or (raw_len % 2) != 0
@@ -2629,19 +2695,20 @@ class PlanePool
     if @workers.len == 0 or raw_len < 65536
       return unpack_planes_tans_st(src, mode, raw_len)
     end
+    if mode != mode_fp16_tans and mode != mode_fp32_tans
+      return Result[Slice[U8], String].err("unknown HLT1 plane mode")
+    end
     stride: Usize = 4
     if mode == mode_fp16_tans
       stride = 2
     end
     n_elems = raw_len / stride
     tail = raw_len - n_elems * stride
-    if n_elems == 0
-      return Result[Slice[U8], String].err("invalid HLT1 plane element count")
-    end
+    norm = StaticArray[U16, 256].zero()
+    _ = preflight_planes_tans(src, mode, raw_len, stride, n_elems, tail, &norm[0])?
 
     planes = Heap.alloc_slice[U8](stride * n_elems)
     defer Heap.free_slice(planes)
-    norm = StaticArray[U16, 256].zero()
     sd0: I32 = 0
     nb0: U8 = 0
     sp0: U16 = 0
@@ -2651,54 +2718,33 @@ class PlanePool
     pos: Usize = 13
     p: Usize = 0
     while p < stride
-      if pos >= src.len
-        return Result[Slice[U8], String].err("truncated HLT1 plane header")
-      end
       subm = src[pos]
       pos += 1
       plane_off = p * n_elems
       dst_plane = &planes.ptr[plane_off]
       if subm == tans.tans_sub_raw
-        if pos + n_elems > src.len
-          return Result[Slice[U8], String].err("truncated HLT1 raw plane")
-        end
         self.parallel_copy(dst_plane, &src.ptr[pos], n_elems)
         pos += n_elems
       elsif subm == tans.tans_sub_const
-        if pos >= src.len
-          return Result[Slice[U8], String].err("truncated HLT1 const plane")
-        end
         self.parallel_fill(dst_plane, src[pos], n_elems)
         pos += 1
-      elsif subm == tans.tans_sub_table
-        if pos + 2 > src.len
-          return Result[Slice[U8], String].err("truncated HLT1 tANS plane chunks")
-        end
+      else
         n_chunks = read_u16_le(src.ptr, pos).to_usize
         pos += 2
-        if n_chunks == 0 or n_chunks > 64
-          return Result[Slice[U8], String].err("invalid HLT1 tANS plane chunk count")
-        end
         hdr_used = tans.read_norm_header(&src.ptr[pos], src.len - pos, &norm[0])
         if hdr_used < 0
           return Result[Slice[U8], String].err("invalid HLT1 tANS plane table")
         end
         pos += hdr_used.to_usize
-        if pos + n_chunks * 4 > src.len
-          return Result[Slice[U8], String].err("truncated HLT1 tANS plane chunk lengths")
-        end
         lens_off = pos
         pos += n_chunks * 4
         ci: Usize = 0
         while ci < n_chunks
           clen = read_u32_le(src.ptr, lens_off + ci * 4).to_usize
-          if pos + clen > src.len
-            return Result[Slice[U8], String].err("truncated HLT1 tANS plane chunk bitstream")
-          end
           @chunk_in_offs[ci] = pos
           @chunk_in_lens[ci] = clen
-          @chunk_e_starts[ci] = (n_elems * ci) / n_chunks
-          @chunk_e_ends[ci] = (n_elems * (ci + 1)) / n_chunks
+          @chunk_e_starts[ci] = tans_chunk_bound(n_elems, ci, n_chunks)
+          @chunk_e_ends[ci] = tans_chunk_bound(n_elems, ci + 1, n_chunks)
           pos += clen
           ci += 1
         end
@@ -2713,14 +2759,8 @@ class PlanePool
         if @err_flag.load() != 0
           return Result[Slice[U8], String].err("corrupt HLT1 tANS plane bitstream")
         end
-      else
-        return Result[Slice[U8], String].err("unknown HLT1 plane submode")
       end
       p += 1
-    end
-
-    if pos + tail != src.len
-      return Result[Slice[U8], String].err("HLT1 plane payload length mismatch")
     end
 
     dst = Heap.alloc_slice[U8](raw_len)
@@ -2751,7 +2791,11 @@ class PlanePool
       return Result[Slice[U8], String].err("invalid HLT1 magic")
     end
     mode = src[4]
-    raw_len = read_u64_le(src.ptr, 5).to_usize
+    raw_len_u64 = read_u64_le(src.ptr, 5)
+    if raw_len_u64 > max_hlt1_raw_len
+      return Result[Slice[U8], String].err("HLT1 raw length exceeds maximum")
+    end
+    raw_len = raw_len_u64.to_usize
     if mode == mode_fp16_tans or mode == mode_fp32_tans
       return self.unpack_planes_tans(src, mode, raw_len)
     end

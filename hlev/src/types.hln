@@ -51,6 +51,7 @@ const hlev_flag_unref: U32 = 2
 const hlev_flag_closing: U32 = 4
 const hlev_flag_closed: U32 = 8
 const hlev_flag_owned: U32 = 16
+const hlev_flag_free_pending: U32 = 32
 
 const hlev_invalid_fd: I64 = -1
 
@@ -111,9 +112,11 @@ struct HlevLoop
   backend_fd: I64
   wake_rx: I64
   wake_tx: I64
-  wake_port: U16
+  wake_port: U32
+  dispatch_depth: U32
   in_tick: U16
-  pad0: U32
+  pad0: U16
+  pad1: U32
   time_ms: U64
   next_timer_seq: U64
   stop_flag: I32
@@ -128,6 +131,7 @@ struct HlevLoop
   checks_head: Ptr[HlevHook]?
   close_head: Ptr[HlevHandleHdr]?
   close_tail: Ptr[HlevHandleHdr]?
+  free_head: Ptr[HlevHandleHdr]?
 end
 
 static_assert(offsetof[HlevTimer, hdr]() == 0, "HlevTimer must embed hdr at offset 0")

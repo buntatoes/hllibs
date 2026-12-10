@@ -31,7 +31,7 @@ end
 
 @[nogc]
 def hdr_is_closing(hdr: Ptr[HlevHandleHdr]) -> Bool
-  (hdr.flags & (types.hlev_flag_closing | types.hlev_flag_closed)) != 0
+  (hdr.flags & (types.hlev_flag_closing | types.hlev_flag_closed | types.hlev_flag_free_pending)) != 0
 end
 
 @[nogc]
@@ -281,6 +281,95 @@ def hook_unlink(lp: Ptr[HlevLoop], h: Ptr[HlevHook]) -> Void
   h.next_node = nil
 end
 
+@[nogc]
+def core_unlink_hdr(lp: Ptr[HlevLoop], hdr: Ptr[HlevHandleHdr]) -> Void
+  if hdr.kind == HlevHandleKind.timer.to_i32
+    timer_unlink(lp, hdr.as_ptr[HlevTimer]())
+  elsif hdr.kind == HlevHandleKind.async_wake.to_i32
+    async_unlink(lp, hdr.as_ptr[HlevAsync]())
+  elsif hdr.kind == HlevHandleKind.poll.to_i32
+    poll_unlink(lp, hdr.as_ptr[HlevPoll]())
+  else
+    hook_unlink(lp, hdr.as_ptr[HlevHook]())
+  end
+end
+
+@[nogc]
+def hdr_remove_from_close_queue(lp: Ptr[HlevLoop], target: Ptr[HlevHandleHdr]) -> Void
+  prev_opt: Ptr[HlevHandleHdr]? = nil
+  cur_opt = lp.close_head
+  while cur_opt != nil
+    cur: Ptr[HlevHandleHdr] = cur_opt
+    next_opt = cur.close_next
+    if cur == target
+      if prev_opt != nil
+        prev: Ptr[HlevHandleHdr] = prev_opt
+        prev.close_next = next_opt
+      else
+        lp.close_head = next_opt
+      end
+      if next_opt == nil
+        lp.close_tail = prev_opt
+      end
+      cur.close_next = nil
+      return
+    end
+    prev_opt = cur
+    cur_opt = next_opt
+  end
+end
+
+@[nogc]
+def core_drain_frees(lp: Ptr[HlevLoop]) -> Void
+  if lp.dispatch_depth != 0
+    return
+  end
+  while lp.free_head != nil
+    hdr_opt = lp.free_head
+    if hdr_opt == nil
+      break
+    end
+    hdr: Ptr[HlevHandleHdr] = hdr_opt
+    lp.free_head = hdr.close_next
+    hdr.close_next = nil
+    if (hdr.flags & types.hlev_flag_closed) == 0
+      core_unlink_hdr(lp, hdr)
+    end
+    hdr.flags = hdr.flags | types.hlev_flag_closed
+    hlev_os_free(hdr.as_ptr[Void]())
+  end
+end
+
+@[nogc]
+def core_free_handle(hdr: Ptr[HlevHandleHdr]) -> Void
+  if (hdr.flags & types.hlev_flag_free_pending) != 0
+    return
+  end
+  lp_opt = hdr.loop_ptr
+  if lp_opt != nil
+    lp: Ptr[HlevLoop] = lp_opt
+    if lp.dispatch_depth > 0
+      hdr.flags = hdr.flags | types.hlev_flag_free_pending
+      if (hdr.flags & types.hlev_flag_closing) != 0
+        hdr.close_cb = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[Void]?) -> Void](0.to_usize)
+      else
+        hdr.close_next = lp.free_head
+        lp.free_head = hdr
+      end
+      return
+    end
+    if (hdr.flags & types.hlev_flag_closing) != 0
+      hdr_remove_from_close_queue(lp, hdr)
+      hdr.flags = hdr.flags & (~types.hlev_flag_closing)
+    end
+    if (hdr.flags & types.hlev_flag_closed) == 0
+      core_unlink_hdr(lp, hdr)
+    end
+  end
+  hdr.flags = (hdr.flags & (~types.hlev_flag_closing)) | types.hlev_flag_closed | types.hlev_flag_free_pending
+  hlev_os_free(hdr.as_ptr[Void]())
+end
+
 # --- Timer API ---
 
 @[nogc]
@@ -376,13 +465,11 @@ def core_timer_free(t_opt: Ptr[HlevTimer]?) -> Void
     return
   end
   t: Ptr[HlevTimer] = t_opt
-  lp_opt = t.hdr.loop_ptr
-  _ = core_timer_stop(t)
-  if lp_opt != nil and (t.hdr.flags & types.hlev_flag_closed) == 0
-    lp: Ptr[HlevLoop] = lp_opt
-    timer_unlink(lp, t)
+  if (t.hdr.flags & types.hlev_flag_free_pending) != 0
+    return
   end
-  hlev_os_free(t.as_ptr[Void]())
+  _ = core_timer_stop(t)
+  core_free_handle(&t.hdr)
 end
 
 # --- Async Wakeup API ---
@@ -455,13 +542,11 @@ def core_async_free(a_opt: Ptr[HlevAsync]?) -> Void
     return
   end
   a: Ptr[HlevAsync] = a_opt
-  lp_opt = a.hdr.loop_ptr
-  hdr_set_active(&a.hdr, false)
-  if lp_opt != nil and (a.hdr.flags & types.hlev_flag_closed) == 0
-    lp: Ptr[HlevLoop] = lp_opt
-    async_unlink(lp, a)
+  if (a.hdr.flags & types.hlev_flag_free_pending) != 0
+    return
   end
-  hlev_os_free(a.as_ptr[Void]())
+  hdr_set_active(&a.hdr, false)
+  core_free_handle(&a.hdr)
 end
 
 # --- Poll API ---
@@ -565,13 +650,11 @@ def core_poll_free(p_opt: Ptr[HlevPoll]?) -> Void
     return
   end
   p: Ptr[HlevPoll] = p_opt
-  lp_opt = p.hdr.loop_ptr
-  _ = core_poll_stop(p)
-  if lp_opt != nil and (p.hdr.flags & types.hlev_flag_closed) == 0
-    lp: Ptr[HlevLoop] = lp_opt
-    poll_unlink(lp, p)
+  if (p.hdr.flags & types.hlev_flag_free_pending) != 0
+    return
   end
-  hlev_os_free(p.as_ptr[Void]())
+  _ = core_poll_stop(p)
+  core_free_handle(&p.hdr)
 end
 
 # --- Unified Hook API (Idle / Prepare / Check) ---
@@ -653,13 +736,11 @@ def core_hook_free(h_opt: Ptr[HlevHook]?) -> Void
     return
   end
   h: Ptr[HlevHook] = h_opt
-  lp_opt = h.hdr.loop_ptr
-  _ = core_hook_stop(h)
-  if lp_opt != nil and (h.hdr.flags & types.hlev_flag_closed) == 0
-    lp: Ptr[HlevLoop] = lp_opt
-    hook_unlink(lp, h)
+  if (h.hdr.flags & types.hlev_flag_free_pending) != 0
+    return
   end
-  hlev_os_free(h.as_ptr[Void]())
+  _ = core_hook_stop(h)
+  core_free_handle(&h.hdr)
 end
 
 # --- Tick Dispatch Phases ---
@@ -667,6 +748,7 @@ end
 @[nogc]
 def core_run_timers(lp: Ptr[HlevLoop]) -> Void
   max_seq = lp.next_timer_seq
+  lp.dispatch_depth += 1
   while true
     # Pick earliest expired timer in deterministic sequence order.
     best_opt: Ptr[HlevTimer]? = nil
@@ -674,7 +756,7 @@ def core_run_timers(lp: Ptr[HlevLoop]) -> Void
     while cur != nil
       t: Ptr[HlevTimer] = cur
       cur = t.next_node
-      active_ok = (t.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed)) == types.hlev_flag_active
+      active_ok = (t.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed | types.hlev_flag_free_pending)) == types.hlev_flag_active
       if active_ok and t.due_ms <= lp.time_ms and t.seq <= max_seq
         if best_opt == nil
           best_opt = t
@@ -702,15 +784,18 @@ def core_run_timers(lp: Ptr[HlevLoop]) -> Void
       f(chosen.as_ptr[Void](), chosen.hdr.user_data)
     end
   end
+  lp.dispatch_depth -= 1
+  core_drain_frees(lp)
 end
 
 @[nogc]
 def core_run_asyncs(lp: Ptr[HlevLoop]) -> Void
+  lp.dispatch_depth += 1
   cur = lp.asyncs_head
   while cur != nil
     a: Ptr[HlevAsync] = cur
     next_p = a.next_node
-    active_ok = (a.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed)) == types.hlev_flag_active
+    active_ok = (a.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed | types.hlev_flag_free_pending)) == types.hlev_flag_active
     if active_ok and (&a.pending).atomic_xchg(0, 4) != 0
       if a.cb.to_usize != 0
         f = a.cb
@@ -719,21 +804,26 @@ def core_run_asyncs(lp: Ptr[HlevLoop]) -> Void
     end
     cur = next_p
   end
+  lp.dispatch_depth -= 1
+  core_drain_frees(lp)
 end
 
 @[nogc]
-def core_run_hooks(head_opt: Ptr[HlevHook]?) -> Void
+def core_run_hooks(lp: Ptr[HlevLoop], head_opt: Ptr[HlevHook]?) -> Void
+  lp.dispatch_depth += 1
   cur = head_opt
   while cur != nil
     h: Ptr[HlevHook] = cur
     next_p = h.next_node
-    active_ok = (h.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed)) == types.hlev_flag_active
+    active_ok = (h.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed | types.hlev_flag_free_pending)) == types.hlev_flag_active
     if active_ok and h.cb.to_usize != 0
       f = h.cb
       f(h.as_ptr[Void](), h.hdr.user_data)
     end
     cur = next_p
   end
+  lp.dispatch_depth -= 1
+  core_drain_frees(lp)
 end
 
 @[nogc]
@@ -741,7 +831,7 @@ def core_has_active_idle(lp: Ptr[HlevLoop]) -> Bool
   cur = lp.idles_head
   while cur != nil
     h: Ptr[HlevHook] = cur
-    if (h.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed)) == types.hlev_flag_active
+    if (h.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed | types.hlev_flag_free_pending)) == types.hlev_flag_active
       return true
     end
     cur = h.next_node
@@ -754,7 +844,7 @@ def core_has_pending_async(lp: Ptr[HlevLoop]) -> Bool
   cur = lp.asyncs_head
   while cur != nil
     a: Ptr[HlevAsync] = cur
-    if (a.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed)) == types.hlev_flag_active
+    if (a.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed | types.hlev_flag_free_pending)) == types.hlev_flag_active
       if (&a.pending).atomic_load(4) != 0
         return true
       end
@@ -766,6 +856,7 @@ end
 
 @[nogc]
 def core_drain_closing(lp: Ptr[HlevLoop]) -> Void
+  lp.dispatch_depth += 1
   while lp.close_head != nil
     hdr_opt = lp.close_head
     if hdr_opt == nil
@@ -777,22 +868,22 @@ def core_drain_closing(lp: Ptr[HlevLoop]) -> Void
       lp.close_tail = nil
     end
     hdr.close_next = nil
-    if hdr.kind == HlevHandleKind.timer.to_i32
-      timer_unlink(lp, hdr.as_ptr[HlevTimer]())
-    elsif hdr.kind == HlevHandleKind.async_wake.to_i32
-      async_unlink(lp, hdr.as_ptr[HlevAsync]())
-    elsif hdr.kind == HlevHandleKind.poll.to_i32
-      poll_unlink(lp, hdr.as_ptr[HlevPoll]())
-    else
-      hook_unlink(lp, hdr.as_ptr[HlevHook]())
+    if (hdr.flags & types.hlev_flag_closed) == 0
+      core_unlink_hdr(lp, hdr)
     end
     hdr.flags = (hdr.flags & (~types.hlev_flag_closing)) | types.hlev_flag_closed
-    cb = hdr.close_cb
-    ud = hdr.user_data
-    if cb.to_usize != 0
-      cb(hdr.as_ptr[Void](), ud)
+    if (hdr.flags & types.hlev_flag_free_pending) != 0
+      hlev_os_free(hdr.as_ptr[Void]())
+    else
+      cb = hdr.close_cb
+      ud = hdr.user_data
+      if cb.to_usize != 0
+        cb(hdr.as_ptr[Void](), ud)
+      end
     end
   end
+  lp.dispatch_depth -= 1
+  core_drain_frees(lp)
 end
 
 @[nogc]
@@ -810,7 +901,7 @@ def core_backend_timeout(lp: Ptr[HlevLoop]) -> I32
   cur = lp.timers_head
   while cur != nil
     t: Ptr[HlevTimer] = cur
-    active_ok = (t.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed)) == types.hlev_flag_active
+    active_ok = (t.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed | types.hlev_flag_free_pending)) == types.hlev_flag_active
     if active_ok
       if t.due_ms <= lp.time_ms
         return 0
@@ -840,6 +931,7 @@ def core_loop_init(lp: Ptr[HlevLoop]) -> I32
   lp.wake_rx = types.hlev_invalid_fd
   lp.wake_tx = types.hlev_invalid_fd
   lp.wake_port = 0
+  lp.dispatch_depth = 0
   lp.in_tick = 0
   lp.time_ms = os.hlev_os_now_ms()
   lp.next_timer_seq = 0
@@ -855,6 +947,7 @@ def core_loop_init(lp: Ptr[HlevLoop]) -> I32
   lp.checks_head = nil
   lp.close_head = nil
   lp.close_tail = nil
+  lp.free_head = nil
   hlev_backend_open(lp)
 end
 
@@ -878,7 +971,11 @@ def core_loop_close(lp_opt: Ptr[HlevLoop]?) -> I32
     return types.hlev_err_inval
   end
   lp: Ptr[HlevLoop] = lp_opt
+  if lp.dispatch_depth > 0
+    return types.hlev_err_busy
+  end
   core_drain_closing(lp)
+  core_drain_frees(lp)
   if lp.active_refs != 0 or lp.timers_head != nil or lp.asyncs_head != nil or lp.polls_head != nil or lp.idles_head != nil or lp.prepares_head != nil or lp.checks_head != nil
     return types.hlev_err_busy
   end
@@ -893,6 +990,7 @@ def core_loop_free(lp_opt: Ptr[HlevLoop]?) -> Void
   end
   lp: Ptr[HlevLoop] = lp_opt
   core_drain_closing(lp)
+  core_drain_frees(lp)
   hlev_backend_close(lp)
   hlev_os_free(lp.as_ptr[Void]())
 end
@@ -913,14 +1011,15 @@ def core_loop_run(lp_opt: Ptr[HlevLoop]?, mode: I32) -> I32
     lp.time_ms = os.hlev_os_now_ms()
     core_run_timers(lp)
     core_run_asyncs(lp)
-    core_run_hooks(lp.idles_head)
-    core_run_hooks(lp.prepares_head)
+    core_run_hooks(lp, lp.idles_head)
+    core_run_hooks(lp, lp.prepares_head)
 
     timeout: I32 = 0
     if mode != HlevRunMode.nowait.to_i32
       timeout = core_backend_timeout(lp)
     end
     wait_rc = hlev_backend_wait(lp, timeout)
+    core_drain_frees(lp)
     if wait_rc != types.hlev_ok
       lp.in_tick = 0
       core_drain_closing(lp)
@@ -928,7 +1027,7 @@ def core_loop_run(lp_opt: Ptr[HlevLoop]?, mode: I32) -> I32
     end
 
     core_run_asyncs(lp)
-    core_run_hooks(lp.checks_head)
+    core_run_hooks(lp, lp.checks_head)
     core_run_timers(lp)
     core_drain_closing(lp)
     lp.in_tick = 0

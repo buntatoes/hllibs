@@ -5,10 +5,42 @@
 # input queue, Wayland wire encoding, and keycode translation).
 
 import "std/test" as t
+import "std/env" as env
+import "std/thread" as thread
 import "events"
 import "wayland"
 import "x11"
 import "window"
+
+extern "C" def t_socketpair(domain: I32, kind: I32, proto: I32, sv: Ptr[I32]) -> I32 = "socketpair"
+extern "C" def t_bind(fd: I32, addr: Ptr[SockAddrUn], addrlen: U32) -> I32 = "bind"
+extern "C" def t_listen(fd: I32, backlog: I32) -> I32 = "listen"
+extern "C" def t_accept(fd: I32, addr: Ptr[U8]?, addrlen: Ptr[U32]?) -> I32 = "accept"
+extern "C" def t_dup(fd: I32) -> I32 = "dup"
+extern "C" def t_unlink(path: Ptr[U8]) -> I32 = "unlink"
+extern "C" def t_getpid() -> I32 = "getpid"
+
+struct WlMsgGuard
+  head_canary: U64
+  msg: WlMsgBuf
+  tail_canary: U64
+end
+
+def next_unused_fd() -> I32
+  d = wl_socket(1, 1, 0)
+  if d >= 0
+    _ = wl_close(d)
+  end
+  d
+end
+
+def push_wl_global(out: Ptr[WlMsgBuf], registry_id: U32, name: U32, iface: Ptr[U8], ver: U32) -> Void
+  s = wl_msg_begin(out, registry_id, 0)
+  wl_msg_u32(out, name)
+  wl_msg_str(out, iface)
+  wl_msg_u32(out, ver)
+  wl_msg_end(out, s, 0)
+end
 
 def test_backend_selection_and_parsing() -> Void
   t.assert(parse_backend_name("wayland") == DisplayBackend.wayland, "parse wayland")
@@ -67,4 +99,210 @@ def test_wayland_wire_encoding_and_evdev_keys() -> Void
   t.assert_eq(wl_evdev_to_ascii(35, true), 72.to_u8, "evdev H")
   t.assert_eq(wl_evdev_to_ascii(2, true), 33.to_u8, "evdev !")
   t.assert_eq(wl_evdev_to_ascii(57, false), 32.to_u8, "evdev space")
+end
+
+def test_wayland_msg_buf_overflow_guard() -> Void
+  canary: U64 = 0xDEADBEEFCAFEBABE.to_u64
+
+  with_arena(8192) do |a|
+    title_buf = a.alloc_slice[U8](4100)
+    lens = [4039.to_usize, 4043.to_usize, 4096.to_usize]
+    li: Usize = 0
+    while li < 3
+      tlen = lens[li]
+      ti: Usize = 0
+      while ti < tlen
+        title_buf[ti] = 65
+        ti += 1
+      end
+      title_buf[tlen] = 0
+
+      g = WlMsgGuard.zero()
+      g.head_canary = canary
+      g.tail_canary = canary
+      # 40 bytes prefix: 12 + 16 + 12
+      p0 = wl_msg_begin(&g.msg, 3, 0)
+      wl_msg_u32(&g.msg, 4)
+      wl_msg_end(&g.msg, p0, 0)
+      p1 = wl_msg_begin(&g.msg, 5, 2)
+      wl_msg_u32(&g.msg, 6)
+      wl_msg_u32(&g.msg, 4)
+      wl_msg_end(&g.msg, p1, 2)
+      p2 = wl_msg_begin(&g.msg, 6, 1)
+      wl_msg_u32(&g.msg, 7)
+      wl_msg_end(&g.msg, p2, 1)
+      t.assert_eq(g.msg.len, 40.to_usize, "40-byte prefix length")
+
+      c3 = wl_msg_begin(&g.msg, 7, 2)
+      wl_msg_str(&g.msg, title_buf.ptr)
+      wl_msg_end(&g.msg, c3, 2)
+
+      c4 = wl_msg_begin(&g.msg, 7, 3)
+      wl_msg_str(&g.msg, "hlgui")
+      wl_msg_end(&g.msg, c4, 3)
+
+      t.assert(g.msg.overflowed, "oversized title marks WlMsgBuf overflowed")
+      t.assert(g.msg.len <= 4096.to_usize, "WlMsgBuf len remains <= 4096")
+      t.assert_eq(g.head_canary, canary, "head canary untouched")
+      t.assert_eq(g.tail_canary, canary, "tail canary untouched (no OOB write)")
+      t.assert(!wl_send_msg(-1, &g.msg, -1), "wl_send_msg refuses overflowed buffer")
+      li += 1
+    end
+  end
+
+  # 2. Direct boundary checks at m.len == 4092 and m.len == 4096.
+  g2 = WlMsgGuard.zero()
+  g2.head_canary = canary
+  g2.tail_canary = canary
+  g2.msg.len = 4092
+  b_at_4092 = wl_msg_begin(&g2.msg, 9, 1)
+  wl_msg_str(&g2.msg, "ab")
+  wl_msg_end(&g2.msg, b_at_4092, 1)
+  t.assert(g2.msg.overflowed, "wl_msg_begin at 4092 marks overflow")
+  t.assert_eq(g2.msg.len, 4092.to_usize, "len unchanged at 4092")
+  t.assert_eq(g2.tail_canary, canary, "tail canary untouched at 4092")
+
+  g3 = WlMsgGuard.zero()
+  g3.head_canary = canary
+  g3.tail_canary = canary
+  g3.msg.len = 4096
+  b_at_4096 = wl_msg_begin(&g3.msg, 9, 1)
+  wl_msg_u32(&g3.msg, 123)
+  wl_msg_end(&g3.msg, b_at_4096, 1)
+  t.assert(g3.msg.overflowed, "wl_msg_begin at 4096 marks overflow")
+  t.assert_eq(g3.msg.len, 4096.to_usize, "len unchanged at 4096")
+  t.assert_eq(g3.tail_canary, canary, "tail canary untouched at 4096")
+end
+
+def cleanup_mock_srv(srv: I32, sock_path: String) -> Void
+  _ = wl_close(srv)
+  _ = t_unlink(sock_path.cstr)
+end
+
+def restore_env_var(name: String, old_val: String?) -> Void
+  if old_val != nil
+    _ = env.set(name, old_val)
+  else
+    _ = env.unset(name)
+  end
+end
+
+def test_wayland_error_paths_no_fd_or_shm_leak() -> Void
+  # 1. wl_recreate_shm failure when socket write fails must unmap shm_ptr and close shm_fd.
+  base_fd = next_unused_fd()
+  sv = StaticArray[I32, 2].zero()
+  t.assert_eq(t_socketpair(1, 1, 0, &sv[0]), 0, "socketpair created")
+  _ = wl_close(sv[1]) # Force EPIPE on sendmsg(sv[0])
+
+  w = wl_window_empty()
+  w.fd = sv[0]
+  w.connected = true
+  w.shm_id = 3
+  ok_shm = wl_recreate_shm(&w, 64, 64)
+  t.assert(!ok_shm, "wl_recreate_shm fails when peer closed")
+  t.assert_eq(w.shm_fd, -1, "wl_recreate_shm cleaned up shm_fd")
+  t.assert(w.shm_ptr == nil, "wl_recreate_shm unmapped shm_ptr")
+  t.assert_eq(w.shm_size, 0.to_usize, "wl_recreate_shm cleared shm_size")
+  wl_window_close(&w)
+  t.assert_eq(next_unused_fd(), base_fd, "zero fd leak after wl_recreate_shm failure")
+
+  # 2. wl_window_open failure paths against mock AF_UNIX listener must leak zero fds/mmaps.
+  pid = t_getpid()
+  sock_name = "hlwin_test_wl_#{pid}"
+  sock_path = "/tmp/#{sock_name}"
+  _ = t_unlink(sock_path.cstr)
+
+  srv = wl_socket(1, 1 | 0x80000, 0)
+  t.assert(srv >= 0, "mock wayland socket created")
+  sa = SockAddrUn.zero()
+  sa.sun_family = 1.to_u16
+  plen = sock_path.len
+  pi: Usize = 0
+  while pi < plen and pi < 107
+    sa.sun_path[pi] = sock_path[pi]
+    pi += 1
+  end
+  sa.sun_path[pi] = 0
+  t.assert_eq(t_bind(srv, &sa, (2 + pi + 1).to_u32), 0, "mock wayland bind")
+  t.assert_eq(t_listen(srv, 4), 0, "mock wayland listen")
+  defer cleanup_mock_srv(srv, sock_path)
+
+  old_xdg = env.get("XDG_RUNTIME_DIR")
+  old_wl = env.get("WAYLAND_DISPLAY")
+  old_disp = env.get("DISPLAY")
+  _ = env.set("XDG_RUNTIME_DIR", "/tmp")
+  _ = env.set("WAYLAND_DISPLAY", sock_name)
+  _ = env.unset("DISPLAY")
+  defer restore_env_var("XDG_RUNTIME_DIR", old_xdg)
+  defer restore_env_var("WAYLAND_DISPLAY", old_wl)
+  defer restore_env_var("DISPLAY", old_disp)
+
+  fd_before_open = next_unused_fd()
+
+  # Case A: server sends globals, receives surface+toplevel+title setup, then closes before configure
+  # (forces wl_recreate_shm allocation followed by closed exit in wl_window_open).
+  srv_th_a = thread.spawn(fn() -> Void do
+      cfd = t_accept(srv, nil, nil)
+      if cfd >= 0
+        rbuf = StaticArray[U8, 512].zero()
+        _ = wl_recv(cfd, &rbuf[0], 512, 0)
+        gmsg = wl_msg_init()
+        push_wl_global(&gmsg, 2, 1, "wl_compositor", 4)
+        push_wl_global(&gmsg, 2, 2, "wl_shm", 1)
+        push_wl_global(&gmsg, 2, 3, "xdg_wm_base", 2)
+        _ = wl_send_msg(cfd, &gmsg, -1)
+        # Wait briefly for bind + surface creation batch, then close to trigger post-shm close path
+        pfd = Pollfd.new(cfd, 1, 0)
+        _ = wl_poll(&pfd, 1, 50)
+        _ = wl_recv(cfd, &rbuf[0], 512, 0x40)
+        _ = wl_poll(&pfd, 1, 30)
+        _ = wl_recv(cfd, &rbuf[0], 512, 0x40)
+        _ = wl_close(cfd)
+      end
+    end)
+
+  win_a = window_empty()
+  opened_a = window_open(&win_a, "test-close", 64, 64, DisplayBackend.auto)
+  t.assert(srv_th_a.join(), "mock server A joined")
+  t.assert(!opened_a, "window_open fails cleanly on server disconnect")
+  t.assert_eq(win_a.wl.fd, -1, "wl.fd closed on failure A")
+  t.assert_eq(win_a.wl.shm_fd, -1, "wl.shm_fd closed on failure A")
+  t.assert(win_a.wl.shm_ptr == nil, "wl.shm_ptr unmapped on failure A")
+  t.assert_eq(next_unused_fd(), fd_before_open, "zero fd leak after post-shm wl_window_open failure")
+
+  # Case B: oversized 4039-byte title through wl_window_open must refuse without OOB or fd leak.
+  srv_th_b = thread.spawn(fn() -> Void do
+      cfd = t_accept(srv, nil, nil)
+      if cfd >= 0
+        rbuf = StaticArray[U8, 512].zero()
+        _ = wl_recv(cfd, &rbuf[0], 512, 0)
+        gmsg = wl_msg_init()
+        push_wl_global(&gmsg, 2, 1, "wl_compositor", 4)
+        push_wl_global(&gmsg, 2, 2, "wl_shm", 1)
+        push_wl_global(&gmsg, 2, 3, "xdg_wm_base", 2)
+        _ = wl_send_msg(cfd, &gmsg, -1)
+        pfd = Pollfd.new(cfd, 1, 0)
+        _ = wl_poll(&pfd, 1, 100)
+        _ = wl_close(cfd)
+      end
+    end)
+
+  with_arena(4096) do |a|
+    big_title = a.alloc_slice[U8](4040)
+    bi: Usize = 0
+    while bi < 4039
+      big_title[bi] = 88
+      bi += 1
+    end
+    big_title[4039] = 0
+
+    win_b = wl_window_empty()
+    opened_b = wl_window_open(&win_b, big_title.ptr, 64, 64)
+    t.assert(srv_th_b.join(), "mock server B joined")
+    t.assert(!opened_b, "wl_window_open refuses 4039-byte title cleanly")
+    t.assert_eq(win_b.fd, -1, "wl.fd closed on oversized title failure")
+    t.assert_eq(win_b.shm_fd, -1, "wl.shm_fd closed on oversized title failure")
+    t.assert(win_b.shm_ptr == nil, "wl.shm_ptr nil on oversized title failure")
+    t.assert_eq(next_unused_fd(), fd_before_open, "zero fd leak after oversized title refusal")
+  end
 end

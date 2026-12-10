@@ -238,15 +238,15 @@ class BpeTokenizer
   eot_id: I64
 
   def initialize(
-    @vocab_size: Usize,
-    @tok_to_id: StrIntMap,
-    @id_to_tok: Array[String],
-    @is_special: Array[U8],
-    @merge_ranks: StrIntMap,
-    @added_tokens: Array[AddedToken],
-    @byte_level: Bool,
-    @max_digit_run: Usize
-  )
+      @vocab_size: Usize,
+      @tok_to_id: StrIntMap,
+      @id_to_tok: Array[String],
+      @is_special: Array[U8],
+      @merge_ranks: StrIntMap,
+      @added_tokens: Array[AddedToken],
+      @byte_level: Bool,
+      @max_digit_run: Usize
+    )
     @byte_to_utf8 = Array[String].new()
     @utf8_to_byte = StrIntMap.new()
     self.init_byte_tables()
@@ -901,6 +901,8 @@ def str_find_sub(hay: String, needle: String) -> Bool
   false
 end
 
+const max_vocab_id: I64 = 1048576
+
 def parse_tokenizer_json_str(src: String) -> Result[BpeTokenizer, String]
   root = json.parse(src)?
   model_v = json.obj_get(root, "model")
@@ -924,14 +926,15 @@ def parse_tokenizer_json_str(src: String) -> Result[BpeTokenizer, String]
   while i < vocab_fields.len
     vf = vocab_fields[i]
     id_opt = json.as_i64(vf.val)
-    if id_opt != nil and id_opt >= 0
-      tok_to_id.set(vf.key, id_opt)
-      if id_opt > max_id
-        max_id = id_opt
-      end
-      if vf.key == g_marker or str_eq_at(vf.key, 0, g_marker)
-        has_byte_level_marker = true
-      end
+    if id_opt == nil or id_opt < 0 or id_opt >= max_vocab_id
+      return Result[BpeTokenizer, String].err("tokenizer vocab id invalid or out of range")
+    end
+    tok_to_id.set(vf.key, id_opt)
+    if id_opt > max_id
+      max_id = id_opt
+    end
+    if vf.key == g_marker or str_eq_at(vf.key, 0, g_marker)
+      has_byte_level_marker = true
     end
     i += 1
   end
@@ -951,7 +954,10 @@ def parse_tokenizer_json_str(src: String) -> Result[BpeTokenizer, String]
         if sp_opt != nil
           is_sp = sp_opt
         end
-        if id_opt != nil and id_opt >= 0 and content != nil
+        if content != nil
+          if id_opt == nil or id_opt < 0 or id_opt >= max_vocab_id
+            return Result[BpeTokenizer, String].err("tokenizer added token id invalid or out of range")
+          end
           tok_to_id.set(content, id_opt)
           if id_opt > max_id
             max_id = id_opt

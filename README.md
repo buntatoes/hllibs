@@ -24,6 +24,7 @@ Each directory below is an H package with its own `h.toml`, `Makefile`, document
 | [`hl_sqlite`](hl_sqlite) | Dynamic SQLite3 driver (`libsqlite3` / `sqlite3.dll`) via `std/ffi` |
 | [`hl_ws`](hl_ws) | RFC 6455 WebSocket frame codec and TCP client/server connection |
 | [`hl_linalg`](hl_linalg) | `@[nogc]` 2D/3D/4D vectors, matrices, quaternions, and AABB geometry |
+| [`hl_pool`](hl_pool) | Thread pool, `WaitGroup`, `Barrier`, `Once`, `RwLock`, and `TaskScope` |
 
 ## Running Tests
 

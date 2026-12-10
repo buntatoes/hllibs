@@ -1341,17 +1341,17 @@ def test_sampler_determinism_and_top_kp() -> Void
 end
 
 def write_bf16_matrix_tensor(
-  entries: Array[String],
-  raw_chunks: Array[Slice[U8]],
-  offset_acc: Ptr[Usize],
-  name: String,
-  rows: Usize,
-  cols: Usize,
-  rng: Ptr[U64],
-  gain: F64,
-  is_norm_or_bias: Bool,
-  base_val: F32
-) -> Void
+    entries: Array[String],
+    raw_chunks: Array[Slice[U8]],
+    offset_acc: Ptr[Usize],
+    name: String,
+    rows: Usize,
+    cols: Usize,
+    rng: Ptr[U64],
+    gain: F64,
+    is_norm_or_bias: Bool,
+    base_val: F32
+  ) -> Void
   n_elems = rows * cols
   n_bytes = n_elems * 2
   raw = Heap.alloc_slice[U8](n_bytes)
@@ -1616,4 +1616,241 @@ def test_checkpoint_load_and_end_to_end_generate() -> Void
   _ = fs.remove(tok_path)
   _ = fs.remove(cfg_path)
   _ = fs.rmdir(dir_path)
+end
+
+def write_forged_hlt1_hdr(buf: Slice[U8], mode: U8, raw_len: U64) -> Void
+  buf[0] = plane.hlt_magic0
+  buf[1] = plane.hlt_magic1
+  buf[2] = plane.hlt_magic2
+  buf[3] = plane.hlt_magic3
+  buf[4] = mode
+  plane.write_u64_le(buf.ptr, 5, raw_len)
+end
+
+def test_safetensors_and_weights_bounds_validation() -> Void
+  # 1. Header parser must reject negative, inverted, missing, and I64-overflow offsets
+  bad_neg = "{\"w\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[-4,4]}}"
+  match st.parse_safetensors_header_bytes(bad_neg, 4096, bad_neg.len.to_u64)
+  when .ok(_)
+    test.fail("negative start_off must be rejected")
+  when .err(_)
+  end
+
+  bad_inv = "{\"w\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[64,32]}}"
+  match st.parse_safetensors_header_bytes(bad_inv, 4096, bad_inv.len.to_u64)
+  when .ok(_)
+    test.fail("inverted end_off < start_off must be rejected")
+  when .err(_)
+  end
+
+  bad_wrap = "{\"w\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0,9223372036854775807]}}"
+  match st.parse_safetensors_header_bytes(bad_wrap, 4096, bad_wrap.len.to_u64)
+  when .ok(_)
+    test.fail("I64-overflow end_off must be rejected")
+  when .err(_)
+  end
+
+  bad_oob = "{\"w\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0,4000]}}"
+  match st.parse_safetensors_header_bytes(bad_oob, 1024, bad_oob.len.to_u64)
+  when .ok(_)
+    test.fail("end_off exceeding file size must be rejected")
+  when .err(_)
+  end
+
+  # 2. read_tensor_f32 must reject negative/inverted/wrapping offsets directly
+  tmp_st = "/tmp/hltensor_bounds_test.safetensors"
+  _ = fs.remove(tmp_st)
+  good_hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}}"
+  match fs.open_create(tmp_st)
+  when .err(e)
+    test.fail("failed creating temp file: #{e}")
+  when .ok(wf)
+    lb = Heap.alloc_slice[U8](8)
+    plane.write_u64_le(lb.ptr, 0, good_hdr.len.to_u64)
+    _ = wf.write_all(lb)
+    Heap.free_slice(lb)
+    _ = wf.write_str(good_hdr)
+    payload = Heap.alloc_slice[U8](16)
+    _ = wf.write_all(payload)
+    Heap.free_slice(payload)
+    wf.close()
+  end
+
+  match fs.open_read(tmp_st)
+  when .err(e)
+    test.fail("failed opening temp file: #{e}")
+  when .ok(rf)
+    defer rf.close()
+    sz: I64 = 0
+    match rf.size()
+    when .ok(v)
+      sz = v
+    when .err(e)
+      test.fail("rf.size failed: #{e}")
+    end
+    data_off = (8 + good_hdr.len).to_i64
+    t_neg = st.TensorEntry.new("neg", "F32", -16, 0)
+    match weights.read_tensor_f32(rf, data_off, sz, t_neg, 0)
+    when .ok(_)
+      test.fail("read_tensor_f32 must reject negative start_off")
+    when .err(_)
+    end
+    t_wrap = st.TensorEntry.new("wrap", "F32", 0, 0x7FFFFFFFFFFFFFF0)
+    match weights.read_tensor_f32(rf, data_off, sz, t_wrap, 0)
+    when .ok(_)
+      test.fail("read_tensor_f32 must reject I64-wrapping end_off")
+    when .err(_)
+    end
+  end
+  _ = fs.remove(tmp_st)
+
+  # 2b. pack_safetensors_file and eval_safetensors_file reject negative offsets on disk
+  tmp_bad_st = "/tmp/hltensor_bad_neg.safetensors"
+  _ = fs.remove(tmp_bad_st)
+  match fs.open_create(tmp_bad_st)
+  when .err(e)
+    test.fail("failed creating bad safetensors: #{e}")
+  when .ok(bf)
+    lb2 = Heap.alloc_slice[U8](8)
+    plane.write_u64_le(lb2.ptr, 0, bad_neg.len.to_u64)
+    _ = bf.write_all(lb2)
+    Heap.free_slice(lb2)
+    _ = bf.write_str(bad_neg)
+    pad2 = Heap.alloc_slice[U8](16)
+    _ = bf.write_all(pad2)
+    Heap.free_slice(pad2)
+    bf.close()
+  end
+  match st.pack_safetensors_file(tmp_bad_st, false, nil)
+  when .ok(_)
+    test.fail("pack_safetensors_file must reject negative tensor offsets")
+  when .err(_)
+  end
+  match st.eval_safetensors_file(tmp_bad_st, 0)
+  when .ok(_)
+    test.fail("eval_safetensors_file must reject negative tensor offsets")
+  when .err(_)
+  end
+  _ = fs.remove(tmp_bad_st)
+
+  # 3. unpack_safetensors_file must reject an HLTS archive with malformed header offsets
+  tmp_hlt = "/tmp/hltensor_bad_unpack.hlt"
+  tmp_out = "/tmp/hltensor_bad_unpack.safetensors"
+  _ = fs.remove(tmp_hlt)
+  _ = fs.remove(tmp_out)
+  match fs.open_create(tmp_hlt)
+  when .err(e)
+    test.fail("failed creating temp hlt: #{e}")
+  when .ok(hf)
+    mh = Heap.alloc_slice[U8](12)
+    mh[0] = st.hlts_magic0
+    mh[1] = st.hlts_magic1
+    mh[2] = st.hlts_magic2
+    mh[3] = st.hlts_magic3
+    plane.write_u64_le(mh.ptr, 4, bad_neg.len.to_u64)
+    _ = hf.write_all(mh)
+    Heap.free_slice(mh)
+    _ = hf.write_str(bad_neg)
+    hf.close()
+  end
+  match st.unpack_safetensors_file(tmp_hlt, tmp_out, 1)
+  when .ok(_)
+    test.fail("unpack_safetensors_file must reject negative tensor offsets")
+  when .err(_)
+  end
+  _ = fs.remove(tmp_hlt)
+  _ = fs.remove(tmp_out)
+end
+
+def test_plane_tans_header_overflow_and_bounds() -> Void
+  pool = plane.PlanePool.new(4)
+  defer pool.shutdown()
+
+  # 1. Extreme raw_len values on tiny buffers must fail before allocating planes
+  tiny = Heap.alloc_slice[U8](20)
+  defer Heap.free_slice(tiny)
+  write_forged_hlt1_hdr(tiny, plane.mode_fp32_tans, 0xFFFFFFFFFFFFFFFF.to_u64)
+  match hlt.hlt1_unpack_slice(tiny)
+  when .ok(_)
+    test.fail("u64 max raw_len rejected in ST hlt1_unpack_slice")
+  when .err(_)
+  end
+  match pool.hlt1_unpack_slice(tiny)
+  when .ok(_)
+    test.fail("u64 max raw_len rejected in PlanePool hlt1_unpack_slice")
+  when .err(_)
+  end
+
+  write_forged_hlt1_hdr(tiny, plane.mode_fp16_tans, 0x100000000.to_u64)
+  match plane.unpack_planes_tans_st(tiny, plane.mode_fp16_tans, 0x100000000.to_usize)
+  when .ok(_)
+    test.fail("4GiB raw_len rejected in unpack_planes_tans_st")
+  when .err(_)
+  end
+
+  # 2. Truncated plane header / raw plane on >= 65536 raw_len (hits PlanePool MT path)
+  trunc = Heap.alloc_slice[U8](17)
+  defer Heap.free_slice(trunc)
+  write_forged_hlt1_hdr(trunc, plane.mode_fp16_tans, 131072.to_u64)
+  trunc[13] = 0 # tans_sub_raw claiming 65536 bytes on 17-byte input
+  trunc[14] = 0
+  trunc[15] = 0
+  trunc[16] = 0
+  match hlt.fp16_unpack_slice(trunc)
+  when .ok(_)
+    test.fail("truncated raw plane rejected ST")
+  when .err(_)
+  end
+  match pool.fp16_unpack_slice(trunc)
+  when .ok(_)
+    test.fail("truncated raw plane rejected MT")
+  when .err(_)
+  end
+
+  # 3. Unknown submode and invalid tANS chunk count before allocation
+  bad_tbl = Heap.alloc_slice[U8](24)
+  defer Heap.free_slice(bad_tbl)
+  write_forged_hlt1_hdr(bad_tbl, plane.mode_fp32_tans, 131072.to_u64)
+  bad_tbl[13] = 2 # tans_sub_table
+  plane.write_u16_le(bad_tbl.ptr, 14, 99.to_u16) # invalid n_chunks > 64
+  match hlt.fp32_unpack_slice(bad_tbl)
+  when .ok(_)
+    test.fail("invalid tANS chunk count rejected ST")
+  when .err(_)
+  end
+  match pool.fp32_unpack_slice(bad_tbl)
+  when .ok(_)
+    test.fail("invalid tANS chunk count rejected MT")
+  when .err(_)
+  end
+end
+
+def test_tokenizer_vocab_id_bounds() -> Void
+  wrap_json = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"wrap\":9223372036854775807},\"merges\":[]}}"
+  match tok.parse_tokenizer_json_str(wrap_json)
+  when .ok(_)
+    test.fail("I64::max vocab id must be rejected")
+  when .err(_)
+  end
+
+  huge_json = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"oom\":1000000000},\"merges\":[]}}"
+  match tok.parse_tokenizer_json_str(huge_json)
+  when .ok(_)
+    test.fail("huge OOM vocab id must be rejected")
+  when .err(_)
+  end
+
+  neg_json = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":-5},\"merges\":[]}}"
+  match tok.parse_tokenizer_json_str(neg_json)
+  when .ok(_)
+    test.fail("negative vocab id must be rejected")
+  when .err(_)
+  end
+
+  bad_added = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]},\"added_tokens\":[{\"id\":500000000,\"content\":\"<|x|>\",\"special\":true}]}"
+  match tok.parse_tokenizer_json_str(bad_added)
+  when .ok(_)
+    test.fail("huge added_token id must be rejected")
+  when .err(_)
+  end
 end

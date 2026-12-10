@@ -3,7 +3,9 @@
 #
 # Core RGBA8 Image buffer, pixel getters/setters, crop, and resampling.
 
+import "std/cpu" as cpu
 import "std/result"
+import "std/thread" as thread
 
 const max_image_pixels: U64 = 268435456
 
@@ -173,103 +175,441 @@ class Image
     if !self.is_valid()
       return Result[Image, String].err("invalid source image")
     end
-    _ = check_image_dims(new_w, new_h)?
-    out = Array[U8].new()
-    sw = @width.to_u64
-    sh = @height.to_u64
-    dw = new_w.to_u64
-    dh = new_h.to_u64
-    dy: U64 = 0
-    while dy < dh
-      sy = ((dy * sh) / dh).to_usize
-      dx: U64 = 0
-      while dx < dw
-        sx = ((dx * sw) / dw).to_usize
-        off = (sy * @width.to_usize + sx) * 4
-        out.push(@pixels[off])
-        out.push(@pixels[off + 1])
-        out.push(@pixels[off + 2])
-        out.push(@pixels[off + 3])
-        dx += 1
-      end
-      dy += 1
+    dst = create_image(new_w, new_h)?
+    src_px = @pixels
+    dst_px = dst.pixels
+    resize_nearest_rows(src_px.as_slice.ptr, @width, @height, dst_px.as_slice.ptr, new_w, new_h, 0, new_h.to_usize)
+    Result[Image, String].ok(dst)
+  end
+
+  def resize_nearest_parallel(new_w: U32, new_h: U32, threads: Usize = 0) -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
     end
-    Result[Image, String].ok(Image.new(new_w, new_h, out))
+    dst = create_image(new_w, new_h)?
+    src_px = @pixels
+    dst_px = dst.pixels
+    src_ptr = src_px.as_slice.ptr
+    dst_ptr = dst_px.as_slice.ptr
+    sw = @width
+    sh = @height
+    image_dispatch_rows(new_h, new_w, threads, fn(rs: Usize, re: Usize) -> Void do
+        resize_nearest_rows(src_ptr, sw, sh, dst_ptr, new_w, new_h, rs, re)
+      end)
+    Result[Image, String].ok(dst)
   end
 
   def resize_bilinear(new_w: U32, new_h: U32) -> Result[Image, String]
     if !self.is_valid()
       return Result[Image, String].err("invalid source image")
     end
-    _ = check_image_dims(new_w, new_h)?
-    out = Array[U8].new()
-    sw_f = @width.to_f64
-    sh_f = @height.to_f64
-    dw_f = new_w.to_f64
-    dh_f = new_h.to_f64
-    max_x = (@width - 1).to_i64
-    max_y = (@height - 1).to_i64
+    dst = create_image(new_w, new_h)?
+    src_px = @pixels
+    dst_px = dst.pixels
+    resize_bilinear_rows(src_px.as_slice.ptr, @width, @height, dst_px.as_slice.ptr, new_w, new_h, 0, new_h.to_usize)
+    Result[Image, String].ok(dst)
+  end
 
-    dy: U32 = 0
-    while dy < new_h
-      sy_f = 0.0
-      if new_h > 1
-        sy_f = (dy.to_f64 + 0.5) * (sh_f / dh_f) - 0.5
-        if sy_f < 0.0
-          sy_f = 0.0
-        elsif sy_f > max_y.to_f64
-          sy_f = max_y.to_f64
-        end
-      end
-      y0 = sy_f.floor().to_i64
-      y1 = y0 + 1
-      if y1 > max_y
-        y1 = max_y
-      end
-      fy = sy_f - y0.to_f64
-
-      dx: U32 = 0
-      while dx < new_w
-        sx_f = 0.0
-        if new_w > 1
-          sx_f = (dx.to_f64 + 0.5) * (sw_f / dw_f) - 0.5
-          if sx_f < 0.0
-            sx_f = 0.0
-          elsif sx_f > max_x.to_f64
-            sx_f = max_x.to_f64
-          end
-        end
-        x0 = sx_f.floor().to_i64
-        x1 = x0 + 1
-        if x1 > max_x
-          x1 = max_x
-        end
-        fx = sx_f - x0.to_f64
-
-        c00 = self.get_pixel_clamped(x0, y0)
-        c10 = self.get_pixel_clamped(x1, y0)
-        c01 = self.get_pixel_clamped(x0, y1)
-        c11 = self.get_pixel_clamped(x1, y1)
-
-        w00 = (1.0 - fx) * (1.0 - fy)
-        w10 = fx * (1.0 - fy)
-        w01 = (1.0 - fx) * fy
-        w11 = fx * fy
-
-        rf = c00.r.to_f64 * w00 + c10.r.to_f64 * w10 + c01.r.to_f64 * w01 + c11.r.to_f64 * w11
-        gf = c00.g.to_f64 * w00 + c10.g.to_f64 * w10 + c01.g.to_f64 * w01 + c11.g.to_f64 * w11
-        bf = c00.b.to_f64 * w00 + c10.b.to_f64 * w10 + c01.b.to_f64 * w01 + c11.b.to_f64 * w11
-        af = c00.a.to_f64 * w00 + c10.a.to_f64 * w10 + c01.a.to_f64 * w01 + c11.a.to_f64 * w11
-
-        out.push(clamp_u8_f64(rf))
-        out.push(clamp_u8_f64(gf))
-        out.push(clamp_u8_f64(bf))
-        out.push(clamp_u8_f64(af))
-        dx += 1
-      end
-      dy += 1
+  def resize_bilinear_parallel(new_w: U32, new_h: U32, threads: Usize = 0) -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
     end
-    Result[Image, String].ok(Image.new(new_w, new_h, out))
+    dst = create_image(new_w, new_h)?
+    src_px = @pixels
+    dst_px = dst.pixels
+    src_ptr = src_px.as_slice.ptr
+    dst_ptr = dst_px.as_slice.ptr
+    sw = @width
+    sh = @height
+    image_dispatch_rows(new_h, new_w, threads, fn(rs: Usize, re: Usize) -> Void do
+        resize_bilinear_rows(src_ptr, sw, sh, dst_ptr, new_w, new_h, rs, re)
+      end)
+    Result[Image, String].ok(dst)
+  end
+
+  def box_blur(radius: U32) -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    if radius == 0
+      return Result[Image, String].ok(self.clone())
+    end
+    dst = create_image(@width, @height)?
+    src_px = @pixels
+    dst_px = dst.pixels
+    box_blur_rows(src_px.as_slice.ptr, @width, @height, dst_px.as_slice.ptr, radius, 0, @height.to_usize)
+    Result[Image, String].ok(dst)
+  end
+
+  def box_blur_parallel(radius: U32, threads: Usize = 0) -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    if radius == 0
+      return Result[Image, String].ok(self.clone())
+    end
+    dst = create_image(@width, @height)?
+    src_px = @pixels
+    dst_px = dst.pixels
+    src_ptr = src_px.as_slice.ptr
+    dst_ptr = dst_px.as_slice.ptr
+    w = @width
+    h = @height
+    image_dispatch_rows(h, w, threads, fn(rs: Usize, re: Usize) -> Void do
+        box_blur_rows(src_ptr, w, h, dst_ptr, radius, rs, re)
+      end)
+    Result[Image, String].ok(dst)
+  end
+
+  def grayscale() -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    dst = create_image(@width, @height)?
+    src_px = @pixels
+    dst_px = dst.pixels
+    grayscale_rows(src_px.as_slice.ptr, @width, dst_px.as_slice.ptr, 0, @height.to_usize)
+    Result[Image, String].ok(dst)
+  end
+
+  def grayscale_parallel(threads: Usize = 0) -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    dst = create_image(@width, @height)?
+    src_px = @pixels
+    dst_px = dst.pixels
+    src_ptr = src_px.as_slice.ptr
+    dst_ptr = dst_px.as_slice.ptr
+    w = @width
+    image_dispatch_rows(@height, w, threads, fn(rs: Usize, re: Usize) -> Void do
+        grayscale_rows(src_ptr, w, dst_ptr, rs, re)
+      end)
+    Result[Image, String].ok(dst)
+  end
+
+  def invert() -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    dst = create_image(@width, @height)?
+    src_px = @pixels
+    dst_px = dst.pixels
+    invert_rows(src_px.as_slice.ptr, @width, dst_px.as_slice.ptr, 0, @height.to_usize)
+    Result[Image, String].ok(dst)
+  end
+
+  def invert_parallel(threads: Usize = 0) -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    dst = create_image(@width, @height)?
+    src_px = @pixels
+    dst_px = dst.pixels
+    src_ptr = src_px.as_slice.ptr
+    dst_ptr = dst_px.as_slice.ptr
+    w = @width
+    image_dispatch_rows(@height, w, threads, fn(rs: Usize, re: Usize) -> Void do
+        invert_rows(src_ptr, w, dst_ptr, rs, re)
+      end)
+    Result[Image, String].ok(dst)
+  end
+end
+
+@[nogc]
+def clamp_i64(v: I64, lo: I64, hi: I64) -> I64
+  if v < lo
+    return lo
+  end
+  if v > hi
+    return hi
+  end
+  v
+end
+
+@[nogc]
+def resize_nearest_rows(
+    src: Ptr[U8],
+    sw: U32,
+    sh: U32,
+    dst: Ptr[U8],
+    dw: U32,
+    dh: U32,
+    y_start: Usize,
+    y_end: Usize
+  ) -> Void
+  sw64 = sw.to_u64
+  sh64 = sh.to_u64
+  dw64 = dw.to_u64
+  dh64 = dh.to_u64
+  sw_u = sw.to_usize
+  dw_u = dw.to_usize
+
+  dy = y_start
+  while dy < y_end
+    sy = ((dy.to_u64 * sh64) / dh64).to_usize
+    src_row = sy * sw_u
+    dst_row = dy * dw_u
+    dx: U64 = 0
+    while dx < dw64
+      sx = ((dx * sw64) / dw64).to_usize
+      soff = (src_row + sx) * 4
+      doff = (dst_row + dx.to_usize) * 4
+      dst[doff] = src[soff]
+      dst[doff + 1] = src[soff + 1]
+      dst[doff + 2] = src[soff + 2]
+      dst[doff + 3] = src[soff + 3]
+      dx += 1
+    end
+    dy += 1
+  end
+end
+
+@[nogc]
+def resize_bilinear_rows(
+    src: Ptr[U8],
+    sw: U32,
+    sh: U32,
+    dst: Ptr[U8],
+    dw: U32,
+    dh: U32,
+    y_start: Usize,
+    y_end: Usize
+  ) -> Void
+  sw_f = sw.to_f64
+  sh_f = sh.to_f64
+  dw_f = dw.to_f64
+  dh_f = dh.to_f64
+  max_x = (sw - 1).to_i64
+  max_y = (sh - 1).to_i64
+  sw_u = sw.to_usize
+  dw_u = dw.to_usize
+
+  dy = y_start
+  while dy < y_end
+    sy_f = 0.0
+    if dh > 1
+      sy_f = (dy.to_f64 + 0.5) * (sh_f / dh_f) - 0.5
+      if sy_f < 0.0
+        sy_f = 0.0
+      elsif sy_f > max_y.to_f64
+        sy_f = max_y.to_f64
+      end
+    end
+    y0 = sy_f.floor().to_i64
+    y1 = y0 + 1
+    if y1 > max_y
+      y1 = max_y
+    end
+    fy = sy_f - y0.to_f64
+    row0 = y0.to_usize * sw_u
+    row1 = y1.to_usize * sw_u
+    dst_row = dy * dw_u
+
+    dx: U32 = 0
+    while dx < dw
+      sx_f = 0.0
+      if dw > 1
+        sx_f = (dx.to_f64 + 0.5) * (sw_f / dw_f) - 0.5
+        if sx_f < 0.0
+          sx_f = 0.0
+        elsif sx_f > max_x.to_f64
+          sx_f = max_x.to_f64
+        end
+      end
+      x0 = sx_f.floor().to_i64
+      x1 = x0 + 1
+      if x1 > max_x
+        x1 = max_x
+      end
+      fx = sx_f - x0.to_f64
+
+      x0_u = x0.to_usize
+      x1_u = x1.to_usize
+      o00 = (row0 + x0_u) * 4
+      o10 = (row0 + x1_u) * 4
+      o01 = (row1 + x0_u) * 4
+      o11 = (row1 + x1_u) * 4
+
+      w00 = (1.0 - fx) * (1.0 - fy)
+      w10 = fx * (1.0 - fy)
+      w01 = (1.0 - fx) * fy
+      w11 = fx * fy
+
+      rf = src[o00].to_f64 * w00 + src[o10].to_f64 * w10 + src[o01].to_f64 * w01 + src[o11].to_f64 * w11
+      gf = src[o00 + 1].to_f64 * w00 + src[o10 + 1].to_f64 * w10 + src[o01 + 1].to_f64 * w01 + src[o11 + 1].to_f64 * w11
+      bf = src[o00 + 2].to_f64 * w00 + src[o10 + 2].to_f64 * w10 + src[o01 + 2].to_f64 * w01 + src[o11 + 2].to_f64 * w11
+      af = src[o00 + 3].to_f64 * w00 + src[o10 + 3].to_f64 * w10 + src[o01 + 3].to_f64 * w01 + src[o11 + 3].to_f64 * w11
+
+      doff = (dst_row + dx.to_usize) * 4
+      dst[doff] = clamp_u8_f64(rf)
+      dst[doff + 1] = clamp_u8_f64(gf)
+      dst[doff + 2] = clamp_u8_f64(bf)
+      dst[doff + 3] = clamp_u8_f64(af)
+      dx += 1
+    end
+    dy += 1
+  end
+end
+
+@[nogc]
+def box_blur_rows(
+    src: Ptr[U8],
+    w: U32,
+    h: U32,
+    dst: Ptr[U8],
+    radius: U32,
+    y_start: Usize,
+    y_end: Usize
+  ) -> Void
+  w_i = w.to_i64
+  h_i = h.to_i64
+  w_u = w.to_usize
+  max_x = w_i - 1
+  max_y = h_i - 1
+  r = radius.to_i64
+  side = r * 2 + 1
+  area = (side * side).to_u64
+  half = area / 2
+
+  y = y_start
+  while y < y_end
+    yi = y.to_i64
+    dst_row = y * w_u
+    dx: I64 = 0
+    while dx < w_i
+      sr: U64 = 0
+      sg: U64 = 0
+      sb: U64 = 0
+      sa: U64 = 0
+      ky = yi - r
+      ky_end = yi + r
+      while ky <= ky_end
+        cy = clamp_i64(ky, 0, max_y).to_usize
+        src_row = cy * w_u
+        kx = dx - r
+        kx_end = dx + r
+        while kx <= kx_end
+          cx = clamp_i64(kx, 0, max_x).to_usize
+          soff = (src_row + cx) * 4
+          sr += src[soff].to_u64
+          sg += src[soff + 1].to_u64
+          sb += src[soff + 2].to_u64
+          sa += src[soff + 3].to_u64
+          kx += 1
+        end
+        ky += 1
+      end
+      doff = (dst_row + dx.to_usize) * 4
+      dst[doff] = ((sr + half) / area).to_u8
+      dst[doff + 1] = ((sg + half) / area).to_u8
+      dst[doff + 2] = ((sb + half) / area).to_u8
+      dst[doff + 3] = ((sa + half) / area).to_u8
+      dx += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def grayscale_rows(src: Ptr[U8], w: U32, dst: Ptr[U8], y_start: Usize, y_end: Usize) -> Void
+  w_u = w.to_usize
+  start_off = y_start * w_u * 4
+  end_off = y_end * w_u * 4
+  off = start_off
+  while off < end_off
+    r = src[off].to_u32
+    g = src[off + 1].to_u32
+    b = src[off + 2].to_u32
+    luma = ((r * 77 + g * 150 + b * 29 + 128) >> 8).to_u8
+    dst[off] = luma
+    dst[off + 1] = luma
+    dst[off + 2] = luma
+    dst[off + 3] = src[off + 3]
+    off += 4
+  end
+end
+
+@[nogc]
+def invert_rows(src: Ptr[U8], w: U32, dst: Ptr[U8], y_start: Usize, y_end: Usize) -> Void
+  w_u = w.to_usize
+  start_off = y_start * w_u * 4
+  end_off = y_end * w_u * 4
+  off = start_off
+  while off < end_off
+    dst[off] = (255 - src[off].to_u32).to_u8
+    dst[off + 1] = (255 - src[off + 1].to_u32).to_u8
+    dst[off + 2] = (255 - src[off + 2].to_u32).to_u8
+    dst[off + 3] = src[off + 3]
+    off += 4
+  end
+end
+
+def resolve_image_workers(height: U32, width: U32, threads: Usize) -> Usize
+  if height <= 1 or width == 0 or threads == 1
+    return 1
+  end
+  h_u = height.to_usize
+  nw = threads
+  if nw == 0
+    if height < 4 or width.to_u64 * height.to_u64 < 16384
+      return 1
+    end
+    nw = cpu.logical_count().to_usize
+    if nw > 16
+      nw = 16
+    end
+  end
+  if nw < 2
+    return 1
+  end
+  if nw > h_u
+    return h_u
+  end
+  nw
+end
+
+def image_dispatch_rows(height: U32, width: U32, threads: Usize, work: Fn(Usize, Usize) -> Void) -> Void
+  if height == 0 or width == 0
+    return
+  end
+  nw = resolve_image_workers(height, width, threads)
+  if nw <= 1
+    work(0, height.to_usize)
+    return
+  end
+  h_u = height.to_usize
+  per = h_u / nw
+  rem = h_u % nw
+  workers = Array[Thread].new()
+  cur: Usize = 0
+  wi: Usize = 0
+  while wi < nw
+    cnt = per
+    if wi < rem
+      cnt += 1
+    end
+    rs = cur
+    re = cur + cnt
+    cur = re
+    if wi + 1 < nw
+      th = thread.spawn(fn() -> Void do
+          work(rs, re)
+        end)
+      if th.handle == 0
+        work(rs, re)
+      else
+        workers.push(th)
+      end
+    else
+      work(rs, re)
+    end
+    wi += 1
+  end
+  ti: Usize = 0
+  while ti < workers.len
+    _ = workers[ti].join()
+    ti += 1
   end
 end
 

@@ -38,8 +38,40 @@ def resize_nearest(img: Image, new_w: U32, new_h: U32) -> Result[Image, String]
   img.resize_nearest(new_w, new_h)
 end
 
+def resize_nearest_parallel(img: Image, new_w: U32, new_h: U32, threads: Usize = 0) -> Result[Image, String]
+  img.resize_nearest_parallel(new_w, new_h, threads)
+end
+
 def resize_bilinear(img: Image, new_w: U32, new_h: U32) -> Result[Image, String]
   img.resize_bilinear(new_w, new_h)
+end
+
+def resize_bilinear_parallel(img: Image, new_w: U32, new_h: U32, threads: Usize = 0) -> Result[Image, String]
+  img.resize_bilinear_parallel(new_w, new_h, threads)
+end
+
+def box_blur(img: Image, radius: U32) -> Result[Image, String]
+  img.box_blur(radius)
+end
+
+def box_blur_parallel(img: Image, radius: U32, threads: Usize = 0) -> Result[Image, String]
+  img.box_blur_parallel(radius, threads)
+end
+
+def grayscale(img: Image) -> Result[Image, String]
+  img.grayscale()
+end
+
+def grayscale_parallel(img: Image, threads: Usize = 0) -> Result[Image, String]
+  img.grayscale_parallel(threads)
+end
+
+def invert(img: Image) -> Result[Image, String]
+  img.invert()
+end
+
+def invert_parallel(img: Image, threads: Usize = 0) -> Result[Image, String]
+  img.invert_parallel(threads)
 end
 
 def decode_ppm(data: Slice[U8]) -> Result[Image, String]

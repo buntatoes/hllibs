@@ -647,3 +647,163 @@ def test_png_all_filters_color_types_and_crc_tamper() -> Void
   png.append_png_chunk(bad_adler_png, 'I', 'E', 'N', 'D', empty_sl)
   t.assert(result.is_err(lib.decode_png(bad_adler_png.as_slice)), "reject PNG Adler-32 checksum mismatch")
 end
+
+def make_pattern_image(w: U32, h: U32) -> Image
+  img = image.create_image(w, h)
+  match img
+  when .ok(out)
+    y: U32 = 0
+    while y < h
+      x: U32 = 0
+      while x < w
+        r = ((x * 29 + y * 13 + 7) & 255).to_u8
+        g = ((x * 17 + y * 43 + 53) & 255).to_u8
+        b = ((x * 61 + y * 19 + 113) & 255).to_u8
+        a = ((x * 11 + y * 37 + 128) & 255).to_u8
+        _ = out.set_pixel(x, y, r, g, b, a)
+        x += 1
+      end
+      y += 1
+    end
+    return out
+  when .err(_)
+    return Image.new(0, 0, Array[U8].new())
+  end
+end
+
+def test_parallel_image_ops_match_sequential() -> Void
+  # Large image (>= 16384 pixels) exercises auto-threading and explicit multi-thread paths
+  src = make_pattern_image(173, 149)
+  t.assert(src.is_valid(), "pattern image 173x149 valid")
+
+  rn_seq = lib.resize_nearest(src, 211, 163)
+  rn_auto = lib.resize_nearest_parallel(src, 211, 163, 0)
+  rn_4 = lib.resize_nearest_parallel(src, 211, 163, 4)
+  match rn_seq
+  when .ok(a)
+    match rn_auto
+    when .ok(b)
+      t.assert(images_equal(a, b), "resize_nearest_parallel auto matches sequential")
+    when .err(e)
+      t.fail("resize_nearest_parallel auto err: #{e}")
+    end
+    match rn_4
+    when .ok(c)
+      t.assert(images_equal(a, c), "resize_nearest_parallel 4-thread matches sequential")
+    when .err(e)
+      t.fail("resize_nearest_parallel 4-thread err: #{e}")
+    end
+  when .err(e)
+    t.fail("resize_nearest seq err: #{e}")
+  end
+
+  rb_seq = lib.resize_bilinear(src, 211, 163)
+  rb_auto = lib.resize_bilinear_parallel(src, 211, 163, 0)
+  rb_4 = lib.resize_bilinear_parallel(src, 211, 163, 4)
+  match rb_seq
+  when .ok(a)
+    match rb_auto
+    when .ok(b)
+      t.assert(images_equal(a, b), "resize_bilinear_parallel auto matches sequential")
+    when .err(e)
+      t.fail("resize_bilinear_parallel auto err: #{e}")
+    end
+    match rb_4
+    when .ok(c)
+      t.assert(images_equal(a, c), "resize_bilinear_parallel 4-thread matches sequential")
+    when .err(e)
+      t.fail("resize_bilinear_parallel 4-thread err: #{e}")
+    end
+  when .err(e)
+    t.fail("resize_bilinear seq err: #{e}")
+  end
+
+  # Small image with threads > height tests clamping worker count cleanly
+  small = make_pattern_image(17, 5)
+  t.assert(small.is_valid(), "small 17x5 image valid")
+  match small.resize_bilinear(23, 7)
+  when .ok(a)
+    match small.resize_bilinear_parallel(23, 7, 16)
+    when .ok(b)
+      t.assert(images_equal(a, b), "resize_bilinear_parallel threads > height matches sequential")
+    when .err(e)
+      t.fail("small resize_bilinear_parallel err: #{e}")
+    end
+  when .err(e)
+    t.fail("small resize_bilinear err: #{e}")
+  end
+
+  # box_blur radius=0 clone, radius=2 sequential vs parallel, and solid preservation
+  match lib.box_blur(small, 0)
+  when .ok(b0)
+    t.assert(images_equal(small, b0), "box_blur(0) returns exact clone")
+  when .err(e)
+    t.fail("box_blur(0) err: #{e}")
+  end
+
+  mid_img = make_pattern_image(131, 137)
+  match lib.box_blur(mid_img, 2)
+  when .ok(bl_seq)
+    match lib.box_blur_parallel(mid_img, 2, 4)
+    when .ok(bl_par)
+      t.assert(images_equal(bl_seq, bl_par), "box_blur_parallel(2, 4) matches sequential")
+    when .err(e)
+      t.fail("box_blur_parallel err: #{e}")
+    end
+  when .err(e)
+    t.fail("box_blur seq err: #{e}")
+  end
+
+  match lib.filled_image(19, 17, 42, 128, 210, 177)
+  when .ok(solid)
+    match lib.box_blur_parallel(solid, 3, 4)
+    when .ok(sblur)
+      t.assert(images_equal(solid, sblur), "box_blur_parallel preserves solid image color")
+    when .err(e)
+      t.fail("solid box_blur_parallel err: #{e}")
+    end
+  when .err(e)
+    t.fail("filled_image err: #{e}")
+  end
+
+  # grayscale and invert sequential vs parallel + double-invert roundtrip
+  match lib.grayscale(src)
+  when .ok(gs_seq)
+    match lib.grayscale_parallel(src, 4)
+    when .ok(gs_par)
+      t.assert(images_equal(gs_seq, gs_par), "grayscale_parallel matches sequential")
+      gp = gs_par.get_pixel(11, 23)
+      sp = src.get_pixel(11, 23)
+      if gp != nil and sp != nil
+        t.assert(gp.r == gp.g and gp.g == gp.b, "grayscale channels equal")
+        t.assert_eq_i64(gp.a.to_i64, sp.a.to_i64, "grayscale preserves alpha")
+      end
+    when .err(e)
+      t.fail("grayscale_parallel err: #{e}")
+    end
+  when .err(e)
+    t.fail("grayscale err: #{e}")
+  end
+
+  match lib.invert(src)
+  when .ok(iv_seq)
+    match lib.invert_parallel(src, 4)
+    when .ok(iv_par)
+      t.assert(images_equal(iv_seq, iv_par), "invert_parallel matches sequential")
+      match lib.invert_parallel(iv_par, 4)
+      when .ok(iv_back)
+        t.assert(images_equal(src, iv_back), "double invert_parallel restores original")
+      when .err(e)
+        t.fail("double invert_parallel err: #{e}")
+      end
+    when .err(e)
+      t.fail("invert_parallel err: #{e}")
+    end
+  when .err(e)
+    t.fail("invert err: #{e}")
+  end
+
+  bad_img = Image.new(0, 0, Array[U8].new())
+  t.assert(result.is_err(lib.resize_bilinear_parallel(bad_img, 4, 4, 2)), "invalid source rejected")
+  t.assert(result.is_err(lib.box_blur_parallel(bad_img, 1, 2)), "invalid box_blur_parallel rejected")
+end

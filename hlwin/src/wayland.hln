@@ -118,16 +118,18 @@ end
 struct WlMsgBuf
   data: StaticArray[U8, 4096]
   len: Usize
+  overflowed: Bool
 end
 
 @[nogc]
 def wl_msg_init() -> WlMsgBuf
-  WlMsgBuf.new(StaticArray[U8, 4096].zero(), 0)
+  WlMsgBuf.zero()
 end
 
 @[nogc]
 def wl_msg_u32(m: Ptr[WlMsgBuf], v: U32) -> Void
-  if m.len + 4 > 4096
+  if m.overflowed or m.len > 4096 or (4096 - m.len) < 4
+    m.overflowed = true
     return
   end
   wl_put_u32(&m.data[0], m.len, v)
@@ -136,14 +138,33 @@ end
 
 @[nogc]
 def wl_msg_str(m: Ptr[WlMsgBuf], s: Ptr[U8]) -> Void
-  slen = wl_cstr_len(s) + 1
+  if m.overflowed or m.len > 4096
+    m.overflowed = true
+    return
+  end
+  rem = 4096 - m.len
+  if rem < 8
+    m.overflowed = true
+    return
+  end
+  max_bytes = rem - 4
+  raw_len: Usize = 0
+  while raw_len < max_bytes and s[raw_len] != 0
+    raw_len += 1
+  end
+  if raw_len >= max_bytes
+    m.overflowed = true
+    return
+  end
+  slen = raw_len + 1
   padded = wl_align4(slen)
-  if m.len + 4 + padded > 4096
+  if padded > max_bytes
+    m.overflowed = true
     return
   end
   wl_msg_u32(m, slen.to_u32)
   i: Usize = 0
-  while i < slen - 1
+  while i < raw_len
     m.data[m.len + i] = s[i]
     i += 1
   end
@@ -156,6 +177,10 @@ end
 
 @[nogc]
 def wl_msg_begin(m: Ptr[WlMsgBuf], obj_id: U32, opcode: U16) -> Usize
+  if m.overflowed or m.len > 4096 or (4096 - m.len) < 8
+    m.overflowed = true
+    return m.len
+  end
   start = m.len
   wl_msg_u32(m, obj_id)
   wl_msg_u32(m, opcode.to_u32)
@@ -164,8 +189,20 @@ end
 
 @[nogc]
 def wl_msg_end(m: Ptr[WlMsgBuf], start: Usize, opcode: U16) -> Void
+  if m.overflowed or m.len > 4096 or start > m.len or (m.len - start) < 8 or start > 4088
+    m.overflowed = true
+    return
+  end
   sz = (m.len - start).to_u32
   wl_put_u32(&m.data[0], start + 4, (sz << 16) | opcode.to_u32)
+end
+
+@[nogc]
+def wl_send_msg(fd: I32, m: Ptr[WlMsgBuf], attach_fd: I32) -> Bool
+  if m.overflowed or m.len > 4096
+    return false
+  end
+  wl_send_raw(fd, &m.data[0], m.len, attach_fd)
 end
 
 @[nogc]
@@ -501,7 +538,9 @@ def wl_destroy_shm(w: Ptr[WlWindow]) -> Void
   p_opt = w.shm_ptr
   if p_opt != nil
     p: Ptr[U8] = p_opt
-    _ = wl_munmap(p, w.shm_size)
+    if w.shm_size > 0
+      _ = wl_munmap(p, w.shm_size)
+    end
     w.shm_ptr = nil
   end
   if w.shm_fd >= 0
@@ -514,9 +553,16 @@ end
 
 @[nogc]
 def wl_recreate_shm(w: Ptr[WlWindow], width: I32, height: I32) -> Bool
-  if width <= 0 or height <= 0
+  if width <= 0 or height <= 0 or !w.connected or w.fd < 0 or w.shm_id == 0
     return false
   end
+  stride64 = width.to_u64 * 4
+  slot64 = stride64 * height.to_u64
+  total64 = slot64 * 2
+  if total64 == 0 or total64 > 0x7FFFFFFF.to_u64
+    return false
+  end
+
   m = wl_msg_init()
   bi: Usize = 0
   while bi < 2
@@ -534,14 +580,14 @@ def wl_recreate_shm(w: Ptr[WlWindow], width: I32, height: I32) -> Bool
     w.shm_pool_id = 0
   end
   if m.len > 0
-    _ = wl_send_raw(w.fd, &m.data[0], m.len, -1)
+    _ = wl_send_msg(w.fd, &m, -1)
   end
 
   wl_destroy_shm(w)
 
   stride = width * 4
-  slot_bytes = (stride.to_usize) * (height.to_usize)
-  total_sz = slot_bytes * 2
+  slot_bytes = slot64.to_usize
+  total_sz = total64.to_usize
   mfd = wl_memfd_create("hlwin-shm", mfd_cloexec)
   if mfd < 0
     return false
@@ -579,7 +625,13 @@ def wl_recreate_shm(w: Ptr[WlWindow], width: I32, height: I32) -> Bool
   wl_msg_u32(&mp, pool_id)
   wl_msg_u32(&mp, total_sz.to_u32)
   wl_msg_end(&mp, sp, 0)
-  if !wl_send_raw(w.fd, &mp.data[0], mp.len, mfd)
+  if !wl_send_msg(w.fd, &mp, mfd)
+    wl_destroy_shm(w)
+    w.shm_pool_id = 0
+    w.buf_ids[0] = 0
+    w.buf_ids[1] = 0
+    w.buf_busy[0] = false
+    w.buf_busy[1] = false
     return false
   end
 
@@ -603,7 +655,16 @@ def wl_recreate_shm(w: Ptr[WlWindow], width: I32, height: I32) -> Bool
   wl_msg_u32(&mb, 1)
   wl_msg_end(&mb, s2, 0)
 
-  wl_send_raw(w.fd, &mb.data[0], mb.len, -1)
+  if !wl_send_msg(w.fd, &mb, -1)
+    wl_destroy_shm(w)
+    w.shm_pool_id = 0
+    w.buf_ids[0] = 0
+    w.buf_ids[1] = 0
+    w.buf_busy[0] = false
+    w.buf_busy[1] = false
+    return false
+  end
+  true
 end
 
 @[nogc]
@@ -623,7 +684,7 @@ def wl_apply_cursor_shape(w: Ptr[WlWindow], shape: CursorShape) -> Void
   wl_msg_u32(&m, w.pointer_enter_serial)
   wl_msg_u32(&m, win_cursor_wayland_shape(shape))
   wl_msg_end(&m, s, 1)
-  _ = wl_send_raw(w.fd, &m.data[0], m.len, -1)
+  _ = wl_send_msg(w.fd, &m, -1)
 end
 
 @[nogc]
@@ -644,6 +705,9 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
     end
     iface_ptr = &payload[8]
     iface_len = slen - 1
+    if iface_ptr[iface_len] != 0
+      return
+    end
     ver = wl_get_u32(payload, 8 + wl_align4(slen))
 
     bind_id: U32 = 0
@@ -690,7 +754,7 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
       wl_msg_u32(&m, bind_ver)
       wl_msg_u32(&m, bind_id)
       wl_msg_end(&m, s, 0)
-      _ = wl_send_raw(w.fd, &m.data[0], m.len, -1)
+      _ = wl_send_msg(w.fd, &m, -1)
     end
     return
   end
@@ -728,7 +792,7 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
     s = wl_msg_begin(&m, w.xdg_wm_base_id, 3)
     wl_msg_u32(&m, serial)
     wl_msg_end(&m, s, 3)
-    _ = wl_send_raw(w.fd, &m.data[0], m.len, -1)
+    _ = wl_send_msg(w.fd, &m, -1)
     return
   end
 
@@ -752,7 +816,7 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
     s = wl_msg_begin(&m, w.xdg_surface_id, 4)
     wl_msg_u32(&m, serial)
     wl_msg_end(&m, s, 4)
-    _ = wl_send_raw(w.fd, &m.data[0], m.len, -1)
+    _ = wl_send_msg(w.fd, &m, -1)
 
     if w.pending_width > 0 and w.pending_height > 0 and (w.pending_width != w.width or w.pending_height != w.height)
       _ = wl_recreate_shm(w, w.pending_width, w.pending_height)
@@ -777,7 +841,7 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
         wl_msg_u32(&m, w.pointer_id)
         wl_msg_end(&m, cs, 1)
       end
-      _ = wl_send_raw(w.fd, &m.data[0], m.len, -1)
+      _ = wl_send_msg(w.fd, &m, -1)
     end
     if (caps & 2) != 0 and w.keyboard_id == 0
       w.keyboard_id = wl_alloc_id(w)
@@ -785,7 +849,7 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
       s = wl_msg_begin(&m, w.seat_id, 1)
       wl_msg_u32(&m, w.keyboard_id)
       wl_msg_end(&m, s, 1)
-      _ = wl_send_raw(w.fd, &m.data[0], m.len, -1)
+      _ = wl_send_msg(w.fd, &m, -1)
     end
     return
   end
@@ -876,7 +940,7 @@ def wl_pump_events(w: Ptr[WlWindow], timeout_ms: I32) -> Bool
 
   if w.recv_len < 16384
     n = wl_recv(w.fd, &w.recv_buf[w.recv_len], 16384 - w.recv_len, msg_dontwait)
-    if n == 0
+    if n == 0 or (n < 0 and (pfd.revents & 0x0038) != 0)
       w.closed = true
       return false
     end
@@ -969,22 +1033,18 @@ def wl_window_open(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I32) ->
   s1 = wl_msg_begin(&m, wl_display_id, 0)
   wl_msg_u32(&m, sync_id)
   wl_msg_end(&m, s1, 0)
-  if !wl_send_raw(w.fd, &m.data[0], m.len, -1)
-    _ = wl_close(w.fd)
-    w.fd = -1
-    w.connected = false
+  if !wl_send_msg(w.fd, &m, -1)
+    wl_window_close(w)
     return false
   end
 
   spins: I32 = 0
-  while spins < 40 and (w.compositor_id == 0 or w.shm_id == 0 or w.xdg_wm_base_id == 0)
+  while spins < 40 and !w.closed and (w.compositor_id == 0 or w.shm_id == 0 or w.xdg_wm_base_id == 0)
     _ = wl_pump_events(w, 25)
     spins += 1
   end
-  if w.compositor_id == 0 or w.shm_id == 0 or w.xdg_wm_base_id == 0
-    _ = wl_close(w.fd)
-    w.fd = -1
-    w.connected = false
+  if w.closed or w.compositor_id == 0 or w.shm_id == 0 or w.xdg_wm_base_id == 0
+    wl_window_close(w)
     return false
   end
 
@@ -1025,11 +1085,13 @@ def wl_window_open(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I32) ->
   c5 = wl_msg_begin(&mc, w.surface_id, 6)
   wl_msg_end(&mc, c5, 6)
 
-  if !wl_send_raw(w.fd, &mc.data[0], mc.len, -1)
+  if !wl_send_msg(w.fd, &mc, -1)
+    wl_window_close(w)
     return false
   end
 
   if !wl_recreate_shm(w, width, height)
+    wl_window_close(w)
     return false
   end
 
@@ -1038,8 +1100,12 @@ def wl_window_open(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I32) ->
     _ = wl_pump_events(w, 25)
     c_spins += 1
   end
+  if w.closed
+    wl_window_close(w)
+    return false
+  end
   w.needs_redraw = true
-  !w.closed
+  true
 end
 
 @[nogc]
@@ -1100,7 +1166,7 @@ def wl_window_present(w: Ptr[WlWindow]) -> Bool
     w.back_idx = other
   end
   w.needs_redraw = false
-  wl_send_raw(w.fd, &m.data[0], m.len, -1)
+  wl_send_msg(w.fd, &m, -1)
 end
 
 @[nogc]

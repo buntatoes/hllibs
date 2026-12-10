@@ -1,0 +1,33 @@
+.TH HL_POOL 3 "December 2026" "H 0.1.0" "H Library Manual"
+.SH NAME
+hl_pool \- thread pool, synchronization primitives, and structured concurrency for H
+.SH SYNOPSIS
+.B hlpkg pin
+\fIhl_pool\fR | \fIhllibs\fR
+.PP
+\fBimport "hl_pool" as pool\fR
+.br
+\fBimport "hllibs/hl_pool" as pool\fR
+.SH DESCRIPTION
+.B hl_pool
+provides concurrency primitives and a worker thread pool written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It builds on \fIstd/thread\fR, \fIstd/sync\fR, and \fIstd/cpu\fR to provide \fBWaitGroup\fR, cyclic \fBBarrier\fR, \fBOnce\fR, writer-fair \fBRwLock\fR, \fBCancelToken\fR, \fBTaskScope\fR, and \fBThreadPool\fR.
+.SH MODULES
+.TP
+.B hl_pool
+Package module (\fIsrc/lib.hln\fR) exporting \fBWaitGroup\fR (\fBadd\fR, \fBdone\fR, \fBcount_value\fR, \fBwait\fR, \fBdestroy\fR), \fBBarrier\fR (\fBnew\fR, \fBparties\fR, \fBwait\fR, \fBdestroy\fR), \fBOnce\fR (\fBcall\fR, \fBis_done\fR, \fBstate_value\fR, \fBdestroy\fR), \fBRwLock\fR (\fBread_lock\fR, \fBtry_read_lock\fR, \fBread_unlock\fR, \fBwrite_lock\fR, \fBtry_write_lock\fR, \fBwrite_unlock\fR, \fBdestroy\fR), \fBCancelToken\fR (\fBnew\fR, \fBcancel\fR, \fBis_cancelled\fR, \fBreset\fR), \fBTaskScope\fR (\fBspawn\fR, \fBcancel\fR, \fBtoken\fR, \fBfail\fR, \fBerror\fR), \fBThreadPool\fR (\fBnew\fR, \fBsubmit\fR, \fBparallel_for\fR, \fBscope\fR, \fBwait_idle\fR, \fBworker_count\fR, \fBshutdown\fR), and \fBscope_with\fR.
+.SH INSTALL
+Pin as a dependency inside an H project (accepts \fBhl_pool\fR or \fBhl\-pool\fR):
+.PP
+.RS
+hlpkg pin hl_pool
+.br
+hlpkg sync \-\-locked
+.RE
+.PP
+Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hllibs/hl_pool"\fR, or pin a local checkout (\fBhlpkg pin ../hllibs/hl_pool\fR).
+.SH SEE ALSO
+.BR hllibs (3),
+.BR hlpkg (1),
+.BR h-lang (7)
+.SH BUGS
+For bugs, please email hlangdev@pm.me
