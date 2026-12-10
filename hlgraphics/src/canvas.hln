@@ -6,6 +6,8 @@
 # drop shadows, crisp inner glass highlights, anti-aliased circles/checkmarks,
 # FreeType / 8x8 text rendering, and headless PPM export.
 
+import "std/cpu" as cpu
+import "std/thread" as thread
 import "color"
 import "font8x8"
 import "font"
@@ -127,7 +129,25 @@ def canvas_pop_clip(c: Ptr[Canvas]) -> Void
 end
 
 @[nogc]
+def canvas_clear_rows(pixels: Ptr[U32], width: I32, stride: I32, col: Color, y_start: I32, y_end: I32) -> Void
+  px = color_to_argb(Color.new(col.r, col.g, col.b, 255))
+  y = y_start
+  while y < y_end
+    row_off = y * stride
+    x: I32 = 0
+    while x < width
+      pixels[(row_off + x).to_usize] = px
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
 def canvas_clear(c: Ptr[Canvas], col: Color) -> Void
+  if c.width <= 0 or c.height <= 0
+    return
+  end
   px = color_to_argb(Color.new(col.r, col.g, col.b, 255))
   total = c.width.to_usize * c.height.to_usize
   i: Usize = 0
@@ -137,28 +157,67 @@ def canvas_clear(c: Ptr[Canvas], col: Color) -> Void
   end
 end
 
+def canvas_clear_parallel(c: Ptr[Canvas], col: Color, threads: Usize = 0) -> Void
+  if c.width <= 0 or c.height <= 0
+    return
+  end
+  pixels = c.pixels
+  w = c.width
+  stride = c.stride
+  canvas_dispatch_rows(0, c.height, w, threads, fn(ys: I32, ye: I32) -> Void do
+      canvas_clear_rows(pixels, w, stride, col, ys, ye)
+    end)
+end
+
+@[nogc]
+def canvas_clear_gradient_rows(
+    pixels: Ptr[U32],
+    width: I32,
+    height: I32,
+    stride: I32,
+    top_col: Color,
+    bottom_col: Color,
+    y_start: I32,
+    y_end: I32
+  ) -> Void
+  denom = (height - 1).to_f32
+  if denom < 1.0.to_f32
+    denom = 1.0.to_f32
+  end
+  y = y_start
+  while y < y_end
+    t = y.to_f32 / denom
+    row_col = color_lerp(top_col, bottom_col, t)
+    px = color_to_argb(Color.new(row_col.r, row_col.g, row_col.b, 255))
+    row_off = y * stride
+    x: I32 = 0
+    while x < width
+      pixels[(row_off + x).to_usize] = px
+      x += 1
+    end
+    y += 1
+  end
+end
+
 @[nogc]
 def canvas_clear_gradient(c: Ptr[Canvas], top_col: Color, bottom_col: Color) -> Void
   if c.width <= 0 or c.height <= 0
     return
   end
-  denom = (c.height - 1).to_f32
-  if denom < 1.0.to_f32
-    denom = 1.0.to_f32
+  canvas_clear_gradient_rows(c.pixels, c.width, c.height, c.stride, top_col, bottom_col, 0, c.height)
+end
+
+def canvas_clear_gradient_parallel(c: Ptr[Canvas], top_col: Color, bottom_col: Color, threads: Usize = 0) -> Void
+  if c.width <= 0 or c.height <= 0
+    return
   end
-  y: I32 = 0
-  while y < c.height
-    t = y.to_f32 / denom
-    row_col = color_lerp(top_col, bottom_col, t)
-    px = color_to_argb(Color.new(row_col.r, row_col.g, row_col.b, 255))
-    row_off = y * c.stride
-    x: I32 = 0
-    while x < c.width
-      c.pixels[(row_off + x).to_usize] = px
-      x += 1
-    end
-    y += 1
-  end
+  pixels = c.pixels
+  w = c.width
+  h = c.height
+  stride = c.stride
+  canvas_dispatch_rows(0, h, w, threads, fn(ys: I32, ye: I32) -> Void do
+      canvas_clear_gradient_rows(pixels, w, h, stride, top_col, bottom_col, ys, ye)
+    end)
 end
 
 @[nogc]
@@ -180,6 +239,31 @@ def canvas_blend_pixel(c: Ptr[Canvas], x: I32, y: I32, col: Color, alpha: U8) ->
 end
 
 @[nogc]
+def canvas_fill_rect_rows(pixels: Ptr[U32], stride: I32, vis: Rect, col: Color, y_start: I32, y_end: I32) -> Void
+  solid = col.a == 255
+  solid_px = color_to_argb(col)
+  y = y_start
+  x_end = vis.x + vis.w
+  while y < y_end
+    row_off = y * stride
+    x = vis.x
+    if solid
+      while x < x_end
+        pixels[(row_off + x).to_usize] = solid_px
+        x += 1
+      end
+    else
+      while x < x_end
+        idx = (row_off + x).to_usize
+        pixels[idx] = blend_argb_over(pixels[idx], col, col.a)
+        x += 1
+      end
+    end
+    y += 1
+  end
+end
+
+@[nogc]
 def canvas_fill_rect(c: Ptr[Canvas], r: Rect, col: Color) -> Void
   if col.a == 0 or r.w <= 0 or r.h <= 0
     return
@@ -188,28 +272,22 @@ def canvas_fill_rect(c: Ptr[Canvas], r: Rect, col: Color) -> Void
   if vis.w <= 0 or vis.h <= 0
     return
   end
-  solid = col.a == 255
-  solid_px = color_to_argb(col)
-  y = vis.y
-  y_end = vis.y + vis.h
-  x_end = vis.x + vis.w
-  while y < y_end
-    row_off = y * c.stride
-    x = vis.x
-    if solid
-      while x < x_end
-        c.pixels[(row_off + x).to_usize] = solid_px
-        x += 1
-      end
-    else
-      while x < x_end
-        idx = (row_off + x).to_usize
-        c.pixels[idx] = blend_argb_over(c.pixels[idx], col, col.a)
-        x += 1
-      end
-    end
-    y += 1
+  canvas_fill_rect_rows(c.pixels, c.stride, vis, col, vis.y, vis.y + vis.h)
+end
+
+def canvas_fill_rect_parallel(c: Ptr[Canvas], r: Rect, col: Color, threads: Usize = 0) -> Void
+  if col.a == 0 or r.w <= 0 or r.h <= 0
+    return
   end
+  vis = rect_intersect(r, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+  pixels = c.pixels
+  stride = c.stride
+  canvas_dispatch_rows(vis.y, vis.y + vis.h, vis.w, threads, fn(ys: I32, ye: I32) -> Void do
+      canvas_fill_rect_rows(pixels, stride, vis, col, ys, ye)
+    end)
 end
 
 @[nogc]
@@ -244,21 +322,7 @@ def sdf_rounded_box(px: F32, py: F32, cx: F32, cy: F32, hx: F32, hy: F32, rad: F
 end
 
 @[nogc]
-def canvas_fill_rounded_rect(
-  c: Ptr[Canvas],
-  r: Rect,
-  radius: I32,
-  fill: Color,
-  border_w: I32,
-  border_col: Color
-) -> Void
-  if r.w <= 0 or r.h <= 0
-    return
-  end
-  vis = rect_intersect(r, canvas_clip(c))
-  if vis.w <= 0 or vis.h <= 0
-    return
-  end
+def clamp_rounded_radius(r: Rect, radius: I32) -> I32
   rad_i = radius
   if rad_i < 0
     rad_i = 0
@@ -270,7 +334,22 @@ def canvas_fill_rounded_rect(
   if rad_i > max_rad
     rad_i = max_rad
   end
+  rad_i
+end
 
+@[nogc]
+def canvas_fill_rounded_rect_rows(
+    pixels: Ptr[U32],
+    stride: I32,
+    r: Rect,
+    vis: Rect,
+    rad_i: I32,
+    fill: Color,
+    border_w: I32,
+    border_col: Color,
+    y_start: I32,
+    y_end: I32
+  ) -> Void
   cx = r.x.to_f32 + r.w.to_f32 * 0.5.to_f32
   cy = r.y.to_f32 + r.h.to_f32 * 0.5.to_f32
   hx = r.w.to_f32 * 0.5.to_f32
@@ -286,28 +365,27 @@ def canvas_fill_rounded_rect(
   in_x0 = r.x + border_w
   in_x1 = r.x + r.w - border_w
 
-  y = vis.y
-  y_end = vis.y + vis.h
+  y = y_start
   x_end = vis.x + vis.w
   while y < y_end
-    row_off = y * c.stride
+    row_off = y * stride
     if y >= mid_y0 and y < mid_y1
       # Straight middle scanline: zero SDF math needed
       x = vis.x
       while x < x_end
         if border_w > 0 and border_col.a > 0 and (x < in_x0 or x >= in_x1)
           if solid_bdr
-            c.pixels[(row_off + x).to_usize] = solid_bdr_px
+            pixels[(row_off + x).to_usize] = solid_bdr_px
           else
             idx = (row_off + x).to_usize
-            c.pixels[idx] = blend_argb_over(c.pixels[idx], border_col, border_col.a)
+            pixels[idx] = blend_argb_over(pixels[idx], border_col, border_col.a)
           end
         elsif fill.a > 0
           if solid_fill
-            c.pixels[(row_off + x).to_usize] = solid_fill_px
+            pixels[(row_off + x).to_usize] = solid_fill_px
           else
             idx = (row_off + x).to_usize
-            c.pixels[idx] = blend_argb_over(c.pixels[idx], fill, fill.a)
+            pixels[idx] = blend_argb_over(pixels[idx], fill, fill.a)
           end
         end
         x += 1
@@ -332,7 +410,7 @@ def canvas_fill_rounded_rect(
           if col.a > 0
             a_eff = (col.a.to_f32 * cov + 0.5.to_f32).to_u8
             idx = (row_off + x).to_usize
-            c.pixels[idx] = blend_argb_over(c.pixels[idx], col, a_eff)
+            pixels[idx] = blend_argb_over(pixels[idx], col, a_eff)
           end
         end
         x += 1
@@ -342,20 +420,15 @@ def canvas_fill_rounded_rect(
   end
 end
 
-# Rounded rectangle with linear gradient fill (horizontal=true for left->right,
-# false for top->bottom), optional outer border, and optional crisp 1px top highlight.
 @[nogc]
-def canvas_fill_rounded_gradient(
-  c: Ptr[Canvas],
-  r: Rect,
-  radius: I32,
-  col_a: Color,
-  col_b: Color,
-  horizontal: Bool,
-  border_w: I32,
-  border_col: Color,
-  top_highlight: Color
-) -> Void
+def canvas_fill_rounded_rect(
+    c: Ptr[Canvas],
+    r: Rect,
+    radius: I32,
+    fill: Color,
+    border_w: I32,
+    border_col: Color
+  ) -> Void
   if r.w <= 0 or r.h <= 0
     return
   end
@@ -363,18 +436,52 @@ def canvas_fill_rounded_gradient(
   if vis.w <= 0 or vis.h <= 0
     return
   end
-  rad_i = radius
-  if rad_i < 0
-    rad_i = 0
-  end
-  max_rad = r.w / 2
-  if (r.h / 2) < max_rad
-    max_rad = r.h / 2
-  end
-  if rad_i > max_rad
-    rad_i = max_rad
-  end
+  rad_i = clamp_rounded_radius(r, radius)
+  canvas_fill_rounded_rect_rows(c.pixels, c.stride, r, vis, rad_i, fill, border_w, border_col, vis.y, vis.y + vis.h)
+end
 
+def canvas_fill_rounded_rect_parallel(
+    c: Ptr[Canvas],
+    r: Rect,
+    radius: I32,
+    fill: Color,
+    border_w: I32,
+    border_col: Color,
+    threads: Usize = 0
+  ) -> Void
+  if r.w <= 0 or r.h <= 0
+    return
+  end
+  vis = rect_intersect(r, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+  rad_i = clamp_rounded_radius(r, radius)
+  pixels = c.pixels
+  stride = c.stride
+  canvas_dispatch_rows(vis.y, vis.y + vis.h, vis.w, threads, fn(ys: I32, ye: I32) -> Void do
+      canvas_fill_rounded_rect_rows(pixels, stride, r, vis, rad_i, fill, border_w, border_col, ys, ye)
+    end)
+end
+
+# Rounded rectangle with linear gradient fill (horizontal=true for left->right,
+# false for top->bottom), optional outer border, and optional crisp 1px top highlight.
+@[nogc]
+def canvas_fill_rounded_gradient_rows(
+    pixels: Ptr[U32],
+    stride: I32,
+    r: Rect,
+    vis: Rect,
+    rad_i: I32,
+    col_a: Color,
+    col_b: Color,
+    horizontal: Bool,
+    border_w: I32,
+    border_col: Color,
+    top_highlight: Color,
+    y_start: I32,
+    y_end: I32
+  ) -> Void
   cx = r.x.to_f32 + r.w.to_f32 * 0.5.to_f32
   cy = r.y.to_f32 + r.h.to_f32 * 0.5.to_f32
   hx = r.w.to_f32 * 0.5.to_f32
@@ -390,11 +497,10 @@ def canvas_fill_rounded_gradient(
   solid_bdr = border_w > 0 and border_col.a == 255
   solid_bdr_px = color_to_argb(border_col)
 
-  y = vis.y
-  y_end = vis.y + vis.h
+  y = y_start
   x_end = vis.x + vis.w
   while y < y_end
-    row_off = y * c.stride
+    row_off = y * stride
     tv = (y - r.y).to_f32 * inv_h
     row_fill = color_lerp(col_a, col_b, tv)
     is_top_line = (y == r.y + border_w) and top_highlight.a > 0
@@ -406,13 +512,13 @@ def canvas_fill_rounded_gradient(
         while x < x_end
           if border_w > 0 and border_col.a > 0 and (x < in_x0 or x >= in_x1)
             if solid_bdr
-              c.pixels[(row_off + x).to_usize] = solid_bdr_px
+              pixels[(row_off + x).to_usize] = solid_bdr_px
             else
               idx = (row_off + x).to_usize
-              c.pixels[idx] = blend_argb_over(c.pixels[idx], border_col, border_col.a)
+              pixels[idx] = blend_argb_over(pixels[idx], border_col, border_col.a)
             end
           else
-            c.pixels[(row_off + x).to_usize] = row_px
+            pixels[(row_off + x).to_usize] = row_px
           end
           x += 1
         end
@@ -421,10 +527,10 @@ def canvas_fill_rounded_gradient(
         while x < x_end
           if border_w > 0 and border_col.a > 0 and (x < in_x0 or x >= in_x1)
             if solid_bdr
-              c.pixels[(row_off + x).to_usize] = solid_bdr_px
+              pixels[(row_off + x).to_usize] = solid_bdr_px
             else
               idx = (row_off + x).to_usize
-              c.pixels[idx] = blend_argb_over(c.pixels[idx], border_col, border_col.a)
+              pixels[idx] = blend_argb_over(pixels[idx], border_col, border_col.a)
             end
           else
             col = row_fill
@@ -432,10 +538,10 @@ def canvas_fill_rounded_gradient(
               col = color_lerp(col_a, col_b, (x - r.x).to_f32 * inv_w)
             end
             if col.a == 255
-              c.pixels[(row_off + x).to_usize] = color_to_argb(col)
+              pixels[(row_off + x).to_usize] = color_to_argb(col)
             elsif col.a > 0
               idx = (row_off + x).to_usize
-              c.pixels[idx] = blend_argb_over(c.pixels[idx], col, col.a)
+              pixels[idx] = blend_argb_over(pixels[idx], col, col.a)
             end
           end
           x += 1
@@ -466,10 +572,10 @@ def canvas_fill_rounded_gradient(
           if col.a > 0
             a_eff = (col.a.to_f32 * cov + 0.5.to_f32).to_u8
             idx = (row_off + x).to_usize
-            c.pixels[idx] = blend_argb_over(c.pixels[idx], col, a_eff)
+            pixels[idx] = blend_argb_over(pixels[idx], col, a_eff)
             if !in_border and is_top_line
               ha = (top_highlight.a.to_f32 * cov + 0.5.to_f32).to_u8
-              c.pixels[idx] = blend_argb_over(c.pixels[idx], top_highlight, ha)
+              pixels[idx] = blend_argb_over(pixels[idx], top_highlight, ha)
             end
           end
         end
@@ -480,21 +586,74 @@ def canvas_fill_rounded_gradient(
   end
 end
 
-# Soft feathered SDF drop shadow behind a rounded card.
 @[nogc]
-def canvas_fill_shadow(c: Ptr[Canvas], r: Rect, radius: I32, blur: I32, offset_y: I32, col: Color) -> Void
-  if col.a == 0 or r.w <= 0 or r.h <= 0
+def canvas_fill_rounded_gradient(
+    c: Ptr[Canvas],
+    r: Rect,
+    radius: I32,
+    col_a: Color,
+    col_b: Color,
+    horizontal: Bool,
+    border_w: I32,
+    border_col: Color,
+    top_highlight: Color
+  ) -> Void
+  if r.w <= 0 or r.h <= 0
     return
   end
-  pad = blur
-  if pad < 2
-    pad = 2
-  end
-  box = Rect.new(r.x - pad, r.y + offset_y - pad / 2, r.w + pad * 2, r.h + pad * 2)
-  vis = rect_intersect(box, canvas_clip(c))
+  vis = rect_intersect(r, canvas_clip(c))
   if vis.w <= 0 or vis.h <= 0
     return
   end
+  rad_i = clamp_rounded_radius(r, radius)
+  canvas_fill_rounded_gradient_rows(
+    c.pixels, c.stride, r, vis, rad_i, col_a, col_b, horizontal, border_w, border_col, top_highlight, vis.y, vis.y + vis.h
+  )
+end
+
+def canvas_fill_rounded_gradient_parallel(
+    c: Ptr[Canvas],
+    r: Rect,
+    radius: I32,
+    col_a: Color,
+    col_b: Color,
+    horizontal: Bool,
+    border_w: I32,
+    border_col: Color,
+    top_highlight: Color,
+    threads: Usize = 0
+  ) -> Void
+  if r.w <= 0 or r.h <= 0
+    return
+  end
+  vis = rect_intersect(r, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+  rad_i = clamp_rounded_radius(r, radius)
+  pixels = c.pixels
+  stride = c.stride
+  canvas_dispatch_rows(vis.y, vis.y + vis.h, vis.w, threads, fn(ys: I32, ye: I32) -> Void do
+      canvas_fill_rounded_gradient_rows(
+        pixels, stride, r, vis, rad_i, col_a, col_b, horizontal, border_w, border_col, top_highlight, ys, ye
+      )
+    end)
+end
+
+# Soft feathered SDF drop shadow behind a rounded card.
+@[nogc]
+def canvas_fill_shadow_rows(
+    pixels: Ptr[U32],
+    stride: I32,
+    r: Rect,
+    vis: Rect,
+    radius: I32,
+    pad: I32,
+    offset_y: I32,
+    col: Color,
+    y_start: I32,
+    y_end: I32
+  ) -> Void
   cx = r.x.to_f32 + r.w.to_f32 * 0.5.to_f32
   cy = (r.y + offset_y).to_f32 + r.h.to_f32 * 0.5.to_f32
   hx = r.w.to_f32 * 0.5.to_f32
@@ -508,12 +667,11 @@ def canvas_fill_shadow(c: Ptr[Canvas], r: Rect, radius: I32, blur: I32, offset_y
   skip_y0 = r.y + radius + 1
   skip_y1 = r.y + r.h - radius - 1
 
-  y = vis.y
-  y_end = vis.y + vis.h
+  y = y_start
   x_end = vis.x + vis.w
   while y < y_end
     py = y.to_f32 + 0.5.to_f32
-    row_off = y * c.stride
+    row_off = y * stride
     in_skip_y = (y >= skip_y0 and y < skip_y1 and skip_x1 > skip_x0)
     x = vis.x
     while x < x_end
@@ -532,8 +690,95 @@ def canvas_fill_shadow(c: Ptr[Canvas], r: Rect, radius: I32, blur: I32, offset_y
         a_eff = (col.a.to_f32 * t + 0.5.to_f32).to_u8
         if a_eff > 0
           idx = (row_off + x).to_usize
-          c.pixels[idx] = blend_argb_over(c.pixels[idx], col, a_eff)
+          pixels[idx] = blend_argb_over(pixels[idx], col, a_eff)
         end
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def canvas_fill_shadow(c: Ptr[Canvas], r: Rect, radius: I32, blur: I32, offset_y: I32, col: Color) -> Void
+  if col.a == 0 or r.w <= 0 or r.h <= 0
+    return
+  end
+  pad = blur
+  if pad < 2
+    pad = 2
+  end
+  box = Rect.new(r.x - pad, r.y + offset_y - pad / 2, r.w + pad * 2, r.h + pad * 2)
+  vis = rect_intersect(box, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+  canvas_fill_shadow_rows(c.pixels, c.stride, r, vis, radius, pad, offset_y, col, vis.y, vis.y + vis.h)
+end
+
+def canvas_fill_shadow_parallel(
+    c: Ptr[Canvas],
+    r: Rect,
+    radius: I32,
+    blur: I32,
+    offset_y: I32,
+    col: Color,
+    threads: Usize = 0
+  ) -> Void
+  if col.a == 0 or r.w <= 0 or r.h <= 0
+    return
+  end
+  pad = blur
+  if pad < 2
+    pad = 2
+  end
+  box = Rect.new(r.x - pad, r.y + offset_y - pad / 2, r.w + pad * 2, r.h + pad * 2)
+  vis = rect_intersect(box, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+  pixels = c.pixels
+  stride = c.stride
+  canvas_dispatch_rows(vis.y, vis.y + vis.h, vis.w, threads, fn(ys: I32, ye: I32) -> Void do
+      canvas_fill_shadow_rows(pixels, stride, r, vis, radius, pad, offset_y, col, ys, ye)
+    end)
+end
+
+@[nogc]
+def canvas_fill_circle_rows(
+    pixels: Ptr[U32],
+    stride: I32,
+    cx: I32,
+    cy: I32,
+    radius: I32,
+    vis: Rect,
+    col: Color,
+    y_start: I32,
+    y_end: I32
+  ) -> Void
+  f_cx = cx.to_f32 + 0.5.to_f32
+  f_cy = cy.to_f32 + 0.5.to_f32
+  f_r = radius.to_f32
+  y = y_start
+  x_end = vis.x + vis.w
+  while y < y_end
+    dy = (y.to_f32 + 0.5.to_f32) - f_cy
+    row_off = y * stride
+    x = vis.x
+    while x < x_end
+      dx = (x.to_f32 + 0.5.to_f32) - f_cx
+      dist = fast_sqrt_f32(dx * dx + dy * dy)
+      d = dist - f_r
+      if d < 0.75.to_f32
+        cov = 0.75.to_f32 - d
+        if cov > 1.0.to_f32
+          cov = 1.0.to_f32
+        elsif cov < 0.0.to_f32
+          cov = 0.0.to_f32
+        end
+        a_eff = (col.a.to_f32 * cov + 0.5.to_f32).to_u8
+        idx = (row_off + x).to_usize
+        pixels[idx] = blend_argb_over(pixels[idx], col, a_eff)
       end
       x += 1
     end
@@ -551,35 +796,30 @@ def canvas_fill_circle(c: Ptr[Canvas], cx: I32, cy: I32, radius: I32, col: Color
   if vis.w <= 0 or vis.h <= 0
     return
   end
-  f_cx = cx.to_f32 + 0.5.to_f32
-  f_cy = cy.to_f32 + 0.5.to_f32
-  f_r = radius.to_f32
-  y = vis.y
-  y_end = vis.y + vis.h
-  x_end = vis.x + vis.w
-  while y < y_end
-    dy = (y.to_f32 + 0.5.to_f32) - f_cy
-    row_off = y * c.stride
-    x = vis.x
-    while x < x_end
-      dx = (x.to_f32 + 0.5.to_f32) - f_cx
-      dist = fast_sqrt_f32(dx * dx + dy * dy)
-      d = dist - f_r
-      if d < 0.75.to_f32
-        cov = 0.75.to_f32 - d
-        if cov > 1.0.to_f32
-          cov = 1.0.to_f32
-        elsif cov < 0.0.to_f32
-          cov = 0.0.to_f32
-        end
-        a_eff = (col.a.to_f32 * cov + 0.5.to_f32).to_u8
-        idx = (row_off + x).to_usize
-        c.pixels[idx] = blend_argb_over(c.pixels[idx], col, a_eff)
-      end
-      x += 1
-    end
-    y += 1
+  canvas_fill_circle_rows(c.pixels, c.stride, cx, cy, radius, vis, col, vis.y, vis.y + vis.h)
+end
+
+def canvas_fill_circle_parallel(
+    c: Ptr[Canvas],
+    cx: I32,
+    cy: I32,
+    radius: I32,
+    col: Color,
+    threads: Usize = 0
+  ) -> Void
+  if radius <= 0 or col.a == 0
+    return
   end
+  box = Rect.new(cx - radius - 1, cy - radius - 1, radius * 2 + 2, radius * 2 + 2)
+  vis = rect_intersect(box, canvas_clip(c))
+  if vis.w <= 0 or vis.h <= 0
+    return
+  end
+  pixels = c.pixels
+  stride = c.stride
+  canvas_dispatch_rows(vis.y, vis.y + vis.h, vis.w, threads, fn(ys: I32, ye: I32) -> Void do
+      canvas_fill_circle_rows(pixels, stride, cx, cy, radius, vis, col, ys, ye)
+    end)
 end
 
 # Anti-aliased line segment using distance-to-segment SDF.
@@ -668,15 +908,15 @@ end
 
 @[nogc]
 def canvas_draw_text_raw_px(
-  c: Ptr[Canvas],
-  x: I32,
-  y: I32,
-  ptr: Ptr[U8],
-  len: Usize,
-  px_size: I32,
-  bold: Bool,
-  col: Color
-) -> Void
+    c: Ptr[Canvas],
+    x: I32,
+    y: I32,
+    ptr: Ptr[U8],
+    len: Usize,
+    px_size: I32,
+    bold: Bool,
+    col: Color
+  ) -> Void
   clip = canvas_clip(c)
   font_draw_raw(c.font, c.pixels, c.stride, clip.x, clip.y, clip.w, clip.h, x, y, ptr, len, px_size, bold, col)
 end
@@ -740,4 +980,79 @@ def canvas_save_ppm(c: Ptr[Canvas], path: String) -> Bool
     y += 1
   end
   true
+end
+
+def resolve_canvas_workers(row_count: I32, col_count: I32, threads: Usize) -> Usize
+  if row_count <= 1 or col_count <= 0 or threads == 1
+    return 1
+  end
+  rows_u = row_count.to_usize
+  nw = threads
+  if nw == 0
+    if row_count < 4 or rows_u.to_u64 * col_count.to_u64 < 16384
+      return 1
+    end
+    nw = cpu.logical_count().to_usize
+    if nw > 16
+      nw = 16
+    end
+  end
+  if nw < 2
+    return 1
+  end
+  if nw > rows_u
+    return rows_u
+  end
+  nw
+end
+
+def canvas_dispatch_rows(
+    y0: I32,
+    y1: I32,
+    col_count: I32,
+    threads: Usize,
+    work: Fn(I32, I32) -> Void
+  ) -> Void
+  total_rows = y1 - y0
+  if total_rows <= 0 or col_count <= 0
+    return
+  end
+  nw = resolve_canvas_workers(total_rows, col_count, threads)
+  if nw <= 1
+    work(y0, y1)
+    return
+  end
+  rows_u = total_rows.to_usize
+  per = rows_u / nw
+  rem = rows_u % nw
+  workers = Array[Thread].new()
+  cur = y0
+  wi: Usize = 0
+  while wi < nw
+    cnt = per
+    if wi < rem
+      cnt += 1
+    end
+    rs = cur
+    re = cur + cnt.to_i32
+    cur = re
+    if wi + 1 < nw
+      th = thread.spawn(fn() -> Void do
+          work(rs, re)
+        end)
+      if th.handle == 0
+        work(rs, re)
+      else
+        workers.push(th)
+      end
+    else
+      work(rs, re)
+    end
+    wi += 1
+  end
+  ti: Usize = 0
+  while ti < workers.len
+    _ = workers[ti].join()
+    ti += 1
+  end
 end

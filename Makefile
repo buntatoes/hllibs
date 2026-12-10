@@ -1,5 +1,6 @@
 PACKAGES := hlev hlwin hlgraphics hlgui hlshaders hltensor hl_zip hl_zbench \
-            hl_crypto hl_cli hl_datetime hl_yaml hl_image hl_sqlite hl_ws hl_linalg
+            hl_crypto hl_cli hl_datetime hl_yaml hl_image hl_sqlite hl_ws hl_linalg \
+            hl_pool
 
 .PHONY: all test test-c clean
 

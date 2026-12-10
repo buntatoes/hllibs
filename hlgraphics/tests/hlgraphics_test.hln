@@ -201,3 +201,152 @@ def test_3d_vulkan_gpu_and_cpu_zbuffer_pixel_readback() -> Void
     t.assert(vk_lit > 2000, "vk3d gpu rendered lit torus pixels")
   end
 end
+
+def test_3d_cpu_viewport_canvas_oob_clipping() -> Void
+  cw: I32 = 32
+  ch: I32 = 32
+  cstride: I32 = 48
+  pad: Usize = 512
+  fb_len = (ch * cstride).to_usize
+  total_u32 = pad + fb_len + pad
+  raw = t_calloc(total_u32, 4)
+  t.assert(raw != nil, "alloc canary fb")
+  defer t_free(raw)
+
+  buf = bitcast[Ptr[U32]](raw)
+  canary: U32 = 0xCAFEBABE.to_u32
+  bg = rgb(10, 15, 25)
+  bg_px = color_to_argb(bg)
+
+  # Fill entire backing buffer (leading pad + canvas + stride padding + trailing pad) with canary
+  i: Usize = 0
+  while i < total_u32
+    buf[i] = canary
+    i += 1
+  end
+
+  mesh = mesh3d_empty()
+  t.assert(mesh3d_init(&mesh, 4096, 4096), "cube mesh init")
+  defer mesh3d_destroy(&mesh)
+  mesh3d_build(&mesh, MeshKind.cube)
+
+  pc = build_push_constants_3d(
+    0.4.to_f32, 0.35.to_f32, 0.0.to_f32,
+    2.2.to_f32, 1.0.to_f32, 0.7.to_f32,
+    0.25.to_f32, 0.6.to_f32, 0.4.to_f32, 0.0.to_f32
+  )
+
+  cpu = cpu3d_empty()
+  defer cpu3d_destroy(&cpu)
+
+  fb_ptr = &buf[pad]
+  c = canvas_init(fb_ptr, cw, ch)
+  c.stride = cstride
+
+  # 1. Negative vp.x/vp.y + overhanging right/bottom
+  vp_neg = Rect.new(-12, -8, 48, 44)
+  t.assert(cpu3d_render(&cpu, &mesh, &pc, bg, bg, true, &c, vp_neg), "negative/overhanging vp succeeds")
+
+  lit1: Usize = 0
+  bad_canary: Usize = 0
+  k: Usize = 0
+  while k < pad
+    if buf[k] != canary or buf[pad + fb_len + k] != canary
+      bad_canary += 1
+    end
+    k += 1
+  end
+  y: I32 = 0
+  while y < ch
+    x: I32 = 0
+    while x < cstride
+      px = fb_ptr[(y * cstride + x).to_usize]
+      if x >= cw
+        if px != canary
+          bad_canary += 1
+        end
+      elsif px != canary and px != bg_px
+        lit1 += 1
+      end
+      x += 1
+    end
+    y += 1
+  end
+  t.assert_eq(bad_canary, 0.to_usize, "no OOB or stride-pad writes for negative overhanging vp")
+  t.assert(lit1 > 50, "visible portion inside canvas rendered")
+
+  # 2. Reset canvas + test bottom-right partial overhang
+  i = 0
+  while i < total_u32
+    buf[i] = canary
+    i += 1
+  end
+  vp_br = Rect.new(16, 18, 40, 40)
+  t.assert(cpu3d_render(&cpu, &mesh, &pc, bg, bg, true, &c, vp_br), "bottom-right overhanging vp succeeds")
+  bad_outside: Usize = 0
+  k = 0
+  while k < pad
+    if buf[k] != canary or buf[pad + fb_len + k] != canary
+      bad_outside += 1
+    end
+    k += 1
+  end
+  y = 0
+  while y < ch
+    x: I32 = 0
+    while x < cstride
+      px = fb_ptr[(y * cstride + x).to_usize]
+      if x < 16 or x >= cw or y < 18
+        if px != canary
+          bad_outside += 1
+        end
+      end
+      x += 1
+    end
+    y += 1
+  end
+  t.assert_eq(bad_outside, 0.to_usize, "no writes outside clipped [16..32)x[18..32) region")
+
+  # 3. Completely off-canvas viewports must write zero pixels
+  i = 0
+  while i < total_u32
+    buf[i] = canary
+    i += 1
+  end
+  t.assert(cpu3d_render(&cpu, &mesh, &pc, bg, bg, true, &c, Rect.new(-80, -80, 32, 32)), "offscreen top-left safe")
+  t.assert(cpu3d_render(&cpu, &mesh, &pc, bg, bg, true, &c, Rect.new(100, 100, 32, 32)), "offscreen bottom-right safe")
+  touched: Usize = 0
+  i = 0
+  while i < total_u32
+    if buf[i] != canary
+      touched += 1
+    end
+    i += 1
+  end
+  t.assert_eq(touched, 0.to_usize, "completely offscreen vp touches zero pixels")
+
+  # 4. Non-positive canvas width/height/stride or stride < width must cleanly return false
+  c_bad_w = canvas_init(fb_ptr, 0, ch)
+  t.assert(!cpu3d_render(&cpu, &mesh, &pc, bg, bg, false, &c_bad_w, Rect.new(0, 0, 16, 16)), "width=0 rejected")
+  c_bad_h = canvas_init(fb_ptr, cw, -1)
+  t.assert(!cpu3d_render(&cpu, &mesh, &pc, bg, bg, false, &c_bad_h, Rect.new(0, 0, 16, 16)), "height<0 rejected")
+  c_bad_s = canvas_init(fb_ptr, cw, ch)
+  c_bad_s.stride = 0
+  t.assert(!cpu3d_render(&cpu, &mesh, &pc, bg, bg, false, &c_bad_s, Rect.new(0, 0, 16, 16)), "stride=0 rejected")
+  c_bad_s2 = canvas_init(fb_ptr, cw, ch)
+  c_bad_s2.stride = -4
+  t.assert(!cpu3d_render(&cpu, &mesh, &pc, bg, bg, false, &c_bad_s2, Rect.new(0, 0, 16, 16)), "stride<0 rejected")
+  c_bad_s3 = canvas_init(fb_ptr, cw, ch)
+  c_bad_s3.stride = 16
+  t.assert(!cpu3d_render(&cpu, &mesh, &pc, bg, bg, false, &c_bad_s3, Rect.new(0, 0, 16, 16)), "stride<width rejected")
+
+  touched = 0
+  i = 0
+  while i < total_u32
+    if buf[i] != canary
+      touched += 1
+    end
+    i += 1
+  end
+  t.assert_eq(touched, 0.to_usize, "rejected canvases touch zero pixels")
+end

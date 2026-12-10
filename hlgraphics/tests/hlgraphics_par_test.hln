@@ -1,0 +1,184 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Bit-exact pixel parity tests for parallel 2D Canvas row operations in hlgraphics.
+
+import "std/test" as t
+import "color"
+import "canvas"
+
+extern "C" def tp_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def tp_free(ptr: Ptr[U8]?) -> Void = "free"
+
+def buffers_equal_u32(a: Ptr[U32], b: Ptr[U32], count: Usize) -> Bool
+  i: Usize = 0
+  while i < count
+    if a[i] != b[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def test_parallel_clear_and_gradient_parity() -> Void
+  w: I32 = 257
+  h: I32 = 179
+  n = (w * h).to_usize
+
+  raw_seq = tp_calloc(n, 4)
+  raw_par = tp_calloc(n, 4)
+  t.assert(raw_seq != nil and raw_par != nil, "alloc clear parity buffers")
+  defer tp_free(raw_seq)
+  defer tp_free(raw_par)
+
+  p_seq = bitcast[Ptr[U32]](raw_seq)
+  p_par = bitcast[Ptr[U32]](raw_par)
+  cs = canvas_init(p_seq, w, h)
+  cp = canvas_init(p_par, w, h)
+
+  canvas_clear(&cs, rgba(18, 34, 56, 200))
+  canvas_clear_parallel(&cp, rgba(18, 34, 56, 200), 4)
+  t.assert(buffers_equal_u32(p_seq, p_par, n), "canvas_clear_parallel matches canvas_clear")
+
+  canvas_clear_gradient(&cs, rgb(12, 48, 120), rgb(210, 80, 40))
+  canvas_clear_gradient_parallel(&cp, rgb(12, 48, 120), rgb(210, 80, 40), 0)
+  t.assert(buffers_equal_u32(p_seq, p_par, n), "canvas_clear_gradient_parallel auto matches sequential")
+
+  canvas_clear_gradient_parallel(&cp, rgb(12, 48, 120), rgb(210, 80, 40), 5)
+  t.assert(buffers_equal_u32(p_seq, p_par, n), "canvas_clear_gradient_parallel 5-thread matches sequential")
+
+  # Small height with threads > height
+  sw: I32 = 37
+  sh: I32 = 7
+  sn = (sw * sh).to_usize
+  s_seq = tp_calloc(sn, 4)
+  s_par = tp_calloc(sn, 4)
+  t.assert(s_seq != nil and s_par != nil, "alloc small gradient parity buffers")
+  defer tp_free(s_seq)
+  defer tp_free(s_par)
+
+  ps_s = bitcast[Ptr[U32]](s_seq)
+  ps_p = bitcast[Ptr[U32]](s_par)
+  cs2 = canvas_init(ps_s, sw, sh)
+  cp2 = canvas_init(ps_p, sw, sh)
+  canvas_clear_gradient(&cs2, rgb(255, 0, 100), rgb(0, 200, 255))
+  canvas_clear_gradient_parallel(&cp2, rgb(255, 0, 100), rgb(0, 200, 255), 16)
+  t.assert(buffers_equal_u32(ps_s, ps_p, sn), "small canvas_clear_gradient_parallel threads > height exact")
+end
+
+def test_parallel_rect_rounded_gradient_shadow_and_circle_parity() -> Void
+  w: I32 = 320
+  h: I32 = 220
+  n = (w * h).to_usize
+
+  raw_seq = tp_calloc(n, 4)
+  raw_par = tp_calloc(n, 4)
+  t.assert(raw_seq != nil and raw_par != nil, "alloc 320x220 parity buffers")
+  defer tp_free(raw_seq)
+  defer tp_free(raw_par)
+
+  p_seq = bitcast[Ptr[U32]](raw_seq)
+  p_par = bitcast[Ptr[U32]](raw_par)
+  cs = canvas_init(p_seq, w, h)
+  cp = canvas_init(p_par, w, h)
+
+  # Background gradient
+  canvas_clear_gradient(&cs, rgb(14, 20, 34), rgb(32, 42, 64))
+  canvas_clear_gradient_parallel(&cp, rgb(14, 20, 34), rgb(32, 42, 64), 4)
+  t.assert(buffers_equal_u32(p_seq, p_par, n), "step 1: clear gradient parity")
+
+  # Solid and translucent rects
+  r1 = Rect.new(10, 12, 140, 80)
+  r2 = Rect.new(60, 40, 180, 120)
+  canvas_fill_rect(&cs, r1, rgb(40, 90, 140))
+  canvas_fill_rect_parallel(&cp, r1, rgb(40, 90, 140), 4)
+  t.assert(buffers_equal_u32(p_seq, p_par, n), "step 2: opaque fill_rect_parallel parity")
+
+  canvas_fill_rect(&cs, r2, rgba(220, 100, 40, 128))
+  canvas_fill_rect_parallel(&cp, r2, rgba(220, 100, 40, 128), 4)
+  t.assert(buffers_equal_u32(p_seq, p_par, n), "step 3: alpha fill_rect_parallel parity")
+
+  # Shadow
+  card = Rect.new(40, 36, 210, 130)
+  canvas_fill_shadow(&cs, card, 14, 12, 6, rgba(0, 0, 0, 160))
+  canvas_fill_shadow_parallel(&cp, card, 14, 12, 6, rgba(0, 0, 0, 160), 0)
+  t.assert(buffers_equal_u32(p_seq, p_par, n), "step 4: fill_shadow_parallel auto parity")
+
+  # Rounded gradient (horizontal=true, with border + top highlight)
+  canvas_fill_rounded_gradient(
+    &cs,
+    card,
+    14,
+    rgb(30, 160, 240),
+    rgb(140, 90, 230),
+    true,
+    2,
+    rgba(255, 255, 255, 180),
+    rgba(255, 255, 255, 72)
+  )
+  canvas_fill_rounded_gradient_parallel(
+    &cp,
+    card,
+    14,
+    rgb(30, 160, 240),
+    rgb(140, 90, 230),
+    true,
+    2,
+    rgba(255, 255, 255, 180),
+    rgba(255, 255, 255, 72),
+    4
+  )
+  t.assert(buffers_equal_u32(p_seq, p_par, n), "step 5: rounded_gradient horizontal parity")
+
+  # Rounded gradient (vertical, opaque border)
+  card2 = Rect.new(120, 80, 160, 110)
+  canvas_fill_rounded_gradient(
+    &cs,
+    card2,
+    10,
+    rgb(50, 190, 130),
+    rgb(20, 110, 160),
+    false,
+    1,
+    rgb(240, 245, 250),
+    rgba(255, 255, 255, 48)
+  )
+  canvas_fill_rounded_gradient_parallel(
+    &cp,
+    card2,
+    10,
+    rgb(50, 190, 130),
+    rgb(20, 110, 160),
+    false,
+    1,
+    rgb(240, 245, 250),
+    rgba(255, 255, 255, 48),
+    4
+  )
+  t.assert(buffers_equal_u32(p_seq, p_par, n), "step 6: rounded_gradient vertical parity")
+
+  # Rounded rect (translucent fill + border) with clip stack pushed
+  clip_r = Rect.new(25, 25, 250, 155)
+  canvas_push_clip(&cs, clip_r)
+  canvas_push_clip(&cp, clip_r)
+
+  rr = Rect.new(15, 15, 270, 175)
+  canvas_fill_rounded_rect(&cs, rr, 16, rgba(20, 30, 50, 140), 2, rgba(90, 210, 255, 200))
+  canvas_fill_rounded_rect_parallel(&cp, rr, 16, rgba(20, 30, 50, 140), 2, rgba(90, 210, 255, 200), 6)
+  t.assert(buffers_equal_u32(p_seq, p_par, n), "step 7: clipped rounded_rect_parallel parity")
+
+  # Anti-aliased circle (clipped partially)
+  canvas_fill_circle(&cs, 265, 165, 36, rgba(255, 210, 70, 210))
+  canvas_fill_circle_parallel(&cp, 265, 165, 36, rgba(255, 210, 70, 210), 4)
+  t.assert(buffers_equal_u32(p_seq, p_par, n), "step 8: clipped fill_circle_parallel parity")
+
+  canvas_pop_clip(&cs)
+  canvas_pop_clip(&cp)
+
+  # Out-of-clip no-op checks
+  offscreen = Rect.new(500, 500, 40, 40)
+  canvas_fill_shadow_parallel(&cp, offscreen, 4, 6, 2, rgba(0, 0, 0, 200), 4)
+  canvas_fill_circle_parallel(&cp, -100, -100, 20, rgb(255, 0, 0), 4)
+  t.assert(buffers_equal_u32(p_seq, p_par, n), "step 9: offscreen parallel no-ops unchanged")
+end

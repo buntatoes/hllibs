@@ -36,12 +36,12 @@ class CheckpointMeta
   eos_token_ids: Array[Usize]
 
   def initialize(
-    @cfg: TransformerConfig,
-    @arch_name: String,
-    @tie_word_embeddings: Bool,
-    @bos_token_id: I64,
-    @eos_token_ids: Array[Usize]
-  )
+      @cfg: TransformerConfig,
+      @arch_name: String,
+      @tie_word_embeddings: Bool,
+      @bos_token_id: I64,
+      @eos_token_ids: Array[Usize]
+    )
   end
 end
 
@@ -173,14 +173,14 @@ class TransformerWeights
   freed: Bool
 
   def initialize(
-    @meta: CheckpointMeta,
-    @embed_tokens: Slice[F32],
-    @layers: Array[TransformerLayerWeights],
-    @out_norm: Slice[F32],
-    @lm_head: LinearStorage,
-    @quant_mode: I32,
-    @weight_bytes: I64
-  )
+      @meta: CheckpointMeta,
+      @embed_tokens: Slice[F32],
+      @layers: Array[TransformerLayerWeights],
+      @out_norm: Slice[F32],
+      @lm_head: LinearStorage,
+      @quant_mode: I32,
+      @weight_bytes: I64
+    )
     @freed = false
   end
 
@@ -431,9 +431,12 @@ def read_tensor_f32(f: File, data_off: I64, total_sz: I64, t: TensorEntry, expec
   if elem_bytes <= 0
     return Result[Slice[F32], String].err("unsupported dtype '#{t.dtype}' for tensor '#{t.name}'")
   end
-  blen = t.byte_len()
-  if blen <= 0 or data_off + t.end_off > total_sz
+  if data_off < 0 or t.start_off < 0 or t.end_off <= t.start_off or total_sz < data_off or t.end_off > total_sz - data_off
     return Result[Slice[F32], String].err("tensor '#{t.name}' bounds exceed shard size")
+  end
+  blen = t.byte_len()
+  if (blen % elem_bytes) != 0
+    return Result[Slice[F32], String].err("tensor '#{t.name}' byte length #{blen} not aligned to dtype '#{t.dtype}'")
   end
   n_elems = (blen / elem_bytes).to_usize
   if expected_elems > 0 and n_elems != expected_elems
@@ -460,11 +463,11 @@ def build_and_free_temp(f32_sl: Slice[F32], rows: Usize, cols: Usize, mode: I32,
 end
 
 def free_partial_load(
-  embed_tokens: Slice[F32],
-  out_norm: Slice[F32],
-  lm_head: LinearStorage,
-  builders: Array[LayerBuilder]
-) -> Void
+    embed_tokens: Slice[F32],
+    out_norm: Slice[F32],
+    lm_head: LinearStorage,
+    builders: Array[LayerBuilder]
+  ) -> Void
   if embed_tokens.len > 0
     Heap.free_slice(embed_tokens)
   end
@@ -480,16 +483,16 @@ def free_partial_load(
 end
 
 def load_layer_tensor(
-  lb: LayerBuilder,
-  rk: I32,
-  f: File,
-  data_off: I64,
-  total_sz: I64,
-  t: TensorEntry,
-  cfg: TransformerConfig,
-  quant_mode: I32,
-  qpool: QuantPool
-) -> String?
+    lb: LayerBuilder,
+    rk: I32,
+    f: File,
+    data_off: I64,
+    total_sz: I64,
+    t: TensorEntry,
+    cfg: TransformerConfig,
+    quant_mode: I32,
+    qpool: QuantPool
+  ) -> String?
   dim = cfg.dim
   q_dim = cfg.q_dim()
   kv_dim = cfg.kv_dim()

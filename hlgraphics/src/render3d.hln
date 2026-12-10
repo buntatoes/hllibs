@@ -124,9 +124,9 @@ def mat4_mul(a: Mat4, b: Mat4) -> Mat4
     row: Usize = 0
     while row < 4
       s = a.m[row] * b.m[col * 4] + \
-          a.m[4 + row] * b.m[col * 4 + 1] + \
-          a.m[8 + row] * b.m[col * 4 + 2] + \
-          a.m[12 + row] * b.m[col * 4 + 3]
+        a.m[4 + row] * b.m[col * 4 + 1] + \
+        a.m[8 + row] * b.m[col * 4 + 2] + \
+        a.m[12 + row] * b.m[col * 4 + 3]
       out.m[col * 4 + row] = s
       row += 1
     end
@@ -225,17 +225,17 @@ end
 
 @[nogc]
 def build_push_constants_3d(
-  yaw: F32,
-  pitch: F32,
-  roll: F32,
-  cam_dist: F32,
-  aspect: F32,
-  light_angle: F32,
-  ambient: F32,
-  specular: F32,
-  rim: F32,
-  wire_mode: F32
-) -> PushConstants3D
+    yaw: F32,
+    pitch: F32,
+    roll: F32,
+    cam_dist: F32,
+    aspect: F32,
+    light_angle: F32,
+    ambient: F32,
+    specular: F32,
+    rim: F32,
+    wire_mode: F32
+  ) -> PushConstants3D
   rot = mat4_mul(mat4_rot_y(yaw), mat4_mul(mat4_rot_x(pitch), mat4_rot_z(roll)))
   view = mat4_translate(0.0.to_f32, 0.0.to_f32, 0.0.to_f32 - cam_dist)
   proj = mat4_perspective_vk(0.85.to_f32, aspect, 0.1.to_f32, 50.0.to_f32)
@@ -835,16 +835,16 @@ end
 
 @[nogc]
 def cpu3d_render(
-  r: Ptr[CpuRenderer3D],
-  mesh: Ptr[Mesh3D],
-  pc: Ptr[PushConstants3D],
-  bg_top: Color,
-  bg_bot: Color,
-  draw_wireframe: Bool,
-  c: Ptr[Canvas],
-  vp: Rect
-) -> Bool
-  if vp.w <= 0 or vp.h <= 0
+    r: Ptr[CpuRenderer3D],
+    mesh: Ptr[Mesh3D],
+    pc: Ptr[PushConstants3D],
+    bg_top: Color,
+    bg_bot: Color,
+    draw_wireframe: Bool,
+    c: Ptr[Canvas],
+    vp: Rect
+  ) -> Bool
+  if vp.w <= 0 or vp.h <= 0 or c.width <= 0 or c.height <= 0 or c.stride <= 0 or c.stride < c.width
     return false
   end
   tv_opt = mesh.tri_verts
@@ -852,7 +852,11 @@ def cpu3d_render(
     return false
   end
   tv: Ptr[Vertex3D] = tv_opt
-  npix = (vp.w.to_usize) * (vp.h.to_usize)
+  npix64 = vp.w.to_u64 * vp.h.to_u64
+  if npix64 == 0 or npix64 > 0x3FFFFFFF.to_u64
+    return false
+  end
+  npix = npix64.to_usize
   z_opt = cpu3d_ensure_zbuf(r, npix)
   if z_opt == nil
     return false
@@ -860,6 +864,7 @@ def cpu3d_render(
   zbuf: Ptr[F32] = z_opt
 
   # Clear viewport background with smooth gradient + reset depth to 1.0
+  prev_clip_depth = c.clip_depth
   canvas_push_clip(c, vp)
   canvas_fill_rounded_gradient(c, vp, 10, bg_top, bg_bot, false, 0, bg_top, rgba(0, 0, 0, 0))
   zi: Usize = 0
@@ -868,142 +873,213 @@ def cpu3d_render(
     zi += 1
   end
 
+  # Intersect raster bounds against viewport [0, vp.w) x [0, vp.h),
+  # canvas [0, c.width) x [0, c.height), and the active canvas clip rect.
+  px_lo: I64 = 0
+  px_hi: I64 = vp.w.to_i64 - 1
+  py_lo: I64 = 0
+  py_hi: I64 = vp.h.to_i64 - 1
+
+  c_px_lo: I64 = 0 - vp.x.to_i64
+  c_px_hi: I64 = c.width.to_i64 - 1 - vp.x.to_i64
+  c_py_lo: I64 = 0 - vp.y.to_i64
+  c_py_hi: I64 = c.height.to_i64 - 1 - vp.y.to_i64
+  if c_px_lo > px_lo
+    px_lo = c_px_lo
+  end
+  if c_px_hi < px_hi
+    px_hi = c_px_hi
+  end
+  if c_py_lo > py_lo
+    py_lo = c_py_lo
+  end
+  if c_py_hi < py_hi
+    py_hi = c_py_hi
+  end
+
+  cur_clip = canvas_clip(c)
+  cl_px_lo: I64 = cur_clip.x.to_i64 - vp.x.to_i64
+  cl_px_hi: I64 = cur_clip.x.to_i64 + cur_clip.w.to_i64 - 1 - vp.x.to_i64
+  cl_py_lo: I64 = cur_clip.y.to_i64 - vp.y.to_i64
+  cl_py_hi: I64 = cur_clip.y.to_i64 + cur_clip.h.to_i64 - 1 - vp.y.to_i64
+  if cl_px_lo > px_lo
+    px_lo = cl_px_lo
+  end
+  if cl_px_hi < px_hi
+    px_hi = cl_px_hi
+  end
+  if cl_py_lo > py_lo
+    py_lo = cl_py_lo
+  end
+  if cl_py_hi < py_hi
+    py_hi = cl_py_hi
+  end
+
   fw = vp.w.to_f32
   fh = vp.h.to_f32
-  vi: U32 = 0
-  while vi + 2 < mesh.tri_count
-    v0 = tv[vi.to_usize]
-    v1 = tv[(vi + 1).to_usize]
-    v2 = tv[(vi + 2).to_usize]
+  if px_lo <= px_hi and py_lo <= py_hi
+    bound_min_x = px_lo.to_i32
+    bound_max_x = px_hi.to_i32
+    bound_min_y = py_lo.to_i32
+    bound_max_y = py_hi.to_i32
+    lo_xf = bound_min_x.to_f32
+    hi_xf = bound_max_x.to_f32 + 1.0.to_f32
+    lo_yf = bound_min_y.to_f32
+    hi_yf = bound_max_y.to_f32 + 1.0.to_f32
 
-    x0: F32 = 0.0.to_f32; y0: F32 = 0.0.to_f32; z0: F32 = 0.0.to_f32; w0: F32 = 1.0.to_f32
-    x1: F32 = 0.0.to_f32; y1: F32 = 0.0.to_f32; z1: F32 = 0.0.to_f32; w1: F32 = 1.0.to_f32
-    x2: F32 = 0.0.to_f32; y2: F32 = 0.0.to_f32; z2: F32 = 0.0.to_f32; w2: F32 = 1.0.to_f32
-    cpu3d_xform_mvp(pc, v0.px, v0.py, v0.pz, &x0, &y0, &z0, &w0)
-    cpu3d_xform_mvp(pc, v1.px, v1.py, v1.pz, &x1, &y1, &z1, &w1)
-    cpu3d_xform_mvp(pc, v2.px, v2.py, v2.pz, &x2, &y2, &z2, &w2)
+    vi: U32 = 0
+    while vi + 2 < mesh.tri_count
+      v0 = tv[vi.to_usize]
+      v1 = tv[(vi + 1).to_usize]
+      v2 = tv[(vi + 2).to_usize]
 
-    if w0 > 0.05.to_f32 and w1 > 0.05.to_f32 and w2 > 0.05.to_f32
-      sx0 = (x0 / w0 * 0.5.to_f32 + 0.5.to_f32) * fw
-      sy0 = (y0 / w0 * 0.5.to_f32 + 0.5.to_f32) * fh
-      sz0 = z0 / w0
-      sx1 = (x1 / w1 * 0.5.to_f32 + 0.5.to_f32) * fw
-      sy1 = (y1 / w1 * 0.5.to_f32 + 0.5.to_f32) * fh
-      sz1 = z1 / w1
-      sx2 = (x2 / w2 * 0.5.to_f32 + 0.5.to_f32) * fw
-      sy2 = (y2 / w2 * 0.5.to_f32 + 0.5.to_f32) * fh
-      sz2 = z2 / w2
+      x0: F32 = 0.0.to_f32; y0: F32 = 0.0.to_f32; z0: F32 = 0.0.to_f32; w0: F32 = 1.0.to_f32
+      x1: F32 = 0.0.to_f32; y1: F32 = 0.0.to_f32; z1: F32 = 0.0.to_f32; w1: F32 = 1.0.to_f32
+      x2: F32 = 0.0.to_f32; y2: F32 = 0.0.to_f32; z2: F32 = 0.0.to_f32; w2: F32 = 1.0.to_f32
+      cpu3d_xform_mvp(pc, v0.px, v0.py, v0.pz, &x0, &y0, &z0, &w0)
+      cpu3d_xform_mvp(pc, v1.px, v1.py, v1.pz, &x1, &y1, &z1, &w1)
+      cpu3d_xform_mvp(pc, v2.px, v2.py, v2.pz, &x2, &y2, &z2, &w2)
 
-      area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0)
-      # Back-face cull matching Vulkan CCW with Y-down clip space (negative area = front-facing)
-      if area < (0.0.to_f32 - 0.25.to_f32)
-        c0 = cpu3d_shade_vertex(pc, v0)
-        c1 = cpu3d_shade_vertex(pc, v1)
-        c2 = cpu3d_shade_vertex(pc, v2)
+      if w0 > 0.05.to_f32 and w1 > 0.05.to_f32 and w2 > 0.05.to_f32
+        sx0 = (x0 / w0 * 0.5.to_f32 + 0.5.to_f32) * fw
+        sy0 = (y0 / w0 * 0.5.to_f32 + 0.5.to_f32) * fh
+        sz0 = z0 / w0
+        sx1 = (x1 / w1 * 0.5.to_f32 + 0.5.to_f32) * fw
+        sy1 = (y1 / w1 * 0.5.to_f32 + 0.5.to_f32) * fh
+        sz1 = z1 / w1
+        sx2 = (x2 / w2 * 0.5.to_f32 + 0.5.to_f32) * fw
+        sy2 = (y2 / w2 * 0.5.to_f32 + 0.5.to_f32) * fh
+        sz2 = z2 / w2
 
-        min_xf = sx0
-        if sx1 < min_xf
-          min_xf = sx1
-        end
-        if sx2 < min_xf
-          min_xf = sx2
-        end
-        max_xf = sx0
-        if sx1 > max_xf
-          max_xf = sx1
-        end
-        if sx2 > max_xf
-          max_xf = sx2
-        end
-        min_yf = sy0
-        if sy1 < min_yf
-          min_yf = sy1
-        end
-        if sy2 < min_yf
-          min_yf = sy2
-        end
-        max_yf = sy0
-        if sy1 > max_yf
-          max_yf = sy1
-        end
-        if sy2 > max_yf
-          max_yf = sy2
-        end
+        area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0)
+        # Back-face cull matching Vulkan CCW with Y-down clip space (negative area = front-facing)
+        if area < (0.0.to_f32 - 0.25.to_f32)
+          c0 = cpu3d_shade_vertex(pc, v0)
+          c1 = cpu3d_shade_vertex(pc, v1)
+          c2 = cpu3d_shade_vertex(pc, v2)
 
-        min_x = min_xf.to_i32
-        max_x = max_xf.to_i32 + 1
-        min_y = min_yf.to_i32
-        max_y = max_yf.to_i32 + 1
-        if min_x < 0
-          min_x = 0
-        end
-        if min_y < 0
-          min_y = 0
-        end
-        if max_x >= vp.w
-          max_x = vp.w - 1
-        end
-        if max_y >= vp.h
-          max_y = vp.h - 1
-        end
+          min_xf = sx0
+          if sx1 < min_xf
+            min_xf = sx1
+          end
+          if sx2 < min_xf
+            min_xf = sx2
+          end
+          max_xf = sx0
+          if sx1 > max_xf
+            max_xf = sx1
+          end
+          if sx2 > max_xf
+            max_xf = sx2
+          end
+          min_yf = sy0
+          if sy1 < min_yf
+            min_yf = sy1
+          end
+          if sy2 < min_yf
+            min_yf = sy2
+          end
+          max_yf = sy0
+          if sy1 > max_yf
+            max_yf = sy1
+          end
+          if sy2 > max_yf
+            max_yf = sy2
+          end
 
-        inv_area = 1.0.to_f32 / area
-        py = min_y
-        while py <= max_y
-          pfy = py.to_f32 + 0.5.to_f32
-          z_row = py * vp.w
-          c_row = (vp.y + py) * c.stride
-          px = min_x
-          while px <= max_x
-            pfx = px.to_f32 + 0.5.to_f32
-            b0 = ((sx1 - pfx) * (sy2 - pfy) - (sy1 - pfy) * (sx2 - pfx)) * inv_area
-            b1 = ((sx2 - pfx) * (sy0 - pfy) - (sy2 - pfy) * (sx0 - pfx)) * inv_area
-            b2 = 1.0.to_f32 - b0 - b1
-            if b0 >= 0.0.to_f32 and b1 >= 0.0.to_f32 and b2 >= 0.0.to_f32
-              z = b0 * sz0 + b1 * sz1 + b2 * sz2
-              zidx = (z_row + px).to_usize
-              if z >= 0.0.to_f32 and z < zbuf[zidx]
-                zbuf[zidx] = z
-                rr = (c0.r.to_f32 * b0 + c1.r.to_f32 * b1 + c2.r.to_f32 * b2).to_u8
-                gg = (c0.g.to_f32 * b0 + c1.g.to_f32 * b1 + c2.g.to_f32 * b2).to_u8
-                bb = (c0.b.to_f32 * b0 + c1.b.to_f32 * b1 + c2.b.to_f32 * b2).to_u8
-                c.pixels[(c_row + vp.x + px).to_usize] = color_to_argb(rgb(rr, gg, bb))
+          if min_xf <= max_xf and min_yf <= max_yf and max_xf >= lo_xf and min_xf <= hi_xf and max_yf >= lo_yf and min_yf <= hi_yf
+            min_x = bound_min_x
+            if min_xf > lo_xf
+              min_x = min_xf.to_i32
+              if min_x < bound_min_x
+                min_x = bound_min_x
               end
             end
-            px += 1
+            max_x = bound_max_x
+            if max_xf < hi_xf
+              max_x = max_xf.to_i32 + 1
+              if max_x > bound_max_x
+                max_x = bound_max_x
+              end
+            end
+            min_y = bound_min_y
+            if min_yf > lo_yf
+              min_y = min_yf.to_i32
+              if min_y < bound_min_y
+                min_y = bound_min_y
+              end
+            end
+            max_y = bound_max_y
+            if max_yf < hi_yf
+              max_y = max_yf.to_i32 + 1
+              if max_y > bound_max_y
+                max_y = bound_max_y
+              end
+            end
+
+            if min_x <= max_x and min_y <= max_y
+              inv_area = 1.0.to_f32 / area
+              py = min_y
+              while py <= max_y
+                pfy = py.to_f32 + 0.5.to_f32
+                z_row = py * vp.w
+                c_row = (vp.y + py) * c.stride
+                px = min_x
+                while px <= max_x
+                  pfx = px.to_f32 + 0.5.to_f32
+                  b0 = ((sx1 - pfx) * (sy2 - pfy) - (sy1 - pfy) * (sx2 - pfx)) * inv_area
+                  b1 = ((sx2 - pfx) * (sy0 - pfy) - (sy2 - pfy) * (sx0 - pfx)) * inv_area
+                  b2 = 1.0.to_f32 - b0 - b1
+                  if b0 >= 0.0.to_f32 and b1 >= 0.0.to_f32 and b2 >= 0.0.to_f32
+                    z = b0 * sz0 + b1 * sz1 + b2 * sz2
+                    zidx = (z_row + px).to_usize
+                    if z >= 0.0.to_f32 and z < zbuf[zidx]
+                      zbuf[zidx] = z
+                      rr = (c0.r.to_f32 * b0 + c1.r.to_f32 * b1 + c2.r.to_f32 * b2).to_u8
+                      gg = (c0.g.to_f32 * b0 + c1.g.to_f32 * b1 + c2.g.to_f32 * b2).to_u8
+                      bb = (c0.b.to_f32 * b0 + c1.b.to_f32 * b1 + c2.b.to_f32 * b2).to_u8
+                      c.pixels[(c_row + vp.x + px).to_usize] = color_to_argb(rgb(rr, gg, bb))
+                    end
+                  end
+                  px += 1
+                end
+                py += 1
+              end
+            end
           end
-          py += 1
+        end
+      end
+      vi += 3
+    end
+
+    if draw_wireframe and mesh.line_verts != nil
+      lv_opt = mesh.line_verts
+      if lv_opt != nil
+        lv: Ptr[Vertex3D] = lv_opt
+        li: U32 = 0
+        while li + 1 < mesh.line_count
+          la = lv[li.to_usize]
+          lb = lv[(li + 1).to_usize]
+          ax: F32 = 0.0.to_f32; ay: F32 = 0.0.to_f32; az: F32 = 0.0.to_f32; aw: F32 = 1.0.to_f32
+          bx: F32 = 0.0.to_f32; by: F32 = 0.0.to_f32; bz: F32 = 0.0.to_f32; bw: F32 = 1.0.to_f32
+          cpu3d_xform_mvp(pc, la.px, la.py, la.pz, &ax, &ay, &az, &aw)
+          cpu3d_xform_mvp(pc, lb.px, lb.py, lb.pz, &bx, &by, &bz, &bw)
+          if aw > 0.05.to_f32 and bw > 0.05.to_f32
+            sx0 = vp.x + ((ax / aw * 0.5.to_f32 + 0.5.to_f32) * fw).to_i32
+            sy0 = vp.y + ((ay / aw * 0.5.to_f32 + 0.5.to_f32) * fh).to_i32
+            sx1 = vp.x + ((bx / bw * 0.5.to_f32 + 0.5.to_f32) * fw).to_i32
+            sy1 = vp.y + ((by / bw * 0.5.to_f32 + 0.5.to_f32) * fh).to_i32
+            wcol = rgba((la.cr * 255.0.to_f32).to_u8, (la.cg * 255.0.to_f32).to_u8, (la.cb * 255.0.to_f32).to_u8, 175)
+            canvas_draw_line_aa(c, sx0, sy0, sx1, sy1, 1.1.to_f32, wcol)
+          end
+          li += 2
         end
       end
     end
-    vi += 3
   end
 
-  if draw_wireframe and mesh.line_verts != nil
-    lv_opt = mesh.line_verts
-    if lv_opt != nil
-      lv: Ptr[Vertex3D] = lv_opt
-      li: U32 = 0
-      while li + 1 < mesh.line_count
-        la = lv[li.to_usize]
-        lb = lv[(li + 1).to_usize]
-        ax: F32 = 0.0.to_f32; ay: F32 = 0.0.to_f32; az: F32 = 0.0.to_f32; aw: F32 = 1.0.to_f32
-        bx: F32 = 0.0.to_f32; by: F32 = 0.0.to_f32; bz: F32 = 0.0.to_f32; bw: F32 = 1.0.to_f32
-        cpu3d_xform_mvp(pc, la.px, la.py, la.pz, &ax, &ay, &az, &aw)
-        cpu3d_xform_mvp(pc, lb.px, lb.py, lb.pz, &bx, &by, &bz, &bw)
-        if aw > 0.05.to_f32 and bw > 0.05.to_f32
-          sx0 = vp.x + ((ax / aw * 0.5.to_f32 + 0.5.to_f32) * fw).to_i32
-          sy0 = vp.y + ((ay / aw * 0.5.to_f32 + 0.5.to_f32) * fh).to_i32
-          sx1 = vp.x + ((bx / bw * 0.5.to_f32 + 0.5.to_f32) * fw).to_i32
-          sy1 = vp.y + ((by / bw * 0.5.to_f32 + 0.5.to_f32) * fh).to_i32
-          wcol = rgba((la.cr * 255.0.to_f32).to_u8, (la.cg * 255.0.to_f32).to_u8, (la.cb * 255.0.to_f32).to_u8, 175)
-          canvas_draw_line_aa(c, sx0, sy0, sx1, sy1, 1.1.to_f32, wcol)
-        end
-        li += 2
-      end
-    end
+  if c.clip_depth > prev_clip_depth
+    canvas_pop_clip(c)
   end
-
-  canvas_pop_clip(c)
   true
 end

@@ -107,20 +107,20 @@ class PackSafetensorsStats
   data_crc32: U32
 
   def initialize(
-    @total_tensors: Usize,
-    @bf16_tensors: Usize,
-    @quant_tensors: Usize,
-    @other_tensors: Usize,
-    @bf16_raw_bytes: I64,
-    @bf16_packed_bytes: I64,
-    @quant_raw_bytes: I64,
-    @quant_packed_bytes: I64,
-    @other_raw_bytes: I64,
-    @pack_ns: I64,
-    @unpack_ns: I64,
-    @verified: Bool,
-    @data_crc32: U32
-  )
+      @total_tensors: Usize,
+      @bf16_tensors: Usize,
+      @quant_tensors: Usize,
+      @other_tensors: Usize,
+      @bf16_raw_bytes: I64,
+      @bf16_packed_bytes: I64,
+      @quant_raw_bytes: I64,
+      @quant_packed_bytes: I64,
+      @other_raw_bytes: I64,
+      @pack_ns: I64,
+      @unpack_ns: I64,
+      @verified: Bool,
+      @data_crc32: U32
+    )
   end
 end
 
@@ -135,15 +135,15 @@ class UnpackSafetensorsStats
   data_crc32: U32
 
   def initialize(
-    @total_tensors: Usize,
-    @hlt1_tensors: Usize,
-    @quant_tensors: Usize,
-    @raw_tensors: Usize,
-    @packed_bytes: I64,
-    @restored_bytes: I64,
-    @unpack_ns: I64,
-    @data_crc32: U32
-  )
+      @total_tensors: Usize,
+      @hlt1_tensors: Usize,
+      @quant_tensors: Usize,
+      @raw_tensors: Usize,
+      @packed_bytes: I64,
+      @restored_bytes: I64,
+      @unpack_ns: I64,
+      @data_crc32: U32
+    )
   end
 end
 
@@ -161,22 +161,30 @@ class TensorQuantEval
   q4k_rmse: F64
 
   def initialize(
-    @name: String,
-    @dtype: String,
-    @n_elems: Usize,
-    @q8_cos: F64,
-    @q8_rmse: F64,
-    @q8k_cos: F64,
-    @q8k_rmse: F64,
-    @q4_cos: F64,
-    @q4_rmse: F64,
-    @q4k_cos: F64,
-    @q4k_rmse: F64
-  )
+      @name: String,
+      @dtype: String,
+      @n_elems: Usize,
+      @q8_cos: F64,
+      @q8_rmse: F64,
+      @q8k_cos: F64,
+      @q8k_rmse: F64,
+      @q4_cos: F64,
+      @q4_rmse: F64,
+      @q4k_cos: F64,
+      @q4k_rmse: F64
+    )
   end
 end
 
 def parse_safetensors_header_bytes(header_json: String, file_bytes: I64, header_bytes: U64) -> Result[SafetensorsSummary, String]
+  if header_bytes == 0 or header_bytes > 104857600.to_u64
+    return Result[SafetensorsSummary, String].err("invalid safetensors header length")
+  end
+  data_off = 8 + header_bytes.to_i64
+  if file_bytes < 0 or (file_bytes > 0 and data_off > file_bytes)
+    return Result[SafetensorsSummary, String].err("safetensors header exceeds file size")
+  end
+
   root = json.parse(header_json)?
   fields_opt = json.as_obj(root)
   if fields_opt == nil
@@ -184,6 +192,7 @@ def parse_safetensors_header_bytes(header_json: String, file_bytes: I64, header_
   end
   fields = fields_opt
 
+  max_i64: I64 = 0x7FFFFFFFFFFFFFFF
   tensors: Array[TensorEntry] = Array[TensorEntry].new()
   i: Usize = 0
   while i < fields.len
@@ -191,14 +200,25 @@ def parse_safetensors_header_bytes(header_json: String, file_bytes: I64, header_
     if f.key != "__metadata__"
       dtype = json.obj_get_str(f.val, "dtype") ?? "?"
       offs_v = json.obj_get(f.val, "data_offsets")
-      start_o: I64 = 0
-      end_o: I64 = 0
-      if offs_v != nil
-        arr = json.as_arr(offs_v)
-        if arr != nil and arr.len >= 2
-          start_o = json.as_i64(arr[0]) ?? 0
-          end_o = json.as_i64(arr[1]) ?? 0
-        end
+      if offs_v == nil
+        return Result[SafetensorsSummary, String].err("missing data_offsets for #{f.key}")
+      end
+      arr = json.as_arr(offs_v)
+      if arr == nil or arr.len != 2
+        return Result[SafetensorsSummary, String].err("invalid data_offsets for #{f.key}")
+      end
+      s_opt = json.as_i64(arr[0])
+      e_opt = json.as_i64(arr[1])
+      if s_opt == nil or e_opt == nil
+        return Result[SafetensorsSummary, String].err("non-integer data_offsets for #{f.key}")
+      end
+      start_o: I64 = s_opt
+      end_o: I64 = e_opt
+      if start_o < 0 or end_o < start_o or end_o > max_i64 - data_off
+        return Result[SafetensorsSummary, String].err("invalid tensor offsets for #{f.key}")
+      end
+      if file_bytes > 0 and end_o > file_bytes - data_off
+        return Result[SafetensorsSummary, String].err("tensor '#{f.key}' bounds exceed file size")
       end
       ent = TensorEntry.new(f.key, dtype, start_o, end_o)
       shape_v = json.obj_get(f.val, "shape")
@@ -220,7 +240,6 @@ def parse_safetensors_header_bytes(header_json: String, file_bytes: I64, header_
     i += 1
   end
 
-  data_off = 8 + header_bytes.to_i64
   Result[SafetensorsSummary, String].ok(SafetensorsSummary.new(file_bytes, header_bytes, data_off, tensors))
 end
 
@@ -265,14 +284,28 @@ def read_header_from_file_opts(f: File, allow_hlts: Bool) -> Result[HeaderReadRe
     return Result[HeaderReadResult, String].err(e)
   when .ok(_)
     hdr_str = String.from_bytes(hdr_buf.ptr, hdr_len)
-    parsed = parse_safetensors_header_bytes(hdr_str, total_sz, hdr_len_u64)
+    parse_file_sz: I64 = total_sz
+    if is_hlts
+      parse_file_sz = 0
+    end
+    parsed = parse_safetensors_header_bytes(hdr_str, parse_file_sz, hdr_len_u64)
     match parsed
     when .err(e)
       Heap.free_slice(hdr_buf)
       return Result[HeaderReadResult, String].err(e)
     when .ok(summary)
       if is_hlts
+        summary.file_bytes = total_sz
         summary.data_offset = 12 + hdr_len_u64.to_i64
+        max_i64: I64 = 0x7FFFFFFFFFFFFFFF
+        ti: Usize = 0
+        while ti < summary.tensors.len
+          if summary.tensors[ti].end_off > max_i64 - summary.data_offset
+            Heap.free_slice(hdr_buf)
+            return Result[HeaderReadResult, String].err("tensor offset overflow in HLTS header")
+          end
+          ti += 1
+        end
       end
       return Result[HeaderReadResult, String].ok(HeaderReadResult.new(summary, hdr_len_u64, hdr_buf))
     end
@@ -578,13 +611,13 @@ def pack_safetensors_impl(path: String, verify_roundtrip: Bool, out_path: String
   ti: Usize = 0
   while ti < summary.tensors.len
     t = summary.tensors[ti]
-    blen = t.byte_len()
-    if blen < 0 or summary.data_offset + t.end_off > total_sz
+    if summary.data_offset < 0 or t.start_off < 0 or t.end_off < t.start_off or total_sz < summary.data_offset or t.end_off > total_sz - summary.data_offset
       if out_file != nil
         out_file.close()
       end
       return Result[PackSafetensorsStats, String].err("invalid tensor bounds for #{t.name}")
     end
+    blen = t.byte_len()
 
     u_len = blen.to_usize
     elem_b = float_dtype_elem_bytes(t.dtype)
@@ -728,20 +761,20 @@ def pack_safetensors_impl(path: String, verify_roundtrip: Bool, out_path: String
   end
 
   Result[PackSafetensorsStats, String].ok(PackSafetensorsStats.new(
-    summary.tensors.len,
-    bf16_cnt,
-    quant_cnt,
-    other_cnt,
-    bf16_raw,
-    bf16_packed,
-    quant_raw,
-    quant_packed,
-    other_raw,
-    total_pack_ns,
-    total_unpack_ns,
-    verify_roundtrip,
-    crc.finish()
-  ))
+      summary.tensors.len,
+      bf16_cnt,
+      quant_cnt,
+      other_cnt,
+      bf16_raw,
+      bf16_packed,
+      quant_raw,
+      quant_packed,
+      other_raw,
+      total_pack_ns,
+      total_unpack_ns,
+      verify_roundtrip,
+      crc.finish()
+    ))
 end
 
 def pack_safetensors_file(path: String, verify_roundtrip: Bool, out_path: String?, threads: I32 = 16) -> Result[PackSafetensorsStats, String]
@@ -794,16 +827,25 @@ def unpack_safetensors_file(in_hlt_path: String, out_st_path: String, threads: I
   _ = out_f.write_all(hdr_buf)?
 
   # Ensure file covers max tensor end offset in case of alignment gaps
+  if summary.data_offset < 0
+    return Result[UnpackSafetensorsStats, String].err("invalid safetensors data offset")
+  end
+  max_i64: I64 = 0x7FFFFFFFFFFFFFFF
   max_end: I64 = 0
   ti: Usize = 0
   while ti < summary.tensors.len
-    if summary.tensors[ti].end_off > max_end
-      max_end = summary.tensors[ti].end_off
+    t_chk = summary.tensors[ti]
+    if t_chk.start_off < 0 or t_chk.end_off < t_chk.start_off or t_chk.end_off > max_i64 - summary.data_offset
+      return Result[UnpackSafetensorsStats, String].err("invalid tensor bounds for #{t_chk.name}")
+    end
+    if t_chk.end_off > max_end
+      max_end = t_chk.end_off
     end
     ti += 1
   end
+  out_total_sz = summary.data_offset + max_end
   if max_end > 0
-    _ = out_f.truncate(summary.data_offset + max_end)?
+    _ = out_f.truncate(out_total_sz)?
   end
 
   rec_hdr = Heap.alloc_slice[U8](9)
@@ -827,8 +869,11 @@ def unpack_safetensors_file(in_hlt_path: String, out_st_path: String, threads: I
   ti = 0
   while ti < summary.tensors.len
     t = summary.tensors[ti]
+    if t.start_off < 0 or t.end_off < t.start_off or t.end_off > max_end or t.end_off > out_total_sz - summary.data_offset
+      return Result[UnpackSafetensorsStats, String].err("invalid tensor bounds for #{t.name}")
+    end
     expected_blen = t.byte_len()
-    if cur_off + 9 > in_sz
+    if in_sz - cur_off < 9
       return Result[UnpackSafetensorsStats, String].err("truncated HLTS tensor record for #{t.name}")
     end
     _ = in_f.read_exact_at(rec_hdr, cur_off)?
@@ -836,12 +881,15 @@ def unpack_safetensors_file(in_hlt_path: String, out_st_path: String, threads: I
     kind = rec_hdr[0]
     payload_len_u64 = plane.read_u64_le(rec_hdr.ptr, 1)
     payload_len_i64 = payload_len_u64.to_i64
-    if payload_len_i64 < 0 or cur_off + payload_len_i64 > in_sz
+    if payload_len_i64 < 0 or payload_len_i64 > in_sz - cur_off
       return Result[UnpackSafetensorsStats, String].err("invalid HLTS payload length for #{t.name}")
     end
     packed_bytes += payload_len_i64
 
     dst_off = summary.data_offset + t.start_off
+    if dst_off < summary.data_offset or dst_off > out_total_sz or expected_blen < 0 or expected_blen > out_total_sz - dst_off
+      return Result[UnpackSafetensorsStats, String].err("tensor output bounds exceeded for #{t.name}")
+    end
     if kind == hlts_kind_hlt1
       hlt1_cnt += 1
       p_sl = Heap.alloc_slice[U8](payload_len_u64.to_usize)
@@ -856,7 +904,7 @@ def unpack_safetensors_file(in_hlt_path: String, out_st_path: String, threads: I
       when .err(e)
         return Result[UnpackSafetensorsStats, String].err("unpack failed on #{t.name}: #{e}")
       when .ok(dec)
-        if dec.len.to_i64 != expected_blen
+        if dec.len.to_i64 != expected_blen or dec.len.to_i64 > out_total_sz - dst_off
           Heap.free_slice(dec)
           return Result[UnpackSafetensorsStats, String].err("unpacked length mismatch on #{t.name}")
         end
@@ -877,7 +925,7 @@ def unpack_safetensors_file(in_hlt_path: String, out_st_path: String, threads: I
       end
       n_elems = (expected_blen / elem_b).to_usize
       exp_q_bytes = quant_byte_len(qmode, n_elems)
-      if payload_len_u64.to_usize != exp_q_bytes
+      if payload_len_u64 != exp_q_bytes.to_u64
         return Result[UnpackSafetensorsStats, String].err("quantized payload size mismatch on #{t.name}")
       end
       q_sl = Heap.alloc_slice[U8](exp_q_bytes)
@@ -927,15 +975,15 @@ def unpack_safetensors_file(in_hlt_path: String, out_st_path: String, threads: I
   end
 
   Result[UnpackSafetensorsStats, String].ok(UnpackSafetensorsStats.new(
-    summary.tensors.len,
-    hlt1_cnt,
-    quant_cnt,
-    raw_cnt,
-    packed_bytes,
-    restored_bytes,
-    total_unpack_ns,
-    crc.finish()
-  ))
+      summary.tensors.len,
+      hlt1_cnt,
+      quant_cnt,
+      raw_cnt,
+      packed_bytes,
+      restored_bytes,
+      total_unpack_ns,
+      crc.finish()
+    ))
 end
 
 const eval_chunk_elems: Usize = 262144  # 1024 super-blocks -> ~3.3 MiB bounded scratch
@@ -988,8 +1036,8 @@ def eval_safetensors_file(path: String, max_tensors: Usize, threads: I32 = 16) -
           break
         end
         t = summary.tensors[ti]
-        blen = t.byte_len()
-        if blen > 0 and summary.data_offset + t.end_off <= total_sz
+        if summary.data_offset >= 0 and t.start_off >= 0 and t.end_off > t.start_off and total_sz >= summary.data_offset and t.end_off <= total_sz - summary.data_offset
+          blen = t.byte_len()
           elem_bytes = float_dtype_elem_bytes(t.dtype)
           if elem_bytes > 0
             raw_elems = (blen / elem_bytes).to_usize
@@ -1045,18 +1093,18 @@ def eval_safetensors_file(path: String, max_tensors: Usize, threads: I32 = 16) -
               m4k = quant.metrics_accum_finish(&acc4k)
 
               reports.push(TensorQuantEval.new(
-                t.name,
-                t.dtype,
-                aligned_elems,
-                m8.cosine_sim,
-                m8.rmse,
-                m8k.cosine_sim,
-                m8k.rmse,
-                m4.cosine_sim,
-                m4.rmse,
-                m4k.cosine_sim,
-                m4k.rmse
-              ))
+                  t.name,
+                  t.dtype,
+                  aligned_elems,
+                  m8.cosine_sim,
+                  m8.rmse,
+                  m8k.cosine_sim,
+                  m8k.rmse,
+                  m4.cosine_sim,
+                  m4.rmse,
+                  m4k.cosine_sim,
+                  m4k.rmse
+                ))
             end
           end
         end

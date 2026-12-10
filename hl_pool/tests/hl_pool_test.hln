@@ -1,0 +1,521 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit and multi-threaded stress tests for hl_pool.
+
+import "std/cpu" as cpu
+import "std/result" as result
+import "std/sync" as sync
+import "std/test" as t
+import "std/thread" as thread
+import "std/time" as time
+import "lib" as pool
+
+def test_wait_group_validation_and_reuse() -> Void
+  wg = pool.WaitGroup.new()
+  defer wg.destroy()
+
+  t.assert_eq_i64(wg.count_value(), 0, "initial WaitGroup count is 0")
+  t.assert(!wg.done(), "done on zero WaitGroup rejected")
+  t.assert(!wg.add(-2), "negative add below zero rejected")
+  t.assert_eq_i64(wg.count_value(), 0, "WaitGroup count remains 0 after invalid add")
+  t.assert(wg.add(0), "add(0) succeeds")
+  t.assert(wg.add(9223372036854775800), "add near I64 max succeeds")
+  t.assert(!wg.add(100), "WaitGroup overflow add rejected")
+  t.assert(wg.add(-9223372036854775800), "reset count back to 0")
+
+  # Immediate wait when count == 0 returns cleanly
+  wg.wait()
+
+  sum = AtomicI64.new(0)
+  sum_p = &sum
+  wave: I64 = 0
+  while wave < 3
+    t.assert(wg.add(8), "add 8 workers")
+    wi: I64 = 0
+    while wi < 8
+      idx = wi + 1
+      _ = thread.spawn(fn() -> Void do
+          if (idx & 1) == 0
+            time.sleep_ms(1)
+          end
+          _ = sum_p.fetch_add(idx)
+          _ = wg.done()
+        end)
+      wi += 1
+    end
+    wg.wait()
+    t.assert_eq_i64(wg.count_value(), 0, "WaitGroup count is 0 after wait")
+    wave += 1
+  end
+  # 3 waves * (1+2+...+8 = 36) = 108
+  t.assert_eq_i64(sum.load(), 108, "WaitGroup multi-wave sum exact")
+
+  wg.destroy()
+  wg.destroy()
+end
+
+def test_cyclic_barrier_leaders_and_phases() -> Void
+  b1 = pool.Barrier.new(0)
+  t.assert_eq_i64(b1.parties(), 1, "Barrier clamps <1 parties to 1")
+  t.assert(b1.wait(), "1-party barrier returns leader true")
+  b1.destroy()
+  b1.destroy()
+
+  parties: I64 = 6
+  phases: I64 = 20
+  b = pool.Barrier.new(parties)
+  defer b.destroy()
+
+  leader_counts = Heap.alloc_slice[I64](phases.to_usize)
+  defer Heap.free_slice(leader_counts)
+  phase_sums = Heap.alloc_slice[I64](phases.to_usize)
+  defer Heap.free_slice(phase_sums)
+  pi: Usize = 0
+  while pi < phases.to_usize
+    leader_counts[pi] = 0
+    phase_sums[pi] = 0
+    pi += 1
+  end
+
+  shared_slots = Heap.alloc_slice[I64](parties.to_usize)
+  defer Heap.free_slice(shared_slots)
+  si: Usize = 0
+  while si < parties.to_usize
+    shared_slots[si] = 0
+    si += 1
+  end
+
+  lc_ptr = leader_counts.ptr
+  ps_ptr = phase_sums.ptr
+  slots_ptr = shared_slots.ptr
+
+  threads = Array[Thread].new()
+  ti: I64 = 0
+  while ti < parties
+    tid = ti
+    threads.push(thread.spawn(fn() -> Void do
+          p: I64 = 0
+          while p < phases
+            slots_ptr[tid.to_usize] = (p + 1) * (tid + 1)
+            is_leader = b.wait()
+            if is_leader
+              _ = (&lc_ptr[p.to_usize]).atomic_add(1, 4)
+            end
+            # All threads read all slots written before the barrier
+            acc: I64 = 0
+            k: Usize = 0
+            while k < parties.to_usize
+              acc += slots_ptr[k]
+              k += 1
+            end
+            if is_leader
+              ps_ptr[p.to_usize] = acc
+            end
+            _ = b.wait()
+            p += 1
+          end
+        end))
+    ti += 1
+  end
+
+  wi: Usize = 0
+  while wi < threads.len
+    t.assert(threads[wi].join(), "barrier worker joined")
+    wi += 1
+  end
+
+  # Sum of (tid+1) for 0..5 is 21
+  p_chk: I64 = 0
+  while p_chk < phases
+    t.assert_eq_i64(leader_counts[p_chk.to_usize], 1, "exactly one leader per barrier phase")
+    t.assert_eq_i64(phase_sums[p_chk.to_usize], (p_chk + 1) * 21, "barrier phase memory visibility")
+    p_chk += 1
+  end
+end
+
+def test_once_concurrent_init_and_visibility() -> Void
+  once = pool.Once.new()
+  defer once.destroy()
+
+  t.assert_eq_i64(once.state_value().to_i64, 0, "Once initial state 0")
+  t.assert(!once.is_done(), "Once initially not done")
+
+  init_calls = AtomicI64.new(0)
+  init_val = AtomicI64.new(0)
+  calls_p = &init_calls
+  val_p = &init_val
+  observed_bad = AtomicI32.new(0)
+  bad_p = &observed_bad
+
+  gate = pool.Barrier.new(8)
+  defer gate.destroy()
+
+  threads = Array[Thread].new()
+  wi: I64 = 0
+  while wi < 8
+    threads.push(thread.spawn(fn() -> Void do
+          _ = gate.wait()
+          once.call(fn() -> Void do
+              _ = calls_p.fetch_add(1)
+              time.sleep_ms(5)
+              val_p.store(4242)
+            end)
+          if val_p.load() != 4242
+            bad_p.store(1)
+          end
+        end))
+    wi += 1
+  end
+
+  ti: Usize = 0
+  while ti < threads.len
+    t.assert(threads[ti].join(), "once worker joined")
+    ti += 1
+  end
+
+  t.assert_eq_i64(init_calls.load(), 1, "Once executed callback exactly once")
+  t.assert_eq_i64(observed_bad.load().to_i64, 0, "all threads observed initialized value")
+  t.assert_eq_i64(once.state_value().to_i64, 2, "Once final state 2")
+  t.assert(once.is_done(), "Once is_done true")
+
+  # Subsequent fast-path call does not re-run
+  once.call(fn() -> Void do
+      _ = calls_p.fetch_add(1)
+    end)
+  t.assert_eq_i64(init_calls.load(), 1, "Once fast-path skipped callback")
+  once.destroy()
+  once.destroy()
+end
+
+class RwSharedPair
+  a: I64
+  b: I64
+
+  def initialize(@a: I64, @b: I64)
+  end
+end
+
+def test_rwlock_exclusion_and_stress() -> Void
+  rw = pool.RwLock.new()
+  defer rw.destroy()
+
+  t.assert(rw.try_read_lock(), "try_read_lock acquires")
+  t.assert(rw.try_read_lock(), "concurrent try_read_lock acquires")
+  t.assert(!rw.try_write_lock(), "try_write_lock rejected while readers active")
+  rw.read_unlock()
+  rw.read_unlock()
+
+  t.assert(rw.try_write_lock(), "try_write_lock acquires when unlocked")
+  t.assert(!rw.try_read_lock(), "try_read_lock rejected while writer active")
+  t.assert(!rw.try_write_lock(), "try_write_lock rejected while writer active")
+  rw.write_unlock()
+
+  pair = RwSharedPair.new(1000, 0)
+  invariant_bad = AtomicI32.new(0)
+  bad_p = &invariant_bad
+  writes_done = AtomicI64.new(0)
+  writes_p = &writes_done
+  reads_done = AtomicI64.new(0)
+  reads_p = &reads_done
+
+  threads = Array[Thread].new()
+  w_i: I64 = 0
+  while w_i < 2
+    threads.push(thread.spawn(fn() -> Void do
+          it: I64 = 0
+          while it < 150
+            rw.write_lock()
+            pair.a -= 1
+            pair.b += 1
+            if pair.a + pair.b != 1000
+              bad_p.store(1)
+            end
+            rw.write_unlock()
+            _ = writes_p.fetch_add(1)
+            it += 1
+          end
+        end))
+    w_i += 1
+  end
+
+  r_i: I64 = 0
+  while r_i < 6
+    threads.push(thread.spawn(fn() -> Void do
+          it: I64 = 0
+          while it < 300
+            rw.read_lock()
+            sum_ab = pair.a + pair.b
+            if sum_ab != 1000
+              bad_p.store(1)
+            end
+            rw.read_unlock()
+            _ = reads_p.fetch_add(1)
+            it += 1
+          end
+        end))
+    r_i += 1
+  end
+
+  ti: Usize = 0
+  while ti < threads.len
+    t.assert(threads[ti].join(), "rwlock worker joined")
+    ti += 1
+  end
+
+  t.assert_eq_i64(invariant_bad.load().to_i64, 0, "RwLock maintained a+b==1000 invariant")
+  t.assert_eq_i64(writes_done.load(), 300, "all writer iterations completed")
+  t.assert_eq_i64(reads_done.load(), 1800, "all reader iterations completed")
+  t.assert_eq_i64(pair.a, 700, "pair.a updated cleanly")
+  t.assert_eq_i64(pair.b, 300, "pair.b updated cleanly")
+  rw.destroy()
+  rw.destroy()
+end
+
+def test_thread_pool_submit_parallel_for_and_shutdown() -> Void
+  auto_p = pool.ThreadPool.new()
+  t.assert(auto_p.worker_count() >= 1 and auto_p.worker_count() <= 64, "auto worker_count in [1,64]")
+  auto_p.shutdown()
+  t.assert(auto_p.is_shutdown(), "auto pool shut down")
+
+  tp = pool.ThreadPool.new(4)
+  t.assert_eq_i64(tp.worker_count().to_i64, 4, "explicit 4 workers")
+
+  acc = AtomicI64.new(0)
+  acc_p = &acc
+  i: I64 = 0
+  while i < 200
+    v = i + 1
+    t.assert(tp.submit(fn() -> Void do
+          _ = acc_p.fetch_add(v)
+        end), "submit accepted")
+    i += 1
+  end
+  tp.wait_idle()
+  t.assert_eq_i64(acc.load(), 20100, "200 submitted tasks summed 1..200")
+
+  # parallel_for: 0 elements is no-op
+  tp.parallel_for(0, 8, fn(s: Usize, e: Usize) -> Void do
+      _ = s
+      _ = e
+      _ = acc_p.fetch_add(1)
+    end)
+  t.assert_eq_i64(acc.load(), 20100, "parallel_for(0) does not execute body")
+
+  # parallel_for: exact coverage of [0, 1000) with non-divisible chunk size 7
+  n_items: Usize = 1000
+  marks = Heap.alloc_slice[I32](n_items)
+  defer Heap.free_slice(marks)
+  mi: Usize = 0
+  while mi < n_items
+    marks[mi] = 0
+    mi += 1
+  end
+  mp = marks.ptr
+  tp.parallel_for(n_items, 7, fn(s: Usize, e: Usize) -> Void do
+      k = s
+      while k < e
+        _ = (&mp[k]).atomic_add(1, 4)
+        k += 1
+      end
+    end)
+  all_once = true
+  ci: Usize = 0
+  while ci < n_items
+    if marks[ci] != 1
+      all_once = false
+      break
+    end
+    ci += 1
+  end
+  t.assert(all_once, "parallel_for covered every index in [0, 1000) exactly once")
+
+  # parallel_for with auto chunk_size = 0
+  auto_sum = AtomicI64.new(0)
+  as_p = &auto_sum
+  tp.parallel_for(250, 0, fn(s: Usize, e: Usize) -> Void do
+      local: I64 = 0
+      k = s
+      while k < e
+        local += (k + 1).to_i64
+        k += 1
+      end
+      _ = as_p.fetch_add(local)
+    end)
+  t.assert_eq_i64(auto_sum.load(), 31375, "parallel_for auto chunking exact")
+
+  # Nested parallel_for inside a 1-worker pool task must not deadlock
+  p1 = pool.ThreadPool.new(1)
+  nested_sum = AtomicI64.new(0)
+  ns_p = &nested_sum
+  t.assert(p1.submit(fn() -> Void do
+        p1.parallel_for(50, 5, fn(s: Usize, e: Usize) -> Void do
+            k = s
+            while k < e
+              _ = ns_p.fetch_add(1)
+              k += 1
+            end
+          end)
+      end), "nested task submitted to 1-worker pool")
+  p1.shutdown()
+  t.assert_eq_i64(nested_sum.load(), 50, "nested parallel_for on 1-worker pool completed without deadlock")
+
+  # Verify shutdown drains all queued tasks cleanly and is idempotent
+  drained = AtomicI64.new(0)
+  dr_p = &drained
+  qi: I64 = 0
+  while qi < 32
+    t.assert(tp.submit(fn() -> Void do
+          time.sleep_ms(1)
+          _ = dr_p.fetch_add(1)
+        end), "enqueue drain task")
+    qi += 1
+  end
+  tp.shutdown()
+  t.assert_eq_i64(drained.load(), 32, "shutdown drained all 32 queued tasks")
+  t.assert(!tp.submit(fn() -> Void do
+      end), "submit after shutdown rejected")
+  tp.wait_idle()
+  tp.shutdown()
+end
+
+def early_return_scope_helper(tp: pool.ThreadPool, done_flag: Ptr[AtomicI32]) -> String
+  _ = tp.scope do |s|
+    _ = s.spawn(fn(tok: pool.CancelToken) -> Void do
+        _ = tok
+        time.sleep_ms(8)
+        done_flag.store(1)
+      end)
+    return "early-ok"
+  end
+  "unreachable"
+end
+
+def test_structured_concurrency_scope_and_cancel_token() -> Void
+  tok0 = pool.CancelToken.new()
+  t.assert(!tok0.is_cancelled(), "CancelToken initial false")
+  tok0.cancel()
+  t.assert(tok0.is_cancelled(), "CancelToken cancelled true")
+  tok0.reset()
+  t.assert(!tok0.is_cancelled(), "CancelToken reset false")
+
+  tp = pool.ThreadPool.new(4)
+  defer tp.shutdown()
+
+  # 1. Normal scope completion guarantees all child tasks joined before return
+  done_count = AtomicI64.new(0)
+  dc_p = &done_count
+  res_ok = tp.scope do |s|
+    i: I64 = 0
+    while i < 8
+      _ = s.spawn(fn(tok: pool.CancelToken) -> Void do
+          if !tok.is_cancelled()
+            time.sleep_ms(3)
+            _ = dc_p.fetch_add(1)
+          end
+        end)
+      i += 1
+    end
+  end
+  t.assert(result.is_ok(res_ok), "normal pool.scope returned ok")
+  t.assert_eq_i64(done_count.load(), 8, "all 8 tasks completed before pool.scope returned")
+
+  # 2. Failure in one child cancels sibling tasks via shared CancelToken and returns err
+  saw_cancel = AtomicI32.new(0)
+  sc_p = &saw_cancel
+  completed_after_fail = AtomicI32.new(0)
+  caf_p = &completed_after_fail
+  res_err = tp.scope do |s|
+    _ = s.spawn(fn(tok: pool.CancelToken) -> Void do
+        _ = tok
+        time.sleep_ms(2)
+        s.fail("worker-boom")
+      end)
+    _ = s.spawn(fn(tok: pool.CancelToken) -> Void do
+        spins: I64 = 0
+        while spins < 200
+          if tok.is_cancelled()
+            sc_p.store(1)
+            return
+          end
+          time.sleep_ms(1)
+          spins += 1
+        end
+        caf_p.store(1)
+      end)
+  end
+  t.assert(result.is_err(res_err), "failing scope returned err")
+  match res_err
+  when .ok(_)
+    t.fail("expected err")
+  when .err(msg)
+    t.assert_eq_str(msg, "worker-boom", "scope propagated first error message")
+  end
+  t.assert_eq_i64(saw_cancel.load().to_i64, 1, "sibling observed CancelToken cancellation")
+  t.assert_eq_i64(completed_after_fail.load().to_i64, 0, "sibling exited early on cancellation")
+
+  # 3. Standalone scope_with + explicit s.cancel()
+  manual_cancel_seen = AtomicI32.new(0)
+  mcs_p = &manual_cancel_seen
+  res_sw = pool.scope_with(tp) do |s|
+    _ = s.spawn(fn(tok: pool.CancelToken) -> Void do
+        spins: I64 = 0
+        while spins < 200
+          if tok.is_cancelled()
+            mcs_p.store(1)
+            return
+          end
+          time.sleep_ms(1)
+          spins += 1
+        end
+      end)
+    time.sleep_ms(2)
+    s.cancel()
+    t.assert(s.token().is_cancelled(), "scope token cancelled")
+  end
+  t.assert(result.is_ok(res_sw), "cancelled without fail returns ok")
+  t.assert_eq_i64(manual_cancel_seen.load().to_i64, 1, "scope_with child saw s.cancel()")
+
+  # 4. Early return out of lexical scope still waits for spawned child tasks
+  early_done = AtomicI32.new(0)
+  ret_s = early_return_scope_helper(tp, &early_done)
+  t.assert_eq_str(ret_s, "early-ok", "early return value intact")
+  t.assert_eq_i64(early_done.load().to_i64, 1, "child finished before early return exited scope")
+
+  # 5. Direct s.fail() from scope body cancels spawned sibling and returns err
+  body_cancel_seen = AtomicI32.new(0)
+  bcs_p = &body_cancel_seen
+  res_body_err = tp.scope do |s|
+    _ = s.spawn(fn(tok: pool.CancelToken) -> Void do
+        spins: I64 = 0
+        while spins < 200
+          if tok.is_cancelled()
+            bcs_p.store(1)
+            return
+          end
+          time.sleep_ms(1)
+          spins += 1
+        end
+      end)
+    time.sleep_ms(2)
+    s.fail("scope-body-err")
+    s.fail("second-err-ignored")
+  end
+  match res_body_err
+  when .ok(_)
+    t.fail("expected scope-body-err")
+  when .err(msg)
+    t.assert_eq_str(msg, "scope-body-err", "scope keeps first error message")
+  end
+  t.assert_eq_i64(body_cancel_seen.load().to_i64, 1, "child observed cancellation from scope body fail")
+
+  tp.shutdown()
+
+  # 6. Spawn on already-shut-down pool returns false and scope exits cleanly without hanging
+  res_sd = tp.scope do |s|
+    t.assert(!s.spawn(fn(tok: pool.CancelToken) -> Void do
+          _ = tok
+        end), "spawn on shutdown pool returns false")
+  end
+  t.assert(result.is_ok(res_sd), "scope on shutdown pool does not hang")
+end
