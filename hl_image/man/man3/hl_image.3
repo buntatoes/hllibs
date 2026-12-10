@@ -1,6 +1,6 @@
 .TH HL_IMAGE 3 "December 2026" "H 0.1.0" "H Library Manual"
 .SH NAME
-hl_image \- pure-H RGBA8 image container, transforms, and PPM/QOI/PNG codecs
+hl_image \- pure-H RGBA8 image container, transforms, filters, and PPM/QOI/PNG/BMP codecs
 .SH SYNOPSIS
 .B hlpkg pin
 \fIhl_image\fR | \fIhllibs\fR
@@ -10,9 +10,9 @@ hl_image \- pure-H RGBA8 image container, transforms, and PPM/QOI/PNG codecs
 \fBimport "hllibs/hl_image" as img\fR
 .SH DESCRIPTION
 .B hl_image
-provides an RGBA8 \fBImage\fR container, geometric transforms, and pure-H codecs for PPM, QOI, and PNG (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). Image dimensions are capped at 268435456 pixels.
+provides an RGBA8 \fBImage\fR container, geometric transforms, alpha blending, 3x3 convolution filters, and pure-H codecs for PPM, QOI, PNG, and BMP (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). Image dimensions are capped at 268435456 pixels.
 .PP
-Supported image formats are binary \fBP6\fR PPM (8-bit or 16-bit maxval on decode, 8-bit on encode; ASCII \fBP3\fR is not supported), QOI (3- or 4-channel RGB/RGBA with end-marker validation), PNG built on \fIstd/compress/flate\fR, \fIstd/hash/crc32\fR, and \fIstd/hash/adler32\fR (bit depth 8, color types 0, 2, 3, 4, and 6, all 5 scanline filters, per-chunk CRC-32 validation; interlaced Adam7 and 1/2/4/16-bit PNGs are not supported), and uncompressed 24-bit RGB / 32-bit BGRA BMP.
+Supported image formats are binary \fBP6\fR PPM (8-bit or 16-bit maxval on decode, 8-bit on encode; ASCII \fBP3\fR is not supported), QOI (3- or 4-channel RGB/RGBA with end-marker validation), PNG built on \fIstd/compress/flate\fR, \fIstd/hash/crc32\fR, and \fIstd/hash/adler32\fR (bit depth 8, color types 0, 2, 3, 4, and 6, all 5 scanline filters, per-chunk CRC-32 validation; interlaced Adam7 and 1/2/4/16-bit PNGs are not supported), and uncompressed 24-bit RGB / 32-bit BGRA BMP (top-down and bottom-up, including 32-bit \fBBI_BITFIELDS\fR decode).
 .SH MODULES
 .TP
 .B hl_image

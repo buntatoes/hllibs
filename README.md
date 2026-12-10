@@ -2,7 +2,7 @@
 
 Official library collection for the [H programming language](https://github.com/buntatoes/h-lang).
 
-Each directory below is an H package with its own `h.toml`, `Makefile`, documentation, and tests. You can pin the whole repository (`hlpkg pin hllibs`, then `import "hllibs/<pkg>"`) or pin any individual package (`hlpkg pin <pkg>`, which resolves its `subdir` inside `buntatoes/hllibs`).
+Each directory below is an H package with its own `h.toml`, `Makefile`, `README.md`, man page (`man/man3/`), and tests. You can pin the whole repository (`hlpkg pin hllibs`, then `import "hllibs/<pkg>"`), pin an individual package subdirectory from `buntatoes/hllibs` (using `hlpkg pin <pkg>` for registered aliases or `subdir = "<pkg>"` in `h.toml`), or depend on a local checkout path (`hlpkg pin ../hllibs/<pkg>`).
 
 ## Packages
 
@@ -10,28 +10,52 @@ Each directory below is an H package with its own `h.toml`, `Makefile`, document
 | :--- | :--- |
 | [`hlev`](hlev) | Cross-platform `epoll` / IOCP event loop with H and C11 APIs |
 | [`hlwin`](hlwin) | Wayland wire client and dynamic X11 / XWayland windowing |
-| [`hlgraphics`](hlgraphics) | 2D SDF canvas, FreeType text rasterizer, and Vulkan 3D helpers |
+| [`hlgraphics`](hlgraphics) | 2D SDF canvas, FreeType text rasterizer, CPU/Vulkan 3D renderer, and GPU probe |
 | [`hlgui`](hlgui) | Immediate-mode GUI widgets built on `hlwin`, `hlgraphics`, and `hlshaders` |
-| [`hlshaders`](hlshaders) | SPIR-V 1.0 shader packs, PBR materials, ocean mesh, and Verlet cloth |
-| [`hltensor`](hltensor) | Quantized tensor ops, GEMV/GEMM kernels, `.safetensors` I/O, and tokenizer |
-| [`hl_zip`](hl_zip) | Parallel `HLZ1` lossless block compressor (`hlz` CLI and `hl_zip` library) |
-| [`hl_zbench`](hl_zbench) | Compression and tensor benchmark library and CLI |
-| [`hl_crypto`](hl_crypto) | SHA-512, HMAC-SHA256/512, HKDF-SHA256, BLAKE3, and ChaCha20-Poly1305 |
-| [`hl_cli`](hl_cli) | Declarative CLI flags, options, subcommands, and `--help` generator |
-| [`hl_datetime`](hl_datetime) | Gregorian calendar dates, UTC/offset arithmetic, RFC 3339, and HTTP dates |
-| [`hl_yaml`](hl_yaml) | YAML subset parser, writer, and typed accessors |
-| [`hl_image`](hl_image) | Pure-H RGBA image buffer with PNG, QOI, PPM P6, and resize helpers |
-| [`hl_sqlite`](hl_sqlite) | Dynamic SQLite3 driver (`libsqlite3` / `sqlite3.dll`) via `std/ffi` |
-| [`hl_ws`](hl_ws) | RFC 6455 WebSocket frame codec and TCP client/server connection |
-| [`hl_linalg`](hl_linalg) | `@[nogc]` 2D/3D/4D vectors, matrices, quaternions, and AABB geometry |
-| [`hl_pool`](hl_pool) | Thread pool, `WaitGroup`, `Barrier`, `Once`, `RwLock`, and `TaskScope` |
+| [`hlshaders`](hlshaders) | SPIR-V 1.0 shader packs, pure-H assembler, PBR materials, ocean mesh, and Verlet cloth |
+| [`hltensor`](hltensor) | Tensor compression, quantized GEMV/GEMM kernels, `.safetensors` I/O, BPE tokenizer, and LLM inference |
+| [`hl_zip`](hl_zip) | Parallel `HLZ1`, `LZ4`, and `Zstandard` (RFC 8878) lossless compression (`hlz` CLI and library) |
+| [`hl_zbench`](hl_zbench) | Compression and tensor benchmark library and `hl-zbench` CLI |
+| [`hl_crypto`](hl_crypto) | SHA-384/512, SHA-3, HMAC, HKDF, PBKDF2, BLAKE3, ChaCha20/XChaCha20-Poly1305, and X25519 |
+| [`hl_cli`](hl_cli) | Declarative CLI flags, options, subcommands, `--help` generator, and shell completions |
+| [`hl_datetime`](hl_datetime) | Gregorian calendar dates, durations, UTC/offset arithmetic, RFC 3339, and HTTP dates |
+| [`hl_yaml`](hl_yaml) | YAML subset parser, anchors and merges, multi-document streams, writer, and typed accessors |
+| [`hl_image`](hl_image) | Pure-H RGBA8 image buffer with PNG, QOI, PPM P6, BMP, transforms, and 3x3 filters |
+| [`hl_sqlite`](hl_sqlite) | Dynamic SQLite3 driver (`libsqlite3` / `sqlite3.dll`) via `std/ffi` with WAL, transactions, and backup |
+| [`hl_ws`](hl_ws) | RFC 6455 WebSocket framing, `ws://` and `wss://` client, and TCP server connections |
+| [`hl_linalg`](hl_linalg) | `@[nogc]` 2D/3D/4D vectors, `Mat3`/`Mat4`, quaternions, rays/planes/frustums/AABBs, and `F64` variants |
+| [`hl_pool`](hl_pool) | Thread pool, `WaitGroup`, `Barrier`, `Once`, `RwLock`, `Semaphore`, `Latch`, `Channel[T]`, `Future[T]`, and `TaskScope` |
+| [`hl_audio`](hl_audio) | `@[nogc]` sample DSP, linear resampler, WAV codec, ring buffer, mixer, and dynamic OS audio sinks |
+| [`hl_ecs`](hl_ecs) | Generational entity allocator, sparse-set stores, tags, resources, `CommandBuffer`, and queries |
+| [`hl_gamepad`](hl_gamepad) | Normalized gamepad input, stick deadzones, Linux `evdev`, Windows XInput probe, and `GamepadManager` |
+| [`hl_markdown`](hl_markdown) | CommonMark and GFM Markdown parser with safe HTML and plain-text renderers |
+| [`hl_physics`](hl_physics) | `@[nogc]` 2D/3D collision shapes, ray queries, flat BVH, and rigid-body simulation built on `hl_linalg` |
+| [`hl_wire`](hl_wire) | MessagePack, CBOR (RFC 8949), and Protobuf binary wire codecs with dynamic `WireVal` tree |
+| [`hl_xml`](hl_xml) | Streaming XML 1.0 tokenizer, DOM tree, entity codec, and serializer |
 
 ## Running Tests
 
 ```sh
 make test
 make test-c
+make clean
 ```
+
+`make test` runs each package's test suite, `make test-c` builds `libhlev.so` and `libhlev.a` and runs the `hlev` C11 smoke tests against `hlev/include/hlev.h`, and `make clean` removes `build/` directories across all packages.
+
+## CLI Tools and C ABI Targets
+
+Individual packages provide targets for standalone binaries and libraries:
+
+```sh
+make -C hl_zip install     # builds and installs hlz and hl-zip(3) into PREFIX (default ~/.local)
+make -C hl_zbench install  # builds and installs hl-zbench and hl-zbench(3) into PREFIX
+make -C hltensor cli       # builds hltensor/build/hltensor
+make -C hlgui demo         # builds hlgui/build/hlgui-demo
+make -C hlev shared static # builds hlev/build/libhlev.so and hlev/build/libhlev.a
+```
+
+See each package's `README.md`, `Makefile`, and man page for API usage, dependencies, and install options.
 
 ## License
 

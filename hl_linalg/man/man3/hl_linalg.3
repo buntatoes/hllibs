@@ -1,6 +1,6 @@
 .TH HL_LINALG 3 "December 2026" "H 0.1.0" "H Library Manual"
 .SH NAME
-hl_linalg \- @[nogc] C-ABI 2D/3D/4D vectors, matrices, quaternions, and AABB geometry for H
+hl_linalg \- @[nogc] C-ABI 2D/3D/4D vectors, matrices, quaternions, rays, frustums, and AABBs for H
 .SH SYNOPSIS
 .B hlpkg pin
 \fIhl_linalg\fR | \fIhllibs\fR
@@ -17,7 +17,7 @@ provides \fB@[nogc]\fR \fB@[repr(C)]\fR single-precision (\fBF32\fR) vectors, co
 Single-precision (\fBF32\fR) \fBVec2\fR, \fBVec3\fR, \fBVec4\fR, \fBMat3\fR, \fBMat4\fR, \fBMat4Decomp\fR, \fBQuat\fR, \fBAabb\fR, \fBRay\fR, \fBPlane\fR, \fBSphere\fR, \fBFrustum\fR, constructors, ray/frustum intersection helpers, and \fB.to_f64()\fR conversions (\fIsrc/lib.hln\fR).
 .TP
 .B hl_linalg/f64
-Double-precision (\fBF64\fR) \fBVec2d\fR, \fBVec3d\fR, \fBVec4d\fR, \fBMat4d\fR, \fBQuatd\fR, \fBAabbd\fR, and constructors (\fBmat4d_*\fR, \fBquatd_from_axis_angle\fR) (\fIsrc/f64.hln\fR).
+Double-precision (\fBF64\fR) \fBVec2d\fR, \fBVec3d\fR, \fBVec4d\fR, \fBMat4d\fR, \fBQuatd\fR (\fBslerp\fR, \fBto_mat4\fR, \fBquatd_from_axis_angle\fR), \fBAabbd\fR (\fBcontains\fR, \fBintersects\fR), and constructors (\fBmat4d_*\fR) (\fIsrc/f64.hln\fR).
 .SH INSTALL
 Pin as a dependency inside an H project (accepts \fBhl_linalg\fR or \fBhl\-linalg\fR):
 .PP

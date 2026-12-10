@@ -14,7 +14,7 @@ provides concurrency primitives and a worker thread pool written in H (Apache-2.
 .SH MODULES
 .TP
 .B hl_pool
-Package module (\fIsrc/lib.hln\fR) exporting \fBWaitGroup\fR, \fBBarrier\fR, \fBOnce\fR, \fBRwLock\fR, \fBSemaphore\fR, \fBLatch\fR, \fBChannel[T]\fR (\fBsend\fR, \fBtry_send\fR, \fBrecv\fR, \fBtry_recv\fR, \fBclose\fR, \fBdestroy\fR), \fBFuture[T]\fR (\fBawait_opt\fR, \fBawait_or\fR, \fBtry_get\fR, \fBis_done\fR, \fBdestroy\fR), \fBCancelToken\fR, \fBTaskScope\fR, \fBThreadPool\fR (\fBnew\fR, \fBsubmit\fR, \fBparallel_for\fR, \fBscope\fR, \fBwait_idle\fR, \fBworker_count\fR, \fBshutdown\fR), \fBscope_with\fR, \fBsubmit_future\fR, \fBparallel_map\fR, and \fBparallel_reduce\fR.
+Package module (\fIsrc/lib.hln\fR) exporting \fBWaitGroup\fR, \fBBarrier\fR, \fBOnce\fR, \fBRwLock\fR, \fBSemaphore\fR (\fBacquire\fR, \fBtry_acquire\fR, \fBrelease\fR, \fBavailable\fR, \fBclose\fR, \fBdestroy\fR), \fBLatch\fR (\fBcount_down\fR, \fBwait\fR, \fBarrive_and_wait\fR, \fBremaining\fR, \fBtry_wait\fR, \fBdestroy\fR), \fBChannel[T]\fR (\fBsend\fR, \fBtry_send\fR, \fBrecv\fR, \fBtry_recv\fR, \fBclose\fR, \fBdestroy\fR), \fBFuture[T]\fR (\fBawait_opt\fR, \fBawait_or\fR, \fBtry_get\fR, \fBis_done\fR, \fBdestroy\fR), \fBCancelToken\fR, \fBTaskScope\fR, \fBThreadPool\fR (\fBnew\fR, \fBsubmit\fR, \fBparallel_for\fR, \fBscope\fR, \fBwait_idle\fR, \fBworker_count\fR, \fBshutdown\fR), \fBscope_with\fR, \fBsubmit_future\fR, \fBparallel_map\fR, and \fBparallel_reduce\fR.
 .SH INSTALL
 Pin as a dependency inside an H project (accepts \fBhl_pool\fR or \fBhl\-pool\fR):
 .PP

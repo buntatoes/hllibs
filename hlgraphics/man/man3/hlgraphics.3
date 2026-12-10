@@ -10,7 +10,7 @@ hlgraphics \- 2D rendering, typography, and GPU graphics library for H
 \fBimport "hllibs/hlgraphics/canvas"\fR
 .SH DESCRIPTION
 .B hlgraphics
-provides an \fB@[nogc]\fR ARGB8888 software canvas with SDF shapes, gradients, shadows, FreeType text rasterization (plus a built-in 8x8 fallback bitmap font), 3D projection helpers, and dynamic Vulkan WSI/device capability probing with AMD, NVIDIA, and Intel quirk profiles (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). Software canvas rendering works standalone; optional font and GPU backends dynamically load \fIlibfreetype.so.6\fR and \fIlibvulkan.so.1\fR at runtime.
+provides an \fB@[nogc]\fR ARGB8888 software canvas with SDF shapes, gradients, shadows, FreeType text rasterization (plus a built-in 8x8 fallback bitmap font), CPU Z-buffer and hardware-accelerated Vulkan 3D rendering, and dynamic Vulkan device/WSI capability probing across AMD, NVIDIA, Intel, Apple, and software (\fIllvmpipe\fR) drivers (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). Software canvas and CPU 3D rendering work standalone; optional font and GPU backends dynamically load \fIlibfreetype.so.6\fR and \fIlibvulkan.so.1\fR at runtime.
 .SH MODULES
 .TP
 .B hlgraphics
@@ -26,13 +26,13 @@ Embedded 8x8 ASCII fallback bitmap font.
 Dynamic \fIlibfreetype.so.6\fR glyph rasterizer and alpha bitmap cache.
 .TP
 .B hlgraphics/canvas
-\fB@[nogc]\fR 2D framebuffer renderer, clip stack, gradients, shadows, and PPM export.
+\fB@[nogc]\fR 2D framebuffer renderer (including \fB*_parallel\fR variants), clip stack, gradients, shadows, anti-aliased lines and checkmarks (\fBcanvas_draw_line_aa\fR, \fBcanvas_draw_checkmark\fR), FreeType pixel text (\fBcanvas_draw_text_px\fR), and PPM export.
 .TP
 .B hlgraphics/gpu
-Dynamic \fIlibvulkan.so.1\fR probe and AMD / NVIDIA / Intel WSI quirk classification.
+Dynamic \fIlibvulkan.so.1\fR probe (\fBgpu_probe_system\fR) and AMD / NVIDIA / Intel / Apple / \fIllvmpipe\fR WSI quirk classification.
 .TP
 .B hlgraphics/render3d\fR, \fBhlgraphics/vk\fR, \fBhlgraphics/vk_shaders
-3D scene helpers, Vulkan rendering backend, and embedded shader wrappers.
+\fB@[nogc]\fR 3D math (\fBVec3\fR, \fBMat4\fR), procedural meshes (\fBMesh3D\fR, \fBMeshKind\fR), \fBParticleSystem\fR, CPU Z-buffer Blinn-Phong renderer (\fBCpuRenderer3D\fR), hardware-accelerated Vulkan 3D offscreen renderer (\fBVkRenderer3D\fR with \fBB8G8R8A8_UNORM\fR + \fBD32_SFLOAT\fR targets, solid/wireframe/custom SPIR-V pipelines, and canvas readback), and \fIspirv\-val\fR\-verified Blinn-Phong + rim-light SPIR-V 1.0 shaders.
 .SH INSTALL
 In a project initialized with \fBhlpkg seed\fR:
 .PP
