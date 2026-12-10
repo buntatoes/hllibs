@@ -5,6 +5,7 @@
 
 import "std/test" as t
 import "std/result" as result
+import "std/fs" as fs
 import "lib" as sqlite
 
 def test_sqlite_memory_crud_types_and_blobs() -> Void
@@ -217,5 +218,196 @@ def test_sqlite_i64_clear_bindings_and_closed_guards() -> Void
     t.assert(result.is_err(db.exec("SELECT 1;")), "closed db exec returns err")
   when .err(e)
     t.fail("open err: #{e}")
+  end
+end
+
+def test_sqlite_named_params_decltype_and_bools() -> Void
+  match sqlite.open_memory()
+  when .ok(db)
+    defer db.close()
+    t.assert(result.is_ok(db.exec("CREATE TABLE cfg (k TEXT PRIMARY KEY, active BOOLEAN, weight DOUBLE PRECISION, raw BLOB);")), "create cfg table")
+
+    match db.prepare("INSERT INTO cfg (k, active, weight, raw) VALUES (:key, @act, $wt, :raw);")
+    when .ok(st)
+      defer st.finalize()
+      t.assert_eq(st.param_count(), 4, "param_count == 4")
+      t.assert(result.is_err(st.param_index(":missing")), "missing param index errors")
+      t.assert(result.is_ok(st.bind_text_named(":key", "alpha")), "bind :key")
+      t.assert(result.is_ok(st.bind_bool_named("@act", true)), "bind @act")
+      t.assert(result.is_ok(st.bind_f64_named("$wt", 3.25)), "bind $wt")
+      t.assert(result.is_ok(st.bind_null_named(":raw")), "bind :raw null")
+      t.assert(result.is_ok(st.step()), "insert alpha")
+
+      t.assert(result.is_ok(st.reset()), "reset stmt")
+      t.assert(result.is_ok(st.bind_text_named(":key", "beta")), "bind beta")
+      t.assert(result.is_ok(st.bind_bool_named("@act", false)), "bind @act false")
+      t.assert(result.is_ok(st.bind_f64_named("$wt", 0.5)), "bind $wt 0.5")
+      blob_data = [0xAA.to_u8, 0x55.to_u8]
+      t.assert(result.is_ok(st.bind_blob_named(":raw", blob_data.as_slice)), "bind :raw blob")
+      t.assert(result.is_ok(st.step()), "insert beta")
+    when .err(e)
+      t.fail("prepare named err: #{e}")
+    end
+
+    match db.prepare("SELECT k, active, weight, raw FROM cfg ORDER BY k ASC;")
+    when .ok(q)
+      defer q.finalize()
+      t.assert_eq(q.col_decltype(0), "TEXT", "decltype col 0 TEXT")
+      t.assert_eq(q.col_decltype(1), "BOOLEAN", "decltype col 1 BOOLEAN")
+      t.assert_eq(q.col_decltype(2), "DOUBLE PRECISION", "decltype col 2 DOUBLE PRECISION")
+      t.assert_eq(q.col_decltype(3), "BLOB", "decltype col 3 BLOB")
+
+      t.assert(result.is_ok(q.step()), "row 1")
+      t.assert(q.col_bool(1), "alpha active == true")
+      t.assert((q.col_text_opt(0) ?? "") == "alpha", "col_text_opt alpha")
+      t.assert(q.col_i64_opt(3) == nil, "col_i64_opt null on NULL raw")
+      f_opt = q.col_f64_opt(2)
+      t.assert(f_opt != nil and f_opt > 3.24 and f_opt < 3.26, "col_f64_opt 3.25")
+
+      t.assert(result.is_ok(q.step()), "row 2")
+      t.assert(!q.col_bool(1), "beta active == false")
+      raw_b = q.col_blob(3)
+      t.assert_eq(raw_b.len.to_i32, 2, "blob len 2")
+    when .err(e)
+      t.fail("select cfg err: #{e}")
+    end
+
+    qi = db.query_i64("SELECT COUNT(*) FROM cfg;")
+    match qi
+    when .ok(cnt)
+      t.assert(cnt != nil and cnt == 2, "query_i64 COUNT(*) == 2")
+    when .err(e)
+      t.fail("query_i64 err: #{e}")
+    end
+
+    qs = db.query_str("SELECT k FROM cfg WHERE active = 0;")
+    match qs
+    when .ok(k)
+      t.assert(k != nil and k == "beta", "query_str inactive row == beta")
+    when .err(e)
+      t.fail("query_str err: #{e}")
+    end
+  when .err(e)
+    t.fail("open_memory err: #{e}")
+  end
+end
+
+def test_sqlite_savepoints_transactions_fk_and_backup() -> Void
+  match sqlite.open_memory()
+  when .ok(src)
+    defer src.close()
+    t.assert(src.autocommit(), "autocommit initially true")
+    t.assert(result.is_ok(src.busy_timeout(250)), "busy_timeout 250ms")
+    t.assert(result.is_ok(src.enable_foreign_keys(true)), "enable foreign_keys")
+
+    _ = src.exec("CREATE TABLE parents (id INTEGER PRIMARY KEY);")
+    _ = src.exec("CREATE TABLE kids (id INTEGER PRIMARY KEY, pid INTEGER NOT NULL REFERENCES parents(id));")
+    _ = src.exec("INSERT INTO parents (id) VALUES (1);")
+    # Foreign key violation must fail with sqlite_constraint (19)
+    fk_res = src.exec("INSERT INTO kids (id, pid) VALUES (10, 999);")
+    t.assert(result.is_err(fk_res), "FK violation rejected")
+    t.assert_eq(src.errcode(), sqlite.sqlite_constraint, "errcode == SQLITE_CONSTRAINT (19)")
+
+    # Savepoints inside explicit transaction
+    t.assert(result.is_ok(src.begin()), "begin")
+    t.assert(!src.autocommit(), "autocommit false inside transaction")
+    _ = src.exec("INSERT INTO kids (id, pid) VALUES (10, 1);")
+    t.assert(result.is_ok(src.savepoint("sp_bad")), "savepoint sp_bad")
+    _ = src.exec("INSERT INTO kids (id, pid) VALUES (11, 1);")
+    t.assert(result.is_ok(src.rollback_to("sp_bad")), "rollback_to sp_bad")
+    t.assert(result.is_ok(src.release_savepoint("sp_bad")), "release_savepoint sp_bad")
+    # Injection attempt / invalid savepoint quote check still safely quoted & runnable
+    t.assert(result.is_err(src.savepoint("")), "empty savepoint rejected")
+    t.assert(result.is_ok(src.commit()), "commit outer tx")
+    t.assert(src.autocommit(), "autocommit restored after commit")
+
+    c1 = src.query_i64("SELECT COUNT(*) FROM kids;")
+    t.assert(result.is_ok(c1), "count query ok")
+    match c1
+    when .ok(n_opt)
+      t.assert(n_opt != nil and n_opt == 1, "only id=10 survived savepoint rollback")
+    when .err(e)
+      t.fail("count err: #{e}")
+    end
+
+    # with_transaction[I64] commit & rollback paths
+    tx_ok = sqlite.with_transaction[I64](src, fn(d: sqlite.SqliteDb) -> Result[I64, String] do
+        _ = d.exec("INSERT INTO kids (id, pid) VALUES (20, 1);")?
+        Result[I64, String].ok(20)
+      end)
+    t.assert(result.is_ok(tx_ok), "with_transaction commit ok")
+
+    tx_fail = sqlite.with_transaction[I64](src, fn(d: sqlite.SqliteDb) -> Result[I64, String] do
+        _ = d.exec("INSERT INTO kids (id, pid) VALUES (30, 1);")?
+        Result[I64, String].err("abort batch")
+      end)
+    t.assert(result.is_err(tx_fail), "with_transaction rollback on err")
+    c2 = src.query_i64("SELECT COUNT(*) FROM kids;")
+    match c2
+    when .ok(n_opt)
+      t.assert(n_opt != nil and n_opt == 2, "only 2 rows after rolled-back with_transaction")
+    when .err(e)
+      t.fail("count2 err: #{e}")
+    end
+
+    # Online backup to another :memory: database
+    match sqlite.open_memory()
+    when .ok(dst)
+      defer dst.close()
+      t.assert(result.is_err(src.backup_to(src)), "self-backup rejected")
+      t.assert(result.is_ok(src.backup_to(dst)), "backup_to dst succeeded")
+      c_bak = dst.query_i64("SELECT COUNT(*) FROM kids;")
+      match c_bak
+      when .ok(nb)
+        t.assert(nb != nil and nb == 2, "dst backup holds all 2 rows")
+      when .err(e)
+        t.fail("backup verify err: #{e}")
+      end
+    when .err(e)
+      t.fail("open dst err: #{e}")
+    end
+  when .err(e)
+    t.fail("open_memory src err: #{e}")
+  end
+end
+
+def test_sqlite_file_wal_and_readonly() -> Void
+  db_path = "/tmp/hl_sqlite_deep_test.db"
+  _ = fs.remove(db_path)
+  _ = fs.remove("#{db_path}-wal")
+  _ = fs.remove("#{db_path}-shm")
+  defer fs.remove(db_path)
+  defer fs.remove("#{db_path}-wal")
+  defer fs.remove("#{db_path}-shm")
+
+  match sqlite.open(db_path)
+  when .ok(db)
+    t.assert(!db.is_readonly(), "rw db not readonly")
+    match db.enable_wal()
+    when .ok(mode)
+      t.assert_eq(mode, "wal", "enable_wal returns wal")
+    when .err(e)
+      t.fail("enable_wal err: #{e}")
+    end
+    t.assert(result.is_ok(db.exec("CREATE TABLE logs (v TEXT); INSERT INTO logs VALUES ('ok');")), "write WAL table")
+    db.close()
+  when .err(e)
+    t.fail("open disk db err: #{e}")
+  end
+
+  match sqlite.open_readonly(db_path)
+  when .ok(ro)
+    defer ro.close()
+    t.assert(ro.is_readonly(), "open_readonly reports is_readonly() == true")
+    t.assert(result.is_err(ro.exec("INSERT INTO logs VALUES ('fail');")), "readonly db rejects writes")
+    qs = ro.query_str("SELECT v FROM logs;")
+    match qs
+    when .ok(v)
+      t.assert(v != nil and v == "ok", "readonly db reads persisted WAL row")
+    when .err(e)
+      t.fail("ro query err: #{e}")
+    end
+  when .err(e)
+    t.fail("open_readonly err: #{e}")
   end
 end

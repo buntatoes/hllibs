@@ -9,8 +9,10 @@ import "std/env" as env
 import "std/time" as time
 import "std/result" as result
 import codec
+import lz4
+import zstd
 
-const hlz_version: String = "0.1.0"
+const hlz_version: String = "0.2.0"
 
 extern "C" def hlz_sysconf(name: I32) -> I64 = "sysconf"
 
@@ -31,22 +33,23 @@ def detect_cpu_threads() -> I32
 end
 
 def print_help() -> Void
-  puts("hlz #{hlz_version} — hybrid parallel LZ + pre-filter + 4-way tANS compressor")
+  puts("hlz #{hlz_version} — pure-H HLZ1, LZ4, and Zstandard (RFC 8878) compressor")
   puts("")
   puts("Usage: hlz [options] <file>")
   puts("")
   puts("Options:")
   puts("  -1 .. -9          Compression level (default: 5)")
   puts("  --ultra           Maximum compression mode (level 9)")
-  puts("  -d, --decompress  Decompress .hlz archive")
-  puts("  -t, --test        Verify archive integrity and CRC-32 checksums")
+  puts("  --format <fmt>    Container format: hlz | lz4 | zstd (default: hlz; auto-detected on -d/-t/-l)")
+  puts("  -d, --decompress  Decompress archive")
+  puts("  -t, --test        Verify archive integrity and checksums")
   puts("  -l, --list        Display archive metadata and compression ratio")
-  puts("  -T <N>, --threads <N>  Worker thread count (default: auto)")
+  puts("  -T <N>, --threads <N>  Worker thread count for HLZ1 (default: auto)")
   puts("  -o <path>         Output file path")
   puts("  -c, --stdout      Write output to stdout")
   puts("  -k, --keep        Keep input file (default: true)")
   puts("  -f, --force       Overwrite existing output file")
-  puts("  --filter <mode>   Force pre-filter: auto | none | bcj | delta1 | delta4")
+  puts("  --filter <mode>   HLZ1 pre-filter: auto | none | bcj | delta1 | delta4")
   puts("  --bench           Benchmark compress + decompress on <file> in memory")
   puts("  -q, --quiet       Suppress summary line")
   puts("  -V, --version     Print version")
@@ -73,15 +76,69 @@ def parse_pos_int(s: String) -> I32?
   v.to_i32
 end
 
-def has_hlz_ext(p: String) -> Bool
-  p.len >= 4 and p.slice(p.len - 4, p.len).to_string == ".hlz"
+def has_suffix(p: String, sfx: String) -> Bool
+  if p.len < sfx.len
+    return false
+  end
+  p.slice(p.len - sfx.len, p.len).to_string == sfx
 end
 
-def strip_hlz_ext(p: String) -> String
-  if has_hlz_ext(p) and p.len > 4
+def strip_archive_ext(p: String) -> String
+  if has_suffix(p, ".hlz") and p.len > 4
     return p.slice(0, p.len - 4).to_string
+  elsif has_suffix(p, ".lz4") and p.len > 4
+    return p.slice(0, p.len - 4).to_string
+  elsif has_suffix(p, ".zst") and p.len > 4
+    return p.slice(0, p.len - 4).to_string
+  elsif has_suffix(p, ".zstd") and p.len > 5
+    return p.slice(0, p.len - 5).to_string
   end
   p + ".out"
+end
+
+def default_compressed_path(p: String, fmt: String) -> String
+  if fmt == "lz4"
+    return p + ".lz4"
+  elsif fmt == "zstd"
+    return p + ".zst"
+  end
+  p + ".hlz"
+end
+
+def detect_magic_format(sl: Slice[U8], path: String) -> String?
+  if sl.len >= 4 and sl[0] == 'H' and sl[1] == 'L' and sl[2] == 'Z' and sl[3] == '1'
+    return "hlz"
+  end
+  ip: Usize = 0
+  saw_skip = false
+  while ip + 4 <= sl.len
+    m = lz4.lz4_get_u32_le(sl.ptr, ip)
+    if m == lz4.lz4_frame_magic
+      return "lz4"
+    elsif m == zstd.zstd_frame_magic
+      return "zstd"
+    elsif (m & lz4.lz4_skip_magic_mask) == lz4.lz4_skip_magic_base
+      saw_skip = true
+      if ip + 8 > sl.len
+        break
+      end
+      ssz = lz4.lz4_get_u32_le(sl.ptr, ip + 4).to_usize
+      ip += 8
+      if ssz > sl.len - ip
+        break
+      end
+      ip += ssz
+    else
+      break
+    end
+  end
+  if saw_skip
+    if has_suffix(path, ".lz4")
+      return "lz4"
+    end
+    return "zstd"
+  end
+  nil
 end
 
 def format_pct(comp: Usize, raw: Usize) -> String
@@ -215,6 +272,62 @@ def list_archive(path: String, sl: Slice[U8]) -> I32
   0
 end
 
+def list_lz4_archive(path: String, sl: Slice[U8]) -> I32
+  mres = lz4.parse_header(sl)
+  match mres
+  when .err(e)
+    eputs("hlz: #{e}")
+    return 1
+  when .ok(meta)
+    puts("Archive : #{path}")
+    puts("Format  : LZ4 v#{meta.version} (block_max=#{meta.block_max_size}, indep=#{meta.block_indep}, block_xxh32=#{meta.block_checksum}, content_xxh32=#{meta.content_checksum})")
+    if meta.has_content_size
+      puts("Size    : #{sl.len} -> #{meta.content_size} bytes (#{format_pct(sl.len, meta.content_size.to_usize)})")
+    else
+      puts("Size    : #{sl.len} compressed bytes (content size omitted in frame header)")
+    end
+  end
+  0
+end
+
+def list_zstd_archive(path: String, sl: Slice[U8]) -> I32
+  mres = zstd.parse_header(sl)
+  match mres
+  when .err(e)
+    eputs("hlz: #{e}")
+    return 1
+  when .ok(meta)
+    puts("Archive : #{path}")
+    puts("Format  : Zstandard RFC 8878 (window=#{meta.window_size}, single_segment=#{meta.single_segment}, xxh64_checksum=#{meta.content_checksum})")
+    if meta.has_content_size
+      puts("Size    : #{sl.len} -> #{meta.content_size} bytes (#{format_pct(sl.len, meta.content_size.to_usize)})")
+    else
+      puts("Size    : #{sl.len} compressed bytes (content size omitted in frame header)")
+    end
+  end
+  0
+end
+
+def compress_with_format(sl: Slice[U8], fmt: String, level: I32, threads: I32, filter_ov: I32) -> Result[DecodedBuffer, String]
+  if fmt == "lz4"
+    return lz4.compress_frame(sl, level, true)
+  elsif fmt == "zstd"
+    return zstd.compress_frame(sl, level, true)
+  end
+  cfg = codec.default_config(level, threads)
+  cfg.filter_override = filter_ov
+  codec.compress_bytes(sl, cfg)
+end
+
+def decompress_with_format(sl: Slice[U8], fmt: String, threads: I32) -> Result[DecodedBuffer, String]
+  if fmt == "lz4"
+    return lz4.decompress_frame(sl)
+  elsif fmt == "zstd"
+    return zstd.decompress_frame(sl)
+  end
+  codec.decompress_bytes(sl, threads)
+end
+
 def main() -> I32
   argv = env.args()
   if argv.len < 2
@@ -223,6 +336,8 @@ def main() -> I32
   end
 
   mode = "compress"
+  fmt = "hlz"
+  fmt_explicit = false
   level: I32 = 5
   threads = detect_cpu_threads()
   filter_ov: I32 = -1
@@ -259,6 +374,23 @@ def main() -> I32
       _ = 0
     elsif a == "-q" or a == "--quiet"
       quiet = true
+    elsif a == "--format"
+      if i + 1 >= argv.len
+        eputs("hlz: missing format name after --format")
+        return 1
+      end
+      i += 1
+      fval = argv[i]
+      if fval == "hlz" or fval == "lz4"
+        fmt = fval
+        fmt_explicit = true
+      elsif fval == "zstd" or fval == "zst"
+        fmt = "zstd"
+        fmt_explicit = true
+      else
+        eputs("hlz: unknown format '#{fval}' (expected hlz, lz4, or zstd)")
+        return 1
+      end
     elsif a == "-o"
       if i + 1 >= argv.len
         eputs("hlz: missing path after -o")
@@ -331,15 +463,26 @@ def main() -> I32
     defer raw_file.free_data()
     in_sl = raw_file.as_slice()
 
+    eff_fmt = fmt
+    if !fmt_explicit and (mode == "list" or mode == "decompress" or mode == "test")
+      det = detect_magic_format(in_sl, in_path)
+      if det != nil
+        eff_fmt = det
+      end
+    end
+
     if mode == "list"
+      if eff_fmt == "lz4"
+        return list_lz4_archive(in_path, in_sl)
+      elsif eff_fmt == "zstd"
+        return list_zstd_archive(in_path, in_sl)
+      end
       return list_archive(in_path, in_sl)
     end
 
     if mode == "bench"
-      cfg = codec.default_config(level, threads)
-      cfg.filter_override = filter_ov
       t0 = time.monotonic_ns()
-      cres = codec.compress_bytes(in_sl, cfg)
+      cres = compress_with_format(in_sl, eff_fmt, level, threads, filter_ov)
       t1 = time.monotonic_ns()
       match cres
       when .err(e)
@@ -349,7 +492,7 @@ def main() -> I32
         defer cbuf.free_buf()
         dt_c = t1 - t0
         t2 = time.monotonic_ns()
-        dres = codec.decompress_bytes(cbuf.as_slice(), threads)
+        dres = decompress_with_format(cbuf.as_slice(), eff_fmt, threads)
         t3 = time.monotonic_ns()
         match dres
         when .err(e)
@@ -362,7 +505,7 @@ def main() -> I32
             eputs("hlz: bench size mismatch #{dbuf.len} != #{in_sl.len}")
             return 1
           end
-          puts("hlz -#{level} -T#{threads} : #{in_sl.len} -> #{cbuf.len} bytes (#{format_pct(cbuf.len, in_sl.len)}) | comp=#{format_mb_s(in_sl.len, dt_c)} | dec=#{format_mb_s(in_sl.len, dt_d)}")
+          puts("hlz --format #{eff_fmt} -#{level} -T#{threads} : #{in_sl.len} -> #{cbuf.len} bytes (#{format_pct(cbuf.len, in_sl.len)}) | comp=#{format_mb_s(in_sl.len, dt_c)} | dec=#{format_mb_s(in_sl.len, dt_d)}")
           return 0
         end
       end
@@ -371,12 +514,10 @@ def main() -> I32
     if mode == "compress"
       target_out = out_path
       if target_out.len == 0 and !to_stdout
-        target_out = in_path + ".hlz"
+        target_out = default_compressed_path(in_path, eff_fmt)
       end
-      cfg = codec.default_config(level, threads)
-      cfg.filter_override = filter_ov
       t0 = time.monotonic_ns()
-      cres = codec.compress_bytes(in_sl, cfg)
+      cres = compress_with_format(in_sl, eff_fmt, level, threads, filter_ov)
       t1 = time.monotonic_ns()
       match cres
       when .err(e)
@@ -400,7 +541,7 @@ def main() -> I32
 
     # decompress or test
     t0 = time.monotonic_ns()
-    dres = codec.decompress_bytes(in_sl, threads)
+    dres = decompress_with_format(in_sl, eff_fmt, threads)
     t1 = time.monotonic_ns()
     match dres
     when .err(e)
@@ -410,13 +551,19 @@ def main() -> I32
       defer dbuf.free_buf()
       if mode == "test"
         if !quiet
-          puts("#{in_path} : OK (#{dbuf.len} bytes, CRC-32 verified, #{format_mb_s(dbuf.len, t1 - t0)})")
+          ck_label = "CRC-32"
+          if eff_fmt == "lz4"
+            ck_label = "LZ4"
+          elsif eff_fmt == "zstd"
+            ck_label = "Zstd"
+          end
+          puts("#{in_path} : OK (#{dbuf.len} bytes, #{ck_label} verified, #{format_mb_s(dbuf.len, t1 - t0)})")
         end
         return 0
       end
       target_out = out_path
       if target_out.len == 0 and !to_stdout
-        target_out = strip_hlz_ext(in_path)
+        target_out = strip_archive_ext(in_path)
       end
       wres = write_file_raw(target_out, dbuf.as_slice(), to_stdout, force)
       match wres

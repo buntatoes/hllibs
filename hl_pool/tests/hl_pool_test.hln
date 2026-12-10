@@ -519,3 +519,177 @@ def test_structured_concurrency_scope_and_cancel_token() -> Void
   end
   t.assert(result.is_ok(res_sd), "scope on shutdown pool does not hang")
 end
+
+def test_semaphore_and_latch_concurrency() -> Void
+  # 1. Counting Semaphore caps concurrent active holders at max_permits = 2
+  sem = pool.Semaphore.new(2)
+  defer sem.destroy()
+  t.assert_eq_i64(sem.available().to_i64, 2, "semaphore starts with 2 permits")
+  t.assert(sem.try_acquire(), "try_acquire 1")
+  t.assert(!sem.try_acquire_many(2), "try_acquire_many(2) fails when 1 left")
+  t.assert(sem.try_acquire(), "try_acquire 2")
+  t.assert(!sem.try_acquire(), "try_acquire fails at 0")
+  sem.release_many(2)
+  t.assert_eq_i64(sem.available().to_i64, 2, "permits restored to 2")
+
+  active = AtomicI32.new(0)
+  max_seen = AtomicI32.new(0)
+  act_p = &active
+  max_p = &max_seen
+  tp = pool.ThreadPool.new(6)
+  defer tp.shutdown()
+
+  tp.parallel_for(24, 1, fn(s: Usize, e: Usize) -> Void do
+      _ = s
+      _ = e
+      if sem.acquire()
+        cur = act_p.fetch_add(1) + 1
+        old = max_p.load()
+        while cur > old
+          if max_p.cas(old, cur)
+            break
+          end
+          old = max_p.load()
+        end
+        time.sleep_ms(1)
+        _ = act_p.fetch_sub(1)
+        sem.release()
+      end
+    end)
+  t.assert(max_seen.load() >= 1 and max_seen.load() <= 2, "semaphore capped concurrency <= 2")
+
+  # 2. Countdown Latch coordinates 4 workers releasing 2 waiters
+  latch = pool.Latch.new(4)
+  defer latch.destroy()
+  t.assert(!latch.try_wait(), "latch not ready at count 4")
+  done_cnt = AtomicI32.new(0)
+  dc_p = &done_cnt
+  w: Usize = 0
+  while w < 4
+    _ = tp.submit(fn() -> Void do
+        time.sleep_ms(2)
+        _ = dc_p.fetch_add(1)
+        latch.count_down()
+      end)
+    w += 1
+  end
+  latch.wait()
+  t.assert(latch.try_wait(), "latch ready after 4 count_downs")
+  t.assert_eq_i64(done_cnt.load().to_i64, 4, "all 4 tasks ran before latch.wait returned")
+end
+
+def test_bounded_mpmc_channel_drain_and_close() -> Void
+  ch = pool.Channel[I64].new(4)
+  defer ch.destroy()
+  t.assert_eq_i64(ch.capacity().to_i64, 4, "channel capacity == 4")
+  t.assert(ch.try_send(10), "try_send 10")
+  t.assert(ch.try_send(20), "try_send 20")
+  t.assert_eq_i64(ch.len().to_i64, 2, "channel len == 2")
+  t.assert((ch.try_recv() ?? -1) == 10, "FIFO try_recv 10")
+  t.assert((ch.try_recv() ?? -1) == 20, "FIFO try_recv 20")
+  t.assert(ch.try_recv() == nil, "empty channel try_recv nil")
+
+  # 4 producers x 100 items = 400 items, 4 consumers draining until close()
+  total_sum = AtomicI64.new(0)
+  total_cnt = AtomicI64.new(0)
+  sum_p = &total_sum
+  cnt_p = &total_cnt
+
+  cons = Array[thread.Thread].new()
+  ci: Usize = 0
+  while ci < 4
+    cons.push(thread.spawn(fn() -> Void do
+        while true
+          v = ch.recv()
+          if v == nil
+            break
+          end
+          _ = sum_p.fetch_add(v)
+          _ = cnt_p.fetch_add(1)
+        end
+      end))
+    ci += 1
+  end
+
+  prods = Array[thread.Thread].new()
+  pi: I64 = 0
+  while pi < 4
+    base = pi * 100
+    prods.push(thread.spawn(fn() -> Void do
+        k: I64 = 1
+        while k <= 100
+          _ = ch.send(base + k)
+          k += 1
+        end
+      end))
+    pi += 1
+  end
+
+  pi_j: Usize = 0
+  while pi_j < prods.len
+    _ = prods[pi_j].join()
+    pi_j += 1
+  end
+  ch.close()
+  t.assert(!ch.try_send(999), "closed channel rejects try_send")
+  t.assert(!ch.send(999), "closed channel rejects send")
+
+  ci_j: Usize = 0
+  while ci_j < cons.len
+    _ = cons[ci_j].join()
+    ci_j += 1
+  end
+
+  # Sum of 1..400 = 400 * 401 / 2 = 80200
+  t.assert_eq_i64(total_cnt.load(), 400, "all 400 MPMC items received")
+  t.assert_eq_i64(total_sum.load(), 80200, "exact MPMC item sum == 80200")
+end
+
+def test_future_parallel_map_and_parallel_reduce() -> Void
+  tp = pool.ThreadPool.new(4)
+
+  f1 = pool.submit_future[I64](tp, fn() -> I64 do
+      6 * 7
+    end)
+  defer f1.destroy()
+  f2 = pool.submit_future[String](tp, fn() -> String do
+      "done-async"
+    end)
+  defer f2.destroy()
+
+  t.assert_eq_i64(f1.await_or(-1), 42, "Future[I64] == 42")
+  t.assert_eq_str(f2.await_or(""), "done-async", "Future[String] == done-async")
+  t.assert(f1.is_done() and (f1.try_get() ?? -1) == 42, "Future is_done & try_get")
+
+  # parallel_map squares 1..20 preserving exact index order
+  nums = Array[I64].new()
+  i: I64 = 1
+  while i <= 20
+    nums.push(i)
+    i += 1
+  end
+  mapped = pool.parallel_map[I64, I64](tp, nums.as_slice, fn(x: I64) -> I64 do
+      x * x
+    end, 3)
+  t.assert_eq_i64(mapped.len.to_i64, 20, "parallel_map len == 20")
+  t.assert_eq_i64(mapped[0], 1, "parallel_map[0] == 1")
+  t.assert_eq_i64(mapped[9], 100, "parallel_map[9] == 100")
+  t.assert_eq_i64(mapped[19], 400, "parallel_map[19] == 400")
+
+  # parallel_reduce sums 1^2..20^2 = 2870
+  red_sum = pool.parallel_reduce[I64](tp, 20, 0, fn(idx: Usize) -> I64 do
+      v = idx.to_i64 + 1
+      v * v
+    end, fn(a: I64, b: I64) -> I64 do
+      a + b
+    end, 4)
+  t.assert_eq_i64(red_sum, 2870, "parallel_reduce sum of squares == 2870")
+
+  tp.shutdown()
+  # Submitting future after shutdown yields nil without hanging
+  f_dead = pool.submit_future[I64](tp, fn() -> I64 do
+      123
+    end)
+  defer f_dead.destroy()
+  t.assert(f_dead.await_opt() == nil, "Future on shutdown pool returns nil cleanly")
+end

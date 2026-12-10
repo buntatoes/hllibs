@@ -2,13 +2,15 @@
 # Copyright (c) 2026 buntatoes
 #
 # RFC 6455 WebSocket library: @[nogc] frame pack/unpack and XOR masking,
-# SHA-1 + Base64 key derivation, HTTP/1.1 Upgrade handshake, and WsConn over TcpStream.
+# SHA-1 + Base64 key derivation, HTTP/1.1 Upgrade handshake, subprotocol
+# negotiation, UTF-8 / close-code validation, and WsConn over TcpStream or TlsStream (wss://).
 
 import "std/result"
 import "std/binary" as binary
 import "std/str" as str
 import "std/map" as map
 import "std/net" as net
+import "std/tls" as tls
 import "std/rand" as rand
 import "std/hash/sha1" as sha1
 
@@ -33,6 +35,107 @@ end
 @[nogc]
 def is_control_opcode(op: WsOpcode) -> Bool
   op == WsOpcode.close or op == WsOpcode.ping or op == WsOpcode.pong
+end
+
+@[nogc]
+def is_valid_utf8(bytes: Slice[U8]) -> Bool
+  i: Usize = 0
+  n = bytes.len
+  while i < n
+    b0 = bytes[i]
+    if b0 < 0x80
+      i += 1
+    elsif b0 >= 0xC2 and b0 <= 0xDF
+      if i + 1 >= n
+        return false
+      end
+      b1 = bytes[i + 1]
+      if b1 < 0x80 or b1 > 0xBF
+        return false
+      end
+      i += 2
+    elsif b0 == 0xE0
+      if i + 2 >= n
+        return false
+      end
+      b1 = bytes[i + 1]
+      b2 = bytes[i + 2]
+      if b1 < 0xA0 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF
+        return false
+      end
+      i += 3
+    elsif (b0 >= 0xE1 and b0 <= 0xEC) or (b0 >= 0xEE and b0 <= 0xEF)
+      if i + 2 >= n
+        return false
+      end
+      b1 = bytes[i + 1]
+      b2 = bytes[i + 2]
+      if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF
+        return false
+      end
+      i += 3
+    elsif b0 == 0xED
+      if i + 2 >= n
+        return false
+      end
+      b1 = bytes[i + 1]
+      b2 = bytes[i + 2]
+      if b1 < 0x80 or b1 > 0x9F or b2 < 0x80 or b2 > 0xBF
+        return false
+      end
+      i += 3
+    elsif b0 == 0xF0
+      if i + 3 >= n
+        return false
+      end
+      b1 = bytes[i + 1]
+      b2 = bytes[i + 2]
+      b3 = bytes[i + 3]
+      if b1 < 0x90 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF
+        return false
+      end
+      i += 4
+    elsif b0 >= 0xF1 and b0 <= 0xF3
+      if i + 3 >= n
+        return false
+      end
+      b1 = bytes[i + 1]
+      b2 = bytes[i + 2]
+      b3 = bytes[i + 3]
+      if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF
+        return false
+      end
+      i += 4
+    elsif b0 == 0xF4
+      if i + 3 >= n
+        return false
+      end
+      b1 = bytes[i + 1]
+      b2 = bytes[i + 2]
+      b3 = bytes[i + 3]
+      if b1 < 0x80 or b1 > 0x8F or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF
+        return false
+      end
+      i += 4
+    else
+      return false
+    end
+  end
+  true
+end
+
+@[nogc]
+def is_valid_close_code(code: U16) -> Bool
+  if code < 1000 or code >= 5000
+    return false
+  end
+  if code == 1004 or code == 1005 or code == 1006
+    return false
+  end
+  if code >= 1015 and code <= 2999
+    return false
+  end
+  true
 end
 
 @[nogc]
@@ -468,6 +571,54 @@ def header_has_token_ci(val: String, target_low: String) -> Bool
   false
 end
 
+def has_crlf_or_nul(s: String) -> Bool
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b == 0 or b == '\r' or b == '\n'
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def format_upgrade_request_with(
+  host_header: String,
+  path: String,
+  client_key: String,
+  protocol: String = "",
+  extra_headers: String = ""
+) -> Result[String, String]
+  if has_crlf_or_nul(host_header) or has_crlf_or_nul(path) or has_crlf_or_nul(protocol)
+    return Result[String, String].err("invalid control character in WebSocket upgrade request parameter")
+  end
+  target = path
+  if target.len == 0
+    target = "/"
+  end
+  req = "GET #{target} HTTP/1.1\r\nHost: #{host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{client_key}\r\nSec-WebSocket-Version: 13\r\n"
+  if protocol.len > 0
+    req = req + "Sec-WebSocket-Protocol: #{protocol}\r\n"
+  end
+  if extra_headers.len > 0
+    lines = str.split(extra_headers, '\n')
+    li: Usize = 0
+    while li < lines.len
+      hl = str.trim(lines[li])
+      if hl.len > 0
+        cpos = str.index_of(hl, ":")
+        if cpos == nil or cpos == 0
+          return Result[String, String].err("malformed extra header line: '#{hl}'")
+        end
+        req = req + "#{hl}\r\n"
+      end
+      li += 1
+    end
+  end
+  Result[String, String].ok(req + "\r\n")
+end
+
 def format_upgrade_request(
   host_header: String,
   path: String,
@@ -483,6 +634,28 @@ def format_upgrade_request(
     req = req + "Sec-WebSocket-Protocol: #{protocol}\r\n"
   end
   req + "\r\n"
+end
+
+def negotiate_protocol(offered_csv: String, supported: Array[String]) -> String
+  if offered_csv.len == 0 or supported.len == 0
+    return ""
+  end
+  parts = str.split(offered_csv, ',')
+  i: Usize = 0
+  while i < parts.len
+    tok = str.trim(parts[i])
+    if tok.len > 0
+      j: Usize = 0
+      while j < supported.len
+        if tok == supported[j]
+          return tok
+        end
+        j += 1
+      end
+    end
+    i += 1
+  end
+  ""
 end
 
 def format_upgrade_response(accept_key: String, protocol: String = "") -> String
@@ -553,10 +726,15 @@ def parse_upgrade_request(raw_http: String) -> Result[WsHandshakeRequest, String
   Result[WsHandshakeRequest, String].ok(WsHandshakeRequest.new(target, host, skey, proto, hdrs))
 end
 
-def parse_upgrade_response(raw_http: String, expected_client_key: String) -> Result[Bool, String]
+def parse_upgrade_response_inner(
+  raw_http: String,
+  expected_client_key: String,
+  requested_protocol: String,
+  enforce_protocol: Bool
+) -> Result[String, String]
   lines = str.split(raw_http, '\n')
   if lines.len == 0
-    return Result[Bool, String].err("empty WebSocket upgrade response")
+    return Result[String, String].err("empty WebSocket upgrade response")
   end
   status_line = str.trim(lines[0])
   valid_101 = false
@@ -566,7 +744,7 @@ def parse_upgrade_response(raw_http: String, expected_client_key: String) -> Res
     end
   end
   if !valid_101
-    return Result[Bool, String].err("expected HTTP 101 Switching Protocols, got '#{status_line}'")
+    return Result[String, String].err("expected HTTP 101 Switching Protocols, got '#{status_line}'")
   end
 
   hdrs = StrMap.new()
@@ -587,17 +765,50 @@ def parse_upgrade_response(raw_http: String, expected_client_key: String) -> Res
 
   upg = hdrs.get("upgrade") ?? ""
   if str.to_lower(str.trim(upg)) != "websocket"
-    return Result[Bool, String].err("invalid Upgrade response header")
+    return Result[String, String].err("invalid Upgrade response header")
   end
   conn = hdrs.get("connection") ?? ""
   if !header_has_token_ci(conn, "upgrade")
-    return Result[Bool, String].err("invalid Connection response header")
+    return Result[String, String].err("invalid Connection response header")
   end
   got_accept = str.trim(hdrs.get("sec-websocket-accept") ?? "")
   want_accept = compute_accept_key(expected_client_key)
   if got_accept != want_accept
-    return Result[Bool, String].err("Sec-WebSocket-Accept mismatch")
+    return Result[String, String].err("Sec-WebSocket-Accept mismatch")
   end
+
+  srv_proto = str.trim(hdrs.get("sec-websocket-protocol") ?? "")
+  if enforce_protocol and srv_proto.len > 0
+    if requested_protocol.len == 0
+      return Result[String, String].err("server sent unsolicited Sec-WebSocket-Protocol '#{srv_proto}'")
+    end
+    req_parts = str.split(requested_protocol, ',')
+    matched = false
+    pi: Usize = 0
+    while pi < req_parts.len
+      if str.trim(req_parts[pi]) == srv_proto
+        matched = true
+        break
+      end
+      pi += 1
+    end
+    if !matched
+      return Result[String, String].err("server selected unoffered Sec-WebSocket-Protocol '#{srv_proto}'")
+    end
+  end
+  Result[String, String].ok(srv_proto)
+end
+
+def parse_upgrade_response_proto(
+  raw_http: String,
+  expected_client_key: String,
+  requested_protocol: String = ""
+) -> Result[String, String]
+  parse_upgrade_response_inner(raw_http, expected_client_key, requested_protocol, true)
+end
+
+def parse_upgrade_response(raw_http: String, expected_client_key: String) -> Result[Bool, String]
+  _ = parse_upgrade_response_inner(raw_http, expected_client_key, "", false)?
   Result[Bool, String].ok(true)
 end
 
@@ -606,6 +817,7 @@ struct WsUrl
   port: U16
   path: String
   query: String
+  use_tls: Bool
 
   def request_target() -> String
     if @query.len > 0
@@ -619,7 +831,7 @@ struct WsUrl
     if str.contains(@host, ":") and !str.starts_with(@host, "[")
       bh = "[#{@host}]"
     end
-    if @port == 80
+    if (@use_tls and @port == 443) or (!@use_tls and @port == 80)
       return bh
     end
     "#{bh}:#{@port}"
@@ -643,15 +855,20 @@ end
 def parse_ws_url(raw: String) -> Result[WsUrl, String]
   s = str.trim(raw)
   low = str.to_lower(s)
+  use_tls = false
+  rest = ""
+  default_port: U16 = 80
   if str.starts_with(low, "wss://")
-    return Result[WsUrl, String].err("wss:// is not supported (only ws:// over TcpStream)")
+    use_tls = true
+    default_port = 443
+    rest = s.slice(6, s.len).to_string
+  elsif str.starts_with(low, "ws://")
+    rest = s.slice(5, s.len).to_string
+  else
+    return Result[WsUrl, String].err("expected ws:// or wss:// URL scheme in '#{raw}'")
   end
-  if !str.starts_with(low, "ws://")
-    return Result[WsUrl, String].err("expected ws:// URL scheme in '#{raw}'")
-  end
-  rest = s.slice(5, s.len).to_string
   if rest.len == 0
-    return Result[WsUrl, String].err("empty host in ws:// URL")
+    return Result[WsUrl, String].err("empty host in WebSocket URL")
   end
 
   auth = rest
@@ -675,11 +892,11 @@ def parse_ws_url(raw: String) -> Result[WsUrl, String]
     tail = rest.slice(split_idx.to_usize, rest.len).to_string
   end
   if auth.len == 0
-    return Result[WsUrl, String].err("empty host in ws:// URL")
+    return Result[WsUrl, String].err("empty host in WebSocket URL")
   end
 
   host = ""
-  port: U16 = 80
+  port = default_port
   if auth[0] == '['
     cb = str.index_of(auth, "]")
     if cb == nil
@@ -728,19 +945,32 @@ def parse_ws_url(raw: String) -> Result[WsUrl, String]
       path = tail
     end
   end
-  Result[WsUrl, String].ok(WsUrl.new(host, port, path, query))
+  Result[WsUrl, String].ok(WsUrl.new(host, port, path, query, use_tls))
 end
 
 class WsConn
-  stream: TcpStream
+  stream: TcpStream?
+  tls_stream: tls.TlsStream?
   is_client: Bool
   closed: Bool
+  close_sent: Bool
+  close_received: Bool
+  protocol: String
   rx_buf: Array[U8]
   rx_pos: Usize
   max_frame_size: Usize
 
-  def initialize(@stream: TcpStream, @is_client: Bool, initial_rx: Slice[U8])
+  def initialize(
+    stream: TcpStream,
+    @is_client: Bool,
+    initial_rx: Slice[U8],
+    @protocol: String = ""
+  )
+    @stream = stream
+    @tls_stream = nil
     @closed = false
+    @close_sent = false
+    @close_received = false
     @rx_buf = Array[U8].new()
     @rx_pos = 0
     @max_frame_size = ws_default_max_frame
@@ -751,8 +981,68 @@ class WsConn
     end
   end
 
+  def is_tls() -> Bool
+    @tls_stream != nil
+  end
+
+  def protocol_name() -> String
+    @protocol
+  end
+
+  def set_max_frame_size(limit: Usize) -> Void
+    @max_frame_size = limit
+  end
+
   def set_timeout_ms(timeout_ms: I64) -> Bool
-    @stream.set_timeout_ms(timeout_ms)
+    ts = @tls_stream
+    if ts != nil
+      return ts.set_timeout_ms(timeout_ms)
+    end
+    st = @stream
+    if st != nil
+      return st.set_timeout_ms(timeout_ms)
+    end
+    false
+  end
+
+  def raw_read_bytes(buf: Slice[U8]) -> Result[Usize, String]
+    ts = @tls_stream
+    if ts != nil
+      return ts.read_bytes(buf)
+    end
+    st = @stream
+    if st != nil
+      return st.read_bytes(buf)
+    end
+    Result[Usize, String].err("WebSocket connection is closed")
+  end
+
+  def raw_write_bytes(data: Slice[U8]) -> Result[Usize, String]
+    ts = @tls_stream
+    if ts != nil
+      total: Usize = 0
+      while total < data.len
+        n = ts.write_bytes(data.slice(total, data.len))?
+        if n == 0
+          return Result[Usize, String].err("TLS short write")
+        end
+        total += n
+      end
+      return Result[Usize, String].ok(total)
+    end
+    st = @stream
+    if st != nil
+      total: Usize = 0
+      while total < data.len
+        n = st.write_bytes(data.slice(total, data.len))?
+        if n == 0
+          return Result[Usize, String].err("TCP short write")
+        end
+        total += n
+      end
+      return Result[Usize, String].ok(total)
+    end
+    Result[Usize, String].err("WebSocket connection is closed")
   end
 
   def compact_rx() -> Void
@@ -794,7 +1084,7 @@ class WsConn
     tmp = Heap.alloc_slice[U8](4096)
     defer Heap.free_slice(tmp)
     while self.rx_available() < need
-      n = @stream.read_bytes(tmp)?
+      n = self.raw_read_bytes(tmp)?
       if n == 0
         return Result[Bool, String].err("unexpected EOF on WebSocket connection")
       end
@@ -870,7 +1160,10 @@ class WsConn
       end
     end
     wire = encode_frame(fin, opcode, payload, @is_client, mk)?
-    _ = @stream.write_bytes(wire.as_slice)?
+    _ = self.raw_write_bytes(wire.as_slice)?
+    if opcode == WsOpcode.close
+      @close_sent = true
+    end
     Result[Bool, String].ok(true)
   end
 
@@ -951,12 +1244,93 @@ class WsConn
     Result[WsFrame, String].err("unreachable")
   end
 
+  def validate_data_frame(f: WsFrame) -> Result[WsFrame, String]
+    if f.opcode == WsOpcode.text and !is_valid_utf8(f.payload.as_slice)
+      return Result[WsFrame, String].err("invalid UTF-8 in WebSocket text frame")
+    end
+    if f.opcode == WsOpcode.close
+      @close_received = true
+      if f.payload.len >= 2
+        code = ((f.payload[0].to_u16 << 8) | f.payload[1].to_u16)
+        if !is_valid_close_code(code)
+          return Result[WsFrame, String].err("invalid RFC 6455 close status code #{code}")
+        end
+        if f.payload.len > 2 and !is_valid_utf8(f.payload.as_slice.slice(2, f.payload.len))
+          return Result[WsFrame, String].err("invalid UTF-8 in WebSocket close reason")
+        end
+      end
+    end
+    Result[WsFrame, String].ok(f)
+  end
+
+  # Receives the next non-Ping/Pong application message (text, binary, or close),
+  # automatically replying Pong to Ping frames and validating UTF-8 + close codes.
+  def recv_message() -> Result[WsFrame, String]
+    while true
+      f = self.recv_frame()?
+      if f.opcode == WsOpcode.ping
+        if !@close_sent
+          _ = self.send_pong(f.payload.as_slice)?
+        end
+        next
+      elsif f.opcode == WsOpcode.pong
+        next
+      end
+      return self.validate_data_frame(f)
+    end
+    Result[WsFrame, String].err("unreachable")
+  end
+
+  def close_handshake(code: U16 = 1000, reason: String = "") -> Result[Bool, String]
+    if @closed
+      return Result[Bool, String].ok(true)
+    end
+    if !@close_sent
+      _ = self.send_close(code, reason)?
+    end
+    if !@close_received
+      while true
+        r = self.recv_frame()
+        match r
+        when .ok(f)
+          if f.opcode == WsOpcode.close
+            _ = self.validate_data_frame(f)?
+            break
+          elsif f.opcode == WsOpcode.ping
+            next
+          end
+        when .err(_)
+          break
+        end
+      end
+    end
+    self.close()
+    Result[Bool, String].ok(true)
+  end
+
   def close() -> Void
     if !@closed
       @closed = true
-      @stream.close()
+      ts = @tls_stream
+      if ts != nil
+        ts.close()
+        @tls_stream = nil
+      end
+      st = @stream
+      if st != nil
+        st.close()
+        @stream = nil
+      end
     end
   end
+end
+
+def ws_conn_tls(stream: tls.TlsStream, is_client: Bool, initial_rx: Slice[U8], protocol: String = "") -> WsConn
+  dummy = net.TcpStream.new(-1)
+  c = WsConn.new(dummy, is_client, initial_rx, protocol)
+  c.stream = nil
+  c.tls_stream = stream
+  c
 end
 
 class WsAccepted
@@ -982,7 +1356,10 @@ def find_header_end(buf: Slice[U8]) -> I64
   -1
 end
 
-def read_http_header_block(stream: TcpStream, out_extra: Array[U8]) -> Result[String, String]
+def read_http_header_block_fn(
+  read_cb: Fn(Slice[U8]) -> Result[Usize, String],
+  out_extra: Array[U8]
+) -> Result[String, String]
   acc = Array[U8].new()
   tmp = Heap.alloc_slice[U8](2048)
   defer Heap.free_slice(tmp)
@@ -997,7 +1374,7 @@ def read_http_header_block(stream: TcpStream, out_extra: Array[U8]) -> Result[St
       end
       return Result[String, String].ok(acc.as_slice.slice(0, head_len).to_string)
     end
-    n = stream.read_bytes(tmp)?
+    n = read_cb(tmp)?
     if n == 0
       return Result[String, String].err("unexpected EOF during WebSocket HTTP handshake")
     end
@@ -1010,33 +1387,106 @@ def read_http_header_block(stream: TcpStream, out_extra: Array[U8]) -> Result[St
   Result[String, String].err("WebSocket HTTP handshake exceeded 64 KiB")
 end
 
+def read_http_header_block(stream: TcpStream, out_extra: Array[U8]) -> Result[String, String]
+  read_http_header_block_fn(fn(b: Slice[U8]) -> Result[Usize, String] do
+      stream.read_bytes(b)
+    end, out_extra)
+end
+
+def read_http_header_block_tls(stream: tls.TlsStream, out_extra: Array[U8]) -> Result[String, String]
+  read_http_header_block_fn(fn(b: Slice[U8]) -> Result[Usize, String] do
+      stream.read_bytes(b)
+    end, out_extra)
+end
+
+def handshake_with(
+  stream: TcpStream,
+  host_header: String,
+  path: String = "/",
+  protocol: String = "",
+  extra_headers: String = ""
+) -> Result[WsConn, String]
+  key = generate_ws_key()?
+  req = format_upgrade_request_with(host_header, path, key, protocol, extra_headers)?
+  _ = stream.write_str(req)?
+  extra = Array[U8].new()
+  raw_resp = read_http_header_block(stream, extra)?
+  chosen = parse_upgrade_response_proto(raw_resp, key, protocol)?
+  Result[WsConn, String].ok(WsConn.new(stream, true, extra.as_slice, chosen))
+end
+
 def handshake(
   stream: TcpStream,
   host_header: String,
   path: String = "/",
   protocol: String = ""
 ) -> Result[WsConn, String]
+  handshake_with(stream, host_header, path, protocol, "")
+end
+
+def handshake_tls(
+  stream: tls.TlsStream,
+  host_header: String,
+  path: String = "/",
+  protocol: String = "",
+  extra_headers: String = ""
+) -> Result[WsConn, String]
   key = generate_ws_key()?
-  req = format_upgrade_request(host_header, path, key, protocol)
+  req = format_upgrade_request_with(host_header, path, key, protocol, extra_headers)?
   _ = stream.write_str(req)?
   extra = Array[U8].new()
-  raw_resp = read_http_header_block(stream, extra)?
-  _ = parse_upgrade_response(raw_resp, key)?
-  Result[WsConn, String].ok(WsConn.new(stream, true, extra.as_slice))
+  raw_resp = read_http_header_block_tls(stream, extra)?
+  chosen = parse_upgrade_response_proto(raw_resp, key, protocol)?
+  Result[WsConn, String].ok(ws_conn_tls(stream, true, extra.as_slice, chosen))
+end
+
+def connect_with(
+  url_str: String,
+  protocol: String = "",
+  extra_headers: String = "",
+  timeout_ms: I64 = 5000,
+  insecure_skip_verify: Bool = false
+) -> Result[WsConn, String]
+  u = parse_ws_url(url_str)?
+  tcp = net.tcp_connect_timeout(u.host, u.port, timeout_ms)?
+  _ = tcp.set_timeout_ms(timeout_ms)
+  if u.use_tls
+    ts = tls.wrap_client(tcp, u.host, insecure_skip_verify)?
+    hr_tls = handshake_tls(ts, u.host_header(), u.request_target(), protocol, extra_headers)
+    match hr_tls
+    when .ok(conn)
+      return Result[WsConn, String].ok(conn)
+    when .err(e)
+      ts.close()
+      return Result[WsConn, String].err(e)
+    end
+  else
+    hr = handshake_with(tcp, u.host_header(), u.request_target(), protocol, extra_headers)
+    match hr
+    when .ok(conn)
+      return Result[WsConn, String].ok(conn)
+    when .err(e)
+      tcp.close()
+      return Result[WsConn, String].err(e)
+    end
+  end
+  Result[WsConn, String].err("unreachable connect_with state")
 end
 
 def connect_url(url_str: String, timeout_ms: I64 = 5000) -> Result[WsConn, String]
-  u = parse_ws_url(url_str)?
-  stream = net.tcp_connect_timeout(u.host, u.port, timeout_ms)?
-  _ = stream.set_timeout_ms(timeout_ms)
-  hr = handshake(stream, u.host_header(), u.request_target(), "")
-  match hr
-  when .ok(conn)
-    Result[WsConn, String].ok(conn)
-  when .err(e)
-    stream.close()
-    Result[WsConn, String].err(e)
-  end
+  connect_with(url_str, "", "", timeout_ms, false)
+end
+
+def accept_conn_with_protocols(stream: TcpStream, supported_protocols: Array[String]) -> Result[WsAccepted, String]
+  extra = Array[U8].new()
+  raw_req = read_http_header_block(stream, extra)?
+  req = parse_upgrade_request(raw_req)?
+  chosen = negotiate_protocol(req.protocol, supported_protocols)
+  accept_key = compute_accept_key(req.sec_key)
+  resp = format_upgrade_response(accept_key, chosen)
+  _ = stream.write_str(resp)?
+  conn = WsConn.new(stream, false, extra.as_slice, chosen)
+  Result[WsAccepted, String].ok(WsAccepted.new(conn, req))
 end
 
 def accept_conn_with_request(stream: TcpStream) -> Result[WsAccepted, String]

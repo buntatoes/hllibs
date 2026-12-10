@@ -1,0 +1,1032 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Generational entity allocator, sparse-set component storage, multi-store
+# intersection queries, deferred CommandBuffer, tags, and resources for H.
+
+import "std/map" as map
+
+const sparse_empty: U32 = 0xFFFFFFFF
+
+# Generational entity handle. gen == 0 denotes the null entity.
+@[repr(C)]
+struct Entity
+  id: U32
+  gen: U32
+
+  @[nogc]
+  def ==(o: Entity) -> Bool
+    @id == o.id and @gen == o.gen
+  end
+
+  @[nogc]
+  def is_null() -> Bool
+    @gen == 0 or @id == sparse_empty
+  end
+
+  @[nogc]
+  def raw() -> U64
+    (@gen.to_u64 << 32) | @id.to_u64
+  end
+end
+
+@[nogc]
+def entity_null() -> Entity
+  Entity.zero()
+end
+
+@[nogc]
+def entity_from_raw(raw: U64) -> Entity
+  id = (raw & 0xFFFFFFFF.to_u64).to_u32
+  gen = (raw >> 32).to_u32
+  Entity.new(id, gen)
+end
+
+@[nogc]
+def is_same_or_newer_gen(new_gen: U32, cur_gen: U32) -> Bool
+  if new_gen == cur_gen
+    return true
+  end
+  half: U32 = 0x80000000.to_u32
+  if new_gen > cur_gen
+    return (new_gen - cur_gen) < half
+  end
+  (cur_gen - new_gen) >= half
+end
+
+class EntityAllocator
+  generations: Array[U32]
+  alive_flags: Array[U8]
+  free_ids: Array[U32]
+  alive_cnt: Usize
+
+  def initialize()
+    @generations = Array[U32].new()
+    @alive_flags = Array[U8].new()
+    @free_ids = Array[U32].new()
+    @alive_cnt = 0
+  end
+
+  def spawn() -> Entity
+    if @free_ids.len > 0
+      id_opt = @free_ids.pop()
+      if id_opt != nil
+        id = id_opt
+        idx = id.to_usize
+        @alive_flags[idx] = 1
+        @alive_cnt += 1
+        return Entity.new(id, @generations[idx])
+      end
+    end
+    idx = @generations.len
+    if idx >= sparse_empty.to_usize
+      return entity_null()
+    end
+    id = idx.to_u32
+    @generations.push(1)
+    @alive_flags.push(1)
+    @alive_cnt += 1
+    Entity.new(id, 1)
+  end
+
+  def is_alive(e: Entity) -> Bool
+    if e.is_null()
+      return false
+    end
+    idx = e.id.to_usize
+    if idx >= @generations.len
+      return false
+    end
+    @alive_flags[idx] != 0 and @generations[idx] == e.gen
+  end
+
+  def despawn(e: Entity) -> Bool
+    if !self.is_alive(e)
+      return false
+    end
+    idx = e.id.to_usize
+    @alive_flags[idx] = 0
+    next_gen = @generations[idx] + 1
+    if next_gen == 0
+      next_gen = 1
+    end
+    @generations[idx] = next_gen
+    @free_ids.push(e.id)
+    @alive_cnt -= 1
+    true
+  end
+
+  def alive_count() -> Usize
+    @alive_cnt
+  end
+
+  def capacity() -> Usize
+    @generations.len
+  end
+
+  def generation_of(id: U32) -> U32
+    idx = id.to_usize
+    if idx >= @generations.len
+      return 0
+    end
+    @generations[idx]
+  end
+
+  def clear() -> Void
+    i: Usize = 0
+    while i < @generations.len
+      if @alive_flags[i] != 0
+        @alive_flags[i] = 0
+        next_gen = @generations[i] + 1
+        if next_gen == 0
+          next_gen = 1
+        end
+        @generations[i] = next_gen
+        @free_ids.push(i.to_u32)
+      end
+      i += 1
+    end
+    @alive_cnt = 0
+  end
+end
+
+# Generic O(1) sparse-set component storage with dense contiguous packing.
+class Store[T]
+  dense_entities: Array[Entity]
+  dense_values: Array[T]
+  sparse: Array[U32]
+
+  def initialize()
+    @dense_entities = Array[Entity].new()
+    @dense_values = Array[T].new()
+    @sparse = Array[U32].new()
+  end
+
+  def ensure_sparse(sid: Usize) -> Void
+    while @sparse.len <= sid
+      @sparse.push(sparse_empty)
+    end
+  end
+
+  def has(e: Entity) -> Bool
+    if e.is_null()
+      return false
+    end
+    sid = e.id.to_usize
+    if sid >= @sparse.len
+      return false
+    end
+    didx = @sparse[sid]
+    if didx == sparse_empty
+      return false
+    end
+    du = didx.to_usize
+    if du >= @dense_entities.len
+      return false
+    end
+    @dense_entities[du] == e
+  end
+
+  def insert(e: Entity, val: T) -> Bool
+    if e.is_null()
+      return false
+    end
+    sid = e.id.to_usize
+    self.ensure_sparse(sid)
+    didx = @sparse[sid]
+    if didx != sparse_empty
+      du = didx.to_usize
+      if du < @dense_entities.len
+        cur = @dense_entities[du]
+        if !is_same_or_newer_gen(e.gen, cur.gen)
+          return false
+        end
+        @dense_entities[du] = e
+        @dense_values[du] = val
+        return true
+      end
+    end
+    new_idx = @dense_entities.len.to_u32
+    @dense_entities.push(e)
+    @dense_values.push(val)
+    @sparse[sid] = new_idx
+    true
+  end
+
+  def get(e: Entity) -> T?
+    if !self.has(e)
+      return nil
+    end
+    @dense_values[@sparse[e.id.to_usize].to_usize]
+  end
+
+  def set(e: Entity, val: T) -> Bool
+    if !self.has(e)
+      return false
+    end
+    @dense_values[@sparse[e.id.to_usize].to_usize] = val
+    true
+  end
+
+  def remove(e: Entity) -> Bool
+    if !self.has(e)
+      return false
+    end
+    sid = e.id.to_usize
+    du = @sparse[sid].to_usize
+    last = @dense_entities.len - 1
+    if du != last
+      moved_e = @dense_entities[last]
+      @dense_entities[du] = moved_e
+      @dense_values[du] = @dense_values[last]
+      @sparse[moved_e.id.to_usize] = du.to_u32
+    end
+    _ = @dense_entities.pop()
+    _ = @dense_values.pop()
+    @sparse[sid] = sparse_empty
+    true
+  end
+
+  def clear() -> Void
+    i: Usize = 0
+    while i < @dense_entities.len
+      sid = @dense_entities[i].id.to_usize
+      if sid < @sparse.len
+        @sparse[sid] = sparse_empty
+      end
+      i += 1
+    end
+    @dense_entities = Array[Entity].new()
+    @dense_values = Array[T].new()
+  end
+
+  def len() -> Usize
+    @dense_entities.len
+  end
+
+  def is_empty() -> Bool
+    @dense_entities.len == 0
+  end
+
+  def entities() -> Array[Entity]
+    @dense_entities
+  end
+
+  def values() -> Array[T]
+    @dense_values
+  end
+
+  def entity_at(idx: Usize) -> Entity
+    @dense_entities[idx]
+  end
+
+  def at(idx: Usize) -> T
+    @dense_values[idx]
+  end
+
+  def set_at(idx: Usize, val: T) -> Void
+    @dense_values[idx] = val
+  end
+
+  def each(cb: Fn(Entity, T) -> Void) -> Void
+    i: Usize = 0
+    while i < @dense_entities.len
+      cb(@dense_entities[i], @dense_values[i])
+      i += 1
+    end
+  end
+
+  def each_mut(cb: Fn(Entity, T) -> T) -> Void
+    i: Usize = 0
+    while i < @dense_entities.len
+      @dense_values[i] = cb(@dense_entities[i], @dense_values[i])
+      i += 1
+    end
+  end
+end
+
+# Sparse-set tag storage with zero component payload.
+class TagSet
+  dense_entities: Array[Entity]
+  sparse: Array[U32]
+
+  def initialize()
+    @dense_entities = Array[Entity].new()
+    @sparse = Array[U32].new()
+  end
+
+  def ensure_sparse(sid: Usize) -> Void
+    while @sparse.len <= sid
+      @sparse.push(sparse_empty)
+    end
+  end
+
+  def has(e: Entity) -> Bool
+    if e.is_null()
+      return false
+    end
+    sid = e.id.to_usize
+    if sid >= @sparse.len
+      return false
+    end
+    didx = @sparse[sid]
+    if didx == sparse_empty
+      return false
+    end
+    du = didx.to_usize
+    if du >= @dense_entities.len
+      return false
+    end
+    @dense_entities[du] == e
+  end
+
+  def add(e: Entity) -> Bool
+    if e.is_null()
+      return false
+    end
+    sid = e.id.to_usize
+    self.ensure_sparse(sid)
+    didx = @sparse[sid]
+    if didx != sparse_empty
+      du = didx.to_usize
+      if du < @dense_entities.len
+        cur = @dense_entities[du]
+        if !is_same_or_newer_gen(e.gen, cur.gen)
+          return false
+        end
+        @dense_entities[du] = e
+        return true
+      end
+    end
+    new_idx = @dense_entities.len.to_u32
+    @dense_entities.push(e)
+    @sparse[sid] = new_idx
+    true
+  end
+
+  def remove(e: Entity) -> Bool
+    if !self.has(e)
+      return false
+    end
+    sid = e.id.to_usize
+    du = @sparse[sid].to_usize
+    last = @dense_entities.len - 1
+    if du != last
+      moved_e = @dense_entities[last]
+      @dense_entities[du] = moved_e
+      @sparse[moved_e.id.to_usize] = du.to_u32
+    end
+    _ = @dense_entities.pop()
+    @sparse[sid] = sparse_empty
+    true
+  end
+
+  def clear() -> Void
+    i: Usize = 0
+    while i < @dense_entities.len
+      sid = @dense_entities[i].id.to_usize
+      if sid < @sparse.len
+        @sparse[sid] = sparse_empty
+      end
+      i += 1
+    end
+    @dense_entities = Array[Entity].new()
+  end
+
+  def len() -> Usize
+    @dense_entities.len
+  end
+
+  def entities() -> Array[Entity]
+    @dense_entities
+  end
+
+  def each(cb: Fn(Entity) -> Void) -> Void
+    i: Usize = 0
+    while i < @dense_entities.len
+      cb(@dense_entities[i])
+      i += 1
+    end
+  end
+end
+
+# Generic typed singleton resource slot.
+class Resource[T]
+  val: T?
+
+  def initialize()
+    @val = nil
+  end
+
+  def set(v: T) -> Void
+    @val = v
+  end
+
+  def get() -> T?
+    @val
+  end
+
+  def has() -> Bool
+    @val != nil
+  end
+
+  def clear() -> Void
+    @val = nil
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Multi-Store Query Helpers (Iterate Smallest Sparse Set First)
+# ---------------------------------------------------------------------------
+
+def intersect2[A, B](sa: Store[A], sb: Store[B]) -> Array[Entity]
+  out = Array[Entity].new()
+  if sa.len() <= sb.len()
+    ents = sa.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sb.has(e)
+        out.push(e)
+      end
+      i += 1
+    end
+  else
+    ents = sb.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sa.has(e)
+        out.push(e)
+      end
+      i += 1
+    end
+  end
+  out
+end
+
+def intersect2_into[A, B](sa: Store[A], sb: Store[B], out: Slice[Entity]) -> Usize
+  found: Usize = 0
+  if sa.len() <= sb.len()
+    ents = sa.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sb.has(e)
+        if found < out.len
+          out[found] = e
+        end
+        found += 1
+      end
+      i += 1
+    end
+  else
+    ents = sb.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sa.has(e)
+        if found < out.len
+          out[found] = e
+        end
+        found += 1
+      end
+      i += 1
+    end
+  end
+  found
+end
+
+def intersect3[A, B, C](sa: Store[A], sb: Store[B], sc: Store[C]) -> Array[Entity]
+  out = Array[Entity].new()
+  la = sa.len()
+  lb = sb.len()
+  lc = sc.len()
+  if la <= lb and la <= lc
+    ents = sa.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sb.has(e) and sc.has(e)
+        out.push(e)
+      end
+      i += 1
+    end
+  elsif lb <= la and lb <= lc
+    ents = sb.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sa.has(e) and sc.has(e)
+        out.push(e)
+      end
+      i += 1
+    end
+  else
+    ents = sc.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sa.has(e) and sb.has(e)
+        out.push(e)
+      end
+      i += 1
+    end
+  end
+  out
+end
+
+def intersect3_into[A, B, C](sa: Store[A], sb: Store[B], sc: Store[C], out: Slice[Entity]) -> Usize
+  found: Usize = 0
+  la = sa.len()
+  lb = sb.len()
+  lc = sc.len()
+  if la <= lb and la <= lc
+    ents = sa.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sb.has(e) and sc.has(e)
+        if found < out.len
+          out[found] = e
+        end
+        found += 1
+      end
+      i += 1
+    end
+  elsif lb <= la and lb <= lc
+    ents = sb.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sa.has(e) and sc.has(e)
+        if found < out.len
+          out[found] = e
+        end
+        found += 1
+      end
+      i += 1
+    end
+  else
+    ents = sc.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sa.has(e) and sb.has(e)
+        if found < out.len
+          out[found] = e
+        end
+        found += 1
+      end
+      i += 1
+    end
+  end
+  found
+end
+
+def query2[A, B](sa: Store[A], sb: Store[B], cb: Fn(Entity, A, B) -> Void) -> Void
+  if sa.len() <= sb.len()
+    i: Usize = 0
+    n = sa.len()
+    while i < n
+      e = sa.entity_at(i)
+      b_opt = sb.get(e)
+      if b_opt != nil
+        cb(e, sa.at(i), b_opt)
+      end
+      i += 1
+    end
+  else
+    i: Usize = 0
+    n = sb.len()
+    while i < n
+      e = sb.entity_at(i)
+      a_opt = sa.get(e)
+      if a_opt != nil
+        cb(e, a_opt, sb.at(i))
+      end
+      i += 1
+    end
+  end
+end
+
+def query3[A, B, C](sa: Store[A], sb: Store[B], sc: Store[C], cb: Fn(Entity, A, B, C) -> Void) -> Void
+  la = sa.len()
+  lb = sb.len()
+  lc = sc.len()
+  if la <= lb and la <= lc
+    i: Usize = 0
+    while i < la
+      e = sa.entity_at(i)
+      b_opt = sb.get(e)
+      c_opt = sc.get(e)
+      if b_opt != nil and c_opt != nil
+        cb(e, sa.at(i), b_opt, c_opt)
+      end
+      i += 1
+    end
+  elsif lb <= la and lb <= lc
+    i: Usize = 0
+    while i < lb
+      e = sb.entity_at(i)
+      a_opt = sa.get(e)
+      c_opt = sc.get(e)
+      if a_opt != nil and c_opt != nil
+        cb(e, a_opt, sb.at(i), c_opt)
+      end
+      i += 1
+    end
+  else
+    i: Usize = 0
+    while i < lc
+      e = sc.entity_at(i)
+      a_opt = sa.get(e)
+      b_opt = sb.get(e)
+      if a_opt != nil and b_opt != nil
+        cb(e, a_opt, b_opt, sc.at(i))
+      end
+      i += 1
+    end
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Deferred CommandBuffer & EcsWorld
+# ---------------------------------------------------------------------------
+
+def ecs_noop_entity(_e: Entity) -> Void
+end
+
+def ecs_noop_void() -> Void
+end
+
+@[repr(U32)]
+enum CommandKind
+  spawn_cmd = 0
+  spawn_with_cmd = 1
+  despawn_cmd = 2
+  custom_cmd = 3
+end
+
+struct EcsCommand
+  kind: CommandKind
+  entity: Entity
+  spawn_cb: Fn(Entity) -> Void
+  custom_cb: Fn() -> Void
+end
+
+class CommandBuffer
+  cmds: Array[EcsCommand]
+  spawned: Array[Entity]
+
+  def initialize()
+    @cmds = Array[EcsCommand].new()
+    @spawned = Array[Entity].new()
+  end
+
+  def defer_spawn() -> Void
+    @cmds.push(EcsCommand.new(CommandKind.spawn_cmd, entity_null(), &ecs_noop_entity, &ecs_noop_void))
+  end
+
+  def defer_spawn_with(cb: Fn(Entity) -> Void) -> Void
+    @cmds.push(EcsCommand.new(CommandKind.spawn_with_cmd, entity_null(), cb, &ecs_noop_void))
+  end
+
+  def defer_despawn(e: Entity) -> Void
+    @cmds.push(EcsCommand.new(CommandKind.despawn_cmd, e, &ecs_noop_entity, &ecs_noop_void))
+  end
+
+  def defer_fn(cb: Fn() -> Void) -> Void
+    @cmds.push(EcsCommand.new(CommandKind.custom_cmd, entity_null(), &ecs_noop_entity, cb))
+  end
+
+  def pending_count() -> Usize
+    @cmds.len
+  end
+
+  def last_spawned() -> Array[Entity]
+    @spawned
+  end
+
+  def clear() -> Void
+    @cmds = Array[EcsCommand].new()
+    @spawned = Array[Entity].new()
+  end
+
+  def flush_allocator(alloc: EntityAllocator) -> Usize
+    batch = @cmds
+    @cmds = Array[EcsCommand].new()
+    @spawned = Array[Entity].new()
+    i: Usize = 0
+    while i < batch.len
+      cmd = batch[i]
+      match cmd.kind
+      when .spawn_cmd
+        @spawned.push(alloc.spawn())
+      when .spawn_with_cmd
+        e = alloc.spawn()
+        @spawned.push(e)
+        cmd.spawn_cb(e)
+      when .despawn_cmd
+        _ = alloc.despawn(cmd.entity)
+      when .custom_cmd
+        cmd.custom_cb()
+      end
+      i += 1
+    end
+    batch.len
+  end
+
+  def flush(world: EcsWorld) -> Usize
+    batch = @cmds
+    @cmds = Array[EcsCommand].new()
+    @spawned = Array[Entity].new()
+    i: Usize = 0
+    while i < batch.len
+      cmd = batch[i]
+      match cmd.kind
+      when .spawn_cmd
+        @spawned.push(world.spawn())
+      when .spawn_with_cmd
+        e = world.spawn()
+        @spawned.push(e)
+        cmd.spawn_cb(e)
+      when .despawn_cmd
+        _ = world.despawn(cmd.entity)
+      when .custom_cmd
+        cmd.custom_cb()
+      end
+      i += 1
+    end
+    batch.len
+  end
+end
+
+class EcsWorld
+  allocator: EntityAllocator
+  commands: CommandBuffer
+  cleanups: Array[Fn(Entity) -> Void]
+  clears: Array[Fn() -> Void]
+  tag_map: map.StrIntMap
+  tag_sets: Array[TagSet]
+  i64_map: map.StrIntMap
+  i64_vals: Array[I64]
+  f64_map: map.StrIntMap
+  f64_vals: Array[F64]
+  str_map: map.StrIntMap
+  str_vals: Array[String]
+
+  def initialize()
+    @allocator = EntityAllocator.new()
+    @commands = CommandBuffer.new()
+    @cleanups = Array[Fn(Entity) -> Void].new()
+    @clears = Array[Fn() -> Void].new()
+    @tag_map = map.StrIntMap.new()
+    @tag_sets = Array[TagSet].new()
+    @i64_map = map.StrIntMap.new()
+    @i64_vals = Array[I64].new()
+    @f64_map = map.StrIntMap.new()
+    @f64_vals = Array[F64].new()
+    @str_map = map.StrIntMap.new()
+    @str_vals = Array[String].new()
+  end
+
+  def spawn() -> Entity
+    @allocator.spawn()
+  end
+
+  def is_alive(e: Entity) -> Bool
+    @allocator.is_alive(e)
+  end
+
+  def alive_count() -> Usize
+    @allocator.alive_count()
+  end
+
+  def despawn(e: Entity) -> Bool
+    if !@allocator.despawn(e)
+      return false
+    end
+    i: Usize = 0
+    while i < @cleanups.len
+      @cleanups[i](e)
+      i += 1
+    end
+    ti: Usize = 0
+    while ti < @tag_sets.len
+      _ = @tag_sets[ti].remove(e)
+      ti += 1
+    end
+    true
+  end
+
+  def register_cleanup(cb: Fn(Entity) -> Void) -> Void
+    @cleanups.push(cb)
+  end
+
+  def register_clear(cb: Fn() -> Void) -> Void
+    @clears.push(cb)
+  end
+
+  def register_tag_set(ts: TagSet) -> Void
+    @cleanups.push(fn(e: Entity) -> Void do
+        _ = ts.remove(e)
+      end)
+    @clears.push(fn() -> Void do
+        ts.clear()
+      end)
+  end
+
+  def defer_spawn() -> Void
+    @commands.defer_spawn()
+  end
+
+  def defer_spawn_with(cb: Fn(Entity) -> Void) -> Void
+    @commands.defer_spawn_with(cb)
+  end
+
+  def defer_despawn(e: Entity) -> Void
+    @commands.defer_despawn(e)
+  end
+
+  def defer_fn(cb: Fn() -> Void) -> Void
+    @commands.defer_fn(cb)
+  end
+
+  def flush() -> Usize
+    @commands.flush(self)
+  end
+
+  def pending_commands() -> Usize
+    @commands.pending_count()
+  end
+
+  def last_spawned() -> Array[Entity]
+    @commands.last_spawned()
+  end
+
+  def get_or_create_tag(tag: String) -> TagSet
+    idx_opt = @tag_map.get(tag)
+    if idx_opt != nil
+      return @tag_sets[idx_opt.to_usize]
+    end
+    idx = @tag_sets.len
+    ts = TagSet.new()
+    @tag_sets.push(ts)
+    @tag_map.set(tag, idx.to_i64)
+    ts
+  end
+
+  def add_tag(tag: String, e: Entity) -> Bool
+    if !self.is_alive(e)
+      return false
+    end
+    self.get_or_create_tag(tag).add(e)
+  end
+
+  def has_tag(tag: String, e: Entity) -> Bool
+    if !self.is_alive(e)
+      return false
+    end
+    idx_opt = @tag_map.get(tag)
+    if idx_opt == nil
+      return false
+    end
+    @tag_sets[idx_opt.to_usize].has(e)
+  end
+
+  def remove_tag(tag: String, e: Entity) -> Bool
+    idx_opt = @tag_map.get(tag)
+    if idx_opt == nil
+      return false
+    end
+    @tag_sets[idx_opt.to_usize].remove(e)
+  end
+
+  def tag_count(tag: String) -> Usize
+    idx_opt = @tag_map.get(tag)
+    if idx_opt == nil
+      return 0
+    end
+    @tag_sets[idx_opt.to_usize].len()
+  end
+
+  def tagged(tag: String) -> Array[Entity]
+    idx_opt = @tag_map.get(tag)
+    if idx_opt == nil
+      return Array[Entity].new()
+    end
+    @tag_sets[idx_opt.to_usize].entities()
+  end
+
+  def set_i64(key: String, val: I64) -> Void
+    idx_opt = @i64_map.get(key)
+    if idx_opt != nil
+      @i64_vals[idx_opt.to_usize] = val
+      return
+    end
+    idx = @i64_vals.len
+    @i64_vals.push(val)
+    @i64_map.set(key, idx.to_i64)
+  end
+
+  def get_i64(key: String) -> I64?
+    idx_opt = @i64_map.get(key)
+    if idx_opt == nil
+      return nil
+    end
+    @i64_vals[idx_opt.to_usize]
+  end
+
+  def has_i64(key: String) -> Bool
+    @i64_map.has(key)
+  end
+
+  def remove_i64(key: String) -> Bool
+    @i64_map.remove(key)
+  end
+
+  def set_f64(key: String, val: F64) -> Void
+    idx_opt = @f64_map.get(key)
+    if idx_opt != nil
+      @f64_vals[idx_opt.to_usize] = val
+      return
+    end
+    idx = @f64_vals.len
+    @f64_vals.push(val)
+    @f64_map.set(key, idx.to_i64)
+  end
+
+  def get_f64(key: String) -> F64?
+    idx_opt = @f64_map.get(key)
+    if idx_opt == nil
+      return nil
+    end
+    @f64_vals[idx_opt.to_usize]
+  end
+
+  def has_f64(key: String) -> Bool
+    @f64_map.has(key)
+  end
+
+  def remove_f64(key: String) -> Bool
+    @f64_map.remove(key)
+  end
+
+  def set_str(key: String, val: String) -> Void
+    idx_opt = @str_map.get(key)
+    if idx_opt != nil
+      @str_vals[idx_opt.to_usize] = val
+      return
+    end
+    idx = @str_vals.len
+    @str_vals.push(val)
+    @str_map.set(key, idx.to_i64)
+  end
+
+  def get_str(key: String) -> String?
+    idx_opt = @str_map.get(key)
+    if idx_opt == nil
+      return nil
+    end
+    @str_vals[idx_opt.to_usize]
+  end
+
+  def has_str(key: String) -> Bool
+    @str_map.has(key)
+  end
+
+  def remove_str(key: String) -> Bool
+    @str_map.remove(key)
+  end
+
+  def clear() -> Void
+    @allocator.clear()
+    @commands.clear()
+    ci: Usize = 0
+    while ci < @clears.len
+      @clears[ci]()
+      ci += 1
+    end
+    ti: Usize = 0
+    while ti < @tag_sets.len
+      @tag_sets[ti].clear()
+      ti += 1
+    end
+    @i64_map = map.StrIntMap.new()
+    @i64_vals = Array[I64].new()
+    @f64_map = map.StrIntMap.new()
+    @f64_vals = Array[F64].new()
+    @str_map = map.StrIntMap.new()
+    @str_vals = Array[String].new()
+  end
+end
+
+def register_store[T](world: EcsWorld, s: Store[T]) -> Void
+  world.register_cleanup(fn(e: Entity) -> Void do
+      _ = s.remove(e)
+    end)
+  world.register_clear(fn() -> Void do
+      s.clear()
+    end)
+end

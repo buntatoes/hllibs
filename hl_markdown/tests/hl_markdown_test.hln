@@ -1,0 +1,253 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Comprehensive tests for hl_markdown: headings, code fences, blockquotes,
+# lists, task lists, GFM tables, inline spans, XSS safety, and plain text.
+
+import "std/str" as str
+import "std/test" as t
+import "lib" as md
+
+def test_headings_paragraphs_and_thematic_breaks() -> Void
+  src = "# Heading 1\n" + \
+    "### Heading 3 ###\n" + \
+    "###### Heading 6\n" + \
+    "#NotAHeading\n\n" + \
+    "Setext One\n" + \
+    "==========\n\n" + \
+    "Setext Two\n" + \
+    "----------\n\n" + \
+    "---\n\n" + \
+    "* * *\n\n" + \
+    "___\n"
+
+  doc = md.parse(src)
+  html = md.to_html(doc)
+  t.assert(str.contains(html, "<h1>Heading 1</h1>\n"), "h1 rendered")
+  t.assert(str.contains(html, "<h3>Heading 3</h3>\n"), "closing hashes stripped")
+  t.assert(str.contains(html, "<h6>Heading 6</h6>\n"), "h6 rendered")
+  t.assert(str.contains(html, "<p>#NotAHeading</p>\n"), "# without space is paragraph")
+  t.assert(str.contains(html, "<h1>Setext One</h1>\n"), "setext h1")
+  t.assert(str.contains(html, "<h2>Setext Two</h2>\n"), "setext h2")
+  t.assert(str.contains(html, "<hr />\n"), "thematic breaks rendered")
+
+  # Heading IDs and duplicate slug deduplication
+  slug_doc = md.parse("# Intro\n## Setup Guide!\n## Setup Guide!\n### Setup Guide!\n")
+  opts = md.MdHtmlOptions.new(true, true, true, false)
+  slug_html = md.to_html(slug_doc, opts)
+  t.assert(str.contains(slug_html, "<h1 id=\"intro\">Intro</h1>"), "intro slug")
+  t.assert(str.contains(slug_html, "<h2 id=\"setup-guide\">Setup Guide!</h2>"), "first setup-guide slug")
+  t.assert(str.contains(slug_html, "<h2 id=\"setup-guide-1\">Setup Guide!</h2>"), "deduped slug -1")
+  t.assert(str.contains(slug_html, "<h3 id=\"setup-guide-2\">Setup Guide!</h3>"), "deduped slug -2")
+end
+
+def test_code_blocks_and_fences_in_blockquotes() -> Void
+  src = "````markdown\n" + \
+    "```\n" + \
+    "inner fenced\n" + \
+    "```\n" + \
+    "````\n\n" + \
+    "~~~python extra\n" + \
+    "print(\"<ok>\")\n" + \
+    "~~~~\n\n" + \
+    "    indented()\n" + \
+    "    \tkept_tab()\n\n" + \
+    "> Outer quote\n" + \
+    ">\n" + \
+    "> > Nested quote\n" + \
+    "> >\n" + \
+    "> > ```h\n" + \
+    "> > x = 42\n" + \
+    "> > ```\n"
+
+  doc = md.parse(src)
+  html = md.to_html(doc)
+
+  t.assert(str.contains(html, "<pre><code class=\"language-markdown\">```\ninner fenced\n```\n</code></pre>\n"), "4-backtick fence wraps 3-backtick content")
+  t.assert(str.contains(html, "<pre><code class=\"language-python\">print(&quot;&lt;ok&gt;&quot;)\n</code></pre>\n"), "tilde fence >= len close and escaping")
+  t.assert(str.contains(html, "<pre><code>indented()\n\tkept_tab()\n</code></pre>\n"), "4-space indented code block preserves inner tab")
+  t.assert(str.contains(html, "<blockquote>\n<p>Outer quote</p>\n<blockquote>\n<p>Nested quote</p>\n<pre><code class=\"language-h\">x = 42\n</code></pre>\n</blockquote>\n</blockquote>\n"), "code fence inside nested blockquote")
+
+  # Backtick in info string rejects backtick code fence per CommonMark
+  bad_info = "```foo`bar\nnot code"
+  bad_html = md.to_html(md.parse(bad_info))
+  t.assert(!str.contains(bad_html, "<pre>"), "backtick in info string is not fenced code block")
+  t.assert(str.contains(bad_html, "<p>```foo`bar"), "backtick info string falls back to paragraph text")
+
+  # Indented code cannot interrupt paragraph
+  para_ind = "hello\n    still paragraph"
+  para_html = md.to_html(md.parse(para_ind))
+  t.assert(!str.contains(para_html, "<pre>"), "indented line does not interrupt paragraph")
+end
+
+def test_lists_nesting_and_task_checkboxes() -> Void
+  src = "- alpha\n" + \
+    "  * nested 1\n" + \
+    "  * nested 2\n" + \
+    "- beta\n\n" + \
+    "3. third\n" + \
+    "4) fourth\n\n" + \
+    "- [ ] unchecked task\n" + \
+    "- [x] checked **bold**\n" + \
+    "- [X] upper checked\n" + \
+    "- \\[x] escaped not task\n"
+
+  doc = md.parse(src)
+  html = md.to_html(doc)
+
+  t.assert(str.contains(html, "<ul>\n<li>alpha\n<ul>\n<li>nested 1</li>\n<li>nested 2</li>\n</ul>\n</li>\n<li>beta</li>\n</ul>\n"), "tight nested unordered list")
+  t.assert(str.contains(html, "<ol start=\"3\">\n<li>third</li>\n</ol>\n"), "ordered list start=3 with dot")
+  t.assert(str.contains(html, "<ol start=\"4\">\n<li>fourth</li>\n</ol>\n"), "different delimiter ) starts new list")
+  t.assert(str.contains(html, "<li class=\"task-list-item\"><input type=\"checkbox\" disabled /> unchecked task</li>\n"), "unchecked task item")
+  t.assert(str.contains(html, "<li class=\"task-list-item\"><input type=\"checkbox\" checked disabled /> checked <strong>bold</strong></li>\n"), "checked task item with inline bold")
+  t.assert(str.contains(html, "<li class=\"task-list-item\"><input type=\"checkbox\" checked disabled /> upper checked</li>\n"), "uppercase [X] task item")
+  t.assert(str.contains(html, "<li>[x] escaped not task</li>\n"), "escaped \\[x] is not a task checkbox")
+
+  # Loose list with blank lines wraps item paragraphs in <p>
+  loose = "- one\n\n- two\n"
+  loose_html = md.to_html(md.parse(loose))
+  t.assert(str.contains(loose_html, "<li>\n<p>one</p>\n</li>\n<li>\n<p>two</p>\n</li>\n"), "loose list wraps paragraphs")
+end
+
+def test_gfm_pipe_tables_and_alignment() -> Void
+  src = "| Left | Center | Right | Plain |\n" + \
+    "| :--- | :----: | ----: | ----- |\n" + \
+    "| **a** | `b` | a\\|b | [c](https://example.com) |\n" + \
+    "| d | e |\n\n" + \
+    "K | V\n" + \
+    ":--- | ---:\n" + \
+    "1 | 2\n"
+
+  doc = md.parse(src)
+  html = md.to_html(doc)
+
+  t.assert(str.contains(html, "<th align=\"left\">Left</th>\n"), "left header")
+  t.assert(str.contains(html, "<th align=\"center\">Center</th>\n"), "center header")
+  t.assert(str.contains(html, "<th align=\"right\">Right</th>\n"), "right header")
+  t.assert(str.contains(html, "<th>Plain</th>\n"), "unaligned header")
+  t.assert(str.contains(html, "<td align=\"left\"><strong>a</strong></td>\n"), "bold in left cell")
+  t.assert(str.contains(html, "<td align=\"center\"><code>b</code></td>\n"), "code in center cell")
+  t.assert(str.contains(html, "<td align=\"right\">a|b</td>\n"), "escaped pipe in cell")
+  t.assert(str.contains(html, "<td><a href=\"https://example.com\">c</a></td>\n"), "link in cell")
+  t.assert(str.contains(html, "<td align=\"right\"></td>\n<td></td>\n"), "short row padded to 4 cols")
+  t.assert(str.contains(html, "<th align=\"left\">K</th>\n<th align=\"right\">V</th>\n"), "table without outer pipes")
+end
+
+def test_inline_formatting_code_links_images_autolinks_escapes() -> Void
+  src = "*em* _em2_ **strong** __strong2__ ***both*** **bold *in* bold** ~~strike~~ ~~*se*~~ foo_bar_baz\n" + \
+    "``a ` b`` and `` ` `` and `single`\n" + \
+    "[H Site](https://example.com/a_(b) \"H Lang\") ![Logo](logo.png \"Logo Title\")\n" + \
+    "<https://example.org/q?a=1&b=2> <dev@example.org>\n" + \
+    "\\*escaped\\* \\_no\\_ \\`no\\` \\\\slash\n" + \
+    "line1  \nline2\\\nline3\n"
+
+  doc = md.parse(src)
+  html = md.to_html(doc)
+
+  t.assert(str.contains(html, "<em>em</em> <em>em2</em> <strong>strong</strong> <strong>strong2</strong>"), "em and strong variants")
+  t.assert(str.contains(html, "<em><strong>both</strong></em>"), "triple *** nested emph+strong")
+  t.assert(str.contains(html, "<strong>bold <em>in</em> bold</strong>"), "nested em inside strong")
+  t.assert(str.contains(html, "<del>strike</del> <del><em>se</em></del>"), "strikethrough and nested")
+  t.assert(str.contains(html, "foo_bar_baz"), "intraword underscore not emphasized")
+  t.assert(str.contains(html, "<code>a ` b</code> and <code>`</code> and <code>single</code>"), "multi-backtick code spans")
+  t.assert(str.contains(html, "<a href=\"https://example.com/a_(b)\" title=\"H Lang\">H Site</a>"), "link with balanced parens and title")
+  t.assert(str.contains(html, "<img src=\"logo.png\" alt=\"Logo\" title=\"Logo Title\" />"), "image with alt and title")
+  t.assert(str.contains(html, "<a href=\"https://example.org/q?a=1&amp;b=2\">https://example.org/q?a=1&amp;b=2</a>"), "URI autolink")
+  t.assert(str.contains(html, "<a href=\"mailto:dev@example.org\">dev@example.org</a>"), "email autolink")
+  t.assert(str.contains(html, "*escaped* _no_ `no` \\slash"), "backslash escapes")
+  t.assert(str.contains(html, "line1<br />\nline2<br />\nline3"), "two-space and backslash hard line breaks")
+
+  # Reference links
+  ref_src = "See [the docs][docs].\n\n[DOCS]: https://example.com/docs \"Docs\"\n"
+  ref_html = md.to_html(md.parse(ref_src))
+  t.assert_eq_str(ref_html, "<p>See <a href=\"https://example.com/docs\" title=\"Docs\">the docs</a>.</p>\n", "reference link")
+end
+
+def test_xss_safe_escaping_and_plain_text() -> Void
+  xss_src = "<div>raw block</div>\n\n" + \
+    "Inline <script>alert(1)</script> " + \
+    "[js](javascript:alert(1)) " + \
+    "[obf](  JaVaScRiPt:alert(1)) " + \
+    "[ent](javascript&#58;alert(1)) " + \
+    "[data](data:text/html,<script>1</script>) " + \
+    "![img](javascript:alert(2)) " + \
+    "<javascript:alert(3)> " + \
+    "[ok](https://example.com/safe) " + \
+    "[rel](/docs/intro#sec)\n"
+
+  doc = md.parse(xss_src)
+  safe_html = md.to_html(doc)
+  t.assert(str.contains(safe_html, "&lt;div&gt;raw block&lt;/div&gt;"), "raw HTML block escaped by default")
+  t.assert(str.contains(safe_html, "&lt;script&gt;alert(1)&lt;/script&gt;"), "inline script escaped by default")
+  t.assert(!str.contains(safe_html, "href=\"javascript:"), "all href javascript: URLs stripped")
+  t.assert(!str.contains(safe_html, "src=\"javascript:"), "all src javascript: URLs stripped")
+  t.assert(!str.contains(safe_html, "JaVaScRiPt:"), "case-folded javascript: stripped")
+  t.assert(!str.contains(safe_html, "javascript&#58;"), "entity-encoded javascript: stripped")
+  t.assert(!str.contains(safe_html, "data:text/html"), "data: URL stripped")
+  t.assert(!md.is_safe_url("java&#x09;script:alert(1)"), "control-entity obfuscated javascript: blocked")
+  t.assert(!md.is_safe_url("data:image/svg+xml,<svg/>"), "data: scheme blocked")
+  t.assert(str.contains(safe_html, "<a href=\"https://example.com/safe\">ok</a>"), "https link kept")
+  t.assert(str.contains(safe_html, "<a href=\"/docs/intro#sec\">rel</a>"), "relative link kept")
+
+  # Opt-out options
+  permissive = md.MdHtmlOptions.new(false, false, false, false)
+  raw_html = md.to_html(doc, permissive)
+  t.assert(str.contains(raw_html, "<div>raw block</div>"), "escape_raw_html=false emits raw block")
+  t.assert(str.contains(raw_html, "<script>alert(1)</script>"), "escape_raw_html=false emits inline tag")
+  t.assert(str.contains(raw_html, "href=\"javascript:alert(1)\""), "safe_links_only=false allows custom scheme")
+
+  # Plain text renderer
+  plain_src = "# Title\n\nHello **bold** `code` [link](https://example.com) ![pic](a.png)!\n\n- one\n- two\n\n| A | B |\n| - | - |\n| 1 | 2 |\n"
+  plain = md.to_plain_text(md.parse(plain_src))
+  t.assert(str.contains(plain, "Title\n"), "plain heading")
+  t.assert(str.contains(plain, "Hello bold code link pic!\n"), "plain inline stripping")
+  t.assert(str.contains(plain, "one\n\ntwo\n"), "plain list items")
+  t.assert(str.contains(plain, "A\tB\n1\t2\n"), "plain table")
+end
+
+def test_edge_cases_deep_nesting_crlf_and_nested_blocks() -> Void
+  # CRLF normalization and Setext vs spaced thematic break
+  crlf = "Heading\r\n===\r\n\r\nPara\r\n- - -\r\n"
+  crlf_html = md.to_html(md.parse(crlf))
+  t.assert_eq_str(crlf_html, "<h1>Heading</h1>\n<p>Para</p>\n<hr />\n", "CRLF and Setext vs thematic break")
+
+  # Hard breaks option turns soft breaks into <br />
+  hb_opts = md.MdHtmlOptions.new(true, true, false, true)
+  hb_html = md.to_html(md.parse("a\nb\n"), hb_opts)
+  t.assert_eq_str(hb_html, "<p>a<br />\nb</p>\n", "hard_breaks option renders <br />")
+
+  # Fenced code block inside list item and task checkbox inside blockquote
+  nested_src = "- item\n" + \
+    "  ```h\n" + \
+    "  x = 1\n" + \
+    "  ```\n\n" + \
+    "> - [x] quoted task\n"
+  nested_html = md.to_html(md.parse(nested_src))
+  t.assert(str.contains(nested_html, "<li>item\n<pre><code class=\"language-h\">x = 1\n</code></pre>\n</li>"), "fence inside list item")
+  t.assert(str.contains(nested_html, "<blockquote>\n<ul>\n<li class=\"task-list-item\"><input type=\"checkbox\" checked disabled /> quoted task</li>\n</ul>\n</blockquote>"), "task list inside blockquote")
+
+  # Paragraph interrupted by table, plus image inside link and angle-bracket URL
+  mix_src = "Intro line\n" + \
+    "| Col1 | Col2 |\n" + \
+    "| :--- | ---: |\n" + \
+    "| [![pic](a.png)](<https://example.com/a b>) | 2 * 3 * 4 |\n"
+  mix_html = md.to_html(md.parse(mix_src))
+  t.assert(str.contains(mix_html, "<p>Intro line</p>\n<table>"), "table interrupts paragraph")
+  t.assert(str.contains(mix_html, "<a href=\"https://example.com/a b\"><img src=\"a.png\" alt=\"pic\" /></a>"), "image inside link with angle-bracket URL")
+  t.assert(str.contains(mix_html, "<td align=\"right\">2 * 3 * 4</td>"), "spaced * not turned into emphasis")
+
+  # Triple emphasis variant ***a** b* and unclosed emphasis
+  em_html = md.to_html(md.parse("***a** b* and *unclosed"))
+  t.assert_eq_str(em_html, "<p><em><strong>a</strong> b</em> and *unclosed</p>\n", "nested ***a** b* and unclosed *")
+
+  # Deep nesting bounded cleanly at md_max_depth (128) without crash
+  deep = ""
+  k: I32 = 0
+  while k < 150
+    deep = deep + "> "
+    k += 1
+  end
+  deep = deep + "bottom"
+  deep_doc = md.parse(deep)
+  t.assert(deep_doc.blocks.len == 1, "deep blockquote parsed safely within depth bound")
+end

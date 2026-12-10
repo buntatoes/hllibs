@@ -9,6 +9,8 @@ import "std/sync" as sync
 
 # SQLite3 result codes
 const sqlite_ok: I32 = 0
+const sqlite_busy: I32 = 5
+const sqlite_constraint: I32 = 19
 const sqlite_row: I32 = 100
 const sqlite_done: I32 = 101
 
@@ -16,6 +18,7 @@ const sqlite_done: I32 = 101
 const sqlite_open_readonly: I32 = 1
 const sqlite_open_readwrite: I32 = 2
 const sqlite_open_create: I32 = 4
+const sqlite_open_uri: I32 = 0x40
 
 # SQLite3 column data types
 const sqlite_integer: I32 = 1
@@ -54,6 +57,17 @@ struct SqliteApi
   fn_column_text: Ptr[Void]?
   fn_column_blob: Ptr[Void]?
   fn_column_bytes: Ptr[Void]?
+  fn_column_decltype: Ptr[Void]?
+  fn_errcode: Ptr[Void]?
+  fn_extended_errcode: Ptr[Void]?
+  fn_busy_timeout: Ptr[Void]?
+  fn_get_autocommit: Ptr[Void]?
+  fn_db_readonly: Ptr[Void]?
+  fn_bind_param_count: Ptr[Void]?
+  fn_bind_param_index: Ptr[Void]?
+  fn_backup_init: Ptr[Void]?
+  fn_backup_step: Ptr[Void]?
+  fn_backup_finish: Ptr[Void]?
 end
 
 g_sqlite_lock: SpinLock = SpinLock.zero()
@@ -139,6 +153,17 @@ def ensure_sqlite_api() -> Result[Bool, String]
   api.fn_column_text = load_sqlite_sym(lib, "sqlite3_column_text")?
   api.fn_column_blob = load_sqlite_sym(lib, "sqlite3_column_blob")?
   api.fn_column_bytes = load_sqlite_sym(lib, "sqlite3_column_bytes")?
+  api.fn_column_decltype = load_sqlite_sym(lib, "sqlite3_column_decltype")?
+  api.fn_errcode = load_sqlite_sym(lib, "sqlite3_errcode")?
+  api.fn_extended_errcode = load_sqlite_sym(lib, "sqlite3_extended_errcode")?
+  api.fn_busy_timeout = load_sqlite_sym(lib, "sqlite3_busy_timeout")?
+  api.fn_get_autocommit = load_sqlite_sym(lib, "sqlite3_get_autocommit")?
+  api.fn_db_readonly = load_sqlite_sym(lib, "sqlite3_db_readonly")?
+  api.fn_bind_param_count = load_sqlite_sym(lib, "sqlite3_bind_parameter_count")?
+  api.fn_bind_param_index = load_sqlite_sym(lib, "sqlite3_bind_parameter_index")?
+  api.fn_backup_init = load_sqlite_sym(lib, "sqlite3_backup_init")?
+  api.fn_backup_step = load_sqlite_sym(lib, "sqlite3_backup_step")?
+  api.fn_backup_finish = load_sqlite_sym(lib, "sqlite3_backup_finish")?
   api.loaded = true
 
   g_sqlite_api = api
@@ -207,6 +232,69 @@ class SqliteStmt
       return Result[Bool, String].err(raw_db_errmsg(@db_handle))
     end
     Result[Bool, String].ok(true)
+  end
+
+  def bind_bool(idx: I32, val: Bool) -> Result[Bool, String]
+    v: I64 = 0
+    if val
+      v = 1
+    end
+    self.bind_i64(idx, v)
+  end
+
+  def param_count() -> I32
+    h = @handle
+    if h == nil
+      return 0
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_bind_param_count)
+    f(h)
+  end
+
+  def param_index(name: String) -> Result[I32, String]
+    h = @handle
+    if h == nil
+      return Result[I32, String].err("statement is finalized")
+    end
+    if name.len == 0
+      return Result[I32, String].err("empty SQL parameter name")
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8]) -> I32](g_sqlite_api.fn_bind_param_index)
+    idx = f(h, name.cstr)
+    if idx <= 0
+      return Result[I32, String].err("unknown SQL parameter: #{name}")
+    end
+    Result[I32, String].ok(idx)
+  end
+
+  def bind_null_named(name: String) -> Result[Bool, String]
+    idx = self.param_index(name)?
+    self.bind_null(idx)
+  end
+
+  def bind_i64_named(name: String, val: I64) -> Result[Bool, String]
+    idx = self.param_index(name)?
+    self.bind_i64(idx, val)
+  end
+
+  def bind_f64_named(name: String, val: F64) -> Result[Bool, String]
+    idx = self.param_index(name)?
+    self.bind_f64(idx, val)
+  end
+
+  def bind_bool_named(name: String, val: Bool) -> Result[Bool, String]
+    idx = self.param_index(name)?
+    self.bind_bool(idx, val)
+  end
+
+  def bind_text_named(name: String, val: String) -> Result[Bool, String]
+    idx = self.param_index(name)?
+    self.bind_text(idx, val)
+  end
+
+  def bind_blob_named(name: String, data: Slice[U8]) -> Result[Bool, String]
+    idx = self.param_index(name)?
+    self.bind_blob(idx, data)
   end
 
   def bind_null(idx: I32) -> Result[Bool, String]
@@ -395,6 +483,44 @@ class SqliteStmt
     out
   end
 
+  def col_bool(col: I32) -> Bool
+    self.col_i64(col) != 0
+  end
+
+  def col_i64_opt(col: I32) -> I64?
+    if self.col_is_null(col)
+      return nil
+    end
+    self.col_i64(col)
+  end
+
+  def col_f64_opt(col: I32) -> F64?
+    if self.col_is_null(col)
+      return nil
+    end
+    self.col_f64(col)
+  end
+
+  def col_text_opt(col: I32) -> String?
+    if self.col_is_null(col)
+      return nil
+    end
+    self.col_text(col)
+  end
+
+  def col_decltype(col: I32) -> String
+    h = @handle
+    if h == nil
+      return ""
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], I32) -> Ptr[U8]?](g_sqlite_api.fn_column_decltype)
+    p = f(h, col)
+    if p == nil
+      return ""
+    end
+    String.from_cstr(p)
+  end
+
   def finalize() -> Void
     h = @handle
     if h != nil
@@ -417,6 +543,55 @@ class SqliteDb
 
   def errmsg() -> String
     raw_db_errmsg(@handle)
+  end
+
+  def errcode() -> I32
+    h = @handle
+    if h == nil
+      return -1
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_errcode)
+    f(h)
+  end
+
+  def extended_errcode() -> I32
+    h = @handle
+    if h == nil
+      return -1
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_extended_errcode)
+    f(h)
+  end
+
+  def busy_timeout(ms: I32) -> Result[Bool, String]
+    h = @handle
+    if h == nil
+      return Result[Bool, String].err("SQLite database is closed")
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], I32) -> I32](g_sqlite_api.fn_busy_timeout)
+    rc = f(h, ms)
+    if rc != sqlite_ok
+      return Result[Bool, String].err(raw_db_errmsg(h))
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def autocommit() -> Bool
+    h = @handle
+    if h == nil
+      return true
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_get_autocommit)
+    f(h) != 0
+  end
+
+  def is_readonly(db_name: String = "main") -> Bool
+    h = @handle
+    if h == nil
+      return false
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8]) -> I32](g_sqlite_api.fn_db_readonly)
+    f(h, db_name.cstr) == 1
   end
 
   def exec(sql: String) -> Result[Bool, String]
@@ -477,6 +652,105 @@ class SqliteDb
     self.exec("ROLLBACK")
   end
 
+  def savepoint(name: String) -> Result[Bool, String]
+    quoted = quote_sqlite_ident(name)?
+    self.exec("SAVEPOINT #{quoted};")
+  end
+
+  def release_savepoint(name: String) -> Result[Bool, String]
+    quoted = quote_sqlite_ident(name)?
+    self.exec("RELEASE SAVEPOINT #{quoted};")
+  end
+
+  def rollback_to(name: String) -> Result[Bool, String]
+    quoted = quote_sqlite_ident(name)?
+    self.exec("ROLLBACK TO SAVEPOINT #{quoted};")
+  end
+
+  def enable_foreign_keys(enabled: Bool = true) -> Result[Bool, String]
+    if enabled
+      return self.exec("PRAGMA foreign_keys = ON;")
+    end
+    self.exec("PRAGMA foreign_keys = OFF;")
+  end
+
+  def query_i64(sql: String) -> Result[I64?, String]
+    st = self.prepare(sql)?
+    defer st.finalize()
+    has_row = st.step()?
+    if !has_row or st.col_count() == 0 or st.col_is_null(0)
+      return Result[I64?, String].ok(nil)
+    end
+    Result[I64?, String].ok(st.col_i64(0))
+  end
+
+  def query_str(sql: String) -> Result[String?, String]
+    st = self.prepare(sql)?
+    defer st.finalize()
+    has_row = st.step()?
+    if !has_row or st.col_count() == 0 or st.col_is_null(0)
+      return Result[String?, String].ok(nil)
+    end
+    Result[String?, String].ok(st.col_text(0))
+  end
+
+  def journal_mode(mode: String) -> Result[String, String]
+    _ = quote_sqlite_ident(mode)?
+    out = self.query_str("PRAGMA journal_mode = #{mode};")?
+    if out == nil
+      return Result[String, String].ok("")
+    end
+    Result[String, String].ok(out)
+  end
+
+  def enable_wal() -> Result[String, String]
+    self.journal_mode("WAL")
+  end
+
+  def transaction(work: Fn(SqliteDb) -> Result[Bool, String]) -> Result[Bool, String]
+    _ = self.begin()?
+    res = work(self)
+    match res
+    when .ok(v)
+      _ = self.commit()?
+      return Result[Bool, String].ok(v)
+    when .err(msg)
+      _ = self.rollback()
+      return Result[Bool, String].err(msg)
+    end
+    Result[Bool, String].ok(false)
+  end
+
+  def backup_to(dst: SqliteDb, dst_name: String = "main", src_name: String = "main") -> Result[Bool, String]
+    src_h = @handle
+    if src_h == nil
+      return Result[Bool, String].err("source SQLite database is closed")
+    end
+    dst_h = dst.handle
+    if dst_h == nil
+      return Result[Bool, String].err("destination SQLite database is closed")
+    end
+    if src_h == dst_h
+      return Result[Bool, String].err("source and destination SQLite databases must differ")
+    end
+    finit = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Ptr[Void], Ptr[U8]) -> Ptr[Void]?](g_sqlite_api.fn_backup_init)
+    fstep = bitcast[@[nogc] Fn(Ptr[Void], I32) -> I32](g_sqlite_api.fn_backup_step)
+    ffin = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_backup_finish)
+    bak = finit(dst_h, dst_name.cstr, src_h, src_name.cstr)
+    if bak == nil
+      return Result[Bool, String].err(raw_db_errmsg(dst_h))
+    end
+    step_rc = fstep(bak, -1)
+    fin_rc = ffin(bak)
+    if step_rc != sqlite_done
+      return Result[Bool, String].err(raw_db_errmsg(dst_h))
+    end
+    if fin_rc != sqlite_ok
+      return Result[Bool, String].err(raw_db_errmsg(dst_h))
+    end
+    Result[Bool, String].ok(true)
+  end
+
   def last_insert_rowid() -> I64
     h = @handle
     if h == nil
@@ -504,6 +778,42 @@ class SqliteDb
   end
 end
 
+def quote_sqlite_ident(name: String) -> Result[String, String]
+  if name.len == 0
+    return Result[String, String].err("empty SQLite identifier")
+  end
+  out = Array[U8].new()
+  out.push(34)
+  i: Usize = 0
+  while i < name.len
+    b = name[i]
+    if b == 0
+      return Result[String, String].err("invalid NUL byte in SQLite identifier")
+    end
+    out.push(b)
+    if b == 34
+      out.push(34)
+    end
+    i += 1
+  end
+  out.push(34)
+  Result[String, String].ok(String.from_bytes(&out[0], out.len))
+end
+
+def with_transaction[T](db: SqliteDb, work: Fn(SqliteDb) -> Result[T, String]) -> Result[T, String]
+  _ = db.begin()?
+  res = work(db)
+  match res
+  when .ok(v)
+    _ = db.commit()?
+    return Result[T, String].ok(v)
+  when .err(msg)
+    _ = db.rollback()
+    return Result[T, String].err(msg)
+  end
+  Result[T, String].err("unreachable transaction state")
+end
+
 def open_flags(path: String, flags: I32) -> Result[SqliteDb, String]
   _ = ensure_sqlite_api()?
   fopen = bitcast[@[nogc] Fn(Ptr[U8], Ptr[Ptr[Void]?], I32, Ptr[U8]?) -> I32](g_sqlite_api.fn_open_v2)
@@ -521,4 +831,12 @@ end
 
 def open(path: String) -> Result[SqliteDb, String]
   open_flags(path, sqlite_open_readwrite | sqlite_open_create)
+end
+
+def open_memory() -> Result[SqliteDb, String]
+  open(":memory:")
+end
+
+def open_readonly(path: String) -> Result[SqliteDb, String]
+  open_flags(path, sqlite_open_readonly)
 end

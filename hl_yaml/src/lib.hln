@@ -4,6 +4,7 @@
 # YAML subset parser, typed value model, accessors, and emitter for H.
 
 import "std/hex" as hex
+import "std/map" as map
 import "std/math" as math
 import "std/result" as result
 import "std/str" as str
@@ -196,6 +197,136 @@ def seq_get(v: YamlValue, idx: Usize) -> YamlValue?
     return nil
   end
   xs[idx]
+end
+
+def map_has(v: YamlValue, key: String) -> Bool
+  map_get(v, key) != nil
+end
+
+def map_keys(v: YamlValue) -> Array[String]
+  out = Array[String].new()
+  es = as_map(v)
+  if es == nil
+    return out
+  end
+  i: Usize = 0
+  while i < es.len
+    out.push(es[i].key)
+    i += 1
+  end
+  out
+end
+
+def map_set(v: YamlValue, key: String, val: YamlValue) -> YamlValue
+  es = as_map(v)
+  if es == nil
+    arr = Array[YamlEntry].new()
+    arr.push(YamlEntry.new(key, val))
+    return YamlValue.ymap(arr)
+  end
+  out = Array[YamlEntry].new()
+  replaced = false
+  i: Usize = 0
+  while i < es.len
+    if es[i].key == key
+      if !replaced
+        out.push(YamlEntry.new(key, val))
+        replaced = true
+      end
+    else
+      out.push(es[i])
+    end
+    i += 1
+  end
+  if !replaced
+    out.push(YamlEntry.new(key, val))
+  end
+  YamlValue.ymap(out)
+end
+
+# Dot and bracket path lookup, e.g. "server.routes[1].target".
+def get_path(root: YamlValue, path: String) -> YamlValue?
+  if path.len == 0
+    return root
+  end
+  cur = root
+  i: Usize = 0
+  while i < path.len
+    if path[i] == '.'
+      i += 1
+      if i >= path.len
+        return nil
+      end
+    end
+    if path[i] == '['
+      i += 1
+      idx_start = i
+      while i < path.len and path[i] != ']'
+        i += 1
+      end
+      if i >= path.len
+        return nil
+      end
+      idx_str = path.slice(idx_start, i).to_string
+      idx_opt = str.parse_u64(idx_str)
+      if idx_opt == nil
+        return nil
+      end
+      i += 1
+      nxt = seq_get(cur, idx_opt.to_usize)
+      if nxt == nil
+        return nil
+      end
+      cur = nxt
+      next
+    end
+    kstart = i
+    while i < path.len and path[i] != '.' and path[i] != '['
+      i += 1
+    end
+    seg = path.slice(kstart, i).to_string
+    if seg.len == 0
+      return nil
+    end
+    nxt2 = map_get(cur, seg)
+    if nxt2 == nil
+      return nil
+    end
+    cur = nxt2
+  end
+  cur
+end
+
+def get_path_str(root: YamlValue, path: String) -> String?
+  v = get_path(root, path)
+  if v == nil
+    return nil
+  end
+  as_str(v)
+end
+
+def get_path_i64(root: YamlValue, path: String) -> I64?
+  v = get_path(root, path)
+  if v == nil
+    return nil
+  end
+  as_i64(v)
+end
+
+def get_path_f64(root: YamlValue, path: String) -> F64?
+  v = get_path(root, path)
+  if v == nil
+    return nil
+  end
+  as_f64(v)
+end
+
+def get_path_bool(root: YamlValue, path: String) -> Bool?
+  v = get_path(root, path)
+  if v == nil
+    return nil
+  end
+  as_bool(v)
 end
 
 # --- Scalar resolution (YAML 1.2 Core Schema subset) ---
@@ -414,10 +545,105 @@ class YamlParser
   src: String
   pos: Usize
   depth: I32
+  anchors: StrKeyMap[YamlValue]
 
   def initialize(@src: String)
     @pos = 0
     @depth = 0
+    @anchors = StrKeyMap[YamlValue].new()
+  end
+
+  def is_anchor_stop_char(c: U8) -> Bool
+    c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == ',' or c == '[' or c == ']' or c == 123 or c == 125
+  end
+
+  def parse_sigil_name(sigil: U8, kind: String) -> Result[String, String]
+    if @pos >= @src.len or @src[@pos] != sigil
+      return Result[String, String].err("yaml: expected '#{kind}' on line #{self.line_at(@pos)}")
+    end
+    @pos += 1
+    start = @pos
+    while @pos < @src.len and !self.is_anchor_stop_char(@src[@pos])
+      @pos += 1
+    end
+    if @pos == start
+      return Result[String, String].err("yaml: empty #{kind} name on line #{self.line_at(@pos)}")
+    end
+    Result[String, String].ok(@src.slice(start, @pos).to_string)
+  end
+
+  def resolve_alias(name: String, line: I64) -> Result[YamlValue, String]
+    v = @anchors.get(name)
+    if v == nil
+      return Result[YamlValue, String].err("yaml: undefined alias '*#{name}' on line #{line}")
+    end
+    Result[YamlValue, String].ok(v)
+  end
+
+  def apply_merges(
+    entries: Array[YamlEntry],
+    explicit_keys: StrKeyMap[Bool],
+    merge_vals: Array[YamlValue],
+    line: I64
+  ) -> Result[Array[YamlEntry], String]
+    if merge_vals.len == 0
+      return Result[Array[YamlEntry], String].ok(entries)
+    end
+    merged = Array[YamlEntry].new()
+    seen = StrKeyMap[Bool].new()
+    ek = explicit_keys.all_keys()
+    ei: Usize = 0
+    while ei < ek.len
+      seen.set(ek[ei], true)
+      ei += 1
+    end
+
+    # Copy explicit entries first so explicit mapping keys win cleanly.
+    i: Usize = 0
+    while i < entries.len
+      merged.push(entries[i])
+      i += 1
+    end
+
+    mi: Usize = 0
+    while mi < merge_vals.len
+      mv = merge_vals[mi]
+      match mv
+      when .ymap(ms)
+        j: Usize = 0
+        while j < ms.len
+          e = ms[j]
+          if !seen.has(e.key)
+            seen.set(e.key, true)
+            merged.push(e)
+          end
+          j += 1
+        end
+      when .yseq(items)
+        si: Usize = 0
+        while si < items.len
+          match items[si]
+          when .ymap(ms)
+            j: Usize = 0
+            while j < ms.len
+              e = ms[j]
+              if !seen.has(e.key)
+                seen.set(e.key, true)
+                merged.push(e)
+              end
+              j += 1
+            end
+          else
+            return Result[Array[YamlEntry], String].err("yaml: merge sequence element must be a mapping on line #{line}")
+          end
+          si += 1
+        end
+      else
+        return Result[Array[YamlEntry], String].err("yaml: invalid merge key value for '<<' on line #{line}")
+      end
+      mi += 1
+    end
+    Result[Array[YamlEntry], String].ok(merged)
   end
 
   def line_at(p: Usize) -> I64
@@ -1089,7 +1315,22 @@ class YamlParser
       return Result[YamlValue, String].err("yaml: unexpected end of flow collection")
     end
     c = @src[@pos]
-    if c == '['
+    if c == '&'
+      aname = self.parse_sigil_name('&', "anchor")?
+      _ = self.skip_flow_ws()?
+      @depth += 1
+      v = YamlValue.ynull
+      if @pos < @src.len and @src[@pos] != ',' and @src[@pos] != ']' and @src[@pos] != 125
+        v = self.parse_flow_value()?
+      end
+      @depth -= 1
+      @anchors.set(aname, v)
+      return Result[YamlValue, String].ok(v)
+    elsif c == '*'
+      ln = self.line_at(@pos)
+      alname = self.parse_sigil_name('*', "alias")?
+      return self.resolve_alias(alname, ln)
+    elsif c == '['
       return self.parse_flow_seq()
     elsif c == 123
       return self.parse_flow_map()
@@ -1149,6 +1390,8 @@ class YamlParser
     @pos += 1
     @depth += 1
     entries = Array[YamlEntry].new()
+    explicit_keys = StrKeyMap[Bool].new()
+    merge_vals = Array[YamlValue].new()
     _ = self.skip_flow_ws()?
     if @pos < @src.len and @src[@pos] == 125
       @pos += 1
@@ -1160,17 +1403,21 @@ class YamlParser
       if @pos < @src.len and @src[@pos] == 125
         @pos += 1
         @depth -= 1
-        return Result[YamlValue, String].ok(YamlValue.ymap(entries))
+        out_m = self.apply_merges(entries, explicit_keys, merge_vals, start_ln)?
+        return Result[YamlValue, String].ok(YamlValue.ymap(out_m))
       end
       if @pos >= @src.len
         break
       end
       kc = @src[@pos]
       key = ""
+      is_quoted_key = false
       if kc == '"'
         key = self.parse_double_quoted()?
+        is_quoted_key = true
       elsif kc == '\''
         key = self.parse_single_quoted()?
+        is_quoted_key = true
       elsif kc == ',' or kc == ':' or kc == ']' or kc == 125
         @depth -= 1
         return Result[YamlValue, String].err("yaml: expected key in flow mapping on line #{self.line_at(@pos)}")
@@ -1188,14 +1435,20 @@ class YamlParser
       if @pos < @src.len and @src[@pos] != ',' and @src[@pos] != 125
         val = self.parse_flow_value()?
       end
-      entries.push(YamlEntry.new(key, val))
+      if !is_quoted_key and key == "<<"
+        merge_vals.push(val)
+      else
+        explicit_keys.set(key, true)
+        entries.push(YamlEntry.new(key, val))
+      end
       _ = self.skip_flow_ws()?
       if @pos < @src.len and @src[@pos] == ','
         @pos += 1
       elsif @pos < @src.len and @src[@pos] == 125
         @pos += 1
         @depth -= 1
-        return Result[YamlValue, String].ok(YamlValue.ymap(entries))
+        out_m = self.apply_merges(entries, explicit_keys, merge_vals, start_ln)?
+        return Result[YamlValue, String].ok(YamlValue.ymap(out_m))
       else
         @depth -= 1
         return Result[YamlValue, String].err("yaml: expected ',' or '}' in flow mapping on line #{self.line_at(@pos)}")
@@ -1211,7 +1464,28 @@ class YamlParser
       return Result[YamlValue, String].ok(YamlValue.ynull)
     end
     c = @src[@pos]
-    if c == '|' or c == '>'
+    if c == '&'
+      aname = self.parse_sigil_name('&', "anchor")?
+      self.skip_horiz_spaces()
+      if @pos >= @src.len or @src[@pos] == '#' or self.is_eol_at(@pos)
+        _ = self.consume_eol_or_comment()?
+        @anchors.set(aname, YamlValue.ynull)
+        return Result[YamlValue, String].ok(YamlValue.ynull)
+      end
+      if @depth >= 256
+        return Result[YamlValue, String].err("yaml: maximum nesting depth (256) exceeded")
+      end
+      @depth += 1
+      v = self.parse_inline_value(parent_indent)?
+      @depth -= 1
+      @anchors.set(aname, v)
+      return Result[YamlValue, String].ok(v)
+    elsif c == '*'
+      ln = self.line_at(@pos)
+      alname = self.parse_sigil_name('*', "alias")?
+      _ = self.consume_eol_or_comment()?
+      return self.resolve_alias(alname, ln)
+    elsif c == '|' or c == '>'
       return self.parse_block_scalar(parent_indent)
     elsif c == '['
       v = self.parse_flow_seq()?
@@ -1235,17 +1509,24 @@ class YamlParser
     Result[YamlValue, String].ok(resolve_plain_scalar(raw))
   end
 
+  def is_doc_boundary() -> Bool
+    self.current_col() == 0 and (self.is_doc_marker_at(@pos, '.') or self.is_doc_marker_at(@pos, '-'))
+  end
+
   def parse_block_map(map_indent: I64) -> Result[YamlValue, String]
     if @depth >= 256
       return Result[YamlValue, String].err("yaml: maximum nesting depth (256) exceeded")
     end
     @depth += 1
+    start_ln = self.line_at(@pos)
     entries = Array[YamlEntry].new()
+    explicit_keys = StrKeyMap[Bool].new()
+    merge_vals = Array[YamlValue].new()
     first = true
     while true
       if !first
         _ = self.skip_empty_and_comment_lines()?
-        if @pos >= @src.len or self.is_doc_marker_at(@pos, '.')
+        if @pos >= @src.len or self.is_doc_boundary()
           break
         end
         col = self.current_col()
@@ -1263,12 +1544,18 @@ class YamlParser
       end
       first = false
 
+      is_quoted_key = @pos < @src.len and (@src[@pos] == '"' or @src[@pos] == '\'')
       key = self.parse_block_map_key()?
+      anchor_name: String? = nil
+      if @pos < @src.len and @src[@pos] == '&'
+        anchor_name = self.parse_sigil_name('&', "anchor")?
+        self.skip_horiz_spaces()
+      end
       val = YamlValue.ynull
       if @pos >= @src.len or @src[@pos] == '#' or self.is_eol_at(@pos)
         _ = self.consume_eol_or_comment()?
         _ = self.skip_empty_and_comment_lines()?
-        if @pos < @src.len and !self.is_doc_marker_at(@pos, '.')
+        if @pos < @src.len and !self.is_doc_boundary()
           next_col = self.current_col()
           if next_col > map_indent
             val = self.parse_block_value(next_col)?
@@ -1279,10 +1566,19 @@ class YamlParser
       else
         val = self.parse_inline_value(map_indent)?
       end
-      entries.push(YamlEntry.new(key, val))
+      if anchor_name != nil
+        @anchors.set(anchor_name, val)
+      end
+      if !is_quoted_key and key == "<<"
+        merge_vals.push(val)
+      else
+        explicit_keys.set(key, true)
+        entries.push(YamlEntry.new(key, val))
+      end
     end
     @depth -= 1
-    Result[YamlValue, String].ok(YamlValue.ymap(entries))
+    out_entries = self.apply_merges(entries, explicit_keys, merge_vals, start_ln)?
+    Result[YamlValue, String].ok(YamlValue.ymap(out_entries))
   end
 
   def parse_block_seq(seq_indent: I64) -> Result[YamlValue, String]
@@ -1295,7 +1591,7 @@ class YamlParser
     while true
       if !first
         _ = self.skip_empty_and_comment_lines()?
-        if @pos >= @src.len or self.is_doc_marker_at(@pos, '.')
+        if @pos >= @src.len or self.is_doc_boundary()
           break
         end
         col = self.current_col()
@@ -1314,12 +1610,17 @@ class YamlParser
 
       @pos += 1
       self.skip_horiz_spaces()
+      anchor_name: String? = nil
+      if @pos < @src.len and @src[@pos] == '&'
+        anchor_name = self.parse_sigil_name('&', "anchor")?
+        self.skip_horiz_spaces()
+      end
 
       item = YamlValue.ynull
       if @pos >= @src.len or @src[@pos] == '#' or self.is_eol_at(@pos)
         _ = self.consume_eol_or_comment()?
         _ = self.skip_empty_and_comment_lines()?
-        if @pos < @src.len and !self.is_doc_marker_at(@pos, '.')
+        if @pos < @src.len and !self.is_doc_boundary()
           next_col = self.current_col()
           if next_col > seq_indent
             item = self.parse_block_value(next_col)?
@@ -1333,6 +1634,9 @@ class YamlParser
         item = self.parse_block_map(item_col)?
       else
         item = self.parse_inline_value(seq_indent)?
+      end
+      if anchor_name != nil
+        @anchors.set(anchor_name, item)
       end
       items.push(item)
     end
@@ -1348,6 +1652,65 @@ class YamlParser
       return self.parse_block_map(col)
     end
     self.parse_inline_value(col - 1)
+  end
+
+  def parse_one_stream_doc() -> Result[YamlValue, String]
+    @anchors = StrKeyMap[YamlValue].new()
+    if self.is_doc_marker_at(@pos, '-')
+      @pos += 3
+      self.skip_horiz_spaces()
+      if @pos < @src.len and @src[@pos] != '#' and !self.is_eol_at(@pos)
+        v = self.parse_inline_value(-1)?
+        _ = self.skip_empty_and_comment_lines()?
+        if @pos < @src.len and self.is_doc_marker_at(@pos, '.')
+          @pos += 3
+          _ = self.consume_eol_or_comment()?
+        end
+        return Result[YamlValue, String].ok(v)
+      end
+      _ = self.consume_eol_or_comment()?
+      _ = self.skip_empty_and_comment_lines()?
+    end
+    if @pos >= @src.len or self.is_doc_boundary()
+      if @pos < @src.len and self.is_doc_marker_at(@pos, '.')
+        @pos += 3
+        _ = self.consume_eol_or_comment()?
+      end
+      return Result[YamlValue, String].ok(YamlValue.ynull)
+    end
+    col = self.current_col()
+    val = self.parse_block_value(col)?
+    _ = self.skip_empty_and_comment_lines()?
+    if @pos < @src.len and self.is_doc_marker_at(@pos, '.')
+      @pos += 3
+      _ = self.consume_eol_or_comment()?
+    end
+    Result[YamlValue, String].ok(val)
+  end
+
+  def parse_all_documents() -> Result[Array[YamlValue], String]
+    docs = Array[YamlValue].new()
+    while true
+      _ = self.skip_empty_and_comment_lines()?
+      if @pos >= @src.len
+        break
+      end
+      while @pos < @src.len and self.is_doc_marker_at(@pos, '.')
+        @pos += 3
+        _ = self.consume_eol_or_comment()?
+        _ = self.skip_empty_and_comment_lines()?
+      end
+      if @pos >= @src.len
+        break
+      end
+      before_pos = @pos
+      doc = self.parse_one_stream_doc()?
+      docs.push(doc)
+      if @pos == before_pos
+        return Result[Array[YamlValue], String].err("yaml: parser stalled on line #{self.line_at(@pos)}")
+      end
+    end
+    Result[Array[YamlValue], String].ok(docs)
   end
 
   def parse_document() -> Result[YamlValue, String]
@@ -1400,6 +1763,11 @@ end
 def parse(src: String) -> Result[YamlValue, String]
   p = YamlParser.new(src)
   p.parse_document()
+end
+
+def parse_all(src: String) -> Result[Array[YamlValue], String]
+  p = YamlParser.new(src)
+  p.parse_all_documents()
 end
 
 # --- YAML Emitter ---
@@ -1637,4 +2005,14 @@ def stringify(val: YamlValue) -> String
   buf = Array[U8].new()
   emit_value(buf, val, 0, 0)
   buf.as_slice.to_string
+end
+
+def stringify_all(docs: Array[YamlValue]) -> String
+  out = ""
+  i: Usize = 0
+  while i < docs.len
+    out = out + "---\n" + stringify(docs[i]) + "\n"
+    i += 1
+  end
+  out
 end

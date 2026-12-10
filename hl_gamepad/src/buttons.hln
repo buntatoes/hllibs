@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Normalized GamepadButtons bitmask constants shared across backends.
+
+const btn_a: U32 = 0x0001
+const btn_b: U32 = 0x0002
+const btn_x: U32 = 0x0004
+const btn_y: U32 = 0x0008
+const btn_lb: U32 = 0x0010
+const btn_rb: U32 = 0x0020
+const btn_back: U32 = 0x0040
+const btn_start: U32 = 0x0080
+const btn_guide: U32 = 0x0100
+const btn_ls: U32 = 0x0200
+const btn_rs: U32 = 0x0400
+const btn_dpad_up: U32 = 0x0800
+const btn_dpad_down: U32 = 0x1000
+const btn_dpad_left: U32 = 0x2000
+const btn_dpad_right: U32 = 0x4000

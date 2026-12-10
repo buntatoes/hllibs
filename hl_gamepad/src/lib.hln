@@ -1,0 +1,725 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# hl_gamepad: Normalized controller input, radial/axial deadzones,
+# Linux evdev backend, Windows XInput probe, and multi-slot GamepadManager.
+
+import "std/math" as math
+import "std/result"
+import "buttons" as btn
+import "evdev_linux" as evdev
+import "xinput_win" as xinput
+
+# Normalized GamepadButtons bitmask constants
+const btn_a: U32 = btn.btn_a
+const btn_b: U32 = btn.btn_b
+const btn_x: U32 = btn.btn_x
+const btn_y: U32 = btn.btn_y
+const btn_lb: U32 = btn.btn_lb
+const btn_rb: U32 = btn.btn_rb
+const btn_back: U32 = btn.btn_back
+const btn_start: U32 = btn.btn_start
+const btn_guide: U32 = btn.btn_guide
+const btn_ls: U32 = btn.btn_ls
+const btn_rs: U32 = btn.btn_rs
+const btn_dpad_up: U32 = btn.btn_dpad_up
+const btn_dpad_down: U32 = btn.btn_dpad_down
+const btn_dpad_left: U32 = btn.btn_dpad_left
+const btn_dpad_right: U32 = btn.btn_dpad_right
+
+@[repr(U32)]
+enum GamepadButtons
+  none = 0
+  btn_a = 0x0001
+  btn_b = 0x0002
+  btn_x = 0x0004
+  btn_y = 0x0008
+  btn_lb = 0x0010
+  btn_rb = 0x0020
+  btn_back = 0x0040
+  btn_start = 0x0080
+  btn_guide = 0x0100
+  btn_ls = 0x0200
+  btn_rs = 0x0400
+  btn_dpad_up = 0x0800
+  btn_dpad_down = 0x1000
+  btn_dpad_left = 0x2000
+  btn_dpad_right = 0x4000
+end
+
+struct StickVec2
+  x: F32
+  y: F32
+end
+
+@[nogc]
+def clamp_unit_f32(v: F32, lo: F32, hi: F32) -> F32
+  if math.is_nan_f32(v)
+    return 0.0.to_f32
+  end
+  if v < lo
+    return lo
+  end
+  if v > hi
+    return hi
+  end
+  v
+end
+
+struct DeadzoneConfig
+  radial_deadzone: F32
+  outer_threshold: F32
+  axial_deadzone_x: F32
+  axial_deadzone_y: F32
+  trigger_threshold: F32
+  use_radial: Bool
+
+  @[nogc]
+  def apply_axial_1d(val: F32, dz: F32) -> F32
+    v = clamp_unit_f32(val, -1.0.to_f32, 1.0.to_f32)
+    d = clamp_unit_f32(dz, 0.0.to_f32, 0.99.to_f32)
+    outer = clamp_unit_f32(@outer_threshold, 0.01.to_f32, 1.0.to_f32)
+    if outer <= d
+      outer = 1.0.to_f32
+    end
+    mag = v.fabs()
+    if mag <= d
+      return 0.0.to_f32
+    end
+    scaled = (mag.min(outer) - d) / (outer - d)
+    if scaled > 1.0.to_f32
+      scaled = 1.0.to_f32
+    end
+    if v < 0.0.to_f32
+      return -scaled
+    end
+    scaled
+  end
+
+  @[nogc]
+  def apply_axial(x: F32, y: F32) -> StickVec2
+    StickVec2.new(self.apply_axial_1d(x, @axial_deadzone_x), self.apply_axial_1d(y, @axial_deadzone_y))
+  end
+
+  @[nogc]
+  def apply_radial(x: F32, y: F32) -> StickVec2
+    cx = clamp_unit_f32(x, -1.0.to_f32, 1.0.to_f32)
+    cy = clamp_unit_f32(y, -1.0.to_f32, 1.0.to_f32)
+    mag = (cx * cx + cy * cy).sqrt()
+    dz = clamp_unit_f32(@radial_deadzone, 0.0.to_f32, 0.99.to_f32)
+    if mag <= dz or mag <= 0.0.to_f32
+      return StickVec2.new(0.0.to_f32, 0.0.to_f32)
+    end
+    outer = clamp_unit_f32(@outer_threshold, 0.01.to_f32, 1.0.to_f32)
+    if outer <= dz
+      outer = 1.0.to_f32
+    end
+    clamped_mag = mag.min(outer)
+    scaled = (clamped_mag - dz) / (outer - dz)
+    if scaled > 1.0.to_f32
+      scaled = 1.0.to_f32
+    end
+    inv_mag = 1.0.to_f32 / mag
+    StickVec2.new(cx * inv_mag * scaled, cy * inv_mag * scaled)
+  end
+
+  @[nogc]
+  def apply_stick(x: F32, y: F32) -> StickVec2
+    vx = clamp_unit_f32(x, -1.0.to_f32, 1.0.to_f32)
+    vy = clamp_unit_f32(y, -1.0.to_f32, 1.0.to_f32)
+    if @axial_deadzone_x > 0.0.to_f32 or @axial_deadzone_y > 0.0.to_f32
+      ax = self.apply_axial(vx, vy)
+      vx = ax.x
+      vy = ax.y
+    end
+    if @use_radial and @radial_deadzone > 0.0.to_f32
+      return self.apply_radial(vx, vy)
+    end
+    StickVec2.new(vx, vy)
+  end
+
+  @[nogc]
+  def apply_trigger(val: F32) -> F32
+    v = clamp_unit_f32(val, 0.0.to_f32, 1.0.to_f32)
+    th = clamp_unit_f32(@trigger_threshold, 0.0.to_f32, 0.99.to_f32)
+    if v <= th
+      return 0.0.to_f32
+    end
+    scaled = (v - th) / (1.0.to_f32 - th)
+    if scaled > 1.0.to_f32
+      return 1.0.to_f32
+    end
+    scaled
+  end
+end
+
+@[nogc]
+def deadzone_default() -> DeadzoneConfig
+  DeadzoneConfig.new(0.15.to_f32, 0.98.to_f32, 0.0.to_f32, 0.0.to_f32, 0.05.to_f32, true)
+end
+
+@[nogc]
+def deadzone_none() -> DeadzoneConfig
+  DeadzoneConfig.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, false)
+end
+
+struct GamepadState
+  lx: F32
+  ly: F32
+  rx: F32
+  ry: F32
+  lt: F32
+  rt: F32
+  buttons: U32
+  prev_buttons: U32
+  connected: Bool
+  vendor: U16
+  product: U16
+  name: String
+
+  @[nogc]
+  def is_down(mask: U32) -> Bool
+    (self.buttons & mask) != 0
+  end
+
+  @[nogc]
+  def just_pressed(mask: U32) -> Bool
+    ((self.buttons & (~self.prev_buttons)) & mask) != 0
+  end
+
+  @[nogc]
+  def just_released(mask: U32) -> Bool
+    (((~self.buttons) & self.prev_buttons) & mask) != 0
+  end
+end
+
+def gamepad_state_empty() -> GamepadState
+  GamepadState.new(
+    0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32,
+    0, 0, false, 0, 0, ""
+  )
+end
+
+@[nogc]
+def is_down(st: GamepadState, mask: U32) -> Bool
+  st.is_down(mask)
+end
+
+@[nogc]
+def just_pressed(st: GamepadState, mask: U32) -> Bool
+  st.just_pressed(mask)
+end
+
+@[nogc]
+def just_released(st: GamepadState, mask: U32) -> Bool
+  st.just_released(mask)
+end
+
+def make_abs_info(minimum: I32, maximum: I32, flat: I32 = 0, fuzz: I32 = 0) -> evdev.AbsInfo
+  evdev.AbsInfo.new(0, minimum, maximum, fuzz, flat, 0)
+end
+
+def probe_xinput() -> xinput.XInputProbeInfo
+  xinput.xinput_probe()
+end
+
+class GamepadSlot
+  state: GamepadState
+  raw_lx: F32
+  raw_ly: F32
+  raw_rx: F32
+  raw_ry: F32
+  raw_lt: F32
+  raw_rt: F32
+  raw_buttons: U32
+  deadzone: DeadzoneConfig
+  abs_x: evdev.AbsInfo
+  abs_y: evdev.AbsInfo
+  abs_z: evdev.AbsInfo
+  abs_rx: evdev.AbsInfo
+  abs_ry: evdev.AbsInfo
+  abs_rz: evdev.AbsInfo
+  evdev_fd: I32
+  evdev_index: I32
+  evdev_rw: Bool
+  evdev_ff_id: I16
+  xinput_user: I32
+  rumble_left: F32
+  rumble_right: F32
+  last_evdev_rumble: StaticArray[U8, 48]
+  last_xinput_vib: StaticArray[U8, 4]
+
+  def initialize()
+    @state = gamepad_state_empty()
+    @raw_lx = 0.0.to_f32
+    @raw_ly = 0.0.to_f32
+    @raw_rx = 0.0.to_f32
+    @raw_ry = 0.0.to_f32
+    @raw_lt = 0.0.to_f32
+    @raw_rt = 0.0.to_f32
+    @raw_buttons = 0
+    @deadzone = deadzone_default()
+    @abs_x = evdev.abs_info_stick()
+    @abs_y = evdev.abs_info_stick()
+    @abs_z = evdev.abs_info_trigger()
+    @abs_rx = evdev.abs_info_stick()
+    @abs_ry = evdev.abs_info_stick()
+    @abs_rz = evdev.abs_info_trigger()
+    @evdev_fd = -1
+    @evdev_index = -1
+    @evdev_rw = false
+    @evdev_ff_id = -1
+    @xinput_user = -1
+    @rumble_left = 0.0.to_f32
+    @rumble_right = 0.0.to_f32
+    @last_evdev_rumble = StaticArray[U8, 48].zero()
+    @last_xinput_vib = StaticArray[U8, 4].zero()
+  end
+
+  def reset_disconnected() -> Void
+    if @evdev_fd >= 0
+      evdev.evdev_close_fd(@evdev_fd)
+      @evdev_fd = -1
+    end
+    @evdev_index = -1
+    @evdev_rw = false
+    @evdev_ff_id = -1
+    @xinput_user = -1
+    @raw_lx = 0.0.to_f32
+    @raw_ly = 0.0.to_f32
+    @raw_rx = 0.0.to_f32
+    @raw_ry = 0.0.to_f32
+    @raw_lt = 0.0.to_f32
+    @raw_rt = 0.0.to_f32
+    @raw_buttons = 0
+    @rumble_left = 0.0.to_f32
+    @rumble_right = 0.0.to_f32
+    @state = gamepad_state_empty()
+  end
+
+  def apply_evdev_event(ev: evdev.EvdevInputEvent) -> Void
+    if ev.ev_type == evdev.ev_key
+      bit = evdev.evdev_map_button(ev.code)
+      if bit != 0
+        if ev.value != 0
+          @raw_buttons = @raw_buttons | bit
+        else
+          @raw_buttons = @raw_buttons & (~bit)
+        end
+      elsif ev.code == evdev.ev_btn_tl2
+        if ev.value != 0
+          @raw_lt = 1.0.to_f32
+        else
+          @raw_lt = 0.0.to_f32
+        end
+      elsif ev.code == evdev.ev_btn_tr2
+        if ev.value != 0
+          @raw_rt = 1.0.to_f32
+        else
+          @raw_rt = 0.0.to_f32
+        end
+      end
+    elsif ev.ev_type == evdev.ev_abs
+      if ev.code == evdev.ev_abs_x
+        @raw_lx = @abs_x.normalize_signed(ev.value)
+      elsif ev.code == evdev.ev_abs_y
+        @raw_ly = @abs_y.normalize_signed(ev.value)
+      elsif ev.code == evdev.ev_abs_z
+        @raw_lt = @abs_z.normalize_unsigned(ev.value)
+      elsif ev.code == evdev.ev_abs_rx
+        @raw_rx = @abs_rx.normalize_signed(ev.value)
+      elsif ev.code == evdev.ev_abs_ry
+        @raw_ry = @abs_ry.normalize_signed(ev.value)
+      elsif ev.code == evdev.ev_abs_rz
+        @raw_rt = @abs_rz.normalize_unsigned(ev.value)
+      elsif ev.code == evdev.ev_abs_hat0x
+        @raw_buttons = evdev.evdev_apply_hat_x(@raw_buttons, ev.value)
+      elsif ev.code == evdev.ev_abs_hat0y
+        @raw_buttons = evdev.evdev_apply_hat_y(@raw_buttons, ev.value)
+      end
+    end
+  end
+
+  def apply_xinput_raw(xr: xinput.XInputRawState) -> Void
+    @raw_buttons = xinput.xinput_map_buttons(xr.w_buttons)
+    @raw_lt = xinput.xinput_norm_trigger(xr.left_trigger)
+    @raw_rt = xinput.xinput_norm_trigger(xr.right_trigger)
+    @raw_lx = xinput.xinput_norm_stick(xr.thumb_lx)
+    @raw_ly = xinput.xinput_norm_stick(xr.thumb_ly)
+    @raw_rx = xinput.xinput_norm_stick(xr.thumb_rx)
+    @raw_ry = xinput.xinput_norm_stick(xr.thumb_ry)
+  end
+
+  def commit_frame() -> Void
+    @state.prev_buttons = @state.buttons
+    @state.buttons = @raw_buttons
+    ls = @deadzone.apply_stick(@raw_lx, @raw_ly)
+    rs = @deadzone.apply_stick(@raw_rx, @raw_ry)
+    @state.lx = ls.x
+    @state.ly = ls.y
+    @state.rx = rs.x
+    @state.ry = rs.y
+    @state.lt = @deadzone.apply_trigger(@raw_lt)
+    @state.rt = @deadzone.apply_trigger(@raw_rt)
+  end
+end
+
+class GamepadManager
+  slots: Array[GamepadSlot]
+  xinput_api: xinput.XInputApi?
+
+  def initialize(slot_count: Usize = 4)
+    n = slot_count
+    if n == 0
+      n = 4
+    elsif n > 16
+      n = 16
+    end
+    @slots = Array[GamepadSlot].new()
+    i: Usize = 0
+    while i < n
+      @slots.push(GamepadSlot.new())
+      i += 1
+    end
+    @xinput_api = nil
+  end
+
+  def slot_count() -> Usize
+    @slots.len
+  end
+
+  def state(slot: Usize) -> GamepadState
+    if slot >= @slots.len
+      return gamepad_state_empty()
+    end
+    @slots[slot].state
+  end
+
+  def set_deadzone(slot: Usize, cfg: DeadzoneConfig) -> Bool
+    if slot >= @slots.len
+      return false
+    end
+    @slots[slot].deadzone = cfg
+    true
+  end
+
+  def set_all_deadzones(cfg: DeadzoneConfig) -> Void
+    i: Usize = 0
+    while i < @slots.len
+      @slots[i].deadzone = cfg
+      i += 1
+    end
+  end
+
+  def set_abs_info(slot: Usize, axis_code: U16, info: evdev.AbsInfo) -> Bool
+    if slot >= @slots.len
+      return false
+    end
+    sl = @slots[slot]
+    if axis_code == evdev.ev_abs_x
+      sl.abs_x = info
+      return true
+    elsif axis_code == evdev.ev_abs_y
+      sl.abs_y = info
+      return true
+    elsif axis_code == evdev.ev_abs_z
+      sl.abs_z = info
+      return true
+    elsif axis_code == evdev.ev_abs_rx
+      sl.abs_rx = info
+      return true
+    elsif axis_code == evdev.ev_abs_ry
+      sl.abs_ry = info
+      return true
+    elsif axis_code == evdev.ev_abs_rz
+      sl.abs_rz = info
+      return true
+    end
+    false
+  end
+
+  def connect_virtual(slot: Usize, name: String, vendor: U16 = 0, product: U16 = 0) -> Bool
+    if slot >= @slots.len
+      return false
+    end
+    sl = @slots[slot]
+    sl.reset_disconnected()
+    sl.state.connected = true
+    sl.state.vendor = vendor
+    sl.state.product = product
+    sl.state.name = name
+    true
+  end
+
+  def disconnect(slot: Usize) -> Bool
+    if slot >= @slots.len
+      return false
+    end
+    @slots[slot].reset_disconnected()
+    true
+  end
+
+  def feed_evdev_bytes(slot: Usize, bytes: Slice[U8]) -> Result[Usize, String]
+    if slot >= @slots.len
+      return Result[Usize, String].err("gamepad slot out of range")
+    end
+    evs = evdev.evdev_decode_events(bytes)?
+    sl = @slots[slot]
+    if !sl.state.connected
+      sl.state.connected = true
+      if sl.state.name.len == 0
+        sl.state.name = "Virtual evdev Gamepad"
+      end
+    end
+    i: Usize = 0
+    while i < evs.len
+      sl.apply_evdev_event(evs[i])
+      i += 1
+    end
+    Result[Usize, String].ok(evs.len)
+  end
+
+  def feed_xinput_bytes(slot: Usize, bytes: Slice[U8]) -> Result[U32, String]
+    if slot >= @slots.len
+      return Result[U32, String].err("gamepad slot out of range")
+    end
+    xr = xinput.xinput_decode_state(bytes)?
+    sl = @slots[slot]
+    if !sl.state.connected
+      sl.state.connected = true
+      if sl.state.name.len == 0
+        sl.state.name = "Virtual XInput Controller"
+      end
+    end
+    sl.apply_xinput_raw(xr)
+    Result[U32, String].ok(xr.packet_number)
+  end
+
+  def scan_linux_evdev() -> Usize
+    if Target.os != "linux"
+      return 0
+    end
+    opened: Usize = 0
+    idx: Usize = 0
+    while idx < evdev.evdev_max_devices
+      already = false
+      si: Usize = 0
+      while si < @slots.len
+        if @slots[si].evdev_fd >= 0 and @slots[si].evdev_index == idx.to_i32
+          already = true
+          break
+        end
+        si += 1
+      end
+
+      if !already
+        match evdev.evdev_open_index(idx, false)
+        when .ok(info)
+          if info.is_gamepad
+            free_slot: I32 = -1
+            fi: Usize = 0
+            while fi < @slots.len
+              if !@slots[fi].state.connected
+                free_slot = fi.to_i32
+                break
+              end
+              fi += 1
+            end
+            if free_slot >= 0
+              sl = @slots[free_slot.to_usize]
+              sl.reset_disconnected()
+              sl.evdev_fd = info.fd
+              sl.evdev_index = idx.to_i32
+              sl.evdev_rw = false
+              sl.abs_x = info.abs_x
+              sl.abs_y = info.abs_y
+              sl.abs_z = info.abs_z
+              sl.abs_rx = info.abs_rx
+              sl.abs_ry = info.abs_ry
+              sl.abs_rz = info.abs_rz
+              sl.state.connected = true
+              sl.state.vendor = info.vendor
+              sl.state.product = info.product
+              sl.state.name = info.name
+              opened += 1
+            else
+              evdev.evdev_close_fd(info.fd)
+            end
+          else
+            evdev.evdev_close_fd(info.fd)
+          end
+        when .err(_)
+        end
+      end
+      idx += 1
+    end
+    opened
+  end
+
+  def scan_windows_xinput() -> Usize
+    if Target.os != "windows"
+      return 0
+    end
+    api_opt = @xinput_api
+    if api_opt == nil
+      match xinput.open_xinput()
+      when .ok(opened_api)
+        @xinput_api = opened_api
+        api_opt = opened_api
+      when .err(_)
+        return 0
+      end
+    end
+    api = api_opt
+    if api == nil
+      return 0
+    end
+
+    connected_cnt: Usize = 0
+    ui: U32 = 0
+    while ui < xinput.xinput_max_users and ui.to_usize < @slots.len
+      match api.get_state(ui)
+      when .ok(xr)
+        sl = @slots[ui.to_usize]
+        if !sl.state.connected
+          sl.reset_disconnected()
+          sl.xinput_user = ui.to_i32
+          sl.state.connected = true
+          sl.state.name = "XInput Controller #{ui}"
+        end
+        sl.apply_xinput_raw(xr)
+        connected_cnt += 1
+      when .err(_)
+      end
+      ui += 1
+    end
+    connected_cnt
+  end
+
+  def scan_devices() -> Usize
+    if Target.os == "linux"
+      return self.scan_linux_evdev()
+    elsif Target.os == "windows"
+      return self.scan_windows_xinput()
+    end
+    0
+  end
+
+  def poll() -> Void
+    xi_opt = @xinput_api
+    si: Usize = 0
+    while si < @slots.len
+      sl = @slots[si]
+      if sl.evdev_fd >= 0
+        match evdev.evdev_read_events(sl.evdev_fd, 64)
+        when .ok(evs)
+          ei: Usize = 0
+          while ei < evs.len
+            sl.apply_evdev_event(evs[ei])
+            ei += 1
+          end
+        when .err(_)
+          sl.reset_disconnected()
+          si += 1
+          next
+        end
+      elsif sl.xinput_user >= 0 and xi_opt != nil
+        match xi_opt.get_state(sl.xinput_user.to_u32)
+        when .ok(xr)
+          sl.apply_xinput_raw(xr)
+        when .err(_)
+          sl.reset_disconnected()
+          si += 1
+          next
+        end
+      end
+
+      if sl.state.connected
+        sl.commit_frame()
+      end
+      si += 1
+    end
+  end
+
+  def set_rumble(slot: Usize, left_motor: F32, right_motor: F32, duration_ms: U16 = 500) -> Result[Bool, String]
+    if slot >= @slots.len
+      return Result[Bool, String].err("gamepad slot out of range")
+    end
+    sl = @slots[slot]
+    if !sl.state.connected
+      return Result[Bool, String].err("gamepad slot #{slot} is not connected")
+    end
+
+    l = xinput.clamp_01_f32(left_motor)
+    r = xinput.clamp_01_f32(right_motor)
+    sl.rumble_left = l
+    sl.rumble_right = r
+
+    l_u16 = (l * 65535.0.to_f32).round().to_i32
+    r_u16 = (r * 65535.0.to_f32).round().to_i32
+    if l_u16 > 65535
+      l_u16 = 65535
+    elsif l_u16 < 0
+      l_u16 = 0
+    end
+    if r_u16 > 65535
+      r_u16 = 65535
+    elsif r_u16 < 0
+      r_u16 = 0
+    end
+
+    sl.last_evdev_rumble = evdev.evdev_build_rumble_packet(sl.evdev_ff_id, l_u16.to_u16, r_u16.to_u16, duration_ms, 0)
+    sl.last_xinput_vib = xinput.xinput_encode_vibration(l, r)
+
+    xi_opt = @xinput_api
+    if sl.xinput_user >= 0 and xi_opt != nil
+      return xi_opt.set_state(sl.xinput_user.to_u32, l, r)
+    end
+
+    if sl.evdev_fd >= 0
+      if !sl.evdev_rw and sl.evdev_index >= 0
+        match evdev.evdev_open_index(sl.evdev_index.to_usize, true)
+        when .ok(rw_info)
+          evdev.evdev_close_fd(sl.evdev_fd)
+          sl.evdev_fd = rw_info.fd
+          sl.evdev_rw = true
+        when .err(e)
+          return Result[Bool, String].err("evdev device read-only (cannot send rumble): #{e}")
+        end
+      end
+      ff_id = sl.evdev_ff_id
+      res = evdev.evdev_send_rumble(sl.evdev_fd, &ff_id, l_u16.to_u16, r_u16.to_u16, duration_ms)
+      sl.evdev_ff_id = ff_id
+      return res
+    end
+
+    Result[Bool, String].ok(true)
+  end
+
+  def last_evdev_rumble_packet(slot: Usize) -> StaticArray[U8, 48]
+    if slot >= @slots.len
+      return StaticArray[U8, 48].zero()
+    end
+    @slots[slot].last_evdev_rumble
+  end
+
+  def last_xinput_vibration_packet(slot: Usize) -> StaticArray[U8, 4]
+    if slot >= @slots.len
+      return StaticArray[U8, 4].zero()
+    end
+    @slots[slot].last_xinput_vib
+  end
+
+  def close() -> Void
+    i: Usize = 0
+    while i < @slots.len
+      @slots[i].reset_disconnected()
+      i += 1
+    end
+    xi = @xinput_api
+    if xi != nil
+      xi.close()
+      @xinput_api = nil
+    end
+  end
+end

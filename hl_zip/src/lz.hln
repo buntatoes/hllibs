@@ -163,14 +163,14 @@ end
 
 @[nogc]
 def emit_seq(
-  src: Ptr[U8],
-  lit_start: Usize,
-  lit_len: Usize,
-  match_len: Usize,
-  rep_code: U32,
-  new_off: Usize,
-  outs: Ptr[LzOutStreams]
-) -> Bool
+    src: Ptr[U8],
+    lit_start: Usize,
+    lit_len: Usize,
+    match_len: Usize,
+    rep_code: U32,
+    new_off: Usize,
+    outs: Ptr[LzOutStreams]
+  ) -> Bool
   lo = outs.*.lit_op
   if lo + lit_len > outs.*.lit_cap
     return false
@@ -246,10 +246,10 @@ end
 
 @[nogc]
 def pack_split_streams(
-  outs: Ptr[LzOutStreams],
-  dst: Ptr[U8],
-  dst_cap: Usize
-) -> I64
+    outs: Ptr[LzOutStreams],
+    dst: Ptr[U8],
+    dst_cap: Usize
+  ) -> I64
   # Flush remaining bits from off_bits bitbuffer
   if outs.*.ob_nbits > 0
     if outs.*.ob_op >= outs.*.ob_cap
@@ -397,19 +397,19 @@ end
 
 @[nogc]
 def find_best_match(
-  src: Ptr[U8],
-  ip: Usize,
-  n: Usize,
-  cand_head: U32,
-  prev: Ptr[U32],
-  chain_len: Usize,
-  rep0: Usize,
-  rep1: Usize,
-  rep2: Usize,
-  out_len: Ptr[Usize],
-  out_rep: Ptr[U32],
-  out_off: Ptr[Usize]
-) -> Void
+    src: Ptr[U8],
+    ip: Usize,
+    n: Usize,
+    cand_head: U32,
+    prev: Ptr[U32],
+    chain_len: Usize,
+    rep0: Usize,
+    rep1: Usize,
+    rep2: Usize,
+    out_len: Ptr[Usize],
+    out_rep: Ptr[U32],
+    out_off: Ptr[Usize]
+  ) -> Void
   max_l = n - ip
   best_l: Usize = 0
   best_rep: U32 = 0
@@ -496,19 +496,19 @@ end
 # hash chain context from [0..seg_start) so long cross-chunk matches work.
 @[nogc]
 def dp_compress_chunk(
-  src: Ptr[U8],
-  n: Usize,
-  seg_start: Usize,
-  seg_end: Usize,
-  head: Ptr[U32],
-  prev: Ptr[U32],
-  chain_len: Usize,
-  outs: Ptr[LzOutStreams],
-  rep0_p: Ptr[Usize],
-  rep1_p: Ptr[Usize],
-  rep2_p: Ptr[Usize],
-  lit_start_p: Ptr[Usize]
-) -> Bool
+    src: Ptr[U8],
+    n: Usize,
+    seg_start: Usize,
+    seg_end: Usize,
+    head: Ptr[U32],
+    prev: Ptr[U32],
+    chain_len: Usize,
+    outs: Ptr[LzOutStreams],
+    rep0_p: Ptr[Usize],
+    rep1_p: Ptr[Usize],
+    rep2_p: Ptr[Usize],
+    lit_start_p: Ptr[Usize]
+  ) -> Bool
   seg_len = seg_end - seg_start
   if seg_len == 0
     return true

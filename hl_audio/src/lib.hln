@@ -1,0 +1,1104 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# hl_audio: Pure-H audio DSP, RIFF/WAVE codecs, thread-safe ring buffer,
+# multi-voice software mixer, dynamic OS audio sinks via std/ffi, and
+# headless NullAudioDevice.
+
+import "std/math" as math
+import "std/result"
+import "std/sync" as sync
+import "sample" as sample
+import "wav" as wav
+import "sink" as sink
+
+const wav_format_pcm: U16 = wav.wav_format_pcm
+const wav_format_ieee_float: U16 = wav.wav_format_ieee_float
+
+# --- Sample Conversions, Panning, Clipping & Resampling ---
+
+@[nogc]
+def clamp_f32(x: F32, lo: F32, hi: F32) -> F32
+  sample.clamp_f32(x, lo, hi)
+end
+
+@[nogc]
+def clamp_sample(x: F32) -> F32
+  sample.clamp_sample(x)
+end
+
+@[nogc]
+def clip_f32_inplace(samples: Slice[F32]) -> Void
+  sample.clip_f32_inplace(samples)
+end
+
+def clip_f32_copy(samples: Slice[F32]) -> Array[F32]
+  sample.clip_f32_copy(samples)
+end
+
+@[nogc]
+def f32_to_s16(val: F32) -> I16
+  sample.f32_to_s16(val)
+end
+
+@[nogc]
+def s16_to_f32(val: I16) -> F32
+  sample.s16_to_f32(val)
+end
+
+@[nogc]
+def f32_slice_to_s16(src: Slice[F32], dst: Slice[I16]) -> Usize
+  sample.f32_slice_to_s16(src, dst)
+end
+
+@[nogc]
+def s16_slice_to_f32(src: Slice[I16], dst: Slice[F32]) -> Usize
+  sample.s16_slice_to_f32(src, dst)
+end
+
+def f32_to_s16_array(src: Slice[F32]) -> Array[I16]
+  sample.f32_to_s16_array(src)
+end
+
+def s16_to_f32_array(src: Slice[I16]) -> Array[F32]
+  sample.s16_to_f32_array(src)
+end
+
+def pan_mono_to_stereo(mono: Slice[F32], pan: F32) -> Array[F32]
+  sample.pan_mono_to_stereo(mono, pan)
+end
+
+@[nogc]
+def pan_mono_to_stereo_into(mono: Slice[F32], pan: F32, dst_stereo: Slice[F32]) -> Usize
+  sample.pan_mono_to_stereo_into(mono, pan, dst_stereo)
+end
+
+def pan_stereo(stereo: Slice[F32], pan: F32) -> Result[Array[F32], String]
+  sample.pan_stereo(stereo, pan)
+end
+
+@[nogc]
+def pan_stereo_into(stereo: Slice[F32], pan: F32, dst_stereo: Slice[F32]) -> Usize
+  sample.pan_stereo_into(stereo, pan, dst_stereo)
+end
+
+def resample_linear_f32(src: Slice[F32], channels: U32, src_rate: U32, dst_rate: U32) -> Result[Array[F32], String]
+  sample.resample_linear_f32(src, channels, src_rate, dst_rate)
+end
+
+class LinearResampler
+  src_rate: U32
+  dst_rate: U32
+  channels: U32
+  step: F64
+  phase: F64
+  prev_frame: Array[F32]
+  has_prev: Bool
+
+  def initialize(@src_rate: U32, @dst_rate: U32, @channels: U32)
+    if @src_rate == 0
+      @src_rate = 48000
+    end
+    if @dst_rate == 0
+      @dst_rate = 48000
+    end
+    if @channels == 0
+      @channels = 1
+    elsif @channels > 32
+      @channels = 32
+    end
+    @step = @src_rate.to_f64 / @dst_rate.to_f64
+    @phase = 0.0
+    @prev_frame = Array[F32].new()
+    i: U32 = 0
+    while i < @channels
+      @prev_frame.push(0.0.to_f32)
+      i += 1
+    end
+    @has_prev = false
+  end
+
+  def reset() -> Void
+    @phase = 0.0
+    @has_prev = false
+    i: Usize = 0
+    while i < @prev_frame.len
+      @prev_frame[i] = 0.0.to_f32
+      i += 1
+    end
+  end
+
+  def process(src: Slice[F32]) -> Result[Array[F32], String]
+    ch = @channels.to_usize
+    if (src.len % ch) != 0
+      return Result[Array[F32], String].err("source sample count must be a multiple of channels")
+    end
+    out = Array[F32].new()
+    src_frames = src.len / ch
+    if src_frames == 0
+      return Result[Array[F32], String].ok(out)
+    end
+
+    if @src_rate == @dst_rate
+      i: Usize = 0
+      while i < src.len
+        out.push(sample.sanitize_f32(src[i]))
+        i += 1
+      end
+      last_off = (src_frames - 1) * ch
+      c: Usize = 0
+      while c < ch
+        @prev_frame[c] = sample.sanitize_f32(src[last_off + c])
+        c += 1
+      end
+      @has_prev = true
+      return Result[Array[F32], String].ok(out)
+    end
+
+    if !math.is_finite_f64(@phase)
+      @phase = 0.0
+    end
+    while @phase < (src_frames.to_f64 - 1.0)
+      if @phase < 0.0
+        frac = (@phase + 1.0).to_f32
+        c: Usize = 0
+        while c < ch
+          s0 = @prev_frame[c]
+          s1 = sample.sanitize_f32(src[c])
+          out.push(s0 + (s1 - s0) * frac)
+          c += 1
+        end
+      else
+        idx0 = @phase.floor().to_usize
+        if idx0 >= src_frames
+          idx0 = src_frames - 1
+        end
+        idx1 = idx0 + 1
+        if idx1 >= src_frames
+          idx1 = src_frames - 1
+        end
+        frac = (@phase - idx0.to_f64).to_f32
+        base0 = idx0 * ch
+        base1 = idx1 * ch
+        c: Usize = 0
+        while c < ch
+          s0 = sample.sanitize_f32(src[base0 + c])
+          s1 = sample.sanitize_f32(src[base1 + c])
+          out.push(s0 + (s1 - s0) * frac)
+          c += 1
+        end
+      end
+      @phase += @step
+    end
+
+    last_off = (src_frames - 1) * ch
+    c: Usize = 0
+    while c < ch
+      @prev_frame[c] = sample.sanitize_f32(src[last_off + c])
+      c += 1
+    end
+    @has_prev = true
+    @phase -= src_frames.to_f64
+    Result[Array[F32], String].ok(out)
+  end
+end
+
+# --- RIFF/WAVE Codec ---
+
+class WavData
+  sample_rate: U32
+  channels: U16
+  bits_per_sample: U16
+  audio_format: U16
+  samples: Array[F32]
+
+  def initialize(@sample_rate: U32, @channels: U16, @bits_per_sample: U16, @audio_format: U16, @samples: Array[F32])
+  end
+
+  def frame_count() -> Usize
+    if @channels == 0
+      return 0
+    end
+    @samples.len / @channels.to_usize
+  end
+
+  def duration_sec() -> F64
+    if @sample_rate == 0 or @channels == 0
+      return 0.0
+    end
+    self.frame_count().to_f64 / @sample_rate.to_f64
+  end
+end
+
+def wav_encode_pcm16(samples: Slice[F32], sample_rate: U32, channels: U16) -> Result[Array[U8], String]
+  wav.wav_encode_pcm16(samples, sample_rate, channels)
+end
+
+def wav_encode_f32(samples: Slice[F32], sample_rate: U32, channels: U16) -> Result[Array[U8], String]
+  wav.wav_encode_f32(samples, sample_rate, channels)
+end
+
+def wav_decode(data: Slice[U8]) -> Result[WavData, String]
+  parsed = wav.wav_decode_raw(data)?
+  Result[WavData, String].ok(WavData.new(parsed.sample_rate, parsed.channels, parsed.bits_per_sample, parsed.audio_format, parsed.samples))
+end
+
+# --- Thread-Safe Audio Ring Buffer ---
+
+class AudioRing
+  lock: SpinLock
+  buf: Array[F32]
+  cap_frames: Usize
+  ch: U32
+  read_idx: Usize
+  write_idx: Usize
+  filled_frames: Usize
+
+  def initialize(capacity_frames: Usize, channels: U32 = 2)
+    cap = capacity_frames
+    if cap == 0
+      cap = 1
+    end
+    c = channels
+    if c == 0
+      c = 1
+    elsif c > 32
+      c = 32
+    end
+    max_cap = (0x7FFFFFFF.to_u64 / c.to_u64).to_usize
+    if cap > max_cap
+      cap = max_cap
+    end
+    @lock = SpinLock.zero()
+    @cap_frames = cap
+    @ch = c
+    @read_idx = 0
+    @write_idx = 0
+    @filled_frames = 0
+    @buf = Array[F32].new()
+    total = cap * c.to_usize
+    i: Usize = 0
+    while i < total
+      @buf.push(0.0.to_f32)
+      i += 1
+    end
+  end
+
+  def capacity_frames() -> Usize
+    @cap_frames
+  end
+
+  def channels() -> U32
+    @ch
+  end
+
+  def available_read() -> Usize
+    @lock.lock()
+    n = @filled_frames
+    @lock.unlock()
+    n
+  end
+
+  def available_write() -> Usize
+    @lock.lock()
+    n = @cap_frames - @filled_frames
+    @lock.unlock()
+    n
+  end
+
+  def clear() -> Void
+    @lock.lock()
+    @read_idx = 0
+    @write_idx = 0
+    @filled_frames = 0
+    @lock.unlock()
+  end
+
+  def write_frames(frames: Slice[F32]) -> Usize
+    c = @ch.to_usize
+    if c == 0 or (frames.len % c) != 0
+      return 0
+    end
+    in_frames = frames.len / c
+    if in_frames == 0
+      return 0
+    end
+
+    @lock.lock()
+    free = @cap_frames - @filled_frames
+    to_write = in_frames
+    if free < to_write
+      to_write = free
+    end
+    fi: Usize = 0
+    while fi < to_write
+      dst_base = @write_idx * c
+      src_base = fi * c
+      ci: Usize = 0
+      while ci < c
+        @buf[dst_base + ci] = frames[src_base + ci]
+        ci += 1
+      end
+      @write_idx += 1
+      if @write_idx >= @cap_frames
+        @write_idx = 0
+      end
+      fi += 1
+    end
+    @filled_frames += to_write
+    @lock.unlock()
+    to_write
+  end
+
+  def read_frames(dst: Slice[F32]) -> Usize
+    c = @ch.to_usize
+    if c == 0 or (dst.len % c) != 0
+      return 0
+    end
+    want_frames = dst.len / c
+    if want_frames == 0
+      return 0
+    end
+
+    @lock.lock()
+    to_read = @filled_frames
+    if want_frames < to_read
+      to_read = want_frames
+    end
+    fi: Usize = 0
+    while fi < to_read
+      src_base = @read_idx * c
+      dst_base = fi * c
+      ci: Usize = 0
+      while ci < c
+        dst[dst_base + ci] = @buf[src_base + ci]
+        ci += 1
+      end
+      @read_idx += 1
+      if @read_idx >= @cap_frames
+        @read_idx = 0
+      end
+      fi += 1
+    end
+    @filled_frames -= to_read
+    @lock.unlock()
+    to_read
+  end
+
+  def read_frames_padded(dst: Slice[F32]) -> Usize
+    c = @ch.to_usize
+    if c == 0 or (dst.len % c) != 0
+      return 0
+    end
+    got = self.read_frames(dst)
+    start_zero = got * c
+    i = start_zero
+    while i < dst.len
+      dst[i] = 0.0.to_f32
+      i += 1
+    end
+    got
+  end
+
+  def peek_frames(dst: Slice[F32]) -> Usize
+    c = @ch.to_usize
+    if c == 0 or (dst.len % c) != 0
+      return 0
+    end
+    want_frames = dst.len / c
+    if want_frames == 0
+      return 0
+    end
+
+    @lock.lock()
+    to_read = @filled_frames
+    if want_frames < to_read
+      to_read = want_frames
+    end
+    idx = @read_idx
+    fi: Usize = 0
+    while fi < to_read
+      src_base = idx * c
+      dst_base = fi * c
+      ci: Usize = 0
+      while ci < c
+        dst[dst_base + ci] = @buf[src_base + ci]
+        ci += 1
+      end
+      idx += 1
+      if idx >= @cap_frames
+        idx = 0
+      end
+      fi += 1
+    end
+    @lock.unlock()
+    to_read
+  end
+
+  def skip_frames(count: Usize) -> Usize
+    @lock.lock()
+    to_skip = count
+    if @filled_frames < to_skip
+      to_skip = @filled_frames
+    end
+    if to_skip > 0
+      rem_to_end = @cap_frames - @read_idx
+      if to_skip >= rem_to_end
+        @read_idx = to_skip - rem_to_end
+      else
+        @read_idx += to_skip
+      end
+      @filled_frames -= to_skip
+    end
+    @lock.unlock()
+    to_skip
+  end
+end
+
+# --- Software Multi-Voice Audio Mixer ---
+
+class AudioClip
+  samples: Array[F32]
+  sample_rate: U32
+  channels: U32
+
+  def initialize(@samples: Array[F32], @sample_rate: U32, @channels: U32)
+    if @sample_rate == 0
+      @sample_rate = 48000
+    end
+    if @channels == 0
+      @channels = 1
+    elsif @channels > 32
+      @channels = 32
+    end
+  end
+
+  def frame_count() -> Usize
+    if @channels == 0
+      return 0
+    end
+    @samples.len / @channels.to_usize
+  end
+
+  def duration_sec() -> F64
+    if @sample_rate == 0 or @channels == 0
+      return 0.0
+    end
+    self.frame_count().to_f64 / @sample_rate.to_f64
+  end
+end
+
+def clip_from_wav(w: WavData) -> AudioClip
+  AudioClip.new(w.samples, w.sample_rate, w.channels.to_u32)
+end
+
+class AudioVoice
+  id: U64
+  clip: AudioClip
+  gain: F32
+  pan: F32
+  loop: Bool
+  playing: Bool
+  paused: Bool
+  cursor: F64
+
+  def initialize(@clip: AudioClip, @gain: F32 = 1.0.to_f32, @pan: F32 = 0.0.to_f32, @loop: Bool = false)
+    @id = 0
+    @gain = sample.sanitize_f32(@gain).max(0.0.to_f32)
+    @pan = sample.clamp_f32(@pan, -1.0.to_f32, 1.0.to_f32)
+    @playing = false
+    @paused = false
+    @cursor = 0.0
+  end
+
+  def play() -> Void
+    total = @clip.frame_count().to_f64
+    if !@paused and @cursor >= total
+      @cursor = 0.0
+    end
+    @playing = true
+    @paused = false
+  end
+
+  def pause() -> Void
+    if @playing
+      @playing = false
+      @paused = true
+    end
+  end
+
+  def stop() -> Void
+    @playing = false
+    @paused = false
+    @cursor = 0.0
+  end
+
+  def rewind() -> Void
+    @cursor = 0.0
+  end
+
+  def is_playing() -> Bool
+    @playing
+  end
+
+  def is_paused() -> Bool
+    @paused
+  end
+
+  def is_finished() -> Bool
+    !@playing and !@paused and @cursor >= @clip.frame_count().to_f64
+  end
+
+  def set_gain(g: F32) -> Void
+    @gain = sample.sanitize_f32(g).max(0.0.to_f32)
+  end
+
+  def set_pan(p: F32) -> Void
+    @pan = sample.clamp_f32(p, -1.0.to_f32, 1.0.to_f32)
+  end
+
+  def set_loop(enable: Bool) -> Void
+    @loop = enable
+  end
+
+  def position_frames() -> Usize
+    if !math.is_finite_f64(@cursor) or @cursor <= 0.0
+      return 0
+    end
+    @cursor.floor().to_usize
+  end
+end
+
+class AudioMixer
+  lock: SpinLock
+  sample_rate: U32
+  channels: U32
+  master_gain: F32
+  voices: Array[AudioVoice]
+  next_id: U64
+  scratch: Array[F32]
+
+  def initialize(sample_rate: U32 = 48000, channels: U32 = 2)
+    sr = sample_rate
+    if sr == 0
+      sr = 48000
+    end
+    ch = channels
+    if ch != 1 and ch != 2
+      ch = 2
+    end
+    @lock = SpinLock.zero()
+    @sample_rate = sr
+    @channels = ch
+    @master_gain = 1.0.to_f32
+    @voices = Array[AudioVoice].new()
+    @next_id = 1
+    @scratch = Array[F32].new()
+  end
+
+  def set_master_gain(gain: F32) -> Void
+    @lock.lock()
+    @master_gain = sample.sanitize_f32(gain).max(0.0.to_f32)
+    @lock.unlock()
+  end
+
+  def add_voice(voice: AudioVoice) -> U64
+    @lock.lock()
+    vid = @next_id
+    @next_id += 1
+    voice.id = vid
+    @voices.push(voice)
+    @lock.unlock()
+    vid
+  end
+
+  def add_clip(clip: AudioClip, gain: F32 = 1.0.to_f32, pan: F32 = 0.0.to_f32, loop: Bool = false) -> AudioVoice
+    v = AudioVoice.new(clip, gain, pan, loop)
+    _ = self.add_voice(v)
+    v
+  end
+
+  def remove_voice(voice_id: U64) -> Bool
+    @lock.lock()
+    found = false
+    next_list = Array[AudioVoice].new()
+    i: Usize = 0
+    while i < @voices.len
+      if @voices[i].id == voice_id
+        found = true
+      else
+        next_list.push(@voices[i])
+      end
+      i += 1
+    end
+    @voices = next_list
+    @lock.unlock()
+    found
+  end
+
+  def clear_voices() -> Void
+    @lock.lock()
+    @voices = Array[AudioVoice].new()
+    @lock.unlock()
+  end
+
+  def voice_count() -> Usize
+    @lock.lock()
+    n = @voices.len
+    @lock.unlock()
+    n
+  end
+
+  def active_voice_count() -> Usize
+    @lock.lock()
+    c: Usize = 0
+    i: Usize = 0
+    while i < @voices.len
+      if @voices[i].playing
+        c += 1
+      end
+      i += 1
+    end
+    @lock.unlock()
+    c
+  end
+
+  def mix_interleaved_f32_locked(out_buf: Slice[F32], out_ch: Usize, out_frames: Usize) -> Usize
+    zi: Usize = 0
+    while zi < out_buf.len
+      out_buf[zi] = 0.0.to_f32
+      zi += 1
+    end
+    if out_frames == 0
+      return 0
+    end
+
+    vi: Usize = 0
+    while vi < @voices.len
+      v = @voices[vi]
+      if v.playing
+        clip = v.clip
+        src_frames = clip.frame_count()
+        src_ch = clip.channels.to_usize
+        if src_frames == 0 or src_ch == 0
+          v.playing = false
+          v.paused = false
+        else
+          step = clip.sample_rate.to_f64 / @sample_rate.to_f64
+          gain = sample.sanitize_f32(v.gain).max(0.0.to_f32)
+          src_f64 = src_frames.to_f64
+          cp_gains = sample.pan_gains_constant_power(v.pan)
+          bal_gains = sample.pan_gains_balance(v.pan)
+
+          fi: Usize = 0
+          while fi < out_frames
+            if !math.is_finite_f64(v.cursor) or v.cursor < 0.0
+              v.cursor = 0.0
+            end
+            if v.cursor >= src_f64
+              if v.loop
+                wraps = (v.cursor / src_f64).floor()
+                v.cursor -= wraps * src_f64
+                if v.cursor < 0.0 or v.cursor >= src_f64
+                  v.cursor = 0.0
+                end
+              else
+                v.playing = false
+                v.paused = false
+                v.cursor = src_f64
+                break
+              end
+            end
+
+            idx0 = v.cursor.floor().to_usize
+            if idx0 >= src_frames
+              idx0 = src_frames - 1
+            end
+            frac = (v.cursor - idx0.to_f64).to_f32
+            idx1 = idx0 + 1
+            if idx1 >= src_frames
+              if v.loop
+                idx1 = 0
+              else
+                idx1 = idx0
+                frac = 0.0.to_f32
+              end
+            end
+
+            if src_ch == 1
+              s0 = sample.sanitize_f32(clip.samples[idx0])
+              s1 = sample.sanitize_f32(clip.samples[idx1])
+              s = (s0 + (s1 - s0) * frac) * gain
+              if out_ch == 2
+                dst_idx = fi * 2
+                out_buf[dst_idx] = out_buf[dst_idx] + s * cp_gains.left
+                out_buf[dst_idx + 1] = out_buf[dst_idx + 1] + s * cp_gains.right
+              else
+                out_buf[fi] = out_buf[fi] + s
+              end
+            else
+              b0 = idx0 * src_ch
+              b1 = idx1 * src_ch
+              l0 = sample.sanitize_f32(clip.samples[b0])
+              r0 = sample.sanitize_f32(clip.samples[b0 + 1])
+              l1 = sample.sanitize_f32(clip.samples[b1])
+              r1 = sample.sanitize_f32(clip.samples[b1 + 1])
+              lv = (l0 + (l1 - l0) * frac) * gain
+              rv = (r0 + (r1 - r0) * frac) * gain
+              if out_ch == 2
+                dst_idx = fi * 2
+                out_buf[dst_idx] = out_buf[dst_idx] + lv * bal_gains.left
+                out_buf[dst_idx + 1] = out_buf[dst_idx + 1] + rv * bal_gains.right
+              else
+                out_buf[fi] = out_buf[fi] + (lv + rv) * 0.5.to_f32
+              end
+            end
+
+            v.cursor += step
+            fi += 1
+          end
+        end
+      end
+      vi += 1
+    end
+
+    mg = sample.sanitize_f32(@master_gain).max(0.0.to_f32)
+    si: Usize = 0
+    while si < out_buf.len
+      out_buf[si] = sample.clamp_sample(out_buf[si] * mg)
+      si += 1
+    end
+    out_frames
+  end
+
+  def mix_interleaved_f32(out_buf: Slice[F32]) -> Usize
+    out_ch = @channels.to_usize
+    if out_ch == 0 or (out_buf.len % out_ch) != 0
+      return 0
+    end
+    out_frames = out_buf.len / out_ch
+    if out_frames == 0
+      return 0
+    end
+    @lock.lock()
+    frames = self.mix_interleaved_f32_locked(out_buf, out_ch, out_frames)
+    @lock.unlock()
+    frames
+  end
+
+  def mix_interleaved_s16(out_buf: Slice[I16]) -> Usize
+    out_ch = @channels.to_usize
+    if out_ch == 0 or (out_buf.len % out_ch) != 0
+      return 0
+    end
+    out_frames = out_buf.len / out_ch
+    if out_frames == 0
+      return 0
+    end
+    @lock.lock()
+    while @scratch.len < out_buf.len
+      @scratch.push(0.0.to_f32)
+    end
+    f32_view = @scratch.slice(0, out_buf.len)
+    frames = self.mix_interleaved_f32_locked(f32_view, out_ch, out_frames)
+    _ = sample.f32_slice_to_s16(f32_view, out_buf)
+    @lock.unlock()
+    frames
+  end
+end
+
+# --- Headless NullAudioDevice & Unified Output Sink ---
+
+class NullAudioDevice
+  sample_rate: U32
+  channels: U32
+  open_flag: Bool
+  frames_written: U64
+  samples_written: U64
+  last_peak: F32
+  capture_enabled: Bool
+  captured: Array[F32]
+
+  def initialize(@sample_rate: U32, @channels: U32)
+    @open_flag = true
+    @frames_written = 0
+    @samples_written = 0
+    @last_peak = 0.0.to_f32
+    @capture_enabled = false
+    @captured = Array[F32].new()
+  end
+
+  def is_open() -> Bool
+    @open_flag
+  end
+
+  def enable_capture(enabled: Bool) -> Void
+    @capture_enabled = enabled
+  end
+
+  def clear_capture() -> Void
+    @captured = Array[F32].new()
+  end
+
+  def captured_slice() -> Slice[F32]
+    @captured.as_slice
+  end
+
+  def write_frames(frames: Slice[F32]) -> Result[Usize, String]
+    if !@open_flag
+      return Result[Usize, String].err("NullAudioDevice is closed")
+    end
+    ch = @channels.to_usize
+    if ch == 0 or (frames.len % ch) != 0
+      return Result[Usize, String].err("audio buffer length must be a multiple of channels")
+    end
+    frame_cnt = frames.len / ch
+    peak: F32 = 0.0.to_f32
+    i: Usize = 0
+    while i < frames.len
+      s = sample.clamp_sample(frames[i])
+      a = s.fabs()
+      if a > peak
+        peak = a
+      end
+      if @capture_enabled
+        @captured.push(s)
+      end
+      i += 1
+    end
+    @last_peak = peak
+    @frames_written += frame_cnt.to_u64
+    @samples_written += frames.len.to_u64
+    Result[Usize, String].ok(frame_cnt)
+  end
+
+  def write_frames_s16(frames: Slice[I16]) -> Result[Usize, String]
+    if !@open_flag
+      return Result[Usize, String].err("NullAudioDevice is closed")
+    end
+    ch = @channels.to_usize
+    if ch == 0 or (frames.len % ch) != 0
+      return Result[Usize, String].err("audio buffer length must be a multiple of channels")
+    end
+    frame_cnt = frames.len / ch
+    peak: F32 = 0.0.to_f32
+    i: Usize = 0
+    while i < frames.len
+      s = sample.s16_to_f32(frames[i])
+      a = s.fabs()
+      if a > peak
+        peak = a
+      end
+      if @capture_enabled
+        @captured.push(s)
+      end
+      i += 1
+    end
+    @last_peak = peak
+    @frames_written += frame_cnt.to_u64
+    @samples_written += frames.len.to_u64
+    Result[Usize, String].ok(frame_cnt)
+  end
+
+  def total_frames_written() -> U64
+    @frames_written
+  end
+
+  def close() -> Void
+    @open_flag = false
+  end
+end
+
+def open_null(sample_rate: U32 = 48000, channels: U32 = 2) -> Result[NullAudioDevice, String]
+  if sample_rate == 0 or sample_rate > 768000
+    return Result[NullAudioDevice, String].err("invalid NullAudioDevice sample rate")
+  end
+  if channels == 0 or channels > 32
+    return Result[NullAudioDevice, String].err("invalid NullAudioDevice channel count")
+  end
+  Result[NullAudioDevice, String].ok(NullAudioDevice.new(sample_rate, channels))
+end
+
+def probe_pulse() -> sink.SinkProbeInfo
+  sink.probe_pulse()
+end
+
+def probe_alsa() -> sink.SinkProbeInfo
+  sink.probe_alsa()
+end
+
+def probe_winmm() -> sink.SinkProbeInfo
+  sink.probe_winmm()
+end
+
+def probe_wasapi() -> sink.SinkProbeInfo
+  sink.probe_wasapi()
+end
+
+def probe_audiotoolbox() -> sink.SinkProbeInfo
+  sink.probe_audiotoolbox()
+end
+
+def open_pulse(sample_rate: U32 = 48000, channels: U32 = 2, app_name: String = "hl_audio", stream_name: String = "playback") -> Result[sink.PulseSink, String]
+  sink.open_pulse(sample_rate, channels, app_name, stream_name)
+end
+
+def open_alsa(sample_rate: U32 = 48000, channels: U32 = 2, device: String = "default", latency_us: U32 = 50000) -> Result[sink.AlsaSink, String]
+  sink.open_alsa(sample_rate, channels, device, latency_us)
+end
+
+def open_winmm(sample_rate: U32 = 48000, channels: U32 = 2) -> Result[sink.WinmmSink, String]
+  sink.open_winmm(sample_rate, channels)
+end
+
+class AudioSink
+  backend: sink.AudioBackend
+  null_dev: NullAudioDevice?
+  pulse_dev: sink.PulseSink?
+  alsa_dev: sink.AlsaSink?
+  winmm_dev: sink.WinmmSink?
+
+  def initialize(@backend: sink.AudioBackend)
+    @null_dev = nil
+    @pulse_dev = nil
+    @alsa_dev = nil
+    @winmm_dev = nil
+  end
+
+  def is_open() -> Bool
+    nd = @null_dev
+    if nd != nil
+      return nd.is_open()
+    end
+    pd = @pulse_dev
+    if pd != nil
+      return pd.is_open()
+    end
+    ad = @alsa_dev
+    if ad != nil
+      return ad.is_open()
+    end
+    wd = @winmm_dev
+    if wd != nil
+      return wd.is_open()
+    end
+    false
+  end
+
+  def write_frames(frames: Slice[F32]) -> Result[Usize, String]
+    nd = @null_dev
+    if nd != nil
+      return nd.write_frames(frames)
+    end
+    pd = @pulse_dev
+    if pd != nil
+      return pd.write_frames(frames)
+    end
+    ad = @alsa_dev
+    if ad != nil
+      return ad.write_frames(frames)
+    end
+    wd = @winmm_dev
+    if wd != nil
+      return wd.write_frames(frames)
+    end
+    Result[Usize, String].err("audio sink is closed")
+  end
+
+  def close() -> Void
+    nd = @null_dev
+    if nd != nil
+      nd.close()
+      @null_dev = nil
+    end
+    pd = @pulse_dev
+    if pd != nil
+      pd.close()
+      @pulse_dev = nil
+    end
+    ad = @alsa_dev
+    if ad != nil
+      ad.close()
+      @alsa_dev = nil
+    end
+    wd = @winmm_dev
+    if wd != nil
+      wd.close()
+      @winmm_dev = nil
+    end
+  end
+end
+
+def open_sink_auto(sample_rate: U32 = 48000, channels: U32 = 2) -> Result[AudioSink, String]
+  open_sink(sink.AudioBackend.auto_backend, sample_rate, channels)
+end
+
+def open_sink_null(sample_rate: U32 = 48000, channels: U32 = 2) -> Result[AudioSink, String]
+  open_sink(sink.AudioBackend.null_dev, sample_rate, channels)
+end
+
+def open_sink(backend: sink.AudioBackend, sample_rate: U32 = 48000, channels: U32 = 2) -> Result[AudioSink, String]
+  match backend
+  when .null_dev
+    nd = open_null(sample_rate, channels)?
+    out = AudioSink.new(sink.AudioBackend.null_dev)
+    out.null_dev = nd
+    return Result[AudioSink, String].ok(out)
+  when .pulse
+    ps = sink.open_pulse(sample_rate, channels)?
+    out = AudioSink.new(sink.AudioBackend.pulse)
+    out.pulse_dev = ps
+    return Result[AudioSink, String].ok(out)
+  when .alsa
+    al = sink.open_alsa(sample_rate, channels)?
+    out = AudioSink.new(sink.AudioBackend.alsa)
+    out.alsa_dev = al
+    return Result[AudioSink, String].ok(out)
+  when .winmm
+    wm = sink.open_winmm(sample_rate, channels)?
+    out = AudioSink.new(sink.AudioBackend.winmm)
+    out.winmm_dev = wm
+    return Result[AudioSink, String].ok(out)
+  when .wasapi
+    p = sink.probe_wasapi()
+    if !p.symbols_ok
+      return Result[AudioSink, String].err("WASAPI unavailable: #{p.detail}")
+    end
+    return Result[AudioSink, String].err("WASAPI probe succeeded; use winmm backend for streaming playback")
+  when .audiotoolbox
+    p = sink.probe_audiotoolbox()
+    if !p.symbols_ok
+      return Result[AudioSink, String].err("AudioToolbox unavailable: #{p.detail}")
+    end
+    return Result[AudioSink, String].err("AudioToolbox probe succeeded; use null_dev for headless streaming")
+  when .auto_backend
+    if Target.os == "linux"
+      match sink.open_pulse(sample_rate, channels)
+      when .ok(ps)
+        out = AudioSink.new(sink.AudioBackend.pulse)
+        out.pulse_dev = ps
+        return Result[AudioSink, String].ok(out)
+      when .err(_)
+      end
+      match sink.open_alsa(sample_rate, channels)
+      when .ok(al)
+        out = AudioSink.new(sink.AudioBackend.alsa)
+        out.alsa_dev = al
+        return Result[AudioSink, String].ok(out)
+      when .err(_)
+      end
+    elsif Target.os == "windows"
+      match sink.open_winmm(sample_rate, channels)
+      when .ok(wm)
+        out = AudioSink.new(sink.AudioBackend.winmm)
+        out.winmm_dev = wm
+        return Result[AudioSink, String].ok(out)
+      when .err(_)
+      end
+    end
+    nd = open_null(sample_rate, channels)?
+    out = AudioSink.new(sink.AudioBackend.null_dev)
+    out.null_dev = nd
+    return Result[AudioSink, String].ok(out)
+  end
+end

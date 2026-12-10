@@ -1,6 +1,6 @@
-.TH HL-ZIP 3 "December 2026" "H 0.1.0" "H Library Manual"
+.TH HL-ZIP 3 "December 2026" "H 0.2.0" "H Library Manual"
 .SH NAME
-hl-zip, hlz \- lossless parallel HLZ1 compression library and CLI in H
+hl-zip, hlz \- lossless HLZ1, LZ4, and Zstandard compression library and CLI in H
 .SH SYNOPSIS
 .B hlpkg pin
 \fIhl_zip\fR | \fIhllibs\fR
@@ -10,20 +10,30 @@ hl-zip, hlz \- lossless parallel HLZ1 compression library and CLI in H
 \fBimport "hllibs/hl_zip"\fR
 .br
 .B hlz
-[\fI\-1..9|\-\-ultra\fR] [\fB\-T\fR \fIthreads\fR] [\fB\-d\fR|\fB\-t\fR|\fB\-l\fR|\fB\-\-bench\fR] \fIfile\fR
+[\fI\-1..9|\-\-ultra\fR] [\fB\-\-format\fR \fIhlz|lz4|zstd\fR] [\fB\-T\fR \fIthreads\fR] [\fB\-d\fR|\fB\-t\fR|\fB\-l\fR|\fB\-\-bench\fR] \fIfile\fR
 .SH DESCRIPTION
 .B hl_zip
-provides a lossless parallel block compression library (\fIhl_zip\fR) and standalone CLI binary (\fBhlz\fR) written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It combines reversible pre-filters (x86 BCJ, \fIdelta1\fR, \fIdelta4\fR), multi-level LZ77 parsing, 4-way interleaved 11-bit tANS entropy coding, and per-block CRC-32 checksums in the \fBHLZ1\fR format.
+provides a lossless compression library (\fIhl_zip\fR) and standalone CLI binary (\fBhlz\fR) written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It supports the parallel \fBHLZ1\fR container format as well as pure-H \fBLZ4\fR (block and frame formats with \fIxxh32\fR) and \fBZstandard\fR (RFC 8878 frames with \fIxxh64\fR content checksums).
+.PP
+On \fB\-d\fR, \fB\-t\fR, and \fB\-l\fR, \fBhlz\fR auto-detects \fBHLZ1\fR, \fBLZ4\fR (\fI0x184D2204\fR), and \fBZstd\fR (\fI0xFD2FB528\fR) magic headers, including streams starting with skippable frames (\fI0x184D2A50..0x184D2A5F\fR), unless \fB\-\-format\fR is explicitly specified.
+.SH LIMITS
+\fBHLZ1\fR supports multi-threaded block compression and decompression via \fB\-T\fR; \fBLZ4\fR and \fBZstandard\fR operate single-threaded per frame in memory. External pre-shared dictionaries (\fIDictID\fR) are not supported in \fBLZ4\fR or \fBZstandard\fR frames. \fBZstandard\fR decompression caps \fIWindow_Size\fR at 128 MiB; \fBZstandard\fR encoding uses up to a 2 MiB sliding window.
 .SH MODULES
 .TP
 .B hl_zip
-Top-level helpers: \fBdefault_config\fR, \fBcompress_bytes\fR, \fBdecompress_bytes\fR, and \fBparse_header\fR (\fIsrc/lib.hln\fR).
+Top-level API: \fBdefault_config\fR, \fBcompress_bytes\fR, \fBdecompress_bytes\fR, \fBparse_header\fR, \fBcompress_lz4\fR, \fBdecompress_lz4\fR, \fBparse_lz4_header\fR, \fBcompress_zstd\fR, \fBdecompress_zstd\fR, and \fBparse_zstd_header\fR (\fIsrc/lib.hln\fR).
 .TP
 .B hl_zip/codec
 \fBHLZ1\fR frame codec and parallel block worker pool.
 .TP
 .B hl_zip/lz\fR, \fBhl_zip/tans\fR, \fBhl_zip/filter
 \fB@[nogc]\fR LZ77 parsers, 4-way interleaved tANS coder, and reversible BCJ/delta pre-filters.
+.TP
+.B hl_zip/lz4
+\fB@[nogc]\fR \fIxxh32\fR checksum, raw \fBcompress_block\fR / \fBdecompress_block\fR, and LZ4 frame codec.
+.TP
+.B hl_zip/zstd
+\fB@[nogc]\fR \fIxxh64\fR checksum, FSE/Huffman primitives, and RFC 8878 Zstandard frame codec.
 .SH INSTALL
 Pin as a dependency inside an H project (accepts \fBhl_zip\fR or \fBhl\-zip\fR):
 .PP

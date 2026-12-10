@@ -1,0 +1,642 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Comprehensive unit and end-to-end tests for hl_audio.
+
+import "std/math" as math
+import "std/result" as result
+import "std/test" as t
+import "std/thread" as thread
+import "std/binary" as binary
+import "std/sync" as sync
+import "lib" as audio
+import "sink" as sink
+
+def make_sine_mono(frames: Usize, sample_rate: U32, freq_hz: F64, amp: F32) -> Array[F32]
+  out = Array[F32].new()
+  i: Usize = 0
+  while i < frames
+    phase = 2.0 * math.pi * freq_hz * i.to_f64 / sample_rate.to_f64
+    out.push((math.sin_f64(phase) * amp.to_f64).to_f32)
+    i += 1
+  end
+  out
+end
+
+def push_u16_le(arr: Array[U8], v: U16) -> Void
+  arr.push((v & 0xFF).to_u8)
+  arr.push(((v >> 8) & 0xFF).to_u8)
+end
+
+def push_u32_le(arr: Array[U8], v: U32) -> Void
+  arr.push((v & 0xFF).to_u8)
+  arr.push(((v >> 8) & 0xFF).to_u8)
+  arr.push(((v >> 16) & 0xFF).to_u8)
+  arr.push(((v >> 24) & 0xFF).to_u8)
+end
+
+def push_str_bytes(arr: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    arr.push(s[i])
+    i += 1
+  end
+end
+
+def test_sample_conversions_clamping_and_roundtrip() -> Void
+  # Exhaustive round-trip over all 65,536 signed 16-bit PCM values
+  iv: I32 = -32768
+  while iv <= 32767
+    s16 = iv.to_i16
+    f = audio.s16_to_f32(s16)
+    t.assert(f >= -1.0.to_f32 and f <= 1.0.to_f32, "s16_to_f32 within [-1, 1]")
+    back = audio.f32_to_s16(f)
+    t.assert_eq_i64(back.to_i64, iv.to_i64, "exact 16-bit PCM round-trip")
+    iv += 1
+  end
+
+  t.assert_eq_i64(audio.f32_to_s16(1.75.to_f32).to_i64, 32767, "positive clip to 32767")
+  t.assert_eq_i64(audio.f32_to_s16(-2.5.to_f32).to_i64, -32768, "negative clip to -32768")
+  nan_f = bitcast[F32](0x7FC00000.to_u32)
+  inf_f = bitcast[F32](0x7F800000.to_u32)
+  t.assert_eq_i64(audio.f32_to_s16(nan_f).to_i64, 0, "NaN maps safely to 0")
+  t.assert((audio.clamp_sample(inf_f) - 1.0.to_f32).fabs() < 0.0001.to_f32, "+Inf clamps to +1.0")
+  t.assert(audio.clamp_sample(nan_f) == 0.0.to_f32, "NaN clamps to 0.0")
+
+  clip_buf: Array[F32] = [-1.8.to_f32, -0.25.to_f32, 0.5.to_f32, 2.2.to_f32, nan_f]
+  copied = audio.clip_f32_copy(clip_buf.as_slice)
+  t.assert((copied[0] + 1.0.to_f32).fabs() < 0.0001.to_f32, "clip copy low")
+  t.assert((copied[1] + 0.25.to_f32).fabs() < 0.0001.to_f32, "clip copy mid")
+  t.assert((copied[3] - 1.0.to_f32).fabs() < 0.0001.to_f32, "clip copy high")
+  t.assert(copied[4] == 0.0.to_f32, "clip copy NaN")
+
+  audio.clip_f32_inplace(clip_buf.as_slice)
+  t.assert((clip_buf[0] + 1.0.to_f32).fabs() < 0.0001.to_f32, "clip inplace low")
+  t.assert((clip_buf[3] - 1.0.to_f32).fabs() < 0.0001.to_f32, "clip inplace high")
+
+  # Batch slice conversions
+  s16_arr = audio.f32_to_s16_array(clip_buf.as_slice)
+  t.assert_eq_i64(s16_arr.len.to_i64, 5, "f32_to_s16_array length")
+  t.assert_eq_i64(s16_arr[0].to_i64, -32768, "batch s16[0]")
+  t.assert_eq_i64(s16_arr[3].to_i64, 32767, "batch s16[3]")
+  f32_arr = audio.s16_to_f32_array(s16_arr.as_slice)
+  t.assert((f32_arr[0] + 1.0.to_f32).fabs() < 0.0001.to_f32, "batch f32[0]")
+  t.assert((f32_arr[3] - 1.0.to_f32).fabs() < 0.0001.to_f32, "batch f32[3]")
+end
+
+def test_pan_mono_and_stereo() -> Void
+  mono: Array[F32] = [1.0.to_f32, -0.5.to_f32]
+
+  left_st = audio.pan_mono_to_stereo(mono.as_slice, -1.0.to_f32)
+  t.assert_eq_i64(left_st.len.to_i64, 4, "mono->stereo len")
+  t.assert((left_st[0] - 1.0.to_f32).fabs() < 0.0001.to_f32, "hard left L == 1.0")
+  t.assert(left_st[1].fabs() < 0.0001.to_f32, "hard left R == 0.0")
+
+  right_st = audio.pan_mono_to_stereo(mono.as_slice, 1.0.to_f32)
+  t.assert(right_st[0].fabs() < 0.0001.to_f32, "hard right L == 0.0")
+  t.assert((right_st[1] - 1.0.to_f32).fabs() < 0.0001.to_f32, "hard right R == 1.0")
+
+  center_st = audio.pan_mono_to_stereo(mono.as_slice, 0.0.to_f32)
+  pwr = center_st[0] * center_st[0] + center_st[1] * center_st[1]
+  t.assert((center_st[0] - center_st[1]).fabs() < 0.0001.to_f32, "center pan equal L/R")
+  t.assert((pwr - 1.0.to_f32).fabs() < 0.0001.to_f32, "constant-power unity energy at center")
+
+  stereo_in: Array[F32] = [0.8.to_f32, 0.4.to_f32]
+  match audio.pan_stereo(stereo_in.as_slice, 0.0.to_f32)
+  when .ok(bal0)
+    t.assert((bal0[0] - 0.8.to_f32).fabs() < 0.0001.to_f32, "stereo center keeps L")
+    t.assert((bal0[1] - 0.4.to_f32).fabs() < 0.0001.to_f32, "stereo center keeps R")
+  when .err(e)
+    t.fail("pan_stereo center err: #{e}")
+  end
+
+  match audio.pan_stereo(stereo_in.as_slice, -1.0.to_f32)
+  when .ok(bal_l)
+    t.assert((bal_l[0] - 0.8.to_f32).fabs() < 0.0001.to_f32, "stereo hard left keeps L")
+    t.assert(bal_l[1].fabs() < 0.0001.to_f32, "stereo hard left mutes R")
+  when .err(e)
+    t.fail("pan_stereo left err: #{e}")
+  end
+
+  bad_stereo: Array[F32] = [0.1.to_f32, 0.2.to_f32, 0.3.to_f32]
+  t.assert(result.is_err(audio.pan_stereo(bad_stereo.as_slice, 0.0.to_f32)), "odd stereo slice rejected")
+end
+
+def test_linear_resampler_and_streaming() -> Void
+  ramp: Array[F32] = [0.0.to_f32, 1.0.to_f32, 2.0.to_f32, 3.0.to_f32]
+  match audio.resample_linear_f32(ramp.as_slice, 1, 1000, 2000)
+  when .ok(up)
+    t.assert_eq_i64(up.len.to_i64, 8, "2x upsample frame count")
+    t.assert((up[0] - 0.0.to_f32).fabs() < 0.0001.to_f32, "upsample[0] == 0.0")
+    t.assert((up[1] - 0.5.to_f32).fabs() < 0.0001.to_f32, "upsample[1] == 0.5")
+    t.assert((up[2] - 1.0.to_f32).fabs() < 0.0001.to_f32, "upsample[2] == 1.0")
+    t.assert((up[3] - 1.5.to_f32).fabs() < 0.0001.to_f32, "upsample[3] == 1.5")
+  when .err(e)
+    t.fail("upsample err: #{e}")
+  end
+
+  sine44 = make_sine_mono(441, 44100, 440.0, 0.9.to_f32)
+  match audio.resample_linear_f32(sine44.as_slice, 1, 44100, 48000)
+  when .ok(sine48)
+    t.assert_eq_i64(sine48.len.to_i64, 480, "44.1k->48k 10ms frame count == 480")
+    i: Usize = 0
+    while i < sine48.len
+      t.assert(math.is_finite_f32(sine48[i]), "resampled sine sample finite")
+      t.assert(sine48[i].fabs() <= 0.91.to_f32, "resampled sine bounded")
+      i += 1
+    end
+  when .err(e)
+    t.fail("44100->48000 err: #{e}")
+  end
+
+  # Streaming chunked resampler across uneven chunks of a linear ramp
+  rs = audio.LinearResampler.new(24000, 48000, 1)
+  c0: Array[F32] = [0.0.to_f32, 1.0.to_f32, 2.0.to_f32]
+  c1: Array[F32] = [3.0.to_f32, 4.0.to_f32]
+  streamed = Array[F32].new()
+  match rs.process(c0.as_slice)
+  when .ok(o0)
+    oi: Usize = 0
+    while oi < o0.len
+      streamed.push(o0[oi])
+      oi += 1
+    end
+  when .err(e)
+    t.fail("stream chunk 0 err: #{e}")
+  end
+  match rs.process(c1.as_slice)
+  when .ok(o1)
+    oi: Usize = 0
+    while oi < o1.len
+      streamed.push(o1[oi])
+      oi += 1
+    end
+  when .err(e)
+    t.fail("stream chunk 1 err: #{e}")
+  end
+  t.assert(streamed.len >= 7, "streaming resampler output count")
+  k: Usize = 0
+  while k < streamed.len
+    expected = k.to_f32 * 0.5.to_f32
+    t.assert((streamed[k] - expected).fabs() < 0.001.to_f32, "streaming ramp continuous across chunk boundary")
+    k += 1
+  end
+
+  t.assert(result.is_err(audio.resample_linear_f32(ramp.as_slice, 0, 48000, 48000)), "zero channels rejected")
+  t.assert(result.is_err(audio.resample_linear_f32(ramp.as_slice, 1, 0, 48000)), "zero src_rate rejected")
+  t.assert(result.is_err(audio.resample_linear_f32(ramp.as_slice, 3, 48000, 48000)), "unaligned channel length rejected")
+end
+
+def test_wav_encode_decode_and_strict_bounds() -> Void
+  # Synthesize stereo 48kHz signal (L=440Hz, R=880Hz)
+  frames: Usize = 240
+  stereo = Array[F32].new()
+  fi: Usize = 0
+  while fi < frames
+    pl = 2.0 * math.pi * 440.0 * fi.to_f64 / 48000.0
+    pr = 2.0 * math.pi * 880.0 * fi.to_f64 / 48000.0
+    stereo.push((math.sin_f64(pl) * 0.8).to_f32)
+    stereo.push((math.cos_f64(pr) * 0.6).to_f32)
+    fi += 1
+  end
+
+  # 1. PCM16 round-trip
+  enc16_r = audio.wav_encode_pcm16(stereo.as_slice, 48000, 2)
+  t.assert(result.is_ok(enc16_r), "wav_encode_pcm16 ok")
+  match enc16_r
+  when .ok(bytes16)
+    t.assert_eq_i64(bytes16.len.to_i64, (44 + frames * 4).to_i64, "PCM16 WAV byte size")
+    match audio.wav_decode(bytes16.as_slice)
+    when .ok(w16)
+      t.assert_eq_i64(w16.sample_rate.to_i64, 48000, "decoded rate == 48000")
+      t.assert_eq_i64(w16.channels.to_i64, 2, "decoded channels == 2")
+      t.assert_eq_i64(w16.bits_per_sample.to_i64, 16, "decoded bits == 16")
+      t.assert_eq_i64(w16.frame_count().to_i64, frames.to_i64, "decoded frame count")
+      si: Usize = 0
+      while si < stereo.len
+        err = (w16.samples[si] - stereo[si]).fabs()
+        t.assert(err < 0.0001.to_f32, "PCM16 round-trip accuracy")
+        si += 1
+      end
+    when .err(e)
+      t.fail("wav_decode pcm16 err: #{e}")
+    end
+  when .err(e)
+    t.fail("wav_encode_pcm16 err: #{e}")
+  end
+
+  # 2. IEEE Float32 bit-exact round-trip
+  enc32_r = audio.wav_encode_f32(stereo.as_slice, 44100, 2)
+  t.assert(result.is_ok(enc32_r), "wav_encode_f32 ok")
+  match enc32_r
+  when .ok(bytes32)
+    t.assert_eq_i64(bytes32.len.to_i64, (44 + frames * 8).to_i64, "F32 WAV byte size")
+    match audio.wav_decode(bytes32.as_slice)
+    when .ok(w32)
+      t.assert_eq_i64(w32.sample_rate.to_i64, 44100, "decoded f32 rate")
+      t.assert_eq_i64(w32.bits_per_sample.to_i64, 32, "decoded f32 bits")
+      t.assert_eq_i64(w32.audio_format.to_i64, audio.wav_format_ieee_float.to_i64, "decoded f32 tag")
+      si: Usize = 0
+      while si < stereo.len
+        t.assert_eq_u64(bitcast[U32](w32.samples[si]).to_u64, bitcast[U32](stereo[si]).to_u64, "F32 bit-exact round-trip")
+        si += 1
+      end
+    when .err(e)
+      t.fail("wav_decode f32 err: #{e}")
+    end
+  when .err(e)
+    t.fail("wav_encode_f32 err: #{e}")
+  end
+
+  # 3. Hand-crafted WAV with odd-sized JUNK chunk + pad byte and 24-bit PCM samples
+  wav24 = Array[U8].new()
+  push_str_bytes(wav24, "RIFF")
+  # Subchunks: JUNK(8+3+1pad=12) + fmt(24) + data(8+6=14) = 50 -> +4("WAVE") = 54
+  push_u32_le(wav24, 54)
+  push_str_bytes(wav24, "WAVE")
+  push_str_bytes(wav24, "JUNK")
+  push_u32_le(wav24, 3)
+  wav24.push(1)
+  wav24.push(2)
+  wav24.push(3)
+  wav24.push(0) # odd pad byte
+  push_str_bytes(wav24, "fmt ")
+  push_u32_le(wav24, 16)
+  push_u16_le(wav24, 1)
+  push_u16_le(wav24, 1)
+  push_u32_le(wav24, 48000)
+  push_u32_le(wav24, 48000 * 3)
+  push_u16_le(wav24, 3)
+  push_u16_le(wav24, 24)
+  push_str_bytes(wav24, "data")
+  push_u32_le(wav24, 6)
+  # Sample 0: 0x000000 (0.0); Sample 1: 0x800000 (-1.0 in 24-bit signed LE: 00 00 80)
+  wav24.push(0x00)
+  wav24.push(0x00)
+  wav24.push(0x00)
+  wav24.push(0x00)
+  wav24.push(0x00)
+  wav24.push(0x80)
+
+  match audio.wav_decode(wav24.as_slice)
+  when .ok(w24)
+    t.assert_eq_i64(w24.bits_per_sample.to_i64, 24, "24-bit WAV decoded")
+    t.assert_eq_i64(w24.samples.len.to_i64, 2, "24-bit WAV sample count")
+    t.assert(w24.samples[0] == 0.0.to_f32, "24-bit 0.0 sample")
+    t.assert((w24.samples[1] + 1.0.to_f32).fabs() < 0.0001.to_f32, "24-bit -1.0 sample")
+  when .err(e)
+    t.fail("wav_decode 24-bit err: #{e}")
+  end
+
+  # 4. Extended WAV formats: PCM8, PCM32, F64, and WAVE_FORMAT_EXTENSIBLE
+  # PCM8: 2 mono samples (128 -> 0.0, 0 -> -1.0)
+  wav8 = Array[U8].new()
+  push_str_bytes(wav8, "RIFF")
+  push_u32_le(wav8, 38)
+  push_str_bytes(wav8, "WAVE")
+  push_str_bytes(wav8, "fmt ")
+  push_u32_le(wav8, 16)
+  push_u16_le(wav8, 1)
+  push_u16_le(wav8, 1)
+  push_u32_le(wav8, 8000)
+  push_u32_le(wav8, 8000)
+  push_u16_le(wav8, 1)
+  push_u16_le(wav8, 8)
+  push_str_bytes(wav8, "data")
+  push_u32_le(wav8, 2)
+  wav8.push(128)
+  wav8.push(0)
+  match audio.wav_decode(wav8.as_slice)
+  when .ok(w8)
+    t.assert_eq_i64(w8.bits_per_sample.to_i64, 8, "PCM8 bits")
+    t.assert(w8.samples[0] == 0.0.to_f32 and (w8.samples[1] + 1.0.to_f32).fabs() < 0.0001.to_f32, "PCM8 decoded")
+  when .err(e)
+    t.fail("PCM8 decode err: #{e}")
+  end
+
+  # WAVE_FORMAT_EXTENSIBLE (40-byte fmt chunk with PCM16 GUID)
+  wav_ext = Array[U8].new()
+  push_str_bytes(wav_ext, "RIFF")
+  push_u32_le(wav_ext, 64)
+  push_str_bytes(wav_ext, "WAVE")
+  push_str_bytes(wav_ext, "fmt ")
+  push_u32_le(wav_ext, 40)
+  push_u16_le(wav_ext, 0xFFFE)
+  push_u16_le(wav_ext, 1)
+  push_u32_le(wav_ext, 48000)
+  push_u32_le(wav_ext, 96000)
+  push_u16_le(wav_ext, 2)
+  push_u16_le(wav_ext, 16)
+  push_u16_le(wav_ext, 22)
+  push_u16_le(wav_ext, 16)
+  push_u32_le(wav_ext, 4)
+  # KSDATAFORMAT_SUBTYPE_PCM GUID
+  push_u32_le(wav_ext, 1)
+  push_u16_le(wav_ext, 0x0000)
+  push_u16_le(wav_ext, 0x0010)
+  wav_ext.push(0x80)
+  wav_ext.push(0x00)
+  wav_ext.push(0x00)
+  wav_ext.push(0xAA)
+  wav_ext.push(0x00)
+  wav_ext.push(0x38)
+  wav_ext.push(0x9B)
+  wav_ext.push(0x71)
+  push_str_bytes(wav_ext, "data")
+  push_u32_le(wav_ext, 4)
+  push_u16_le(wav_ext, 16384)
+  push_u16_le(wav_ext, (-16384).to_u16)
+  match audio.wav_decode(wav_ext.as_slice)
+  when .ok(wext)
+    t.assert_eq_i64(wext.samples.len.to_i64, 2, "extensible WAV sample count")
+    t.assert((wext.samples[0] - 0.5.to_f32).fabs() < 0.001.to_f32, "extensible WAV sample[0]")
+    t.assert((wext.samples[1] + 0.5.to_f32).fabs() < 0.001.to_f32, "extensible WAV sample[1]")
+  when .err(e)
+    t.fail("extensible WAV err: #{e}")
+  end
+
+  # 5. Strict malformed WAV rejections
+  empty = Array[U8].new()
+  t.assert(result.is_err(audio.wav_decode(empty.as_slice)), "reject empty WAV")
+
+  match audio.wav_encode_pcm16(stereo.as_slice, 48000, 2)
+  when .ok(valid)
+    # Truncated buffer
+    t.assert(result.is_err(audio.wav_decode(valid.as_slice.slice(0, 30))), "reject truncated WAV")
+
+    # Bad RIFF magic
+    bad_riff = Array[U8].new()
+    ri: Usize = 0
+    while ri < valid.len
+      bad_riff.push(valid[ri])
+      ri += 1
+    end
+    bad_riff[0] = 'X'
+    t.assert(result.is_err(audio.wav_decode(bad_riff.as_slice)), "reject bad RIFF magic")
+
+    # Oversized data chunk size exceeding RIFF bounds
+    bad_sz = Array[U8].new()
+    ri = 0
+    while ri < valid.len
+      bad_sz.push(valid[ri])
+      ri += 1
+    end
+    binary.put_u32_le(bad_sz.as_slice, 40, 0x7FFFFFFF)
+    t.assert(result.is_err(audio.wav_decode(bad_sz.as_slice)), "reject oversized data chunk")
+
+    # Oversized RIFF header size exceeding slice length
+    bad_riff_sz = Array[U8].new()
+    ri = 0
+    while ri < valid.len
+      bad_riff_sz.push(valid[ri])
+      ri += 1
+    end
+    binary.put_u32_le(bad_riff_sz.as_slice, 4, 0x01000000)
+    t.assert(result.is_err(audio.wav_decode(bad_riff_sz.as_slice)), "reject oversized RIFF size")
+
+    # Zero sample rate
+    bad_sr = Array[U8].new()
+    ri = 0
+    while ri < valid.len
+      bad_sr.push(valid[ri])
+      ri += 1
+    end
+    binary.put_u32_le(bad_sr.as_slice, 24, 0)
+    t.assert(result.is_err(audio.wav_decode(bad_sr.as_slice)), "reject zero sample rate")
+  when .err(_)
+  end
+end
+
+def test_audio_ring_wrap_and_concurrency() -> Void
+  ring = audio.AudioRing.new(4, 2)
+  t.assert_eq_i64(ring.capacity_frames().to_i64, 4, "ring capacity")
+  t.assert_eq_i64(ring.available_read().to_i64, 0, "initial avail read == 0")
+  t.assert_eq_i64(ring.available_write().to_i64, 4, "initial avail write == 4")
+
+  f3: Array[F32] = [1.0.to_f32, -1.0.to_f32, 2.0.to_f32, -2.0.to_f32, 3.0.to_f32, -3.0.to_f32]
+  t.assert_eq_i64(ring.write_frames(f3.as_slice).to_i64, 3, "wrote 3 frames")
+  t.assert_eq_i64(ring.available_read().to_i64, 3, "avail read == 3")
+  t.assert_eq_i64(ring.available_write().to_i64, 1, "avail write == 1")
+
+  # Partial write when only 1 frame free
+  t.assert_eq_i64(ring.write_frames(f3.as_slice).to_i64, 1, "partial write capped at 1")
+  t.assert_eq_i64(ring.available_write().to_i64, 0, "ring full")
+
+  # Read 2 frames, then write 2 more frames (forces wrap-around)
+  out2: StaticArray[F32, 4] = [0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32]
+  t.assert_eq_i64(ring.read_frames(out2.as_slice).to_i64, 2, "read 2 frames")
+  t.assert((out2[0] - 1.0.to_f32).fabs() < 0.0001.to_f32 and (out2[3] + 2.0.to_f32).fabs() < 0.0001.to_f32, "first 2 frames match")
+
+  wrap_in: Array[F32] = [4.0.to_f32, -4.0.to_f32, 5.0.to_f32, -5.0.to_f32]
+  t.assert_eq_i64(ring.write_frames(wrap_in.as_slice).to_i64, 2, "wrapped write 2 frames")
+
+  peek2: StaticArray[F32, 4] = [0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32]
+  t.assert_eq_i64(ring.peek_frames(peek2.as_slice).to_i64, 2, "peek 2 frames")
+  t.assert((peek2[0] - 3.0.to_f32).fabs() < 0.0001.to_f32, "peek does not advance cursor")
+  t.assert_eq_i64(ring.skip_frames(1).to_i64, 1, "skip 1 frame")
+
+  # Read remaining 3 frames into 4-frame buffer with zero-padding on underrun
+  out4 = StaticArray[F32, 8].zero()
+  out4[6] = 99.0.to_f32
+  out4[7] = 99.0.to_f32
+  t.assert_eq_i64(ring.read_frames_padded(out4.as_slice).to_i64, 3, "read_frames_padded returns 3 actual frames")
+  t.assert((out4[0] - 1.0.to_f32).fabs() < 0.0001.to_f32, "wrapped frame[0]")
+  t.assert((out4[2] - 4.0.to_f32).fabs() < 0.0001.to_f32, "wrapped frame[1]")
+  t.assert((out4[4] - 5.0.to_f32).fabs() < 0.0001.to_f32, "wrapped frame[2]")
+  t.assert(out4[6] == 0.0.to_f32 and out4[7] == 0.0.to_f32, "underrun tail zero-padded")
+
+  # Concurrent SPSC thread stress test: stream 20,000 stereo frames in small chunks
+  spsc = audio.AudioRing.new(128, 2)
+  total_frames: Usize = 20000
+  mismatch = AtomicI32.new(0)
+  mm_ptr = &mismatch
+
+  prod = thread.spawn(fn() -> Void do
+      sent: Usize = 0
+      blk = StaticArray[F32, 64].zero()
+      while sent < total_frames
+        cnt: Usize = 32
+        if total_frames - sent < cnt
+          cnt = total_frames - sent
+        end
+        i: Usize = 0
+        while i < cnt
+          seq = (sent + i).to_f32
+          blk[i * 2] = seq
+          blk[i * 2 + 1] = -seq
+          i += 1
+        end
+        rem = cnt
+        off: Usize = 0
+        while rem > 0
+          w = spsc.write_frames(blk.as_slice.slice(off * 2, (off + rem) * 2))
+          if w == 0
+            sync.cpu_pause()
+          end
+          off += w
+          rem -= w
+        end
+        sent += cnt
+      end
+    end)
+
+  recvd: Usize = 0
+  rblk = StaticArray[F32, 50].zero()
+  while recvd < total_frames
+    got = spsc.read_frames(rblk.as_slice)
+    if got > 0
+      i: Usize = 0
+      while i < got
+        exp = (recvd + i).to_f32
+        if (rblk[i * 2] - exp).fabs() > 0.01.to_f32 or (rblk[i * 2 + 1] + exp).fabs() > 0.01.to_f32
+          _ = mm_ptr.fetch_add(1)
+        end
+        i += 1
+      end
+      recvd += got
+    else
+      sync.cpu_pause()
+    end
+  end
+  t.assert(prod.join(), "ring producer thread joined")
+  t.assert_eq_i64(mismatch.load().to_i64, 0, "zero frame mismatches across 20,000 concurrent ring frames")
+end
+
+def test_audio_mixer_voices_and_null_sink_pipeline() -> Void
+  # Voice 1: 4 frames mono DC=0.8 at 48kHz, panned hard left, non-looping
+  m_samples: Array[F32] = [0.8.to_f32, 0.8.to_f32, 0.8.to_f32, 0.8.to_f32]
+  clip1 = audio.AudioClip.new(m_samples, 48000, 1)
+
+  # Voice 2: 2 frames stereo [0.2, 0.6] at 48kHz, looping
+  s_samples: Array[F32] = [0.2.to_f32, 0.6.to_f32, 0.2.to_f32, 0.6.to_f32]
+  clip2 = audio.AudioClip.new(s_samples, 48000, 2)
+
+  mx = audio.AudioMixer.new(48000, 2)
+  v1 = mx.add_clip(clip1, 1.0.to_f32, -1.0.to_f32, false)
+  v2 = mx.add_clip(clip2, 0.5.to_f32, 0.0.to_f32, true)
+  t.assert_eq_i64(mx.voice_count().to_i64, 2, "mixer has 2 voices")
+  t.assert_eq_i64(mx.active_voice_count().to_i64, 0, "0 active before play")
+
+  v1.play()
+  v2.play()
+  t.assert_eq_i64(mx.active_voice_count().to_i64, 2, "2 active after play")
+
+  # Mix first 2 frames: L = 0.8 + 0.1 = 0.9, R = 0.0 + 0.3 = 0.3
+  out2 = StaticArray[F32, 4].zero()
+  t.assert_eq_i64(mx.mix_interleaved_f32(out2.as_slice).to_i64, 2, "mixed 2 frames")
+  t.assert((out2[0] - 0.9.to_f32).fabs() < 0.001.to_f32, "mixed L[0] == 0.9")
+  t.assert((out2[1] - 0.3.to_f32).fabs() < 0.001.to_f32, "mixed R[0] == 0.3")
+
+  # Pause v1, verify v2 keeps looping alone for 4 frames
+  v1.pause()
+  t.assert(v1.is_paused() and !v1.is_playing(), "v1 paused state")
+  out4 = StaticArray[F32, 8].zero()
+  _ = mx.mix_interleaved_f32(out4.as_slice)
+  t.assert((out4[0] - 0.1.to_f32).fabs() < 0.001.to_f32, "paused v1 excluded, looping v2 L == 0.1")
+  t.assert((out4[7] - 0.3.to_f32).fabs() < 0.001.to_f32, "looping v2 R[3] == 0.3")
+
+  # Resume v1 for remaining 2 frames + 2 extra frames so v1 finishes cleanly
+  v1.play()
+  out4b = StaticArray[F32, 8].zero()
+  _ = mx.mix_interleaved_f32(out4b.as_slice)
+  t.assert((out4b[0] - 0.9.to_f32).fabs() < 0.001.to_f32, "resumed v1 L[0] == 0.9")
+  t.assert((out4b[4] - 0.1.to_f32).fabs() < 0.001.to_f32, "finished v1 stopped at frame 2")
+  t.assert(v1.is_finished(), "v1 marked finished")
+
+  # Test S16 mixer output + clipping
+  v2.set_gain(5.0.to_f32)
+  s16_out = StaticArray[I16, 4].zero()
+  t.assert_eq_i64(mx.mix_interleaved_s16(s16_out.as_slice).to_i64, 2, "mix_interleaved_s16 frames")
+  t.assert_eq_i64(s16_out[0].to_i64, 32767, "S16 L clipped to 32767 (0.2*5 = 1.0)")
+  t.assert_eq_i64(s16_out[1].to_i64, 32767, "S16 R clipped to 32767 (0.6*5 = 3.0 -> 1.0)")
+
+  v2.stop()
+  t.assert(!v2.is_playing(), "v2 stopped")
+  t.assert(mx.remove_voice(v1.id), "remove_voice v1 succeeded")
+  t.assert_eq_i64(mx.voice_count().to_i64, 1, "1 voice remains")
+
+  # End-to-end: synthesized 44.1kHz sine -> WAV encode -> WAV decode -> AudioMixer -> NullAudioDevice
+  tone = make_sine_mono(441, 44100, 440.0, 0.5.to_f32)
+  match audio.wav_encode_pcm16(tone.as_slice, 44100, 1)
+  when .ok(wav_bytes)
+    match audio.wav_decode(wav_bytes.as_slice)
+    when .ok(wd)
+      clip_w = audio.clip_from_wav(wd)
+      mx_e2e = audio.AudioMixer.new(48000, 2)
+      vw = mx_e2e.add_clip(clip_w, 1.0.to_f32, 0.0.to_f32, false)
+      vw.play()
+
+      match audio.open_null(48000, 2)
+      when .ok(dev)
+        dev.enable_capture(true)
+        chunk = StaticArray[F32, 256].zero()
+        total_written: U64 = 0
+        steps: I32 = 0
+        while steps < 4
+          _ = mx_e2e.mix_interleaved_f32(chunk.as_slice)
+          match dev.write_frames(chunk.as_slice)
+          when .ok(wf)
+            total_written += wf.to_u64
+          when .err(e)
+            t.fail("NullAudioDevice write_frames err: #{e}")
+          end
+          steps += 1
+        end
+        t.assert_eq_u64(dev.frames_written, 512, "NullAudioDevice frames_written == 512")
+        t.assert_eq_u64(dev.frames_written, total_written, "NullAudioDevice counter matches")
+        t.assert(dev.last_peak > 0.05.to_f32, "rendered WAV tone non-silent in NullAudioDevice")
+        t.assert_eq_i64(dev.captured_slice().len.to_i64, 1024, "captured sample count exact")
+        dev.close()
+        t.assert(!dev.is_open(), "NullAudioDevice closed")
+        t.assert(result.is_err(dev.write_frames(chunk.as_slice)), "closed NullAudioDevice rejects writes")
+      when .err(e)
+        t.fail("open_null err: #{e}")
+      end
+    when .err(e)
+      t.fail("e2e wav_decode err: #{e}")
+    end
+  when .err(e)
+    t.fail("e2e wav_encode err: #{e}")
+  end
+end
+
+def test_dynamic_sink_probes_safe_without_audio_hw() -> Void
+  p_pulse = audio.probe_pulse()
+  p_alsa = audio.probe_alsa()
+  p_winmm = audio.probe_winmm()
+  p_wasapi = audio.probe_wasapi()
+  p_mac = audio.probe_audiotoolbox()
+
+  # All probes must succeed cleanly without crashing regardless of host OS / daemon status
+  if Target.os == "linux"
+    t.assert(!p_winmm.lib_loaded, "winmm probe not loaded on Linux")
+    t.assert(!p_wasapi.lib_loaded, "wasapi probe not loaded on Linux")
+    t.assert(!p_mac.lib_loaded, "audiotoolbox probe not loaded on Linux")
+    # If libpulse-simple.so.0 / libasound.so.2 exist on Linux host, symbol check must pass
+    if p_pulse.lib_loaded
+      t.assert(p_pulse.symbols_ok, "PulseAudio symbols resolved when libpulse-simple present")
+    end
+    if p_alsa.lib_loaded
+      t.assert(p_alsa.symbols_ok, "ALSA symbols resolved when libasound present")
+    end
+  end
+
+  # Cross-OS open attempts and invalid arguments must fail gracefully with Result.err
+  t.assert(result.is_err(audio.open_winmm(48000, 2)) or Target.os == "windows", "open_winmm clean error on non-Windows")
+  t.assert(result.is_err(audio.open_pulse(0, 2)), "open_pulse invalid rate rejected")
+  t.assert(result.is_err(audio.open_alsa(48000, 0)), "open_alsa invalid channels rejected")
+  t.assert(result.is_err(audio.open_null(0, 2)), "open_null invalid rate rejected")
+  t.assert(result.is_err(audio.open_sink(sink.AudioBackend.audiotoolbox, 48000, 2)), "open AudioToolbox clean Result.err without macOS AudioQueue runloop")
+
+  # open_sink_null always succeeds headlessly
+  match audio.open_sink_null(48000, 2)
+  when .ok(sk)
+    t.assert(sk.is_open(), "open_sink_null is open")
+    buf = StaticArray[F32, 8].zero()
+    t.assert(result.is_ok(sk.write_frames(buf.as_slice)), "AudioSink null write_frames ok")
+    sk.close()
+    t.assert(!sk.is_open(), "AudioSink closed")
+  when .err(e)
+    t.fail("open_sink_null err: #{e}")
+  end
+end

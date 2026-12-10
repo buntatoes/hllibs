@@ -1,0 +1,353 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# hl_wire public package API: unified binary serialization across
+# MessagePack, CBOR (RFC 8949), and Protobuf wire format.
+
+import "std/result" as result
+import "val" as val
+import "msgpack" as msgpack
+import "cbor" as cbor
+import "protobuf" as pb
+
+# --- Value constructors and containers ---
+
+def w_nil() -> val.WireVal
+  val.w_nil()
+end
+
+def w_undefined() -> val.WireVal
+  val.w_undefined()
+end
+
+def w_simple(v: U8) -> val.WireVal
+  val.w_simple(v)
+end
+
+def w_bool(b: Bool) -> val.WireVal
+  val.w_bool(b)
+end
+
+def w_i64(n: I64) -> val.WireVal
+  val.w_i64(n)
+end
+
+def w_u64(n: U64) -> val.WireVal
+  val.w_u64(n)
+end
+
+def w_nint(n: U64) -> val.WireVal
+  val.w_nint(n)
+end
+
+def w_f32(x: F32) -> val.WireVal
+  val.w_f32(x)
+end
+
+def w_f64(x: F64) -> val.WireVal
+  val.w_f64(x)
+end
+
+def w_str(s: String) -> val.WireVal
+  val.w_str(s)
+end
+
+def w_bytes(b: Array[U8]) -> val.WireVal
+  val.w_bytes(b)
+end
+
+def w_bytes_slice(s: Slice[U8]) -> val.WireVal
+  val.w_bytes_slice(s)
+end
+
+def w_ext(ext_type: I8, data: Array[U8]) -> val.WireVal
+  val.w_ext(ext_type, data)
+end
+
+def w_ext_slice(ext_type: I8, data: Slice[U8]) -> val.WireVal
+  val.w_ext_slice(ext_type, data)
+end
+
+def w_tag(tag: U64, inner: val.WireVal) -> val.WireVal
+  val.w_tag(tag, inner)
+end
+
+def w_arr(items: Array[val.WireVal]) -> val.WireVal
+  val.w_arr(items)
+end
+
+def w_arr_empty() -> Array[val.WireVal]
+  val.w_arr_empty()
+end
+
+def w_map(entries: Array[val.WireMapEntry]) -> val.WireVal
+  val.w_map(entries)
+end
+
+def w_entries_empty() -> Array[val.WireMapEntry]
+  val.w_entries_empty()
+end
+
+def w_map_from(m: val.WireMap) -> val.WireVal
+  val.w_map_from(m)
+end
+
+def w_map_new() -> val.WireMap
+  val.WireMap.new()
+end
+
+def w_entry(key: val.WireVal, v: val.WireVal) -> val.WireMapEntry
+  val.w_entry(key, v)
+end
+
+def w_entry_str(key: String, v: val.WireVal) -> val.WireMapEntry
+  val.w_entry_str(key, v)
+end
+
+# --- Value accessors and equality ---
+
+def is_nil(v: val.WireVal) -> Bool
+  val.is_nil(v)
+end
+
+def is_undefined(v: val.WireVal) -> Bool
+  val.is_undefined(v)
+end
+
+def as_simple(v: val.WireVal) -> U8?
+  val.as_simple(v)
+end
+
+def as_bool(v: val.WireVal) -> Bool?
+  val.as_bool(v)
+end
+
+def as_i64(v: val.WireVal) -> I64?
+  val.as_i64(v)
+end
+
+def as_u64(v: val.WireVal) -> U64?
+  val.as_u64(v)
+end
+
+def as_f32(v: val.WireVal) -> F32?
+  val.as_f32(v)
+end
+
+def as_f64(v: val.WireVal) -> F64?
+  val.as_f64(v)
+end
+
+def as_str(v: val.WireVal) -> String?
+  val.as_str(v)
+end
+
+def as_bytes(v: val.WireVal) -> Array[U8]?
+  val.as_bytes(v)
+end
+
+def as_ext(v: val.WireVal) -> val.WireExt?
+  val.as_ext(v)
+end
+
+def as_tag(v: val.WireVal) -> val.WireTag?
+  val.as_tag(v)
+end
+
+def unwrap_tag(v: val.WireVal) -> val.WireVal
+  val.unwrap_tag(v)
+end
+
+def as_arr(v: val.WireVal) -> Array[val.WireVal]?
+  val.as_arr(v)
+end
+
+def as_map(v: val.WireVal) -> Array[val.WireMapEntry]?
+  val.as_map(v)
+end
+
+def arr_len(v: val.WireVal) -> Usize
+  val.arr_len(v)
+end
+
+def arr_get(v: val.WireVal, idx: Usize) -> val.WireVal?
+  val.arr_get(v, idx)
+end
+
+def map_get(v: val.WireVal, key: String) -> val.WireVal?
+  val.map_get(v, key)
+end
+
+def map_get_val(v: val.WireVal, key: val.WireVal) -> val.WireVal?
+  val.map_get_val(v, key)
+end
+
+def map_get_i64_key(v: val.WireVal, key: I64) -> val.WireVal?
+  val.map_get_i64_key(v, key)
+end
+
+def map_get_str(v: val.WireVal, key: String) -> String?
+  val.map_get_str(v, key)
+end
+
+def map_get_i64(v: val.WireVal, key: String) -> I64?
+  val.map_get_i64(v, key)
+end
+
+def map_get_u64(v: val.WireVal, key: String) -> U64?
+  val.map_get_u64(v, key)
+end
+
+def map_get_f64(v: val.WireVal, key: String) -> F64?
+  val.map_get_f64(v, key)
+end
+
+def map_get_bool(v: val.WireVal, key: String) -> Bool?
+  val.map_get_bool(v, key)
+end
+
+def map_get_bytes(v: val.WireVal, key: String) -> Array[U8]?
+  val.map_get_bytes(v, key)
+end
+
+def map_get_arr(v: val.WireVal, key: String) -> Array[val.WireVal]?
+  val.map_get_arr(v, key)
+end
+
+def map_get_map(v: val.WireVal, key: String) -> Array[val.WireMapEntry]?
+  val.map_get_map(v, key)
+end
+
+def wire_eq(a: val.WireVal, b: val.WireVal) -> Bool
+  val.wire_eq(a, b)
+end
+
+# --- Cursor & IEEE 754 helpers ---
+
+@[nogc]
+def f16_bits_to_f32(half: U16) -> F32
+  val.f16_bits_to_f32(half)
+end
+
+@[nogc]
+def f16_bits_to_f64(half: U16) -> F64
+  val.f16_bits_to_f64(half)
+end
+
+@[nogc]
+def f32_to_f16_bits(x: F32) -> U16
+  val.f32_to_f16_bits(x)
+end
+
+@[nogc]
+def f64_to_f16_bits(x: F64) -> U16
+  val.f64_to_f16_bits(x)
+end
+
+@[nogc]
+def f64_to_f16_exact(x: F64) -> U16?
+  val.f64_to_f16_exact(x)
+end
+
+@[nogc]
+def f64_to_f32_exact(x: F64) -> U32?
+  val.f64_to_f32_exact(x)
+end
+
+def reader_new(data: Slice[U8], max_depth: Usize = val.default_max_depth) -> val.WireReader
+  val.WireReader.new(data, max_depth)
+end
+
+def writer_new(max_depth: Usize = val.default_max_depth) -> val.WireWriter
+  val.WireWriter.new(max_depth)
+end
+
+# --- MessagePack API ---
+
+def msgpack_encode(v: val.WireVal, max_depth: Usize = val.default_max_depth) -> Result[Array[U8], String]
+  msgpack.encode(v, max_depth)
+end
+
+def msgpack_encode_into(w: val.WireWriter, v: val.WireVal) -> Result[Bool, String]
+  msgpack.encode_into(w, v)
+end
+
+def msgpack_decode(data: Slice[U8], max_depth: Usize = val.default_max_depth) -> Result[val.WireVal, String]
+  msgpack.decode(data, max_depth)
+end
+
+def msgpack_decode_array(data: Array[U8], max_depth: Usize = val.default_max_depth) -> Result[val.WireVal, String]
+  msgpack.decode_array(data, max_depth)
+end
+
+def msgpack_decode_cursor(r: val.WireReader) -> Result[val.WireVal, String]
+  msgpack.decode_cursor(r)
+end
+
+# --- CBOR (RFC 8949) API ---
+
+def cbor_encode(v: val.WireVal, max_depth: Usize = val.default_max_depth) -> Result[Array[U8], String]
+  cbor.encode(v, max_depth)
+end
+
+def cbor_encode_canonical(v: val.WireVal, max_depth: Usize = val.default_max_depth) -> Result[Array[U8], String]
+  cbor.encode_canonical(v, max_depth)
+end
+
+def cbor_encode_into(w: val.WireWriter, v: val.WireVal, canonical: Bool = false) -> Result[Bool, String]
+  cbor.encode_into(w, v, canonical)
+end
+
+def cbor_decode(data: Slice[U8], max_depth: Usize = val.default_max_depth) -> Result[val.WireVal, String]
+  cbor.decode(data, max_depth)
+end
+
+def cbor_decode_array(data: Array[U8], max_depth: Usize = val.default_max_depth) -> Result[val.WireVal, String]
+  cbor.decode_array(data, max_depth)
+end
+
+def cbor_decode_cursor(r: val.WireReader) -> Result[val.WireVal, String]
+  cbor.decode_cursor(r)
+end
+
+# --- Protobuf wire format API ---
+
+def pb_new(max_depth: Usize = val.default_max_depth) -> pb.PbMessage
+  pb.pb_new(max_depth)
+end
+
+def pb_decode(data: Slice[U8], max_depth: Usize = val.default_max_depth) -> Result[pb.PbMessage, String]
+  pb.decode(data, max_depth)
+end
+
+def pb_decode_array(data: Array[U8], max_depth: Usize = val.default_max_depth) -> Result[pb.PbMessage, String]
+  pb.decode_array(data, max_depth)
+end
+
+def pb_encode_varint_u64(w: val.WireWriter, v: U64) -> Void
+  pb.encode_varint_u64(w, v)
+end
+
+def pb_decode_varint_u64(r: val.WireReader) -> Result[U64, String]
+  pb.decode_varint_u64(r)
+end
+
+@[nogc]
+def pb_zigzag_encode32(n: I32) -> U32
+  pb.zigzag_encode32(n)
+end
+
+@[nogc]
+def pb_zigzag_decode32(u: U32) -> I32
+  pb.zigzag_decode32(u)
+end
+
+@[nogc]
+def pb_zigzag_encode64(n: I64) -> U64
+  pb.zigzag_encode64(n)
+end
+
+@[nogc]
+def pb_zigzag_decode64(u: U64) -> I64
+  pb.zigzag_decode64(u)
+end

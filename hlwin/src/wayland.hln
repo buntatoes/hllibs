@@ -20,6 +20,7 @@ const sol_socket: I32 = 1
 const scm_rights: I32 = 1
 const msg_nosignal: I32 = 0x4000
 const msg_dontwait: I32 = 0x40
+const wl_recv_buf_cap: Usize = 16384
 const prot_read_write: I32 = 3
 const map_shared: I32 = 1
 const mfd_cloexec: U32 = 1
@@ -71,6 +72,8 @@ extern "C" def wl_ftruncate(fd: I32, length: I64) -> I32 = "ftruncate"
 extern "C" def wl_mmap(addr: Ptr[U8]?, length: Usize, prot: I32, flags: I32, fd: I32, offset: I64) -> Ptr[U8]? = "mmap"
 extern "C" def wl_munmap(addr: Ptr[U8], length: Usize) -> I32 = "munmap"
 extern "C" def wl_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def wl_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def wl_free(ptr: Ptr[U8]) -> Void = "free"
 
 @[nogc]
 def wl_cstr_len(p: Ptr[U8]) -> Usize
@@ -276,7 +279,7 @@ struct WlWindow
   pointer_enter_serial: U32
   current_cursor: CursorShape
 
-  recv_buf: StaticArray[U8, 16384]
+  recv_buf: Ptr[U8]?
   recv_len: Usize
   input: WinInput
 end
@@ -928,18 +931,32 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
 end
 
 @[nogc]
+def wl_ensure_recv_buf(w: Ptr[WlWindow]) -> Ptr[U8]?
+  if w.recv_buf == nil
+    w.recv_buf = wl_calloc(1, wl_recv_buf_cap)
+    w.recv_len = 0
+  end
+  w.recv_buf
+end
+
+@[nogc]
 def wl_pump_events(w: Ptr[WlWindow], timeout_ms: I32) -> Bool
   if !w.connected or w.fd < 0
     return false
   end
+  rb_opt = wl_ensure_recv_buf(w)
+  if rb_opt == nil
+    return false
+  end
+  rb: Ptr[U8] = rb_opt
   pfd = Pollfd.new(w.fd, pollin, 0)
   pr = wl_poll(&pfd, 1, timeout_ms)
   if pr <= 0
     return !w.closed
   end
 
-  if w.recv_len < 16384
-    n = wl_recv(w.fd, &w.recv_buf[w.recv_len], 16384 - w.recv_len, msg_dontwait)
+  if w.recv_len < wl_recv_buf_cap
+    n = wl_recv(w.fd, &rb[w.recv_len], wl_recv_buf_cap - w.recv_len, msg_dontwait)
     if n == 0 or (n < 0 and (pfd.revents & 0x0038) != 0)
       w.closed = true
       return false
@@ -951,14 +968,14 @@ def wl_pump_events(w: Ptr[WlWindow], timeout_ms: I32) -> Bool
 
   off: Usize = 0
   while off + 8 <= w.recv_len
-    obj_id = wl_get_u32(&w.recv_buf[0], off)
-    size_op = wl_get_u32(&w.recv_buf[0], off + 4)
+    obj_id = wl_get_u32(rb, off)
+    size_op = wl_get_u32(rb, off + 4)
     msg_size = (size_op >> 16).to_usize
     opcode = (size_op & 0xFFFF).to_u16
     if msg_size < 8 or off + msg_size > w.recv_len
       break
     end
-    wl_handle_event(w, obj_id, opcode, &w.recv_buf[off + 8], msg_size - 8)
+    wl_handle_event(w, obj_id, opcode, &rb[off + 8], msg_size - 8)
     off = off + msg_size
   end
 
@@ -967,7 +984,7 @@ def wl_pump_events(w: Ptr[WlWindow], timeout_ms: I32) -> Bool
     if rem > 0
       i: Usize = 0
       while i < rem
-        w.recv_buf[i] = w.recv_buf[off + i]
+        rb[i] = rb[off + i]
         i += 1
       end
     end
@@ -1019,6 +1036,10 @@ def wl_window_open(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I32) ->
 
   w.fd = fd
   w.connected = true
+  if wl_ensure_recv_buf(w) == nil
+    wl_window_close(w)
+    return false
+  end
   w.width = width
   w.height = height
   w.pending_width = width
@@ -1172,6 +1193,13 @@ end
 @[nogc]
 def wl_window_close(w: Ptr[WlWindow]) -> Void
   wl_destroy_shm(w)
+  rb_opt = w.recv_buf
+  if rb_opt != nil
+    rb_ptr: Ptr[U8] = rb_opt
+    wl_free(rb_ptr)
+    w.recv_buf = nil
+  end
+  w.recv_len = 0
   if w.fd >= 0
     _ = wl_close(w.fd)
     w.fd = -1

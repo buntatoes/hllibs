@@ -122,14 +122,14 @@ end
 
 @[nogc]
 def compress_single_block(
-  raw_sl: Slice[U8],
-  level: I32,
-  filter_override: I32,
-  out_buf: Ptr[Slice[U8]],
-  out_len: Ptr[Usize],
-  out_mf: Ptr[U8],
-  out_crc: Ptr[U32]
-) -> Bool
+    raw_sl: Slice[U8],
+    level: I32,
+    filter_override: I32,
+    out_buf: Ptr[Slice[U8]],
+    out_len: Ptr[Usize],
+    out_mf: Ptr[U8],
+    out_crc: Ptr[U32]
+  ) -> Bool
   raw_len = raw_sl.len
   if raw_len == 0
     out_len.* = 0
@@ -222,14 +222,14 @@ end
 
 @[nogc]
 def decompress_single_block(
-  comp: Ptr[U8],
-  comp_len: Usize,
-  mf: U8,
-  raw_len: Usize,
-  expected_crc: U32,
-  check_crc: Bool,
-  dst_sl: Slice[U8]
-) -> Bool
+    comp: Ptr[U8],
+    comp_len: Usize,
+    mf: U8,
+    raw_len: Usize,
+    expected_crc: U32,
+    check_crc: Bool,
+    dst_sl: Slice[U8]
+  ) -> Bool
   if raw_len == 0
     return comp_len == 0
   end
@@ -406,8 +406,8 @@ def compress_bytes(src: Slice[U8], cfg: CompConfig) -> Result[DecodedBuffer, Str
       wi: I32 = 0
       while wi < nw
         workers.push(thread.spawn(fn() -> Void do
-          run_comp_worker(pool)
-        end))
+              run_comp_worker(pool)
+            end))
         wi += 1
       end
       wj: Usize = 0
@@ -621,8 +621,8 @@ def decompress_bytes(src: Slice[U8], threads: I32 = 4) -> Result[DecodedBuffer, 
     wi: I32 = 0
     while wi < nw
       workers.push(thread.spawn(fn() -> Void do
-        run_dec_worker(pool)
-      end))
+            run_dec_worker(pool)
+          end))
       wi += 1
     end
     wj: Usize = 0

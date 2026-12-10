@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0
+
+- Added pure-H `LZ4` block/frame codec (`src/lz4.hln`, `xxh32` checksums, dependent/independent blocks, skippable/concatenated frames).
+- Added pure-H `Zstandard` RFC 8878 codec (`src/zstd.hln`, `xxh64` content checksums, Huffman literal and FSE sequence coders, repeat offsets).
+- Updated `hlz` CLI and top-level `hl_zip` library exports for `--format <hlz|lz4|zstd>` and automatic magic detection (single-threaded per frame for LZ4/Zstd; external `DictID` dictionaries unsupported).
+
 ## 0.1.0
 
 - Initial release of `hl_zip` (`hlz` CLI and H library, `Apache-2.0`).

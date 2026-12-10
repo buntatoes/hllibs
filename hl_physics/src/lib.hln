@@ -1,0 +1,2769 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# @[nogc] collision shapes, ray queries, flat index-based BVH, and
+# sequential-impulse 2D/3D rigid-body simulation built on hl_linalg.
+
+import "hl_linalg" as la
+
+const phys_eps: F32 = 0.000001.to_f32
+const phys_big: F32 = 1000000000000000000000000000000.0.to_f32
+const phys_bvh_stack_cap: Usize = 64
+
+@[nogc]
+def f32_clamp(x: F32, lo: F32, hi: F32) -> F32
+  x.max(lo).min(hi)
+end
+
+@[nogc]
+def vec2_clamp(v: Vec2, lo: Vec2, hi: Vec2) -> Vec2
+  Vec2.new(v.x.max(lo.x).min(hi.x), v.y.max(lo.y).min(hi.y))
+end
+
+@[nogc]
+def vec2_safe_normalize(v: Vec2, fallback: Vec2) -> Vec2
+  if v.length_sq() <= 0.000000000001.to_f32
+    return fallback
+  end
+  v.normalize()
+end
+
+@[nogc]
+def vec3_safe_normalize(v: Vec3, fallback: Vec3) -> Vec3
+  if v.length_sq() <= 0.000000000001.to_f32
+    return fallback
+  end
+  v.normalize()
+end
+
+@[nogc]
+def vec3_at(v: Vec3, axis: Usize) -> F32
+  if axis == 0
+    return v.x
+  elsif axis == 1
+    return v.y
+  end
+  v.z
+end
+
+@[nogc]
+def vec3_with(v: Vec3, axis: Usize, val: F32) -> Vec3
+  if axis == 0
+    return Vec3.new(val, v.y, v.z)
+  elsif axis == 1
+    return Vec3.new(v.x, val, v.z)
+  end
+  Vec3.new(v.x, v.y, val)
+end
+
+# ---------------------------------------------------------------------------
+# Shapes & Query Result Types (@[nogc], @[repr(C)])
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct Circle2D
+  center: Vec2
+  radius: F32
+
+  @[nogc]
+  def ==(o: Circle2D) -> Bool
+    @center == o.center and @radius == o.radius
+  end
+
+  @[nogc]
+  def contains(p: Vec2) -> Bool
+    r = @radius.max(0.0.to_f32)
+    (p - @center).length_sq() <= r * r
+  end
+
+  @[nogc]
+  def bounds_min() -> Vec2
+    r = @radius.max(0.0.to_f32)
+    Vec2.new(@center.x - r, @center.y - r)
+  end
+
+  @[nogc]
+  def bounds_max() -> Vec2
+    r = @radius.max(0.0.to_f32)
+    Vec2.new(@center.x + r, @center.y + r)
+  end
+end
+
+@[nogc]
+def circle2d(center: Vec2, radius: F32) -> Circle2D
+  Circle2D.new(center, radius)
+end
+
+@[repr(C)]
+struct Rect2D
+  min: Vec2
+  max: Vec2
+
+  @[nogc]
+  def ==(o: Rect2D) -> Bool
+    @min == o.min and @max == o.max
+  end
+
+  @[nogc]
+  def center() -> Vec2
+    (@min + @max) * 0.5.to_f32
+  end
+
+  @[nogc]
+  def size() -> Vec2
+    @max - @min
+  end
+
+  @[nogc]
+  def half_extents() -> Vec2
+    (@max - @min) * 0.5.to_f32
+  end
+
+  @[nogc]
+  def contains(p: Vec2) -> Bool
+    p.x >= @min.x and p.x <= @max.x and p.y >= @min.y and p.y <= @max.y
+  end
+
+  @[nogc]
+  def intersects(o: Rect2D) -> Bool
+    @min.x <= o.max.x and @max.x >= o.min.x and @min.y <= o.max.y and @max.y >= o.min.y
+  end
+
+  @[nogc]
+  def merge(o: Rect2D) -> Rect2D
+    Rect2D.new(@min.min_comp(o.min), @max.max_comp(o.max))
+  end
+end
+
+@[nogc]
+def rect2d(min_pt: Vec2, max_pt: Vec2) -> Rect2D
+  Rect2D.new(min_pt, max_pt)
+end
+
+@[nogc]
+def rect2d_from_center_half_extents(center: Vec2, half: Vec2) -> Rect2D
+  Rect2D.new(center - half, center + half)
+end
+
+@[nogc]
+def rect2d_from_xywh(x: F32, y: F32, w: F32, h: F32) -> Rect2D
+  Rect2D.new(Vec2.new(x, y), Vec2.new(x + w, y + h))
+end
+
+@[repr(C)]
+struct Sphere
+  center: Vec3
+  radius: F32
+
+  @[nogc]
+  def ==(o: Sphere) -> Bool
+    @center == o.center and @radius == o.radius
+  end
+
+  @[nogc]
+  def contains(p: Vec3) -> Bool
+    r = @radius.max(0.0.to_f32)
+    (p - @center).length_sq() <= r * r
+  end
+
+  @[nogc]
+  def to_aabb() -> Aabb
+    r = @radius.max(0.0.to_f32)
+    ext = Vec3.new(r, r, r)
+    Aabb.new(@center - ext, @center + ext)
+  end
+end
+
+@[nogc]
+def sphere(center: Vec3, radius: F32) -> Sphere
+  Sphere.new(center, radius)
+end
+
+@[repr(C)]
+struct Capsule3D
+  a: Vec3
+  b: Vec3
+  radius: F32
+
+  @[nogc]
+  def ==(o: Capsule3D) -> Bool
+    @a == o.a and @b == o.b and @radius == o.radius
+  end
+
+  @[nogc]
+  def center() -> Vec3
+    (@a + @b) * 0.5.to_f32
+  end
+
+  @[nogc]
+  def closest_point_on_segment(p: Vec3) -> Vec3
+    ab = @b - @a
+    len_sq = ab.length_sq()
+    if len_sq <= 0.000000000001.to_f32
+      return @a
+    end
+    t = f32_clamp((p - @a).dot(ab) / len_sq, 0.0.to_f32, 1.0.to_f32)
+    @a + ab * t
+  end
+
+  @[nogc]
+  def to_aabb() -> Aabb
+    r = @radius.max(0.0.to_f32)
+    ext = Vec3.new(r, r, r)
+    Aabb.new(@a.min_comp(@b) - ext, @a.max_comp(@b) + ext)
+  end
+end
+
+@[nogc]
+def capsule3d(a: Vec3, b: Vec3, radius: F32) -> Capsule3D
+  Capsule3D.new(a, b, radius)
+end
+
+# Plane equation: normal.dot(p) - dist == 0 (unit normal).
+@[repr(C)]
+struct Plane
+  normal: Vec3
+  dist: F32
+
+  @[nogc]
+  def ==(o: Plane) -> Bool
+    @normal == o.normal and @dist == o.dist
+  end
+
+  @[nogc]
+  def signed_distance(p: Vec3) -> F32
+    @normal.dot(p) - @dist
+  end
+
+  @[nogc]
+  def closest_point(p: Vec3) -> Vec3
+    p - @normal * self.signed_distance(p)
+  end
+end
+
+@[nogc]
+def plane(normal: Vec3, dist: F32) -> Plane
+  n = vec3_safe_normalize(normal, Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  Plane.new(n, dist)
+end
+
+@[nogc]
+def plane_from_point_normal(point: Vec3, normal: Vec3) -> Plane
+  n = vec3_safe_normalize(normal, Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  Plane.new(n, n.dot(point))
+end
+
+@[nogc]
+def plane_from_points(a: Vec3, b: Vec3, c: Vec3) -> Plane
+  n = vec3_safe_normalize((b - a).cross(c - a), Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  Plane.new(n, n.dot(a))
+end
+
+@[repr(C)]
+struct Ray
+  origin: Vec3
+  dir: Vec3
+
+  @[nogc]
+  def ==(o: Ray) -> Bool
+    @origin == o.origin and @dir == o.dir
+  end
+
+  @[nogc]
+  def at(t: F32) -> Vec3
+    @origin + @dir * t
+  end
+end
+
+@[nogc]
+def ray(origin: Vec3, dir: Vec3) -> Ray
+  Ray.new(origin, dir)
+end
+
+@[nogc]
+def ray_normalized(origin: Vec3, dir: Vec3) -> Ray
+  Ray.new(origin, vec3_safe_normalize(dir, Vec3.new(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)))
+end
+
+@[repr(C)]
+struct Triangle
+  a: Vec3
+  b: Vec3
+  c: Vec3
+
+  @[nogc]
+  def ==(o: Triangle) -> Bool
+    @a == o.a and @b == o.b and @c == o.c
+  end
+
+  @[nogc]
+  def normal() -> Vec3
+    vec3_safe_normalize((@b - @a).cross(@c - @a), Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  end
+
+  @[nogc]
+  def centroid() -> Vec3
+    (@a + @b + @c) * (1.0 / 3.0).to_f32
+  end
+
+  @[nogc]
+  def to_aabb() -> Aabb
+    Aabb.new(@a.min_comp(@b).min_comp(@c), @a.max_comp(@b).max_comp(@c))
+  end
+end
+
+@[nogc]
+def triangle(a: Vec3, b: Vec3, c: Vec3) -> Triangle
+  Triangle.new(a, b, c)
+end
+
+@[repr(C)]
+struct Obb3D
+  center: Vec3
+  half_extents: Vec3
+  orientation: Quat
+
+  @[nogc]
+  def ==(o: Obb3D) -> Bool
+    @center == o.center and @half_extents == o.half_extents and @orientation == o.orientation
+  end
+
+  @[nogc]
+  def axes() -> StaticArray[Vec3, 3]
+    m = @orientation.to_mat4()
+    out = StaticArray[Vec3, 3].zero()
+    out[0] = Vec3.new(m.m[0], m.m[1], m.m[2])
+    out[1] = Vec3.new(m.m[4], m.m[5], m.m[6])
+    out[2] = Vec3.new(m.m[8], m.m[9], m.m[10])
+    out
+  end
+
+  @[nogc]
+  def axis(idx: Usize) -> Vec3
+    ax = self.axes()
+    if idx < 3
+      return ax[idx]
+    end
+    ax[0]
+  end
+
+  @[nogc]
+  def to_mat4() -> Mat4
+    r = @orientation.to_mat4()
+    r.m[12] = @center.x
+    r.m[13] = @center.y
+    r.m[14] = @center.z
+    r
+  end
+
+  @[nogc]
+  def to_aabb() -> Aabb
+    ax = self.axes()
+    u0 = ax[0]
+    u1 = ax[1]
+    u2 = ax[2]
+    ex = u0.x.fabs() * @half_extents.x + u1.x.fabs() * @half_extents.y + u2.x.fabs() * @half_extents.z
+    ey = u0.y.fabs() * @half_extents.x + u1.y.fabs() * @half_extents.y + u2.y.fabs() * @half_extents.z
+    ez = u0.z.fabs() * @half_extents.x + u1.z.fabs() * @half_extents.y + u2.z.fabs() * @half_extents.z
+    e = Vec3.new(ex, ey, ez)
+    Aabb.new(@center - e, @center + e)
+  end
+
+  @[nogc]
+  def closest_point(p: Vec3) -> Vec3
+    ax = self.axes()
+    d = p - @center
+    cx = f32_clamp(d.dot(ax[0]), 0.0.to_f32 - @half_extents.x, @half_extents.x)
+    cy = f32_clamp(d.dot(ax[1]), 0.0.to_f32 - @half_extents.y, @half_extents.y)
+    cz = f32_clamp(d.dot(ax[2]), 0.0.to_f32 - @half_extents.z, @half_extents.z)
+    @center + ax[0] * cx + ax[1] * cy + ax[2] * cz
+  end
+
+  @[nogc]
+  def contains(p: Vec3) -> Bool
+    ax = self.axes()
+    d = p - @center
+    d.dot(ax[0]).fabs() <= @half_extents.x and \
+      d.dot(ax[1]).fabs() <= @half_extents.y and \
+      d.dot(ax[2]).fabs() <= @half_extents.z
+  end
+end
+
+@[nogc]
+def obb3d(center: Vec3, half_extents: Vec3, orientation: Quat) -> Obb3D
+  Obb3D.new(center, half_extents, orientation.normalize())
+end
+
+@[nogc]
+def obb3d_from_aabb(box: Aabb) -> Obb3D
+  Obb3D.new(box.center(), box.half_extents(), la.quat_identity())
+end
+
+@[repr(C)]
+struct RayHit
+  hit: Bool
+  t: F32
+  point: Vec3
+  normal: Vec3
+
+  @[nogc]
+  def ==(o: RayHit) -> Bool
+    @hit == o.hit and @t == o.t and @point == o.point and @normal == o.normal
+  end
+end
+
+@[nogc]
+def ray_hit_miss() -> RayHit
+  RayHit.zero()
+end
+
+# Contact manifold between shape A and shape B.
+# Normal always points from A toward B; depth >= 0 is penetration along normal.
+@[repr(C)]
+struct ContactManifold
+  hit: Bool
+  normal: Vec3
+  depth: F32
+  point: Vec3
+
+  @[nogc]
+  def ==(o: ContactManifold) -> Bool
+    @hit == o.hit and @normal == o.normal and @depth == o.depth and @point == o.point
+  end
+
+  @[nogc]
+  def flipped() -> ContactManifold
+    ContactManifold.new(@hit, @normal.neg(), @depth, @point)
+  end
+end
+
+@[nogc]
+def contact_miss() -> ContactManifold
+  ContactManifold.zero()
+end
+
+# ---------------------------------------------------------------------------
+# Exact Overlap & Contact Queries (@[nogc])
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def circle_circle(a: Circle2D, b: Circle2D) -> ContactManifold
+  ra = a.radius.max(0.0.to_f32)
+  rb = b.radius.max(0.0.to_f32)
+  r_sum = ra + rb
+  delta = b.center - a.center
+  dist_sq = delta.length_sq()
+  if dist_sq > r_sum * r_sum
+    return contact_miss()
+  end
+  dist = dist_sq.sqrt()
+  n2 = Vec2.new(1.0.to_f32, 0.0.to_f32)
+  if dist > phys_eps
+    n2 = delta * (1.0.to_f32 / dist)
+  end
+  depth = r_sum - dist
+  pt2 = a.center + n2 * (ra - depth * 0.5.to_f32)
+  ContactManifold.new(true, Vec3.new(n2.x, n2.y, 0.0.to_f32), depth, Vec3.new(pt2.x, pt2.y, 0.0.to_f32))
+end
+
+@[nogc]
+def circle_rect(c: Circle2D, r: Rect2D) -> ContactManifold
+  rad = c.radius.max(0.0.to_f32)
+  closest = vec2_clamp(c.center, r.min, r.max)
+  delta = closest - c.center
+  dist_sq = delta.length_sq()
+  if dist_sq > 0.000000000001.to_f32
+    if dist_sq > rad * rad
+      return contact_miss()
+    end
+    dist = dist_sq.sqrt()
+    n2 = delta * (1.0.to_f32 / dist)
+    return ContactManifold.new(true, Vec3.new(n2.x, n2.y, 0.0.to_f32), rad - dist, Vec3.new(closest.x, closest.y, 0.0.to_f32))
+  end
+
+  # Circle center is inside the rectangle: pick nearest exit face, keeping
+  # normal pointing from circle toward rectangle.
+  d_left = c.center.x - r.min.x
+  d_right = r.max.x - c.center.x
+  d_bottom = c.center.y - r.min.y
+  d_top = r.max.y - c.center.y
+
+  min_d = d_left
+  n2 = Vec2.new(1.0.to_f32, 0.0.to_f32)
+  pt2 = Vec2.new(r.min.x, c.center.y)
+  if d_right < min_d
+    min_d = d_right
+    n2 = Vec2.new(-1.0.to_f32, 0.0.to_f32)
+    pt2 = Vec2.new(r.max.x, c.center.y)
+  end
+  if d_bottom < min_d
+    min_d = d_bottom
+    n2 = Vec2.new(0.0.to_f32, 1.0.to_f32)
+    pt2 = Vec2.new(c.center.x, r.min.y)
+  end
+  if d_top < min_d
+    min_d = d_top
+    n2 = Vec2.new(0.0.to_f32, -1.0.to_f32)
+    pt2 = Vec2.new(c.center.x, r.max.y)
+  end
+
+  ContactManifold.new(true, Vec3.new(n2.x, n2.y, 0.0.to_f32), rad + min_d, Vec3.new(pt2.x, pt2.y, 0.0.to_f32))
+end
+
+@[nogc]
+def rect_rect(a: Rect2D, b: Rect2D) -> ContactManifold
+  ox = a.max.x.min(b.max.x) - a.min.x.max(b.min.x)
+  oy = a.max.y.min(b.max.y) - a.min.y.max(b.min.y)
+  if ox < 0.0.to_f32 or oy < 0.0.to_f32
+    return contact_miss()
+  end
+  ca = a.center()
+  cb = b.center()
+  px = (a.min.x.max(b.min.x) + a.max.x.min(b.max.x)) * 0.5.to_f32
+  py = (a.min.y.max(b.min.y) + a.max.y.min(b.max.y)) * 0.5.to_f32
+  pt = Vec3.new(px, py, 0.0.to_f32)
+
+  if ox < oy
+    nx = -1.0.to_f32
+    if cb.x >= ca.x
+      nx = 1.0.to_f32
+    end
+    return ContactManifold.new(true, Vec3.new(nx, 0.0.to_f32, 0.0.to_f32), ox, pt)
+  end
+  ny = -1.0.to_f32
+  if cb.y >= ca.y
+    ny = 1.0.to_f32
+  end
+  ContactManifold.new(true, Vec3.new(0.0.to_f32, ny, 0.0.to_f32), oy, pt)
+end
+
+@[nogc]
+def aabb_aabb(a: Aabb, b: Aabb) -> ContactManifold
+  ox = a.max.x.min(b.max.x) - a.min.x.max(b.min.x)
+  oy = a.max.y.min(b.max.y) - a.min.y.max(b.min.y)
+  oz = a.max.z.min(b.max.z) - a.min.z.max(b.min.z)
+  if ox < 0.0.to_f32 or oy < 0.0.to_f32 or oz < 0.0.to_f32
+    return contact_miss()
+  end
+  ca = a.center()
+  cb = b.center()
+  pt = Vec3.new(
+    (a.min.x.max(b.min.x) + a.max.x.min(b.max.x)) * 0.5.to_f32,
+    (a.min.y.max(b.min.y) + a.max.y.min(b.max.y)) * 0.5.to_f32,
+    (a.min.z.max(b.min.z) + a.max.z.min(b.max.z)) * 0.5.to_f32
+  )
+
+  best = ox
+  axis: Usize = 0
+  if oy < best
+    best = oy
+    axis = 1
+  end
+  if oz < best
+    best = oz
+    axis = 2
+  end
+
+  n = Vec3.zero()
+  if axis == 0
+    n.x = -1.0.to_f32
+    if cb.x >= ca.x
+      n.x = 1.0.to_f32
+    end
+  elsif axis == 1
+    n.y = -1.0.to_f32
+    if cb.y >= ca.y
+      n.y = 1.0.to_f32
+    end
+  else
+    n.z = -1.0.to_f32
+    if cb.z >= ca.z
+      n.z = 1.0.to_f32
+    end
+  end
+  ContactManifold.new(true, n, best, pt)
+end
+
+@[nogc]
+def sphere_sphere(a: Sphere, b: Sphere) -> ContactManifold
+  ra = a.radius.max(0.0.to_f32)
+  rb = b.radius.max(0.0.to_f32)
+  r_sum = ra + rb
+  delta = b.center - a.center
+  dist_sq = delta.length_sq()
+  if dist_sq > r_sum * r_sum
+    return contact_miss()
+  end
+  dist = dist_sq.sqrt()
+  n = Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  if dist > phys_eps
+    n = delta * (1.0.to_f32 / dist)
+  end
+  depth = r_sum - dist
+  pt = a.center + n * (ra - depth * 0.5.to_f32)
+  ContactManifold.new(true, n, depth, pt)
+end
+
+@[nogc]
+def sphere_aabb(s: Sphere, b: Aabb) -> ContactManifold
+  rad = s.radius.max(0.0.to_f32)
+  closest = s.center.clamp(b.min, b.max)
+  delta = closest - s.center
+  dist_sq = delta.length_sq()
+  if dist_sq > 0.000000000001.to_f32
+    if dist_sq > rad * rad
+      return contact_miss()
+    end
+    dist = dist_sq.sqrt()
+    n = delta * (1.0.to_f32 / dist)
+    return ContactManifold.new(true, n, rad - dist, closest)
+  end
+
+  # Sphere center is inside the AABB: select nearest exit face while keeping
+  # normal pointing from sphere toward box.
+  dx_min = s.center.x - b.min.x
+  dx_max = b.max.x - s.center.x
+  dy_min = s.center.y - b.min.y
+  dy_max = b.max.y - s.center.y
+  dz_min = s.center.z - b.min.z
+  dz_max = b.max.z - s.center.z
+
+  min_d = dx_min
+  n = Vec3.new(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  pt = Vec3.new(b.min.x, s.center.y, s.center.z)
+
+  if dx_max < min_d
+    min_d = dx_max
+    n = Vec3.new(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+    pt = Vec3.new(b.max.x, s.center.y, s.center.z)
+  end
+  if dy_min < min_d
+    min_d = dy_min
+    n = Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+    pt = Vec3.new(s.center.x, b.min.y, s.center.z)
+  end
+  if dy_max < min_d
+    min_d = dy_max
+    n = Vec3.new(0.0.to_f32, -1.0.to_f32, 0.0.to_f32)
+    pt = Vec3.new(s.center.x, b.max.y, s.center.z)
+  end
+  if dz_min < min_d
+    min_d = dz_min
+    n = Vec3.new(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+    pt = Vec3.new(s.center.x, s.center.y, b.min.z)
+  end
+  if dz_max < min_d
+    min_d = dz_max
+    n = Vec3.new(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+    pt = Vec3.new(s.center.x, s.center.y, b.max.z)
+  end
+
+  ContactManifold.new(true, n, rad + min_d, pt)
+end
+
+@[nogc]
+def sphere_obb(s: Sphere, b: Obb3D) -> ContactManifold
+  ax = b.axes()
+  d = s.center - b.center
+  local_center = Vec3.new(d.dot(ax[0]), d.dot(ax[1]), d.dot(ax[2]))
+  local_box = Aabb.new(b.half_extents.neg(), b.half_extents)
+  lm = sphere_aabb(Sphere.new(local_center, s.radius), local_box)
+  if !lm.hit
+    return contact_miss()
+  end
+  world_n = ax[0] * lm.normal.x + ax[1] * lm.normal.y + ax[2] * lm.normal.z
+  world_pt = b.center + ax[0] * lm.point.x + ax[1] * lm.point.y + ax[2] * lm.point.z
+  ContactManifold.new(true, world_n.normalize(), lm.depth, world_pt)
+end
+
+@[nogc]
+def capsule_sphere(cap: Capsule3D, s: Sphere) -> ContactManifold
+  p = cap.closest_point_on_segment(s.center)
+  sphere_sphere(Sphere.new(p, cap.radius), s)
+end
+
+@[nogc]
+def capsule_obb(cap: Capsule3D, b: Obb3D) -> ContactManifold
+  # Distance from segment point to OBB is unimodal; ternary search finds exact minimum.
+  lo: F32 = 0.0.to_f32
+  hi: F32 = 1.0.to_f32
+  ab = cap.b - cap.a
+  it: Usize = 0
+  while it < 14
+    t1 = lo + (hi - lo) * (1.0 / 3.0).to_f32
+    t2 = hi - (hi - lo) * (1.0 / 3.0).to_f32
+    p1 = cap.a + ab * t1
+    p2 = cap.a + ab * t2
+    d1 = (b.closest_point(p1) - p1).length_sq()
+    d2 = (b.closest_point(p2) - p2).length_sq()
+    if d1 < d2
+      hi = t2
+    else
+      lo = t1
+    end
+    it += 1
+  end
+  best_p = cap.a + ab * ((lo + hi) * 0.5.to_f32)
+  sphere_obb(Sphere.new(best_p, cap.radius), b)
+end
+
+# Up to 4 contact points for stable 3D box stacking.
+@[repr(C)]
+struct ObbManifold4
+  hit: Bool
+  normal: Vec3
+  count: Usize
+  points: StaticArray[Vec3, 4]
+  depths: StaticArray[F32, 4]
+  max_depth: F32
+  avg_point: Vec3
+end
+
+@[nogc]
+def clip_poly_against_plane(
+    in_pts: Ptr[Vec3],
+    in_cnt: Usize,
+    out_pts: Ptr[Vec3],
+    plane_origin: Vec3,
+    plane_normal: Vec3
+  ) -> Usize
+  if in_cnt == 0
+    return 0
+  end
+  out_cnt: Usize = 0
+  prev = in_pts[in_cnt - 1]
+  prev_d = (prev - plane_origin).dot(plane_normal)
+  i: Usize = 0
+  while i < in_cnt
+    curr = in_pts[i]
+    curr_d = (curr - plane_origin).dot(plane_normal)
+    if curr_d <= 0.00001.to_f32
+      if prev_d > 0.00001.to_f32
+        t = prev_d / (prev_d - curr_d)
+        if out_cnt < 16
+          out_pts[out_cnt] = prev + (curr - prev) * t
+          out_cnt += 1
+        end
+      end
+      if out_cnt < 16
+        out_pts[out_cnt] = curr
+        out_cnt += 1
+      end
+    elsif prev_d <= 0.00001.to_f32
+      t = prev_d / (prev_d - curr_d)
+      if out_cnt < 16
+        out_pts[out_cnt] = prev + (curr - prev) * t
+        out_cnt += 1
+      end
+    end
+    prev = curr
+    prev_d = curr_d
+    i += 1
+  end
+  out_cnt
+end
+
+@[nogc]
+def obb_face_clip_points(
+    ref_obb: Obb3D,
+    inc_obb: Obb3D,
+    ref_axis_idx: Usize,
+    ref_out_normal: Vec3,
+    flip_output_normal: Bool,
+    best_pen: F32
+  ) -> ObbManifold4
+  out = ObbManifold4.zero()
+  out.hit = true
+  out.normal = ref_out_normal
+  if flip_output_normal
+    out.normal = ref_out_normal.neg()
+  end
+  out.max_depth = best_pen
+
+  ref_ax = ref_obb.axes()
+  inc_ax = inc_obb.axes()
+  ref_ext = StaticArray[F32, 3].zero()
+  ref_ext[0] = ref_obb.half_extents.x
+  ref_ext[1] = ref_obb.half_extents.y
+  ref_ext[2] = ref_obb.half_extents.z
+
+  inc_ext = StaticArray[F32, 3].zero()
+  inc_ext[0] = inc_obb.half_extents.x
+  inc_ext[1] = inc_obb.half_extents.y
+  inc_ext[2] = inc_obb.half_extents.z
+
+  ref_center = ref_obb.center + ref_out_normal * ref_ext[ref_axis_idx]
+  u_idx = (ref_axis_idx + 1) % 3
+  v_idx = (ref_axis_idx + 2) % 3
+  u_axis = ref_ax[u_idx]
+  v_axis = ref_ax[v_idx]
+  eu = ref_ext[u_idx]
+  ev = ref_ext[v_idx]
+
+  # Pick incident face whose normal is most anti-aligned with ref_out_normal.
+  inc_idx: Usize = 0
+  best_dot = -1.0.to_f32
+  inc_sign = 1.0.to_f32
+  k: Usize = 0
+  while k < 3
+    d = inc_ax[k].dot(ref_out_normal)
+    ad = d.fabs()
+    if ad > best_dot
+      best_dot = ad
+      inc_idx = k
+      inc_sign = 1.0.to_f32
+      if d > 0.0.to_f32
+        inc_sign = -1.0.to_f32
+      end
+    end
+    k += 1
+  end
+
+  iu = (inc_idx + 1) % 3
+  iv = (inc_idx + 2) % 3
+  inc_center = inc_obb.center + inc_ax[inc_idx] * (inc_sign * inc_ext[inc_idx])
+  du = inc_ax[iu] * inc_ext[iu]
+  dv = inc_ax[iv] * inc_ext[iv]
+
+  buf_a = StaticArray[Vec3, 16].zero()
+  buf_b = StaticArray[Vec3, 16].zero()
+  buf_a[0] = inc_center - du - dv
+  buf_a[1] = inc_center + du - dv
+  buf_a[2] = inc_center + du + dv
+  buf_a[3] = inc_center - du + dv
+  cnt: Usize = 4
+
+  cnt = clip_poly_against_plane(&buf_a[0], cnt, &buf_b[0], ref_center + u_axis * eu, u_axis)
+  cnt = clip_poly_against_plane(&buf_b[0], cnt, &buf_a[0], ref_center - u_axis * eu, u_axis.neg())
+  cnt = clip_poly_against_plane(&buf_a[0], cnt, &buf_b[0], ref_center + v_axis * ev, v_axis)
+  cnt = clip_poly_against_plane(&buf_b[0], cnt, &buf_a[0], ref_center - v_axis * ev, v_axis.neg())
+
+  cand_pts = StaticArray[Vec3, 16].zero()
+  cand_deps = StaticArray[F32, 16].zero()
+  cand_cnt: Usize = 0
+  i: Usize = 0
+  while i < cnt
+    pen = (ref_center - buf_a[i]).dot(ref_out_normal)
+    if pen >= -0.002.to_f32
+      d_clamped = pen.max(0.0.to_f32)
+      cand_pts[cand_cnt] = buf_a[i] + ref_out_normal * (d_clamped * 0.5.to_f32)
+      cand_deps[cand_cnt] = d_clamped
+      cand_cnt += 1
+    end
+    i += 1
+  end
+
+  if cand_cnt == 0
+    # Fallback to support midpoint if clipping produced zero penetrating vertices.
+    pa = ref_center
+    pb = inc_center
+    pt = (pa + pb) * 0.5.to_f32
+    out.count = 1
+    out.points[0] = pt
+    out.depths[0] = best_pen
+    out.avg_point = pt
+    return out
+  end
+
+  if cand_cnt <= 4
+    sum = Vec3.zero()
+    ci: Usize = 0
+    while ci < cand_cnt
+      out.points[ci] = cand_pts[ci]
+      out.depths[ci] = cand_deps[ci]
+      sum = sum + cand_pts[ci]
+      ci += 1
+    end
+    out.count = cand_cnt
+    out.avg_point = sum * (1.0.to_f32 / cand_cnt.to_f32)
+    return out
+  end
+
+  # Reduce > 4 clipped vertices to 4 well-separated points: deepest + 3 extremes.
+  i0: Usize = 0
+  best_d = cand_deps[0]
+  j: Usize = 1
+  while j < cand_cnt
+    if cand_deps[j] > best_d
+      best_d = cand_deps[j]
+      i0 = j
+    end
+    j += 1
+  end
+
+  i1: Usize = 0
+  max_d1 = -1.0.to_f32
+  j = 0
+  while j < cand_cnt
+    d1 = (cand_pts[j] - cand_pts[i0]).length_sq()
+    if d1 > max_d1
+      max_d1 = d1
+      i1 = j
+    end
+    j += 1
+  end
+
+  i2: Usize = 0
+  max_area = -1.0.to_f32
+  e01 = cand_pts[i1] - cand_pts[i0]
+  j = 0
+  while j < cand_cnt
+    area = e01.cross(cand_pts[j] - cand_pts[i0]).dot(ref_out_normal).fabs()
+    if area > max_area
+      max_area = area
+      i2 = j
+    end
+    j += 1
+  end
+
+  i3: Usize = 0
+  max_score = -1.0.to_f32
+  j = 0
+  while j < cand_cnt
+    if j != i0 and j != i1 and j != i2
+      s = (cand_pts[j] - cand_pts[i0]).length_sq() + \
+        (cand_pts[j] - cand_pts[i1]).length_sq() + \
+        (cand_pts[j] - cand_pts[i2]).length_sq()
+      if s > max_score
+        max_score = s
+        i3 = j
+      end
+    end
+    j += 1
+  end
+
+  sel = StaticArray[Usize, 4].zero()
+  sel[0] = i0
+  sel[1] = i1
+  sel[2] = i2
+  sel[3] = i3
+  sum = Vec3.zero()
+  si: Usize = 0
+  while si < 4
+    idx = sel[si]
+    out.points[si] = cand_pts[idx]
+    out.depths[si] = cand_deps[idx]
+    sum = sum + cand_pts[idx]
+    si += 1
+  end
+  out.count = 4
+  out.avg_point = sum * 0.25.to_f32
+  out
+end
+
+@[nogc]
+def closest_points_segments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> Vec3
+  d1 = q1 - p1
+  d2 = q2 - p2
+  r = p1 - p2
+  a = d1.dot(d1)
+  e = d2.dot(d2)
+  f = d2.dot(r)
+  s: F32 = 0.0.to_f32
+  t: F32 = 0.0.to_f32
+  if a <= 0.000000000001.to_f32 and e <= 0.000000000001.to_f32
+    return (p1 + p2) * 0.5.to_f32
+  end
+  if a <= 0.000000000001.to_f32
+    t = f32_clamp(f / e, 0.0.to_f32, 1.0.to_f32)
+  else
+    c = d1.dot(r)
+    if e <= 0.000000000001.to_f32
+      s = f32_clamp((0.0.to_f32 - c) / a, 0.0.to_f32, 1.0.to_f32)
+    else
+      b = d1.dot(d2)
+      denom = a * e - b * b
+      if denom != 0.0.to_f32
+        s = f32_clamp((b * f - c * e) / denom, 0.0.to_f32, 1.0.to_f32)
+      end
+      t = (b * s + f) / e
+      if t < 0.0.to_f32
+        t = 0.0.to_f32
+        s = f32_clamp((0.0.to_f32 - c) / a, 0.0.to_f32, 1.0.to_f32)
+      elsif t > 1.0.to_f32
+        t = 1.0.to_f32
+        s = f32_clamp((b - c) / a, 0.0.to_f32, 1.0.to_f32)
+      end
+    end
+  end
+  c1 = p1 + d1 * s
+  c2 = p2 + d2 * t
+  (c1 + c2) * 0.5.to_f32
+end
+
+@[nogc]
+def obb_obb_manifold4(a: Obb3D, b: Obb3D) -> ObbManifold4
+  au = a.axes()
+  bu = b.axes()
+  ae = StaticArray[F32, 3].zero()
+  ae[0] = a.half_extents.x
+  ae[1] = a.half_extents.y
+  ae[2] = a.half_extents.z
+  be = StaticArray[F32, 3].zero()
+  be[0] = b.half_extents.x
+  be[1] = b.half_extents.y
+  be[2] = b.half_extents.z
+
+  t_vec = b.center - a.center
+  abs_r = StaticArray[F32, 9].zero()
+  i: Usize = 0
+  while i < 3
+    j: Usize = 0
+    while j < 3
+      abs_r[i * 3 + j] = au[i].dot(bu[j]).fabs()
+      j += 1
+    end
+    i += 1
+  end
+
+  best_pen = phys_big
+  best_face_pen = phys_big
+  best_axis = Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  best_kind: I32 = 0
+  best_i: Usize = 0
+  best_j: Usize = 0
+
+  # 3 face axes of A
+  i = 0
+  while i < 3
+    ra = ae[i]
+    rb = be[0] * abs_r[i * 3] + be[1] * abs_r[i * 3 + 1] + be[2] * abs_r[i * 3 + 2]
+    dist = t_vec.dot(au[i]).fabs()
+    pen = ra + rb - dist
+    if pen < 0.0.to_f32
+      return ObbManifold4.zero()
+    end
+    if pen < best_pen
+      best_pen = pen
+      best_face_pen = pen
+      best_axis = au[i]
+      best_kind = 0
+      best_i = i
+    end
+    i += 1
+  end
+
+  # 3 face axes of B
+  j: Usize = 0
+  while j < 3
+    ra = ae[0] * abs_r[j] + ae[1] * abs_r[3 + j] + ae[2] * abs_r[6 + j]
+    rb = be[j]
+    dist = t_vec.dot(bu[j]).fabs()
+    pen = ra + rb - dist
+    if pen < 0.0.to_f32
+      return ObbManifold4.zero()
+    end
+    if pen < best_pen
+      best_pen = pen
+      best_face_pen = pen
+      best_axis = bu[j]
+      best_kind = 1
+      best_j = j
+    end
+    j += 1
+  end
+
+  # 9 edge-edge cross product axes
+  i = 0
+  while i < 3
+    j = 0
+    while j < 3
+      raw = au[i].cross(bu[j])
+      len_sq = raw.length_sq()
+      if len_sq > 0.00000001.to_f32
+        axis = raw * (1.0.to_f32 / len_sq.sqrt())
+        ra = ae[0] * au[0].dot(axis).fabs() + ae[1] * au[1].dot(axis).fabs() + ae[2] * au[2].dot(axis).fabs()
+        rb = be[0] * bu[0].dot(axis).fabs() + be[1] * bu[1].dot(axis).fabs() + be[2] * bu[2].dot(axis).fabs()
+        dist = t_vec.dot(axis).fabs()
+        pen = ra + rb - dist
+        if pen < 0.0.to_f32
+          return ObbManifold4.zero()
+        end
+        if pen + 0.0001.to_f32 < best_face_pen and pen < best_pen
+          best_pen = pen
+          best_axis = axis
+          best_kind = 2
+          best_i = i
+          best_j = j
+        end
+      end
+      j += 1
+    end
+    i += 1
+  end
+
+  if best_axis.dot(t_vec) < 0.0.to_f32
+    best_axis = best_axis.neg()
+  end
+
+  if best_kind == 0
+    return obb_face_clip_points(a, b, best_i, best_axis, false, best_pen)
+  elsif best_kind == 1
+    return obb_face_clip_points(b, a, best_j, best_axis.neg(), true, best_pen)
+  end
+
+  # Edge-edge contact: find closest points between supporting edges.
+  pa = a.center
+  pb = b.center
+  k: Usize = 0
+  while k < 3
+    if k != best_i
+      sa = -1.0.to_f32
+      if au[k].dot(best_axis) > 0.0.to_f32
+        sa = 1.0.to_f32
+      end
+      pa = pa + au[k] * (sa * ae[k])
+    end
+    if k != best_j
+      sb = 1.0.to_f32
+      if bu[k].dot(best_axis) > 0.0.to_f32
+        sb = -1.0.to_f32
+      end
+      pb = pb + bu[k] * (sb * be[k])
+    end
+    k += 1
+  end
+  edge_pt = closest_points_segments(
+    pa - au[best_i] * ae[best_i],
+    pa + au[best_i] * ae[best_i],
+    pb - bu[best_j] * be[best_j],
+    pb + bu[best_j] * be[best_j]
+  )
+  out = ObbManifold4.zero()
+  out.hit = true
+  out.normal = best_axis
+  out.count = 1
+  out.points[0] = edge_pt
+  out.depths[0] = best_pen
+  out.max_depth = best_pen
+  out.avg_point = edge_pt
+  out
+end
+
+@[nogc]
+def obb_obb(a: Obb3D, b: Obb3D) -> ContactManifold
+  m = obb_obb_manifold4(a, b)
+  if !m.hit
+    return contact_miss()
+  end
+  ContactManifold.new(true, m.normal, m.max_depth, m.avg_point)
+end
+
+# ---------------------------------------------------------------------------
+# Ray Intersection Queries (@[nogc])
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def ray_aabb(r: Ray, box: Aabb) -> RayHit
+  t_min = -phys_big
+  t_max = phys_big
+  enter_axis: Usize = 0
+  enter_sign = -1.0.to_f32
+
+  axis: Usize = 0
+  while axis < 3
+    orig = vec3_at(r.origin, axis)
+    dir = vec3_at(r.dir, axis)
+    bmin = vec3_at(box.min, axis)
+    bmax = vec3_at(box.max, axis)
+
+    if dir.fabs() <= 0.00000001.to_f32
+      if orig < bmin or orig > bmax
+        return ray_hit_miss()
+      end
+    else
+      inv = 1.0.to_f32 / dir
+      t1 = (bmin - orig) * inv
+      t2 = (bmax - orig) * inv
+      s = -1.0.to_f32
+      if t1 > t2
+        tmp = t1
+        t1 = t2
+        t2 = tmp
+        s = 1.0.to_f32
+      end
+      if t1 > t_min
+        t_min = t1
+        enter_axis = axis
+        enter_sign = s
+      end
+      if t2 < t_max
+        t_max = t2
+      end
+      if t_min > t_max
+        return ray_hit_miss()
+      end
+    end
+    axis += 1
+  end
+
+  if t_max < 0.0.to_f32
+    return ray_hit_miss()
+  end
+
+  if t_min >= 0.0.to_f32
+    n = vec3_with(Vec3.zero(), enter_axis, enter_sign)
+    return RayHit.new(true, t_min, r.at(t_min), n)
+  end
+
+  # Ray origin is inside the AABB: return t = 0 with nearest exit face normal.
+  c = box.center()
+  he = box.half_extents()
+  rel = r.origin - c
+  best_d = phys_big
+  n = Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  ax_i: Usize = 0
+  while ax_i < 3
+    dist_face = (vec3_at(he, ax_i) - vec3_at(rel, ax_i).fabs()).fabs()
+    if dist_face < best_d
+      best_d = dist_face
+      sgn = -1.0.to_f32
+      if vec3_at(rel, ax_i) >= 0.0.to_f32
+        sgn = 1.0.to_f32
+      end
+      n = vec3_with(Vec3.zero(), ax_i, sgn)
+    end
+    ax_i += 1
+  end
+  RayHit.new(true, 0.0.to_f32, r.origin, n)
+end
+
+@[nogc]
+def ray_obb(r: Ray, b: Obb3D) -> RayHit
+  ax = b.axes()
+  rel = r.origin - b.center
+  lo = Vec3.new(rel.dot(ax[0]), rel.dot(ax[1]), rel.dot(ax[2]))
+  ld = Vec3.new(r.dir.dot(ax[0]), r.dir.dot(ax[1]), r.dir.dot(ax[2]))
+  lh = ray_aabb(Ray.new(lo, ld), Aabb.new(b.half_extents.neg(), b.half_extents))
+  if !lh.hit
+    return ray_hit_miss()
+  end
+  wp = b.center + ax[0] * lh.point.x + ax[1] * lh.point.y + ax[2] * lh.point.z
+  wn = (ax[0] * lh.normal.x + ax[1] * lh.normal.y + ax[2] * lh.normal.z).normalize()
+  RayHit.new(true, lh.t, wp, wn)
+end
+
+@[nogc]
+def ray_sphere(r: Ray, s: Sphere) -> RayHit
+  rad = s.radius.max(0.0.to_f32)
+  a = r.dir.dot(r.dir)
+  if a <= 0.000000000001.to_f32
+    return ray_hit_miss()
+  end
+  oc = r.origin - s.center
+  b = oc.dot(r.dir)
+  c = oc.dot(oc) - rad * rad
+  disc = b * b - a * c
+  if disc < 0.0.to_f32
+    return ray_hit_miss()
+  end
+  sq = disc.sqrt()
+  inv_a = 1.0.to_f32 / a
+  t0 = (0.0.to_f32 - b - sq) * inv_a
+  t1 = (0.0.to_f32 - b + sq) * inv_a
+  if t1 < 0.0.to_f32
+    return ray_hit_miss()
+  end
+  if t0 >= 0.0.to_f32
+    pt = r.at(t0)
+    n = vec3_safe_normalize(pt - s.center, Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+    return RayHit.new(true, t0, pt, n)
+  end
+  n = vec3_safe_normalize(oc, vec3_safe_normalize(r.dir.neg(), Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)))
+  RayHit.new(true, 0.0.to_f32, r.origin, n)
+end
+
+@[nogc]
+def ray_plane(r: Ray, p: Plane) -> RayHit
+  denom = p.normal.dot(r.dir)
+  if denom.fabs() <= 0.0000001.to_f32
+    return ray_hit_miss()
+  end
+  t = (p.dist - p.normal.dot(r.origin)) / denom
+  if t < 0.0.to_f32
+    return ray_hit_miss()
+  end
+  n = p.normal
+  if denom > 0.0.to_f32
+    n = p.normal.neg()
+  end
+  RayHit.new(true, t, r.at(t), n)
+end
+
+@[nogc]
+def ray_triangle(r: Ray, tri: Triangle) -> RayHit
+  e1 = tri.b - tri.a
+  e2 = tri.c - tri.a
+  h = r.dir.cross(e2)
+  a = e1.dot(h)
+  if a.fabs() <= 0.0000001.to_f32
+    return ray_hit_miss()
+  end
+  f = 1.0.to_f32 / a
+  s = r.origin - tri.a
+  u = f * s.dot(h)
+  if u < 0.0.to_f32 or u > 1.0.to_f32
+    return ray_hit_miss()
+  end
+  q = s.cross(e1)
+  v = f * r.dir.dot(q)
+  if v < 0.0.to_f32 or (u + v) > 1.0.to_f32
+    return ray_hit_miss()
+  end
+  t = f * e2.dot(q)
+  if t < 0.0.to_f32
+    return ray_hit_miss()
+  end
+  n = vec3_safe_normalize(e1.cross(e2), Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  if n.dot(r.dir) > 0.0.to_f32
+    n = n.neg()
+  end
+  RayHit.new(true, t, r.at(t), n)
+end
+
+# ---------------------------------------------------------------------------
+# Flat Index-Based BVH over AABBs (Zero-Leak Manual Lifetime)
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct BvhNode
+  bounds: Aabb
+  left: I32
+  right: I32
+  first: U32
+  count: U32
+end
+
+@[repr(C)]
+struct BvhRayHit
+  hit: Bool
+  item_id: U32
+  t: F32
+  point: Vec3
+  normal: Vec3
+end
+
+@[nogc]
+def bvh_ray_miss() -> BvhRayHit
+  BvhRayHit.zero()
+end
+
+struct Bvh
+  nodes: Slice[BvhNode]
+  indices: Slice[U32]
+  items: Slice[Aabb]
+  node_count: Usize
+  item_count: Usize
+  cap_nodes: Usize
+
+  @[nogc]
+  mut def destroy() -> Void
+    if @cap_nodes > 0
+      Heap.free_slice(@nodes)
+    end
+    if @item_count > 0
+      Heap.free_slice(@indices)
+      Heap.free_slice(@items)
+    end
+    z = Bvh.zero()
+    @nodes = z.nodes
+    @indices = z.indices
+    @items = z.items
+    @node_count = 0
+    @item_count = 0
+    @cap_nodes = 0
+  end
+
+  @[nogc]
+  def is_empty() -> Bool
+    @item_count == 0 or @node_count == 0
+  end
+
+  @[nogc]
+  def len() -> Usize
+    @item_count
+  end
+
+  @[nogc]
+  mut def build_range(start: Usize, end_idx: Usize) -> I32
+    idx = self.node_count
+    self.node_count += 1
+    cnt = end_idx - start
+
+    first_id = self.indices[start].to_usize
+    bounds = self.items[first_id]
+    c0 = bounds.center()
+    cmin = c0
+    cmax = c0
+
+    k = start + 1
+    while k < end_idx
+      id = self.indices[k].to_usize
+      box = self.items[id]
+      bounds = bounds.merge(box)
+      c = box.center()
+      cmin = cmin.min_comp(c)
+      cmax = cmax.max_comp(c)
+      k += 1
+    end
+
+    if cnt <= 1
+      self.nodes[idx] = BvhNode.new(bounds, -1, -1, start.to_u32, cnt.to_u32)
+      return idx.to_i32
+    end
+
+    extent = cmax - cmin
+    axis: Usize = 0
+    if extent.y > extent.x
+      axis = 1
+    end
+    if extent.z > vec3_at(extent, axis)
+      axis = 2
+    end
+
+    mid = start + cnt / 2
+    if vec3_at(extent, axis) > 0.000001.to_f32
+      split_pos = (vec3_at(cmin, axis) + vec3_at(cmax, axis)) * 0.5.to_f32
+      lo = start
+      hi = end_idx - 1
+      while lo <= hi
+        lo_c = vec3_at(self.items[self.indices[lo].to_usize].center(), axis)
+        if lo_c < split_pos
+          lo += 1
+        else
+          tmp = self.indices[lo]
+          self.indices[lo] = self.indices[hi]
+          self.indices[hi] = tmp
+          if hi == 0
+            break
+          end
+          hi -= 1
+        end
+      end
+      if lo > start and lo < end_idx
+        mid = lo
+      end
+    end
+
+    self.nodes[idx] = BvhNode.new(bounds, -1, -1, 0, 0)
+    left_id = self.build_range(start, mid)
+    right_id = self.build_range(mid, end_idx)
+    self.nodes[idx].left = left_id
+    self.nodes[idx].right = right_id
+    idx.to_i32
+  end
+
+  @[nogc]
+  mut def build(boxes: Slice[Aabb]) -> Void
+    self.destroy()
+    if boxes.len == 0
+      return
+    end
+    n = boxes.len
+    cap = n * 2
+    self.nodes = Heap.alloc_slice[BvhNode](cap)
+    self.indices = Heap.alloc_slice[U32](n)
+    self.items = Heap.alloc_slice[Aabb](n)
+    self.cap_nodes = cap
+    self.item_count = n
+    self.node_count = 0
+
+    i: Usize = 0
+    while i < n
+      self.items[i] = boxes[i]
+      self.indices[i] = i.to_u32
+      i += 1
+    end
+
+    _ = self.build_range(0, n)
+  end
+
+  @[nogc]
+  def query_aabb_into(box: Aabb, out: Slice[U32]) -> Usize
+    if self.is_empty()
+      return 0
+    end
+    found: Usize = 0
+    stack = StaticArray[I32, 64].zero()
+    sp: Usize = 0
+    stack[0] = 0
+    sp = 1
+
+    while sp > 0
+      sp -= 1
+      ni = stack[sp].to_usize
+      node = @nodes[ni]
+      if !node.bounds.intersects(box)
+        next
+      end
+      if node.left < 0
+        k: Usize = 0
+        while k < node.count.to_usize
+          item_idx = @indices[node.first.to_usize + k]
+          if @items[item_idx.to_usize].intersects(box)
+            if found < out.len
+              out[found] = item_idx
+            end
+            found += 1
+          end
+          k += 1
+        end
+      else
+        if sp < phys_bvh_stack_cap
+          stack[sp] = node.left
+          sp += 1
+        end
+        if sp < phys_bvh_stack_cap
+          stack[sp] = node.right
+          sp += 1
+        end
+      end
+    end
+    found
+  end
+
+  def query_aabb(box: Aabb) -> Array[Usize]
+    out = Array[Usize].new()
+    if self.is_empty()
+      return out
+    end
+    stack = StaticArray[I32, 64].zero()
+    stack[0] = 0
+    sp: Usize = 1
+
+    while sp > 0
+      sp -= 1
+      ni = stack[sp].to_usize
+      node = @nodes[ni]
+      if !node.bounds.intersects(box)
+        next
+      end
+      if node.left < 0
+        k: Usize = 0
+        while k < node.count.to_usize
+          item_idx = @indices[node.first.to_usize + k].to_usize
+          if @items[item_idx].intersects(box)
+            out.push(item_idx)
+          end
+          k += 1
+        end
+      else
+        if sp < phys_bvh_stack_cap
+          stack[sp] = node.left
+          sp += 1
+        end
+        if sp < phys_bvh_stack_cap
+          stack[sp] = node.right
+          sp += 1
+        end
+      end
+    end
+    out
+  end
+
+  @[nogc]
+  def raycast(r: Ray, max_t: F32) -> BvhRayHit
+    if self.is_empty()
+      return bvh_ray_miss()
+    end
+    root_hit = ray_aabb(r, @nodes[0].bounds)
+    if !root_hit.hit or root_hit.t > max_t
+      return bvh_ray_miss()
+    end
+
+    best = BvhRayHit.new(false, 0, max_t, Vec3.zero(), Vec3.zero())
+    stack = StaticArray[I32, 64].zero()
+    stack[0] = 0
+    sp: Usize = 1
+
+    while sp > 0
+      sp -= 1
+      ni = stack[sp].to_usize
+      node = @nodes[ni]
+      if node.left < 0
+        k: Usize = 0
+        while k < node.count.to_usize
+          item_idx = @indices[node.first.to_usize + k]
+          ih = ray_aabb(r, @items[item_idx.to_usize])
+          if ih.hit and ih.t <= best.t
+            if !best.hit or ih.t < best.t
+              best = BvhRayHit.new(true, item_idx, ih.t, ih.point, ih.normal)
+            end
+          end
+          k += 1
+        end
+      else
+        lh = ray_aabb(r, @nodes[node.left.to_usize].bounds)
+        rh = ray_aabb(r, @nodes[node.right.to_usize].bounds)
+        hit_l = lh.hit and lh.t <= best.t
+        hit_r = rh.hit and rh.t <= best.t
+        if hit_l and hit_r
+          # Push farther child first so nearer child is popped next.
+          if lh.t <= rh.t
+            if sp < phys_bvh_stack_cap
+              stack[sp] = node.right
+              sp += 1
+            end
+            if sp < phys_bvh_stack_cap
+              stack[sp] = node.left
+              sp += 1
+            end
+          else
+            if sp < phys_bvh_stack_cap
+              stack[sp] = node.left
+              sp += 1
+            end
+            if sp < phys_bvh_stack_cap
+              stack[sp] = node.right
+              sp += 1
+            end
+          end
+        elsif hit_l
+          if sp < phys_bvh_stack_cap
+            stack[sp] = node.left
+            sp += 1
+          end
+        elsif hit_r
+          if sp < phys_bvh_stack_cap
+            stack[sp] = node.right
+            sp += 1
+          end
+        end
+      end
+    end
+    best
+  end
+
+  def raycast_with(r: Ray, max_t: F32, leaf_hit: Fn(U32, Ray) -> RayHit) -> BvhRayHit
+    if self.is_empty()
+      return bvh_ray_miss()
+    end
+    root_hit = ray_aabb(r, @nodes[0].bounds)
+    if !root_hit.hit or root_hit.t > max_t
+      return bvh_ray_miss()
+    end
+
+    best = BvhRayHit.new(false, 0, max_t, Vec3.zero(), Vec3.zero())
+    stack = StaticArray[I32, 64].zero()
+    stack[0] = 0
+    sp: Usize = 1
+
+    while sp > 0
+      sp -= 1
+      ni = stack[sp].to_usize
+      node = @nodes[ni]
+      if node.left < 0
+        k: Usize = 0
+        while k < node.count.to_usize
+          item_idx = @indices[node.first.to_usize + k]
+          ih = leaf_hit(item_idx, r)
+          if ih.hit and ih.t <= best.t
+            if !best.hit or ih.t < best.t
+              best = BvhRayHit.new(true, item_idx, ih.t, ih.point, ih.normal)
+            end
+          end
+          k += 1
+        end
+      else
+        lh = ray_aabb(r, @nodes[node.left.to_usize].bounds)
+        rh = ray_aabb(r, @nodes[node.right.to_usize].bounds)
+        hit_l = lh.hit and lh.t <= best.t
+        hit_r = rh.hit and rh.t <= best.t
+        if hit_l and hit_r
+          if lh.t <= rh.t
+            if sp < phys_bvh_stack_cap
+              stack[sp] = node.right
+              sp += 1
+            end
+            if sp < phys_bvh_stack_cap
+              stack[sp] = node.left
+              sp += 1
+            end
+          else
+            if sp < phys_bvh_stack_cap
+              stack[sp] = node.left
+              sp += 1
+            end
+            if sp < phys_bvh_stack_cap
+              stack[sp] = node.right
+              sp += 1
+            end
+          end
+        elsif hit_l
+          if sp < phys_bvh_stack_cap
+            stack[sp] = node.left
+            sp += 1
+          end
+        elsif hit_r
+          if sp < phys_bvh_stack_cap
+            stack[sp] = node.right
+            sp += 1
+          end
+        end
+      end
+    end
+    best
+  end
+
+  @[nogc]
+  def raycast_all_into(r: Ray, max_t: F32, out: Slice[U32]) -> Usize
+    if self.is_empty()
+      return 0
+    end
+    found: Usize = 0
+    stack = StaticArray[I32, 64].zero()
+    stack[0] = 0
+    sp: Usize = 1
+
+    while sp > 0
+      sp -= 1
+      ni = stack[sp].to_usize
+      node = @nodes[ni]
+      nh = ray_aabb(r, node.bounds)
+      if !nh.hit or nh.t > max_t
+        next
+      end
+      if node.left < 0
+        k: Usize = 0
+        while k < node.count.to_usize
+          item_idx = @indices[node.first.to_usize + k]
+          ih = ray_aabb(r, @items[item_idx.to_usize])
+          if ih.hit and ih.t <= max_t
+            if found < out.len
+              out[found] = item_idx
+            end
+            found += 1
+          end
+          k += 1
+        end
+      else
+        if sp < phys_bvh_stack_cap
+          stack[sp] = node.left
+          sp += 1
+        end
+        if sp < phys_bvh_stack_cap
+          stack[sp] = node.right
+          sp += 1
+        end
+      end
+    end
+    found
+  end
+end
+
+@[nogc]
+def bvh_new() -> Bvh
+  Bvh.zero()
+end
+
+# ---------------------------------------------------------------------------
+# Sequential-Impulse 2D Rigid-Body Physics World
+# ---------------------------------------------------------------------------
+
+@[repr(U32)]
+enum Shape2DKind
+  circle = 0
+  rect = 1
+end
+
+@[repr(C)]
+struct RigidBody2D
+  pos: Vec2
+  vel: Vec2
+  force: Vec2
+  half_extents: Vec2
+  radius: F32
+  mass: F32
+  inv_mass: F32
+  restitution: F32
+  friction: F32
+  shape: Shape2DKind
+  is_static: Bool
+
+  @[nogc]
+  def bounds() -> Rect2D
+    match @shape
+    when .circle
+      r = @radius.max(0.0.to_f32)
+      ext = Vec2.new(r, r)
+      return Rect2D.new(@pos - ext, @pos + ext)
+    when .rect
+      return Rect2D.new(@pos - @half_extents, @pos + @half_extents)
+    end
+  end
+end
+
+@[nogc]
+def rigid_body_2d_circle(
+    pos: Vec2,
+    radius: F32,
+    mass: F32,
+    is_static: Bool = false,
+    restitution: F32 = 0.2.to_f32,
+    friction: F32 = 0.5.to_f32
+  ) -> RigidBody2D
+  inv_m = 0.0.to_f32
+  m = 0.0.to_f32
+  if !is_static and mass > 0.0.to_f32
+    inv_m = 1.0.to_f32 / mass
+    m = mass
+  end
+  RigidBody2D.new(
+    pos,
+    Vec2.zero(),
+    Vec2.zero(),
+    Vec2.zero(),
+    radius,
+    m,
+    inv_m,
+    restitution,
+    friction,
+    Shape2DKind.circle,
+    is_static
+  )
+end
+
+@[nogc]
+def rigid_body_2d_rect(
+    pos: Vec2,
+    half_extents: Vec2,
+    mass: F32,
+    is_static: Bool = false,
+    restitution: F32 = 0.1.to_f32,
+    friction: F32 = 0.6.to_f32
+  ) -> RigidBody2D
+  inv_m = 0.0.to_f32
+  m = 0.0.to_f32
+  if !is_static and mass > 0.0.to_f32
+    inv_m = 1.0.to_f32 / mass
+    m = mass
+  end
+  RigidBody2D.new(
+    pos,
+    Vec2.zero(),
+    Vec2.zero(),
+    half_extents,
+    0.0.to_f32,
+    m,
+    inv_m,
+    restitution,
+    friction,
+    Shape2DKind.rect,
+    is_static
+  )
+end
+
+@[nogc]
+def collide_bodies_2d(a: RigidBody2D, b: RigidBody2D) -> ContactManifold
+  match a.shape
+  when .circle
+    ca = Circle2D.new(a.pos, a.radius)
+    match b.shape
+    when .circle
+      return circle_circle(ca, Circle2D.new(b.pos, b.radius))
+    when .rect
+      return circle_rect(ca, rect2d_from_center_half_extents(b.pos, b.half_extents))
+    end
+  when .rect
+    ra = rect2d_from_center_half_extents(a.pos, a.half_extents)
+    match b.shape
+    when .circle
+      return circle_rect(Circle2D.new(b.pos, b.radius), ra).flipped()
+    when .rect
+      return rect_rect(ra, rect2d_from_center_half_extents(b.pos, b.half_extents))
+    end
+  end
+end
+
+struct ContactPair2D
+  a: Usize
+  b: Usize
+  manifold: ContactManifold
+  jn_acc: F32
+  jt_acc: F32
+  v_bias: F32
+end
+
+class PhysicsWorld2D
+  bodies: Array[RigidBody2D]
+  gravity: Vec2
+  velocity_iterations: Usize
+  position_iterations: Usize
+  baumgarte_beta: F32
+  slop: F32
+  restitution_threshold: F32
+
+  def initialize(gravity: Vec2 = Vec2.new(0.0.to_f32, -9.81.to_f32))
+    @bodies = Array[RigidBody2D].new()
+    @gravity = gravity
+    @velocity_iterations = 12
+    @position_iterations = 3
+    @baumgarte_beta = 0.25.to_f32
+    @slop = 0.002.to_f32
+    @restitution_threshold = 0.5.to_f32
+  end
+
+  def add_body(body: RigidBody2D) -> Usize
+    id = @bodies.len
+    @bodies.push(body)
+    id
+  end
+
+  def body_count() -> Usize
+    @bodies.len
+  end
+
+  def get_body(id: Usize) -> RigidBody2D
+    @bodies[id]
+  end
+
+  def set_body(id: Usize, body: RigidBody2D) -> Void
+    @bodies[id] = body
+  end
+
+  def apply_force(id: Usize, f: Vec2) -> Void
+    b = @bodies[id]
+    if !b.is_static and b.inv_mass > 0.0.to_f32
+      b.force = b.force + f
+      @bodies[id] = b
+    end
+  end
+
+  def apply_impulse(id: Usize, j: Vec2) -> Void
+    b = @bodies[id]
+    if !b.is_static and b.inv_mass > 0.0.to_f32
+      b.vel = b.vel + j * b.inv_mass
+      @bodies[id] = b
+    end
+  end
+
+  def detect_pairs() -> Array[ContactPair2D]
+    pairs = Array[ContactPair2D].new()
+    n = @bodies.len
+    i: Usize = 0
+    while i < n
+      ba = @bodies[i]
+      ra = ba.bounds()
+      j = i + 1
+      while j < n
+        bb = @bodies[j]
+        if (!ba.is_static or !bb.is_static) and ra.intersects(bb.bounds())
+          m = collide_bodies_2d(ba, bb)
+          if m.hit
+            pairs.push(ContactPair2D.new(i, j, m, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+          end
+        end
+        j += 1
+      end
+      i += 1
+    end
+    pairs
+  end
+
+  def step(dt: F32) -> Void
+    if dt <= 0.0.to_f32
+      return
+    end
+    n = @bodies.len
+
+    # 1. Integrate forces -> velocities (semi-implicit Euler).
+    i: Usize = 0
+    while i < n
+      b = @bodies[i]
+      if !b.is_static and b.inv_mass > 0.0.to_f32
+        accel = @gravity + b.force * b.inv_mass
+        b.vel = b.vel + accel * dt
+      end
+      b.force = Vec2.zero()
+      @bodies[i] = b
+      i += 1
+    end
+
+    # 2. Pair detection and precompute restitution velocity bias.
+    pairs = self.detect_pairs()
+    bi: Usize = 0
+    while bi < pairs.len
+      p = pairs[bi]
+      ba = @bodies[p.a]
+      bb = @bodies[p.b]
+      n2 = Vec2.new(p.manifold.normal.x, p.manifold.normal.y)
+      vn0 = (bb.vel - ba.vel).dot(n2)
+      if (0.0.to_f32 - vn0) > @restitution_threshold
+        p.v_bias = ba.restitution.max(bb.restitution) * vn0
+      end
+      pairs[bi] = p
+      bi += 1
+    end
+
+    # 3. Sequential-impulse velocity solver with accumulated clamped impulses.
+    iter: Usize = 0
+    while iter < @velocity_iterations
+      pi: Usize = 0
+      while pi < pairs.len
+        p = pairs[pi]
+        ba = @bodies[p.a]
+        bb = @bodies[p.b]
+        inv_sum = ba.inv_mass + bb.inv_mass
+        if inv_sum > 0.0.to_f32
+          n2 = Vec2.new(p.manifold.normal.x, p.manifold.normal.y)
+          rv = bb.vel - ba.vel
+          vn = rv.dot(n2)
+          djn = (0.0.to_f32 - (vn + p.v_bias)) / inv_sum
+          old_jn = p.jn_acc
+          p.jn_acc = (old_jn + djn).max(0.0.to_f32)
+          apply_jn = p.jn_acc - old_jn
+          j_vec = n2 * apply_jn
+          ba.vel = ba.vel - j_vec * ba.inv_mass
+          bb.vel = bb.vel + j_vec * bb.inv_mass
+
+          # Friction along contact tangent.
+          rv2 = bb.vel - ba.vel
+          t_raw = rv2 - n2 * rv2.dot(n2)
+          if t_raw.length_sq() > 0.0000000001.to_f32
+            t2 = t_raw.normalize()
+            vt = rv2.dot(t2)
+            djt = (0.0.to_f32 - vt) / inv_sum
+            mu = (ba.friction * bb.friction).sqrt()
+            max_jt = mu * p.jn_acc
+            old_jt = p.jt_acc
+            p.jt_acc = f32_clamp(old_jt + djt, 0.0.to_f32 - max_jt, max_jt)
+            apply_jt = p.jt_acc - old_jt
+            jt_vec = t2 * apply_jt
+            ba.vel = ba.vel - jt_vec * ba.inv_mass
+            bb.vel = bb.vel + jt_vec * bb.inv_mass
+          end
+
+          @bodies[p.a] = ba
+          @bodies[p.b] = bb
+          pairs[pi] = p
+        end
+        pi += 1
+      end
+      iter += 1
+    end
+
+    # 4. Integrate positions.
+    i = 0
+    while i < n
+      b = @bodies[i]
+      if !b.is_static and b.inv_mass > 0.0.to_f32
+        b.pos = b.pos + b.vel * dt
+        @bodies[i] = b
+      end
+      i += 1
+    end
+
+    # 5. Positional Baumgarte stabilization (split directly onto positions).
+    pos_it: Usize = 0
+    while pos_it < @position_iterations
+      pi: Usize = 0
+      while pi < pairs.len
+        p = pairs[pi]
+        ba = @bodies[p.a]
+        bb = @bodies[p.b]
+        inv_sum = ba.inv_mass + bb.inv_mass
+        if inv_sum > 0.0.to_f32
+          cur_m = collide_bodies_2d(ba, bb)
+          if cur_m.hit
+            pen = (cur_m.depth - @slop).max(0.0.to_f32)
+            if pen > 0.0.to_f32
+              corr = Vec2.new(cur_m.normal.x, cur_m.normal.y) * (pen * @baumgarte_beta / inv_sum)
+              if !ba.is_static
+                ba.pos = ba.pos - corr * ba.inv_mass
+              end
+              if !bb.is_static
+                bb.pos = bb.pos + corr * bb.inv_mass
+              end
+              @bodies[p.a] = ba
+              @bodies[p.b] = bb
+            end
+          end
+        end
+        pi += 1
+      end
+      pos_it += 1
+    end
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Sequential-Impulse 3D Rigid-Body Physics World (with BVH Broadphase)
+# ---------------------------------------------------------------------------
+
+@[repr(U32)]
+enum Shape3DKind
+  sphere = 0
+  box = 1
+  capsule = 2
+end
+
+@[repr(C)]
+struct RigidBody3D
+  pos: Vec3
+  vel: Vec3
+  force: Vec3
+  orientation: Quat
+  angular_vel: Vec3
+  torque: Vec3
+  half_extents: Vec3
+  radius: F32
+  half_height: F32
+  mass: F32
+  inv_mass: F32
+  inv_inertia: Vec3
+  restitution: F32
+  friction: F32
+  shape: Shape3DKind
+  is_static: Bool
+  lock_rotation: Bool
+
+  @[nogc]
+  def world_obb() -> Obb3D
+    Obb3D.new(@pos, @half_extents, @orientation)
+  end
+
+  @[nogc]
+  def world_capsule() -> Capsule3D
+    up = @orientation.rotate_vec3(Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+    Capsule3D.new(@pos - up * @half_height, @pos + up * @half_height, @radius)
+  end
+
+  @[nogc]
+  def world_aabb() -> Aabb
+    match @shape
+    when .sphere
+      r = @radius.max(0.0.to_f32)
+      ext = Vec3.new(r, r, r)
+      return Aabb.new(@pos - ext, @pos + ext)
+    when .box
+      return self.world_obb().to_aabb()
+    when .capsule
+      return self.world_capsule().to_aabb()
+    end
+  end
+end
+
+@[nogc]
+def rigid_body_3d_sphere(
+    pos: Vec3,
+    radius: F32,
+    mass: F32,
+    is_static: Bool = false,
+    restitution: F32 = 0.2.to_f32,
+    friction: F32 = 0.5.to_f32
+  ) -> RigidBody3D
+  inv_m = 0.0.to_f32
+  m = 0.0.to_f32
+  inv_i = Vec3.zero()
+  if !is_static and mass > 0.0.to_f32
+    inv_m = 1.0.to_f32 / mass
+    m = mass
+    if radius > 0.0.to_f32
+      i_val = 0.4.to_f32 * m * radius * radius
+      inv = 1.0.to_f32 / i_val
+      inv_i = Vec3.new(inv, inv, inv)
+    end
+  end
+  RigidBody3D.new(
+    pos,
+    Vec3.zero(),
+    Vec3.zero(),
+    la.quat_identity(),
+    Vec3.zero(),
+    Vec3.zero(),
+    Vec3.zero(),
+    radius,
+    0.0.to_f32,
+    m,
+    inv_m,
+    inv_i,
+    restitution,
+    friction,
+    Shape3DKind.sphere,
+    is_static,
+    false
+  )
+end
+
+@[nogc]
+def rigid_body_3d_box(
+    pos: Vec3,
+    half_extents: Vec3,
+    mass: F32,
+    is_static: Bool = false,
+    restitution: F32 = 0.1.to_f32,
+    friction: F32 = 0.6.to_f32,
+    orientation: Quat = Quat.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+  ) -> RigidBody3D
+  inv_m = 0.0.to_f32
+  m = 0.0.to_f32
+  inv_i = Vec3.zero()
+  if !is_static and mass > 0.0.to_f32
+    inv_m = 1.0.to_f32 / mass
+    m = mass
+    w = half_extents.x * 2.0.to_f32
+    h = half_extents.y * 2.0.to_f32
+    d = half_extents.z * 2.0.to_f32
+    k = m / 12.0.to_f32
+    ix = k * (h * h + d * d)
+    iy = k * (w * w + d * d)
+    iz = k * (w * w + h * h)
+    rx = 0.0.to_f32
+    ry = 0.0.to_f32
+    rz = 0.0.to_f32
+    if ix > phys_eps
+      rx = 1.0.to_f32 / ix
+    end
+    if iy > phys_eps
+      ry = 1.0.to_f32 / iy
+    end
+    if iz > phys_eps
+      rz = 1.0.to_f32 / iz
+    end
+    inv_i = Vec3.new(rx, ry, rz)
+  end
+  RigidBody3D.new(
+    pos,
+    Vec3.zero(),
+    Vec3.zero(),
+    orientation.normalize(),
+    Vec3.zero(),
+    Vec3.zero(),
+    half_extents,
+    0.0.to_f32,
+    0.0.to_f32,
+    m,
+    inv_m,
+    inv_i,
+    restitution,
+    friction,
+    Shape3DKind.box,
+    is_static,
+    false
+  )
+end
+
+@[nogc]
+def rigid_body_3d_capsule(
+    pos: Vec3,
+    radius: F32,
+    half_height: F32,
+    mass: F32,
+    is_static: Bool = false,
+    restitution: F32 = 0.2.to_f32,
+    friction: F32 = 0.5.to_f32
+  ) -> RigidBody3D
+  inv_m = 0.0.to_f32
+  m = 0.0.to_f32
+  inv_i = Vec3.zero()
+  if !is_static and mass > 0.0.to_f32
+    inv_m = 1.0.to_f32 / mass
+    m = mass
+    h = half_height * 2.0.to_f32 + radius * 2.0.to_f32
+    ixz = (m / 12.0.to_f32) * (3.0.to_f32 * radius * radius + h * h)
+    iy = 0.5.to_f32 * m * radius * radius
+    rxz = 0.0.to_f32
+    ry = 0.0.to_f32
+    if ixz > phys_eps
+      rxz = 1.0.to_f32 / ixz
+    end
+    if iy > phys_eps
+      ry = 1.0.to_f32 / iy
+    end
+    inv_i = Vec3.new(rxz, ry, rxz)
+  end
+  RigidBody3D.new(
+    pos,
+    Vec3.zero(),
+    Vec3.zero(),
+    la.quat_identity(),
+    Vec3.zero(),
+    Vec3.zero(),
+    Vec3.zero(),
+    radius,
+    half_height,
+    m,
+    inv_m,
+    inv_i,
+    restitution,
+    friction,
+    Shape3DKind.capsule,
+    is_static,
+    false
+  )
+end
+
+@[nogc]
+def body_inv_inertia_world_mul(b: RigidBody3D, v: Vec3) -> Vec3
+  if b.is_static or b.lock_rotation or b.inv_mass <= 0.0.to_f32
+    return Vec3.zero()
+  end
+  ax = b.world_obb().axes()
+  lx = v.dot(ax[0]) * b.inv_inertia.x
+  ly = v.dot(ax[1]) * b.inv_inertia.y
+  lz = v.dot(ax[2]) * b.inv_inertia.z
+  ax[0] * lx + ax[1] * ly + ax[2] * lz
+end
+
+@[nogc]
+def manifold_to_4(m: ContactManifold) -> ObbManifold4
+  out = ObbManifold4.zero()
+  if m.hit
+    out.hit = true
+    out.normal = m.normal
+    out.count = 1
+    out.points[0] = m.point
+    out.depths[0] = m.depth
+    out.max_depth = m.depth
+    out.avg_point = m.point
+  end
+  out
+end
+
+@[nogc]
+def collide_bodies_3d_manifold4(a: RigidBody3D, b: RigidBody3D) -> ObbManifold4
+  match a.shape
+  when .sphere
+    sa = Sphere.new(a.pos, a.radius)
+    match b.shape
+    when .sphere
+      return manifold_to_4(sphere_sphere(sa, Sphere.new(b.pos, b.radius)))
+    when .box
+      return manifold_to_4(sphere_obb(sa, b.world_obb()))
+    when .capsule
+      return manifold_to_4(capsule_sphere(b.world_capsule(), sa).flipped())
+    end
+  when .box
+    oa = a.world_obb()
+    match b.shape
+    when .sphere
+      return manifold_to_4(sphere_obb(Sphere.new(b.pos, b.radius), oa).flipped())
+    when .box
+      return obb_obb_manifold4(oa, b.world_obb())
+    when .capsule
+      return manifold_to_4(capsule_obb(b.world_capsule(), oa).flipped())
+    end
+  when .capsule
+    ca = a.world_capsule()
+    match b.shape
+    when .sphere
+      return manifold_to_4(capsule_sphere(ca, Sphere.new(b.pos, b.radius)))
+    when .box
+      return manifold_to_4(capsule_obb(ca, b.world_obb()))
+    when .capsule
+      cb = b.world_capsule()
+      mid = closest_points_segments(ca.a, ca.b, cb.a, cb.b)
+      pa = ca.closest_point_on_segment(mid)
+      pb = cb.closest_point_on_segment(pa)
+      pa = ca.closest_point_on_segment(pb)
+      return manifold_to_4(sphere_sphere(Sphere.new(pa, ca.radius), Sphere.new(pb, cb.radius)))
+    end
+  end
+end
+
+struct ContactPair3D
+  a: Usize
+  b: Usize
+  manifold: ContactManifold
+end
+
+struct SolverPair3D
+  a: Usize
+  b: Usize
+  m4: ObbManifold4
+  jn_acc: StaticArray[F32, 4]
+  jt1_acc: StaticArray[F32, 4]
+  jt2_acc: StaticArray[F32, 4]
+  v_bias: StaticArray[F32, 4]
+end
+
+struct WorldRayHit3D
+  hit: Bool
+  body_id: Usize
+  t: F32
+  point: Vec3
+  normal: Vec3
+end
+
+class PhysicsWorld3D
+  bodies: Array[RigidBody3D]
+  gravity: Vec3
+  velocity_iterations: Usize
+  position_iterations: Usize
+  baumgarte_beta: F32
+  slop: F32
+  restitution_threshold: F32
+  linear_damping: F32
+  angular_damping: F32
+
+  def initialize(gravity: Vec3 = Vec3.new(0.0.to_f32, -9.81.to_f32, 0.0.to_f32))
+    @bodies = Array[RigidBody3D].new()
+    @gravity = gravity
+    @velocity_iterations = 14
+    @position_iterations = 4
+    @baumgarte_beta = 0.25.to_f32
+    @slop = 0.002.to_f32
+    @restitution_threshold = 0.5.to_f32
+    @linear_damping = 0.001.to_f32
+    @angular_damping = 0.02.to_f32
+  end
+
+  def add_body(body: RigidBody3D) -> Usize
+    id = @bodies.len
+    @bodies.push(body)
+    id
+  end
+
+  def body_count() -> Usize
+    @bodies.len
+  end
+
+  def get_body(id: Usize) -> RigidBody3D
+    @bodies[id]
+  end
+
+  def set_body(id: Usize, body: RigidBody3D) -> Void
+    @bodies[id] = body
+  end
+
+  def apply_force(id: Usize, f: Vec3) -> Void
+    b = @bodies[id]
+    if !b.is_static and b.inv_mass > 0.0.to_f32
+      b.force = b.force + f
+      @bodies[id] = b
+    end
+  end
+
+  def apply_impulse(id: Usize, j: Vec3) -> Void
+    b = @bodies[id]
+    if !b.is_static and b.inv_mass > 0.0.to_f32
+      b.vel = b.vel + j * b.inv_mass
+      @bodies[id] = b
+    end
+  end
+
+  def detect_pairs_internal() -> Array[SolverPair3D]
+    pairs = Array[SolverPair3D].new()
+    n = @bodies.len
+    if n < 2
+      return pairs
+    end
+    boxes = Heap.alloc_slice[Aabb](n)
+    defer Heap.free_slice(boxes)
+    i: Usize = 0
+    while i < n
+      boxes[i] = @bodies[i].world_aabb()
+      i += 1
+    end
+
+    bvh = bvh_new()
+    defer bvh.destroy()
+    bvh.build(boxes)
+
+    cand_buf = Heap.alloc_slice[U32](n)
+    defer Heap.free_slice(cand_buf)
+
+    i = 0
+    while i < n
+      ba = @bodies[i]
+      found = bvh.query_aabb_into(boxes[i], cand_buf)
+      limit = found
+      if limit > n
+        limit = n
+      end
+      k: Usize = 0
+      while k < limit
+        j = cand_buf[k].to_usize
+        if j > i
+          bb = @bodies[j]
+          if !ba.is_static or !bb.is_static
+            m4 = collide_bodies_3d_manifold4(ba, bb)
+            if m4.hit
+              pairs.push(SolverPair3D.new(
+                  i,
+                  j,
+                  m4,
+                  StaticArray[F32, 4].zero(),
+                  StaticArray[F32, 4].zero(),
+                  StaticArray[F32, 4].zero(),
+                  StaticArray[F32, 4].zero()
+                ))
+            end
+          end
+        end
+        k += 1
+      end
+      i += 1
+    end
+    pairs
+  end
+
+  def detect_pairs() -> Array[ContactPair3D]
+    raw = self.detect_pairs_internal()
+    out = Array[ContactPair3D].new()
+    i: Usize = 0
+    while i < raw.len
+      sp = raw[i]
+      out.push(ContactPair3D.new(
+          sp.a,
+          sp.b,
+          ContactManifold.new(true, sp.m4.normal, sp.m4.max_depth, sp.m4.avg_point)
+        ))
+      i += 1
+    end
+    out
+  end
+
+  def raycast(r: Ray, max_t: F32) -> WorldRayHit3D
+    n = @bodies.len
+    if n == 0
+      return WorldRayHit3D.zero()
+    end
+    boxes = Heap.alloc_slice[Aabb](n)
+    defer Heap.free_slice(boxes)
+    i: Usize = 0
+    while i < n
+      boxes[i] = @bodies[i].world_aabb()
+      i += 1
+    end
+    bvh = bvh_new()
+    defer bvh.destroy()
+    bvh.build(boxes)
+
+    bodies_ref = @bodies
+    bh = bvh.raycast_with(r, max_t, fn(id: U32, ray_in: Ray) -> RayHit do
+        b = bodies_ref[id.to_usize]
+        match b.shape
+        when .sphere
+          return ray_sphere(ray_in, Sphere.new(b.pos, b.radius))
+        when .box
+          return ray_obb(ray_in, b.world_obb())
+        when .capsule
+          return ray_aabb(ray_in, b.world_aabb())
+        end
+      end)
+    if !bh.hit
+      return WorldRayHit3D.zero()
+    end
+    WorldRayHit3D.new(true, bh.item_id.to_usize, bh.t, bh.point, bh.normal)
+  end
+
+  def step(dt: F32) -> Void
+    if dt <= 0.0.to_f32
+      return
+    end
+    n = @bodies.len
+
+    # 1. Semi-implicit Euler force -> velocity integration.
+    lin_damp = (1.0.to_f32 - @linear_damping * dt).max(0.0.to_f32)
+    ang_damp = (1.0.to_f32 - @angular_damping * dt).max(0.0.to_f32)
+    i: Usize = 0
+    while i < n
+      b = @bodies[i]
+      if !b.is_static and b.inv_mass > 0.0.to_f32
+        accel = @gravity + b.force * b.inv_mass
+        b.vel = (b.vel + accel * dt) * lin_damp
+        if !b.lock_rotation
+          b.angular_vel = (b.angular_vel + body_inv_inertia_world_mul(b, b.torque) * dt) * ang_damp
+        end
+      end
+      b.force = Vec3.zero()
+      b.torque = Vec3.zero()
+      @bodies[i] = b
+      i += 1
+    end
+
+    # 2. BVH broadphase + narrowphase pair detection + restitution bias.
+    pairs = self.detect_pairs_internal()
+    bi: Usize = 0
+    while bi < pairs.len
+      p = pairs[bi]
+      ba = @bodies[p.a]
+      bb = @bodies[p.b]
+      n3 = p.m4.normal
+      e_max = ba.restitution.max(bb.restitution)
+      ci: Usize = 0
+      while ci < p.m4.count
+        cpt = p.m4.points[ci]
+        ra = cpt - ba.pos
+        rb = cpt - bb.pos
+        va = ba.vel + ba.angular_vel.cross(ra)
+        vb = bb.vel + bb.angular_vel.cross(rb)
+        vn0 = (vb - va).dot(n3)
+        if (0.0.to_f32 - vn0) > @restitution_threshold
+          p.v_bias[ci] = e_max * vn0
+        end
+        ci += 1
+      end
+      pairs[bi] = p
+      bi += 1
+    end
+
+    # 3. Sequential-impulse velocity solver across contact points.
+    iter: Usize = 0
+    while iter < @velocity_iterations
+      pi: Usize = 0
+      while pi < pairs.len
+        p = pairs[pi]
+        ba = @bodies[p.a]
+        bb = @bodies[p.b]
+        n3 = p.m4.normal
+        # Construct orthonormal tangent frame (t1, t2).
+        ref_t = Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+        if n3.x.fabs() < 0.9.to_f32
+          ref_t = Vec3.new(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+        end
+        t1 = n3.cross(ref_t).normalize()
+        t2 = n3.cross(t1).normalize()
+
+        mu = (ba.friction * bb.friction).sqrt()
+
+        ci: Usize = 0
+        while ci < p.m4.count
+          cpt = p.m4.points[ci]
+          ra = cpt - ba.pos
+          rb = cpt - bb.pos
+
+          va = ba.vel + ba.angular_vel.cross(ra)
+          vb = bb.vel + bb.angular_vel.cross(rb)
+          rv = vb - va
+          vn = rv.dot(n3)
+
+          ra_x_n = ra.cross(n3)
+          rb_x_n = rb.cross(n3)
+          k_norm = ba.inv_mass + bb.inv_mass + \
+            body_inv_inertia_world_mul(ba, ra_x_n).cross(ra).dot(n3) + \
+            body_inv_inertia_world_mul(bb, rb_x_n).cross(rb).dot(n3)
+
+          if k_norm > phys_eps
+            djn = (0.0.to_f32 - (vn + p.v_bias[ci])) / k_norm
+            old_jn = p.jn_acc[ci]
+            p.jn_acc[ci] = (old_jn + djn).max(0.0.to_f32)
+            apply_jn = p.jn_acc[ci] - old_jn
+            jn_vec = n3 * apply_jn
+            ba.vel = ba.vel - jn_vec * ba.inv_mass
+            bb.vel = bb.vel + jn_vec * bb.inv_mass
+            if !ba.lock_rotation
+              ba.angular_vel = ba.angular_vel - body_inv_inertia_world_mul(ba, ra.cross(jn_vec))
+            end
+            if !bb.lock_rotation
+              bb.angular_vel = bb.angular_vel + body_inv_inertia_world_mul(bb, rb.cross(jn_vec))
+            end
+
+            # Friction tangent 1
+            va = ba.vel + ba.angular_vel.cross(ra)
+            vb = bb.vel + bb.angular_vel.cross(rb)
+            rv = vb - va
+            ra_x_t1 = ra.cross(t1)
+            rb_x_t1 = rb.cross(t1)
+            k_t1 = ba.inv_mass + bb.inv_mass + \
+              body_inv_inertia_world_mul(ba, ra_x_t1).cross(ra).dot(t1) + \
+              body_inv_inertia_world_mul(bb, rb_x_t1).cross(rb).dot(t1)
+            max_jt = mu * p.jn_acc[ci]
+            if k_t1 > phys_eps
+              djt1 = (0.0.to_f32 - rv.dot(t1)) / k_t1
+              old_t1 = p.jt1_acc[ci]
+              p.jt1_acc[ci] = f32_clamp(old_t1 + djt1, 0.0.to_f32 - max_jt, max_jt)
+              apply_t1 = p.jt1_acc[ci] - old_t1
+              jt1_vec = t1 * apply_t1
+              ba.vel = ba.vel - jt1_vec * ba.inv_mass
+              bb.vel = bb.vel + jt1_vec * bb.inv_mass
+              if !ba.lock_rotation
+                ba.angular_vel = ba.angular_vel - body_inv_inertia_world_mul(ba, ra.cross(jt1_vec))
+              end
+              if !bb.lock_rotation
+                bb.angular_vel = bb.angular_vel + body_inv_inertia_world_mul(bb, rb.cross(jt1_vec))
+              end
+            end
+
+            # Friction tangent 2
+            va = ba.vel + ba.angular_vel.cross(ra)
+            vb = bb.vel + bb.angular_vel.cross(rb)
+            rv = vb - va
+            ra_x_t2 = ra.cross(t2)
+            rb_x_t2 = rb.cross(t2)
+            k_t2 = ba.inv_mass + bb.inv_mass + \
+              body_inv_inertia_world_mul(ba, ra_x_t2).cross(ra).dot(t2) + \
+              body_inv_inertia_world_mul(bb, rb_x_t2).cross(rb).dot(t2)
+            if k_t2 > phys_eps
+              djt2 = (0.0.to_f32 - rv.dot(t2)) / k_t2
+              old_t2 = p.jt2_acc[ci]
+              p.jt2_acc[ci] = f32_clamp(old_t2 + djt2, 0.0.to_f32 - max_jt, max_jt)
+              apply_t2 = p.jt2_acc[ci] - old_t2
+              jt2_vec = t2 * apply_t2
+              ba.vel = ba.vel - jt2_vec * ba.inv_mass
+              bb.vel = bb.vel + jt2_vec * bb.inv_mass
+              if !ba.lock_rotation
+                ba.angular_vel = ba.angular_vel - body_inv_inertia_world_mul(ba, ra.cross(jt2_vec))
+              end
+              if !bb.lock_rotation
+                bb.angular_vel = bb.angular_vel + body_inv_inertia_world_mul(bb, rb.cross(jt2_vec))
+              end
+            end
+          end
+
+          ci += 1
+        end
+
+        @bodies[p.a] = ba
+        @bodies[p.b] = bb
+        pairs[pi] = p
+        pi += 1
+      end
+      iter += 1
+    end
+
+    # 4. Integrate positions and orientations.
+    i = 0
+    while i < n
+      b = @bodies[i]
+      if !b.is_static and b.inv_mass > 0.0.to_f32
+        b.pos = b.pos + b.vel * dt
+        if !b.lock_rotation and b.angular_vel.length_sq() > 0.000000000001.to_f32
+          half_dt = 0.5.to_f32 * dt
+          wq = Quat.new(b.angular_vel.x * half_dt, b.angular_vel.y * half_dt, b.angular_vel.z * half_dt, 0.0.to_f32)
+          dq = wq * b.orientation
+          b.orientation = Quat.new(
+            b.orientation.x + dq.x,
+            b.orientation.y + dq.y,
+            b.orientation.z + dq.z,
+            b.orientation.w + dq.w
+          ).normalize()
+        end
+        @bodies[i] = b
+      end
+      i += 1
+    end
+
+    # 5. Positional Baumgarte stabilization.
+    pos_it: Usize = 0
+    while pos_it < @position_iterations
+      pi: Usize = 0
+      while pi < pairs.len
+        p = pairs[pi]
+        ba = @bodies[p.a]
+        bb = @bodies[p.b]
+        inv_sum = ba.inv_mass + bb.inv_mass
+        if inv_sum > 0.0.to_f32
+          cur = collide_bodies_3d_manifold4(ba, bb)
+          if cur.hit
+            pen = (cur.max_depth - @slop).max(0.0.to_f32)
+            if pen > 0.0.to_f32
+              corr = cur.normal * (pen * @baumgarte_beta / inv_sum)
+              if !ba.is_static
+                ba.pos = ba.pos - corr * ba.inv_mass
+              end
+              if !bb.is_static
+                bb.pos = bb.pos + corr * bb.inv_mass
+              end
+              @bodies[p.a] = ba
+              @bodies[p.b] = bb
+            end
+          end
+        end
+        pi += 1
+      end
+      pos_it += 1
+    end
+  end
+end

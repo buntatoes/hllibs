@@ -1,0 +1,497 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit, collision, BVH, raycast, and simulation tests for hl_physics.
+
+import "std/test" as t
+import "std/math" as math
+import "hl_linalg" as la
+import "lib" as phys
+
+def near_f32(a: F32, b: F32, eps: F32) -> Bool
+  (a - b).fabs() <= eps
+end
+
+def sort_usize(arr: Array[Usize]) -> Void
+  i: Usize = 0
+  while i < arr.len
+    j = i + 1
+    while j < arr.len
+      if arr[j] < arr[i]
+        tmp = arr[i]
+        arr[i] = arr[j]
+        arr[j] = tmp
+      end
+      j += 1
+    end
+    i += 1
+  end
+end
+
+def test_shapes_and_constructors() -> Void
+  c = phys.circle2d(la.vec2(1.0.to_f32, 2.0.to_f32), 3.0.to_f32)
+  t.assert(c.contains(la.vec2(3.0.to_f32, 2.0.to_f32)), "Circle2D contains point")
+  t.assert(!c.contains(la.vec2(4.5.to_f32, 2.0.to_f32)), "Circle2D excludes outside")
+  t.assert(c.bounds_min().approx_eq(la.vec2(-2.0.to_f32, -1.0.to_f32), 0.0001.to_f32), "Circle2D bounds_min")
+
+  r = phys.rect2d_from_xywh(1.0.to_f32, 2.0.to_f32, 4.0.to_f32, 6.0.to_f32)
+  t.assert(r.center().approx_eq(la.vec2(3.0.to_f32, 5.0.to_f32), 0.0001.to_f32), "Rect2D center")
+  t.assert(r.half_extents().approx_eq(la.vec2(2.0.to_f32, 3.0.to_f32), 0.0001.to_f32), "Rect2D half_extents")
+  t.assert(r.contains(la.vec2(2.0.to_f32, 4.0.to_f32)), "Rect2D contains interior")
+  t.assert(!r.contains(la.vec2(6.0.to_f32, 4.0.to_f32)), "Rect2D excludes outside")
+
+  s = phys.sphere(la.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 2.0.to_f32)
+  t.assert(s.contains(la.vec3(0.0.to_f32, 3.0.to_f32, 0.0.to_f32)), "Sphere contains boundary")
+  t.assert(!s.contains(la.vec3(0.0.to_f32, 3.1.to_f32, 0.0.to_f32)), "Sphere excludes outside")
+  t.assert(s.to_aabb().min.approx_eq(la.vec3(-2.0.to_f32, -1.0.to_f32, -2.0.to_f32), 0.0001.to_f32), "Sphere to_aabb")
+
+  cap = phys.capsule3d(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 4.0.to_f32, 0.0.to_f32), 1.0.to_f32)
+  t.assert(cap.closest_point_on_segment(la.vec3(5.0.to_f32, 2.0.to_f32, 0.0.to_f32)).approx_eq(la.vec3(0.0.to_f32, 2.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "Capsule3D closest point")
+
+  pl = phys.plane_from_point_normal(la.vec3(0.0.to_f32, 2.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 5.0.to_f32, 0.0.to_f32))
+  t.assert(near_f32(pl.signed_distance(la.vec3(3.0.to_f32, 5.0.to_f32, -1.0.to_f32)), 3.0.to_f32, 0.0001.to_f32), "Plane signed_distance")
+  t.assert(pl.closest_point(la.vec3(3.0.to_f32, 5.0.to_f32, -1.0.to_f32)).approx_eq(la.vec3(3.0.to_f32, 2.0.to_f32, -1.0.to_f32), 0.0001.to_f32), "Plane closest_point")
+
+  tri = phys.triangle(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  t.assert(tri.normal().approx_eq(la.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "Triangle normal")
+
+  q = la.quat_from_axis_angle(la.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), (math.half_pi * 0.5).to_f32)
+  obb = phys.obb3d(la.vec3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32), la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32), q)
+  t.assert(obb.contains(la.vec3(1.0.to_f32, 2.5.to_f32, 3.0.to_f32)), "Obb3D contains interior")
+end
+
+def test_overlap_and_contact_queries() -> Void
+  # 2D circle-circle
+  c1 = phys.circle2d(la.vec2(0.0.to_f32, 0.0.to_f32), 2.0.to_f32)
+  c2 = phys.circle2d(la.vec2(3.0.to_f32, 0.0.to_f32), 2.0.to_f32)
+  c3 = phys.circle2d(la.vec2(5.0.to_f32, 0.0.to_f32), 2.0.to_f32)
+  mc = phys.circle_circle(c1, c2)
+  t.assert(mc.hit, "circle_circle hit")
+  t.assert(near_f32(mc.depth, 1.0.to_f32, 0.0001.to_f32), "circle_circle depth == 1")
+  t.assert(mc.normal.approx_eq(la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "circle_circle normal A->B")
+  t.assert(!phys.circle_circle(c1, c3).hit, "circle_circle separated miss")
+
+  # 2D circle-rect (outside & inside center continuity)
+  rect = phys.rect2d_from_center_half_extents(la.vec2(0.0.to_f32, 0.0.to_f32), la.vec2(4.0.to_f32, 1.0.to_f32))
+  c_above = phys.circle2d(la.vec2(0.0.to_f32, 1.5.to_f32), 1.0.to_f32)
+  mcr = phys.circle_rect(c_above, rect)
+  t.assert(mcr.hit, "circle_rect outside hit")
+  t.assert(near_f32(mcr.depth, 0.5.to_f32, 0.0001.to_f32), "circle_rect outside depth")
+  t.assert(mcr.normal.approx_eq(la.vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "circle_rect outside normal points A->B")
+
+  c_inside = phys.circle2d(la.vec2(0.0.to_f32, 0.8.to_f32), 1.0.to_f32)
+  mcr_in = phys.circle_rect(c_inside, rect)
+  t.assert(mcr_in.hit, "circle_rect inside hit")
+  t.assert(near_f32(mcr_in.depth, 1.2.to_f32, 0.0001.to_f32), "circle_rect inside depth == 1.2")
+  t.assert(mcr_in.normal.approx_eq(la.vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "circle_rect inside normal continuous")
+
+  # 3D AABB-AABB
+  b1 = la.aabb_new(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(2.0.to_f32, 2.0.to_f32, 2.0.to_f32))
+  b2 = la.aabb_new(la.vec3(0.5.to_f32, 1.5.to_f32, 0.2.to_f32), la.vec3(2.5.to_f32, 3.5.to_f32, 2.2.to_f32))
+  mab = phys.aabb_aabb(b1, b2)
+  t.assert(mab.hit, "aabb_aabb hit")
+  t.assert(near_f32(mab.depth, 0.5.to_f32, 0.0001.to_f32), "aabb_aabb min depth along Y")
+  t.assert(mab.normal.approx_eq(la.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "aabb_aabb normal A->B")
+  t.assert(!phys.aabb_aabb(b1, la.aabb_new(la.vec3(2.5.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(4.0.to_f32, 2.0.to_f32, 2.0.to_f32))).hit, "aabb_aabb separated")
+
+  # 3D sphere-sphere & sphere-aabb
+  s1 = phys.sphere(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 1.5.to_f32)
+  s2 = phys.sphere(la.vec3(0.0.to_f32, 2.0.to_f32, 0.0.to_f32), 1.0.to_f32)
+  mss = phys.sphere_sphere(s1, s2)
+  t.assert(mss.hit and near_f32(mss.depth, 0.5.to_f32, 0.0001.to_f32), "sphere_sphere depth")
+  t.assert(mss.normal.approx_eq(la.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "sphere_sphere normal")
+
+  msa = phys.sphere_aabb(phys.sphere(la.vec3(1.0.to_f32, 2.75.to_f32, 1.0.to_f32), 1.0.to_f32), b1)
+  t.assert(msa.hit and near_f32(msa.depth, 0.25.to_f32, 0.0001.to_f32), "sphere_aabb outside depth")
+  t.assert(msa.normal.approx_eq(la.vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "sphere_aabb normal A->B")
+
+  # Capsule-sphere
+  cap = phys.capsule3d(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 4.0.to_f32, 0.0.to_f32), 0.5.to_f32)
+  mcs = phys.capsule_sphere(cap, phys.sphere(la.vec3(1.0.to_f32, 2.0.to_f32, 0.0.to_f32), 1.0.to_f32))
+  t.assert(mcs.hit and near_f32(mcs.depth, 0.5.to_f32, 0.0001.to_f32), "capsule_sphere shaft hit")
+  t.assert(mcs.normal.approx_eq(la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "capsule_sphere normal")
+  t.assert(!phys.capsule_sphere(cap, phys.sphere(la.vec3(3.0.to_f32, 2.0.to_f32, 0.0.to_f32), 1.0.to_f32)).hit, "capsule_sphere miss")
+end
+
+def test_obb_sat_15_axis() -> Void
+  # 1. Two 45-deg rotated boxes separated along local axis where world AABBs overlap.
+  q45 = la.quat_from_axis_angle(la.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), (math.pi * 0.25).to_f32)
+  inv_sqrt2 = (1.0 / 2.0.sqrt()).to_f32
+  # Half-extent along rotated X is 1.0; separation along (1, 1, 0)/sqrt(2) of 2.2 > 2.0
+  oa = phys.obb3d(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(1.0.to_f32, 3.0.to_f32, 1.0.to_f32), q45)
+  ob = phys.obb3d(la.vec3(2.2.to_f32 * inv_sqrt2, 2.2.to_f32 * inv_sqrt2, 0.0.to_f32), la.vec3(1.0.to_f32, 3.0.to_f32, 1.0.to_f32), q45)
+  t.assert(oa.to_aabb().intersects(ob.to_aabb()), "world AABBs overlap")
+  t.assert(!phys.obb_obb(oa, ob).hit, "SAT rejects rotated OBBs separated along local face axis")
+
+  # 2. Bring ob closer so penetration along local axis is 0.4.
+  ob2 = phys.obb3d(la.vec3(1.6.to_f32 * inv_sqrt2, 1.6.to_f32 * inv_sqrt2, 0.0.to_f32), la.vec3(1.0.to_f32, 3.0.to_f32, 1.0.to_f32), q45)
+  m_rot = phys.obb_obb(oa, ob2)
+  t.assert(m_rot.hit, "rotated OBBs hit")
+  t.assert(near_f32(m_rot.depth, 0.4.to_f32, 0.001.to_f32), "rotated OBB depth == 0.4")
+  t.assert(m_rot.normal.approx_eq(la.vec3(inv_sqrt2, inv_sqrt2, 0.0.to_f32), 0.001.to_f32), "rotated OBB normal along separating axis")
+
+  # 3. Crossed bars testing edge-edge SAT cross-product axes (au[i] x bu[j]).
+  # Bar A rotated 45 deg around X, Bar B rotated -45 deg around X, offset in Y.
+  # Wait: cross two boxes pitched 45 deg around X and Y? Even simpler:
+  # Box A rotated 45 deg around Z (thin along rotated X, long along rotated Y),
+  # Box B rotated 45 deg around Y (edges cross in X-Y-Z).
+  # Let's construct two identical boxes pitched around X by 45 deg and -45 deg? No,
+  # rotate A by 45 deg around X (edges along X, (0,1,1)/sqrt2, (0,-1,1)/sqrt2)
+  # and B by 45 deg around Z (edges along (1,1,0)/sqrt2, (-1,1,0)/sqrt2, Z)
+  # Wait: test classic edge-edge case: two rotated boxes tilted 45 deg around Y and X?
+  # Even cleaner: two identical long bars (10, 1, 1) and (1, 1, 10) rotated 45 deg around Z and X
+  # touching edge-to-edge along Y, offset by 1.8 in Y -> face projections on Y > edge-edge!
+  # Let's verify: Box A has half_extents (5, 1, 1) rotated 45 deg around X:
+  #   radius along Y is |au1.y|*1 + |au2.y|*1 = sqrt(2) = 1.4142
+  # Box B has half_extents (1, 1, 5) rotated 45 deg around Z:
+  #   radius along Y is |bu0.y|*1 + |bu1.y|*1 = sqrt(2) = 1.4142
+  # If center B = (0, 2.5, 0): on face axis Y, dist = 2.5 <= 2.8284!
+  # Wait: on edge-edge cross axis au[0] x bu[2] = X x Z = -Y! That aligns with Y too (ra=1.414, rb=1.414).
+  # What if Box A is (5, 1, 1) rotated 45 deg around X, Box B is (1, 5, 1) rotated 45 deg around Z?
+  # Let's test edge-edge separation directly: Box A rotated 45 deg around X,
+  # Box B rotated 45 deg around Z, placed at an offset where ONLY a cross axis separates!
+  qx = la.quat_from_axis_angle(la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), (math.pi * 0.25).to_f32)
+  qz = la.quat_from_axis_angle(la.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), (math.pi * 0.25).to_f32)
+  # Box A: long along local X (ext=5), thin in Y,Z (ext=0.5). Rotated 45 deg around X -> rotated diamond in YZ.
+  # Box B: long along local Z (ext=5), thin in X,Y (ext=0.5). Rotated 45 deg around Z -> rotated diamond in XY.
+  # Closest edge of A runs along X at (0, +sqrt(0.5), 0); closest edge of B runs along Z at (0, -sqrt(0.5), 0).
+  # Wait: if A is at origin, B is at (0, 1.2, 0):
+  # Along Y: A extent = 0.5*sqrt(2) = 0.7071, B extent = 0.5*sqrt(2) = 0.7071 -> sum = 1.4142 -> overlaps in Y!
+  # Wait: what about edge-edge separating axis when A is long along (1, 0, 1) and B is long along (1, 0, -1)?
+  # If A is rotated 45 deg around Y (`au0 = (1,0,-1)/s2, au2 = (1,0,1)/s2`, extents (4, 1, 0.5))
+  # and B is rotated 45 deg around Y + 45 deg around X?
+  # Let's verify exact 15-axis edge-edge separation with A=(4,1,0.5) rot X(45) and B=(0.5,1,4) rot Z(45) offset along cross axis:
+  bar_a = phys.obb3d(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(4.0.to_f32, 0.5.to_f32, 0.5.to_f32), qx)
+  bar_b = phys.obb3d(la.vec3(0.0.to_f32, 1.2.to_f32, 0.0.to_f32), la.vec3(0.5.to_f32, 0.5.to_f32, 4.0.to_f32), qz)
+  m_edge = phys.obb_obb(bar_a, bar_b)
+  t.assert(m_edge.hit, "crossed bars edge-edge hit")
+  t.assert(near_f32(m_edge.depth, (2.0.to_f32 * inv_sqrt2) - 1.2.to_f32, 0.002.to_f32), "crossed bars exact edge-edge depth")
+  t.assert(m_edge.normal.approx_eq(la.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.002.to_f32), "crossed bars edge-edge normal")
+
+  # 4. Skewed long bars where ALL 6 face axes overlap and ONLY au[0] x bu[1] separates.
+  inv_sqrt3 = (1.0 / 3.0.sqrt()).to_f32
+  sep_axis = la.vec3(inv_sqrt3, 0.0.to_f32 - inv_sqrt3, inv_sqrt3)
+  skew_a = phys.obb3d(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(4.0.to_f32, 0.5.to_f32, 0.5.to_f32), qz)
+  skew_b = phys.obb3d(sep_axis * 1.5.to_f32, la.vec3(0.5.to_f32, 4.0.to_f32, 0.5.to_f32), qx)
+  t.assert(!phys.obb_obb(skew_a, skew_b).hit, "SAT rejects skewed bars separated only on edge-edge cross axis")
+
+  skew_b_hit = phys.obb3d(sep_axis * 1.2.to_f32, la.vec3(0.5.to_f32, 4.0.to_f32, 0.5.to_f32), qx)
+  m_skew = phys.obb_obb(skew_a, skew_b_hit)
+  t.assert(m_skew.hit, "skewed bars closer along cross axis hit")
+  t.assert(m_skew.normal.approx_eq(sep_axis, 0.01.to_f32), "skewed bars normal aligns with cross axis")
+end
+
+def test_ray_intersections() -> Void
+  box = la.aabb_new(la.vec3(-1.0.to_f32, -1.0.to_f32, -1.0.to_f32), la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32))
+  r_hit = phys.ray(la.vec3(-5.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  ha = phys.ray_aabb(r_hit, box)
+  t.assert(ha.hit and near_f32(ha.t, 4.0.to_f32, 0.0001.to_f32), "ray_aabb t == 4")
+  t.assert(ha.normal.approx_eq(la.vec3(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "ray_aabb normal")
+  t.assert(ha.point.approx_eq(la.vec3(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "ray_aabb point")
+  t.assert(!phys.ray_aabb(phys.ray(la.vec3(-5.0.to_f32, 2.0.to_f32, 0.0.to_f32), la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)), box).hit, "ray_aabb parallel miss")
+  t.assert(!phys.ray_aabb(phys.ray(la.vec3(5.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)), box).hit, "ray_aabb behind miss")
+  ha_in = phys.ray_aabb(phys.ray(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)), box)
+  t.assert(ha_in.hit and near_f32(ha_in.t, 0.0.to_f32, 0.0001.to_f32), "ray_aabb origin inside hits at t=0")
+
+  sp = phys.sphere(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 2.0.to_f32)
+  hs = phys.ray_sphere(phys.ray(la.vec3(0.0.to_f32, 0.0.to_f32, 5.0.to_f32), la.vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)), sp)
+  t.assert(hs.hit and near_f32(hs.t, 3.0.to_f32, 0.0001.to_f32), "ray_sphere t == 3")
+  t.assert(hs.normal.approx_eq(la.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), 0.0001.to_f32), "ray_sphere normal")
+  t.assert(!phys.ray_sphere(phys.ray(la.vec3(3.0.to_f32, 0.0.to_f32, 5.0.to_f32), la.vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)), sp).hit, "ray_sphere miss")
+
+  pl = phys.plane_from_point_normal(la.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  hp = phys.ray_plane(phys.ray(la.vec3(2.0.to_f32, 5.0.to_f32, -3.0.to_f32), la.vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32)), pl)
+  t.assert(hp.hit and near_f32(hp.t, 4.0.to_f32, 0.0001.to_f32), "ray_plane hit t == 4")
+  t.assert(hp.point.approx_eq(la.vec3(2.0.to_f32, 1.0.to_f32, -3.0.to_f32), 0.0001.to_f32), "ray_plane hit point")
+  t.assert(!phys.ray_plane(phys.ray(la.vec3(0.0.to_f32, 5.0.to_f32, 0.0.to_f32), la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)), pl).hit, "ray_plane parallel miss")
+
+  tri = phys.triangle(la.vec3(-1.0.to_f32, 0.0.to_f32, -1.0.to_f32), la.vec3(2.0.to_f32, 0.0.to_f32, -1.0.to_f32), la.vec3(-1.0.to_f32, 0.0.to_f32, 2.0.to_f32))
+  ht = phys.ray_triangle(phys.ray(la.vec3(0.0.to_f32, 3.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32)), tri)
+  t.assert(ht.hit and near_f32(ht.t, 3.0.to_f32, 0.0001.to_f32), "ray_triangle Moller-Trumbore hit")
+  t.assert(ht.point.approx_eq(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "ray_triangle hit point")
+  t.assert(ht.normal.approx_eq(la.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "ray_triangle normal opposes ray")
+  t.assert(!phys.ray_triangle(phys.ray(la.vec3(2.0.to_f32, 3.0.to_f32, 2.0.to_f32), la.vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32)), tri).hit, "ray_triangle miss outside")
+  t.assert(!phys.ray_triangle(phys.ray(la.vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32)), tri).hit, "ray_triangle behind origin")
+
+  # ray_obb + sphere_obb + capsule_obb
+  q90_y = la.quat_from_axis_angle(la.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), (math.pi * 0.25).to_f32)
+  robb = phys.obb3d(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(1.0.to_f32, 1.0.to_f32, 2.0.to_f32), q90_y)
+  h_obb = phys.ray_obb(phys.ray(la.vec3(-5.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)), robb)
+  t.assert(h_obb.hit and h_obb.t > 0.0.to_f32, "ray_obb rotated hit")
+  t.assert(phys.sphere_obb(phys.sphere(la.vec3(0.0.to_f32, 1.5.to_f32, 0.0.to_f32), 1.0.to_f32), robb).hit, "sphere_obb hit")
+  t.assert(phys.capsule_obb(phys.capsule3d(la.vec3(0.0.to_f32, 1.4.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 3.0.to_f32, 0.0.to_f32), 0.6.to_f32), robb).hit, "capsule_obb hit")
+end
+
+def test_bvh_matches_bruteforce_and_zero_leak() -> Void
+  bvh = phys.bvh_new()
+  defer bvh.destroy()
+
+  t.assert(bvh.is_empty(), "new BVH is empty")
+  empty_q = bvh.query_aabb(la.aabb_new(la.vec3(-1.0.to_f32, -1.0.to_f32, -1.0.to_f32), la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32)))
+  t.assert_eq_i64(empty_q.len.to_i64, 0, "empty BVH query returns 0")
+  t.assert(!bvh.raycast(phys.ray(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)), 100.0.to_f32).hit, "empty BVH raycast miss")
+
+  # Build 216 boxes in a 6x6x6 grid, rebuild once to verify clean free of prior buffers.
+  n: Usize = 216
+  boxes = Heap.alloc_slice[Aabb](n)
+  defer Heap.free_slice(boxes)
+
+  idx: Usize = 0
+  gx: Usize = 0
+  while gx < 6
+    gy: Usize = 0
+    while gy < 6
+      gz: Usize = 0
+      while gz < 6
+        cx = (gx.to_f32) * 3.0.to_f32
+        cy = (gy.to_f32) * 3.0.to_f32
+        cz = (gz.to_f32) * 3.0.to_f32
+        boxes[idx] = la.aabb_from_center_half_extents(la.vec3(cx, cy, cz), la.vec3(0.75.to_f32, 0.75.to_f32, 0.75.to_f32))
+        idx += 1
+        gz += 1
+      end
+      gy += 1
+    end
+    gx += 1
+  end
+
+  bvh.build(boxes.slice(0, 16))
+  bvh.build(boxes)
+  t.assert_eq_i64(bvh.len().to_i64, n.to_i64, "BVH item_count == 216")
+
+  # Compare BVH AABB queries against brute-force across multiple windows.
+  queries = [
+    la.aabb_new(la.vec3(-1.0.to_f32, -1.0.to_f32, -1.0.to_f32), la.vec3(4.0.to_f32, 4.0.to_f32, 4.0.to_f32)),
+    la.aabb_new(la.vec3(5.0.to_f32, 2.0.to_f32, 8.0.to_f32), la.vec3(13.0.to_f32, 10.0.to_f32, 16.0.to_f32)),
+    la.aabb_new(la.vec3(100.0.to_f32, 100.0.to_f32, 100.0.to_f32), la.vec3(102.0.to_f32, 102.0.to_f32, 102.0.to_f32))
+  ]
+
+  out_buf = Heap.alloc_slice[U32](n)
+  defer Heap.free_slice(out_buf)
+
+  qi: Usize = 0
+  while qi < queries.len
+    qb = queries[qi]
+    bvh_hits = bvh.query_aabb(qb)
+    into_cnt = bvh.query_aabb_into(qb, out_buf)
+    t.assert_eq_i64(into_cnt.to_i64, bvh_hits.len.to_i64, "query_aabb_into count matches query_aabb")
+
+    brute = Array[Usize].new()
+    bi: Usize = 0
+    while bi < n
+      if boxes[bi].intersects(qb)
+        brute.push(bi)
+      end
+      bi += 1
+    end
+
+    sort_usize(bvh_hits)
+    sort_usize(brute)
+    t.assert_eq_i64(bvh_hits.len.to_i64, brute.len.to_i64, "BVH query hit count matches brute force")
+    k: Usize = 0
+    while k < brute.len
+      t.assert_eq_i64(bvh_hits[k].to_i64, brute[k].to_i64, "BVH hit index matches brute force")
+      k += 1
+    end
+    qi += 1
+  end
+
+  # Compare BVH raycast against brute-force closest ray_aabb across rays.
+  rays = [
+    phys.ray(la.vec3(-5.0.to_f32, 3.0.to_f32, 6.0.to_f32), la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)),
+    phys.ray(la.vec3(9.0.to_f32, 20.0.to_f32, 9.0.to_f32), la.vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32)),
+    phys.ray(la.vec3(-5.0.to_f32, -5.0.to_f32, -5.0.to_f32), la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32).normalize()),
+    phys.ray(la.vec3(-5.0.to_f32, 1.5.to_f32, 1.5.to_f32), la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  ]
+
+  ri: Usize = 0
+  while ri < rays.len
+    r = rays[ri]
+    bh = bvh.raycast(r, 1000.0.to_f32)
+    best_t = 1000.0.to_f32
+    best_hit = false
+    best_id: Usize = 0
+    all_brute: Usize = 0
+    bi: Usize = 0
+    while bi < n
+      rh = phys.ray_aabb(r, boxes[bi])
+      if rh.hit and rh.t <= 1000.0.to_f32
+        all_brute += 1
+        if !best_hit or rh.t < best_t
+          best_hit = true
+          best_t = rh.t
+          best_id = bi
+        end
+      end
+      bi += 1
+    end
+    t.assert_eq_bool(bh.hit, best_hit, "BVH raycast hit matches brute force")
+    if best_hit
+      t.assert_eq_i64(bh.item_id.to_i64, best_id.to_i64, "BVH raycast item_id matches brute force")
+      t.assert(near_f32(bh.t, best_t, 0.0001.to_f32), "BVH raycast t matches brute force")
+    end
+    all_bvh = bvh.raycast_all_into(r, 1000.0.to_f32, out_buf)
+    t.assert_eq_i64(all_bvh.to_i64, all_brute.to_i64, "BVH raycast_all_into count matches brute force")
+    ri += 1
+  end
+
+  # Verify idempotent destroy
+  bvh.destroy()
+  bvh.destroy()
+  t.assert(bvh.is_empty(), "destroyed BVH is empty")
+end
+
+def test_physics_world_2d_fall_bounce_friction_stack() -> Void
+  # 1. Gravity free-fall semi-implicit Euler verification
+  w_fall = phys.PhysicsWorld2D.new(la.vec2(0.0.to_f32, -10.0.to_f32))
+  b_fall = w_fall.add_body(phys.rigid_body_2d_circle(la.vec2(0.0.to_f32, 20.0.to_f32), 0.5.to_f32, 1.0.to_f32))
+  dt = (1.0 / 60.0).to_f32
+  step_i: Usize = 0
+  while step_i < 60
+    w_fall.step(dt)
+    step_i += 1
+  end
+  # After 60 steps at dt=1/60, v = -10.0, semi-implicit sum y = 20 - g*dt^2 * 60*61/2 = 20 - 10*(1/3600)*1830 = 14.91667
+  res_fall = w_fall.get_body(b_fall)
+  t.assert(near_f32(res_fall.vel.y, -10.0.to_f32, 0.001.to_f32), "2D free-fall velocity")
+  t.assert(near_f32(res_fall.pos.y, 14.91667.to_f32, 0.01.to_f32), "2D free-fall position")
+
+  # 2. Floor bounce + rest + friction
+  w = phys.PhysicsWorld2D.new(la.vec2(0.0.to_f32, -10.0.to_f32))
+  _ = w.add_body(phys.rigid_body_2d_rect(la.vec2(0.0.to_f32, -1.0.to_f32), la.vec2(20.0.to_f32, 1.0.to_f32), 0.0.to_f32, true, 0.0.to_f32, 0.8.to_f32))
+  bouncy = w.add_body(phys.rigid_body_2d_circle(la.vec2(0.0.to_f32, 5.0.to_f32), 0.5.to_f32, 1.0.to_f32, false, 0.8.to_f32, 0.2.to_f32))
+
+  saw_bounce_up = false
+  step_i = 0
+  while step_i < 120
+    w.step(dt)
+    if w.get_body(bouncy).vel.y > 1.0.to_f32
+      saw_bounce_up = true
+    end
+    step_i += 1
+  end
+  t.assert(saw_bounce_up, "2D bouncy circle rebounded upward off floor")
+
+  # Let damped body settle to rest
+  w_rest = phys.PhysicsWorld2D.new(la.vec2(0.0.to_f32, -10.0.to_f32))
+  _ = w_rest.add_body(phys.rigid_body_2d_rect(la.vec2(0.0.to_f32, -1.0.to_f32), la.vec2(20.0.to_f32, 1.0.to_f32), 0.0.to_f32, true, 0.0.to_f32, 0.8.to_f32))
+  slider = w_rest.add_body(phys.rigid_body_2d_rect(la.vec2(0.0.to_f32, 0.5.to_f32), la.vec2(0.5.to_f32, 0.5.to_f32), 1.0.to_f32, false, 0.0.to_f32, 0.8.to_f32))
+  w_rest.apply_impulse(slider, la.vec2(5.0.to_f32, 0.0.to_f32))
+  step_i = 0
+  while step_i < 180
+    w_rest.step(dt)
+    step_i += 1
+  end
+  sb = w_rest.get_body(slider)
+  t.assert(sb.pos.x > 0.2.to_f32 and sb.vel.length() < 0.05.to_f32, "2D sliding box stopped by friction")
+  t.assert(near_f32(sb.pos.y, 0.5.to_f32, 0.01.to_f32), "2D box settled cleanly on floor")
+
+  # 3. 2D 3-box vertical stack stability
+  w_stack = phys.PhysicsWorld2D.new(la.vec2(0.0.to_f32, -9.81.to_f32))
+  _ = w_stack.add_body(phys.rigid_body_2d_rect(la.vec2(0.0.to_f32, -1.0.to_f32), la.vec2(10.0.to_f32, 1.0.to_f32), 0.0.to_f32, true, 0.0.to_f32, 0.6.to_f32))
+  s1 = w_stack.add_body(phys.rigid_body_2d_rect(la.vec2(0.0.to_f32, 0.5.to_f32), la.vec2(0.5.to_f32, 0.5.to_f32), 1.0.to_f32, false, 0.0.to_f32, 0.6.to_f32))
+  s2 = w_stack.add_body(phys.rigid_body_2d_rect(la.vec2(0.0.to_f32, 1.52.to_f32), la.vec2(0.5.to_f32, 0.5.to_f32), 1.0.to_f32, false, 0.0.to_f32, 0.6.to_f32))
+  s3 = w_stack.add_body(phys.rigid_body_2d_rect(la.vec2(0.0.to_f32, 2.54.to_f32), la.vec2(0.5.to_f32, 0.5.to_f32), 1.0.to_f32, false, 0.0.to_f32, 0.6.to_f32))
+  step_i = 0
+  while step_i < 180
+    w_stack.step(dt)
+    step_i += 1
+  end
+  b1 = w_stack.get_body(s1)
+  b2 = w_stack.get_body(s2)
+  b3 = w_stack.get_body(s3)
+  t.assert(near_f32(b1.pos.y, 0.5.to_f32, 0.02.to_f32) and b1.vel.length() < 0.05.to_f32, "2D stack box 1 stable")
+  t.assert(near_f32(b2.pos.y, 1.5.to_f32, 0.02.to_f32) and b2.vel.length() < 0.05.to_f32, "2D stack box 2 stable")
+  t.assert(near_f32(b3.pos.y, 2.5.to_f32, 0.02.to_f32) and b3.vel.length() < 0.05.to_f32, "2D stack box 3 stable")
+end
+
+def test_physics_world_3d_fall_bounce_stack_and_raycast() -> Void
+  dt = (1.0 / 60.0).to_f32
+
+  # 1. 3D gravity fall
+  w_fall = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, -10.0.to_f32, 0.0.to_f32))
+  w_fall.linear_damping = 0.0.to_f32
+  sp_id = w_fall.add_body(phys.rigid_body_3d_sphere(la.vec3(0.0.to_f32, 20.0.to_f32, 0.0.to_f32), 0.5.to_f32, 1.0.to_f32))
+  step_i: Usize = 0
+  while step_i < 60
+    w_fall.step(dt)
+    step_i += 1
+  end
+  sf = w_fall.get_body(sp_id)
+  t.assert(near_f32(sf.vel.y, -10.0.to_f32, 0.001.to_f32), "3D free-fall velocity")
+  t.assert(near_f32(sf.pos.y, 14.91667.to_f32, 0.01.to_f32), "3D free-fall position")
+
+  # 2. 3D floor bounce + rest
+  w_b = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, -9.81.to_f32, 0.0.to_f32))
+  _ = w_b.add_body(phys.rigid_body_3d_box(la.vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32), la.vec3(20.0.to_f32, 1.0.to_f32, 20.0.to_f32), 0.0.to_f32, true, 0.0.to_f32, 0.7.to_f32))
+  ball = w_b.add_body(phys.rigid_body_3d_sphere(la.vec3(0.0.to_f32, 4.0.to_f32, 0.0.to_f32), 0.5.to_f32, 1.0.to_f32, false, 0.8.to_f32, 0.4.to_f32))
+
+  saw_bounce = false
+  peak_after_bounce = 0.0.to_f32
+  passed_first_hit = false
+  step_i = 0
+  while step_i < 160
+    w_b.step(dt)
+    cur = w_b.get_body(ball)
+    if cur.vel.y > 1.0.to_f32
+      saw_bounce = true
+      passed_first_hit = true
+    end
+    if passed_first_hit and cur.pos.y > peak_after_bounce
+      peak_after_bounce = cur.pos.y
+    end
+    step_i += 1
+  end
+  t.assert(saw_bounce, "3D bouncy sphere rebounded off static floor")
+  t.assert(peak_after_bounce > 1.8.to_f32 and peak_after_bounce < 3.6.to_f32, "3D bounce rebound height matches restitution")
+
+  # Rest test with zero restitution
+  w_rest = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, -9.81.to_f32, 0.0.to_f32))
+  _ = w_rest.add_body(phys.rigid_body_3d_box(la.vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32), la.vec3(20.0.to_f32, 1.0.to_f32, 20.0.to_f32), 0.0.to_f32, true, 0.0.to_f32, 0.7.to_f32))
+  drop_s = w_rest.add_body(phys.rigid_body_3d_sphere(la.vec3(0.0.to_f32, 2.0.to_f32, 0.0.to_f32), 0.5.to_f32, 1.0.to_f32, false, 0.0.to_f32, 0.6.to_f32))
+  step_i = 0
+  while step_i < 180
+    w_rest.step(dt)
+    step_i += 1
+  end
+  rs = w_rest.get_body(drop_s)
+  t.assert(near_f32(rs.pos.y, 0.5.to_f32, 0.015.to_f32) and rs.vel.length() < 0.05.to_f32, "3D sphere settles cleanly to rest")
+
+  # 3. 3D 3-box stacking stability (with full 4-point OBB manifold & rotation enabled)
+  w_stack = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, -9.81.to_f32, 0.0.to_f32))
+  _ = w_stack.add_body(phys.rigid_body_3d_box(la.vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32), la.vec3(15.0.to_f32, 1.0.to_f32, 15.0.to_f32), 0.0.to_f32, true, 0.0.to_f32, 0.7.to_f32))
+  id1 = w_stack.add_body(phys.rigid_body_3d_box(la.vec3(0.0.to_f32, 0.5.to_f32, 0.0.to_f32), la.vec3(0.5.to_f32, 0.5.to_f32, 0.5.to_f32), 1.0.to_f32, false, 0.0.to_f32, 0.7.to_f32))
+  id2 = w_stack.add_body(phys.rigid_body_3d_box(la.vec3(0.0.to_f32, 1.52.to_f32, 0.0.to_f32), la.vec3(0.5.to_f32, 0.5.to_f32, 0.5.to_f32), 1.0.to_f32, false, 0.0.to_f32, 0.7.to_f32))
+  id3 = w_stack.add_body(phys.rigid_body_3d_box(la.vec3(0.0.to_f32, 2.54.to_f32, 0.0.to_f32), la.vec3(0.5.to_f32, 0.5.to_f32, 0.5.to_f32), 1.0.to_f32, false, 0.0.to_f32, 0.7.to_f32))
+
+  step_i = 0
+  while step_i < 180
+    w_stack.step(dt)
+    step_i += 1
+  end
+  b1 = w_stack.get_body(id1)
+  b2 = w_stack.get_body(id2)
+  b3 = w_stack.get_body(id3)
+  t.assert(near_f32(b1.pos.y, 0.5.to_f32, 0.025.to_f32) and b1.vel.length() < 0.05.to_f32, "3D stack box 1 stable")
+  t.assert(near_f32(b2.pos.y, 1.5.to_f32, 0.025.to_f32) and b2.vel.length() < 0.05.to_f32, "3D stack box 2 stable")
+  t.assert(near_f32(b3.pos.y, 2.5.to_f32, 0.025.to_f32) and b3.vel.length() < 0.05.to_f32, "3D stack box 3 stable")
+  t.assert(b3.pos.x.fabs() < 0.02.to_f32 and b3.pos.z.fabs() < 0.02.to_f32, "3D stack stayed centered without tipping")
+
+  # 4. World raycast & pair detection
+  pairs = w_stack.detect_pairs()
+  t.assert(pairs.len >= 3, "3D detect_pairs finds floor-box1, box1-box2, box2-box3")
+  wrh = w_stack.raycast(phys.ray(la.vec3(0.0.to_f32, 10.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32)), 50.0.to_f32)
+  t.assert(wrh.hit and wrh.body_id == id3, "3D world raycast hits top stacked box first")
+
+  # 5. Capsule settling on floor
+  w_cap = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, -9.81.to_f32, 0.0.to_f32))
+  _ = w_cap.add_body(phys.rigid_body_3d_box(la.vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32), la.vec3(10.0.to_f32, 1.0.to_f32, 10.0.to_f32), 0.0.to_f32, true, 0.0.to_f32, 0.6.to_f32))
+  cap_id = w_cap.add_body(phys.rigid_body_3d_capsule(la.vec3(0.0.to_f32, 2.0.to_f32, 0.0.to_f32), 0.5.to_f32, 0.5.to_f32, 1.0.to_f32, false, 0.0.to_f32, 0.6.to_f32))
+  step_i = 0
+  while step_i < 150
+    w_cap.step(dt)
+    step_i += 1
+  end
+  cb = w_cap.get_body(cap_id)
+  t.assert(near_f32(cb.pos.y, 1.0.to_f32, 0.025.to_f32) and cb.vel.length() < 0.05.to_f32, "3D capsule settles on floor")
+end

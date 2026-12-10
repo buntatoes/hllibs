@@ -1,0 +1,2787 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# CommonMark + GFM Markdown parser, HTML renderer, and plain-text renderer for H.
+
+import "std/str" as str
+
+const md_max_depth: I32 = 128
+
+# --- AST Types ---
+
+enum MdAlign
+  none
+  left
+  center
+  right
+end
+
+class MdLink
+  url: String
+  title: String
+  children: Array[MdInline]
+
+  def initialize(@url: String, @title: String, @children: Array[MdInline])
+  end
+end
+
+class MdImage
+  url: String
+  title: String
+  alt: Array[MdInline]
+
+  def initialize(@url: String, @title: String, @alt: Array[MdInline])
+  end
+end
+
+enum MdInline
+  text(String)
+  code(String)
+  emph(Array[MdInline])
+  strong(Array[MdInline])
+  strike(Array[MdInline])
+  link(MdLink)
+  image(MdImage)
+  soft_break
+  hard_break
+  raw_html(String)
+end
+
+class MdHeading
+  level: I32
+  inlines: Array[MdInline]
+
+  def initialize(@level: I32, @inlines: Array[MdInline])
+  end
+end
+
+class MdCodeBlock
+  info: String
+  code: String
+  fenced: Bool
+
+  def initialize(@info: String, @code: String, @fenced: Bool)
+  end
+end
+
+class MdListItem
+  checked: Bool?
+  blocks: Array[MdBlock]
+
+  def initialize(@checked: Bool?, @blocks: Array[MdBlock])
+  end
+end
+
+class MdList
+  ordered: Bool
+  start: I64
+  delimiter: U8
+  tight: Bool
+  items: Array[MdListItem]
+
+  def initialize(
+      @ordered: Bool,
+      @start: I64,
+      @delimiter: U8,
+      @tight: Bool,
+      @items: Array[MdListItem]
+    )
+  end
+end
+
+class MdTable
+  alignments: Array[MdAlign]
+  headers: Array[Array[MdInline]]
+  rows: Array[Array[Array[MdInline]]]
+
+  def initialize(
+      @alignments: Array[MdAlign],
+      @headers: Array[Array[MdInline]],
+      @rows: Array[Array[Array[MdInline]]]
+    )
+  end
+end
+
+enum MdBlock
+  heading(MdHeading)
+  paragraph(Array[MdInline])
+  code_block(MdCodeBlock)
+  blockquote(Array[MdBlock])
+  list(MdList)
+  table(MdTable)
+  thematic_break
+  html_block(String)
+end
+
+class MdRefDef
+  label: String
+  url: String
+  title: String
+
+  def initialize(@label: String, @url: String, @title: String)
+  end
+end
+
+class MdDoc
+  blocks: Array[MdBlock]
+
+  def initialize(@blocks: Array[MdBlock] = Array[MdBlock].new())
+  end
+end
+
+class MdHtmlOptions
+  escape_raw_html: Bool
+  safe_links_only: Bool
+  heading_ids: Bool
+  hard_breaks: Bool
+
+  def initialize(
+      @escape_raw_html: Bool = true,
+      @safe_links_only: Bool = true,
+      @heading_ids: Bool = false,
+      @hard_breaks: Bool = false
+    )
+  end
+end
+
+def default_html_options() -> MdHtmlOptions
+  MdHtmlOptions.new(true, true, false, false)
+end
+
+# --- Low-Level Byte & String Helpers ---
+
+def push_str(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+def is_ascii_ws(c: U8) -> Bool
+  c == ' ' or c == '\t' or c == '\n' or c == '\r'
+end
+
+def is_horiz_ws(c: U8) -> Bool
+  c == ' ' or c == '\t'
+end
+
+def is_blank_line(line: String) -> Bool
+  i: Usize = 0
+  while i < line.len
+    if !is_horiz_ws(line[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def trim_leading_horiz(s: String) -> String
+  start: Usize = 0
+  while start < s.len and is_horiz_ws(s[start])
+    start += 1
+  end
+  s.slice(start, s.len).to_string
+end
+
+def trim_trailing_horiz(s: String) -> String
+  stop = s.len
+  while stop > 0 and is_horiz_ws(s[stop - 1])
+    stop -= 1
+  end
+  s.slice(0, stop).to_string
+end
+
+def trim_horiz(s: String) -> String
+  trim_trailing_horiz(trim_leading_horiz(s))
+end
+
+def is_ascii_digit(c: U8) -> Bool
+  c >= '0' and c <= '9'
+end
+
+def is_ascii_alpha(c: U8) -> Bool
+  (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+end
+
+def is_ascii_alnum(c: U8) -> Bool
+  is_ascii_alpha(c) or is_ascii_digit(c)
+end
+
+def is_ascii_punct(c: U8) -> Bool
+  (c >= 0x21 and c <= 0x2F) or (c >= 0x3A and c <= 0x40) or \
+    (c >= 0x5B and c <= 0x60) or (c >= 0x7B and c <= 0x7E)
+end
+
+def ascii_lower(c: U8) -> U8
+  if c >= 'A' and c <= 'Z'
+    return c + 32
+  end
+  c
+end
+
+def split_lines_norm(src: String) -> Array[String]
+  lines = Array[String].new()
+  cur = Array[U8].new()
+  i: Usize = 0
+  while i < src.len
+    c = src[i]
+    if c == '\r'
+      lines.push(cur.as_slice.to_string)
+      cur = Array[U8].new()
+      if i + 1 < src.len and src[i + 1] == '\n'
+        i += 2
+      else
+        i += 1
+      end
+      next
+    end
+    if c == '\n'
+      lines.push(cur.as_slice.to_string)
+      cur = Array[U8].new()
+      i += 1
+      next
+    end
+    if c == 0
+      # CommonMark replaces NUL bytes with U+FFFD
+      cur.push(0xEF)
+      cur.push(0xBF)
+      cur.push(0xBD)
+    else
+      cur.push(c)
+    end
+    i += 1
+  end
+  lines.push(cur.as_slice.to_string)
+  # If source ends with a trailing newline, drop the final empty split segment
+  if src.len > 0
+    last = src[src.len - 1]
+    if (last == '\n' or last == '\r') and lines.len > 0 and lines[lines.len - 1].len == 0
+      _ = lines.pop()
+    end
+  end
+  lines
+end
+
+def line_indent_cols(line: String) -> I64
+  cols: I64 = 0
+  i: Usize = 0
+  while i < line.len
+    c = line[i]
+    if c == ' '
+      cols += 1
+    elsif c == '\t'
+      cols += 4 - (cols % 4)
+    else
+      break
+    end
+    i += 1
+  end
+  cols
+end
+
+def first_non_horiz_idx(line: String) -> Usize
+  i: Usize = 0
+  while i < line.len and is_horiz_ws(line[i])
+    i += 1
+  end
+  i
+end
+
+def strip_indent_from_col(s: String, start_col: I64, strip_cols: I64) -> String
+  if strip_cols <= 0
+    return s
+  end
+  col = start_col
+  consumed: I64 = 0
+  i: Usize = 0
+  while i < s.len and consumed < strip_cols
+    c = s[i]
+    if c == ' '
+      col += 1
+      consumed += 1
+      i += 1
+    elsif c == '\t'
+      tab_w = 4 - (col % 4)
+      if consumed + tab_w <= strip_cols
+        col += tab_w
+        consumed += tab_w
+        i += 1
+      else
+        rem = (consumed + tab_w) - strip_cols
+        out = Array[U8].new()
+        r: I64 = 0
+        while r < rem
+          out.push(' ')
+          r += 1
+        end
+        push_str(out, s.slice(i + 1, s.len).to_string)
+        return out.as_slice.to_string
+      end
+    else
+      break
+    end
+  end
+  s.slice(i, s.len).to_string
+end
+
+def strip_indent_cols(line: String, max_cols: I64) -> String
+  strip_indent_from_col(line, 0, max_cols)
+end
+
+def unescape_md_string(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    if s[i] == '\\' and i + 1 < s.len and is_ascii_punct(s[i + 1])
+      out.push(s[i + 1])
+      i += 2
+    else
+      out.push(s[i])
+      i += 1
+    end
+  end
+  out.as_slice.to_string
+end
+
+def normalize_ref_label(raw: String) -> String
+  out = Array[U8].new()
+  in_ws = false
+  started = false
+  i: Usize = 0
+  while i < raw.len
+    c = raw[i]
+    if is_ascii_ws(c)
+      if started
+        in_ws = true
+      end
+    else
+      if in_ws
+        out.push(' ')
+        in_ws = false
+      end
+      out.push(ascii_lower(c))
+      started = true
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def lookup_ref_def(refs: Array[MdRefDef], label: String) -> MdRefDef?
+  norm = normalize_ref_label(label)
+  if norm.len == 0
+    return nil
+  end
+  i: Usize = 0
+  while i < refs.len
+    if refs[i].label == norm
+      return refs[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+# --- Inline Parser ---
+
+enum TokKind
+  lit
+  code
+  link_node
+  image_node
+  raw_html
+  soft_break
+  hard_break
+  delim
+  resolved
+end
+
+class InlineTok
+  kind: TokKind
+  text: String
+  link_val: MdLink?
+  img_val: MdImage?
+  resolved_val: MdInline?
+  delim_ch: U8
+  delim_count: Usize
+  delim_orig: Usize
+  can_open: Bool
+  can_close: Bool
+  active: Bool
+
+  def initialize(
+      @kind: TokKind,
+      @text: String = "",
+      @link_val: MdLink? = nil,
+      @img_val: MdImage? = nil,
+      @delim_ch: U8 = 0,
+      @delim_count: Usize = 0,
+      @delim_orig: Usize = 0,
+      @can_open: Bool = false,
+      @can_close: Bool = false,
+      @active: Bool = true,
+      @resolved_val: MdInline? = nil
+    )
+  end
+end
+
+def find_closing_backticks(s: String, start: Usize, open_count: Usize) -> Usize?
+  i = start
+  while i < s.len
+    if s[i] == '`'
+      run: Usize = 0
+      while i + run < s.len and s[i + run] == '`'
+        run += 1
+      end
+      if run == open_count
+        return i
+      end
+      i += run
+    else
+      i += 1
+    end
+  end
+  nil
+end
+
+def normalize_code_span(raw: String) -> String
+  out = Array[U8].new()
+  all_spaces = true
+  i: Usize = 0
+  while i < raw.len
+    c = raw[i]
+    if c == '\n' or c == '\r'
+      out.push(' ')
+    else
+      out.push(c)
+      if c != ' '
+        all_spaces = false
+      end
+    end
+    i += 1
+  end
+  if out.len >= 2 and !all_spaces and out[0] == ' ' and out[out.len - 1] == ' '
+    return out.as_slice.slice(1, out.len - 1).to_string
+  end
+  out.as_slice.to_string
+end
+
+struct AutolinkHtmlMatch
+  matched: Bool
+  is_autolink: Bool
+  primary: String
+  display: String
+  next_pos: Usize
+end
+
+def match_autolink_or_html(s: String, lt_pos: Usize) -> AutolinkHtmlMatch
+  p = lt_pos + 1
+  if p >= s.len
+    return AutolinkHtmlMatch.new(false, false, "", "", lt_pos + 1)
+  end
+
+  # Comment <!-- ... -->
+  if p + 2 < s.len and s[p] == '!' and s[p + 1] == '-' and s[p + 2] == '-'
+    q = p + 3
+    while q + 2 < s.len
+      if s[q] == '-' and s[q + 1] == '-' and s[q + 2] == '>'
+        end_p = q + 3
+        return AutolinkHtmlMatch.new(true, false, s.slice(lt_pos, end_p).to_string, "", end_p)
+      end
+      q += 1
+    end
+    return AutolinkHtmlMatch.new(false, false, "", "", lt_pos + 1)
+  end
+
+  # Find closing '>' without newline/lt for autolink check
+  gt: Usize = 0
+  found_gt = false
+  q = p
+  while q < s.len
+    c = s[q]
+    if c == '>'
+      gt = q
+      found_gt = true
+      break
+    end
+    if c == '<'
+      break
+    end
+    q += 1
+  end
+
+  if !found_gt
+    return AutolinkHtmlMatch.new(false, false, "", "", lt_pos + 1)
+  end
+
+  inner = s.slice(p, gt).to_string
+  # Check URI autolink: scheme ':' rest (no whitespace/control/<>)
+  if inner.len >= 3 and is_ascii_alpha(inner[0])
+    colon_idx: Usize = 0
+    has_colon = false
+    valid_uri = true
+    k: Usize = 0
+    while k < inner.len
+      ch = inner[k]
+      if ch <= 0x20 or ch == '<' or ch == '>'
+        valid_uri = false
+        break
+      end
+      if !has_colon
+        if ch == ':'
+          has_colon = true
+          colon_idx = k
+        elsif !is_ascii_alnum(ch) and ch != '+' and ch != '.' and ch != '-'
+          valid_uri = false
+          break
+        end
+      end
+      k += 1
+    end
+    if valid_uri and has_colon and colon_idx >= 2 and colon_idx <= 32
+      return AutolinkHtmlMatch.new(true, true, inner, inner, gt + 1)
+    end
+  end
+
+  # Check email autolink: local@domain.tld
+  at_idx: Usize = 0
+  at_count: I32 = 0
+  valid_email = true
+  k: Usize = 0
+  while k < inner.len
+    ch = inner[k]
+    if is_ascii_ws(ch) or ch < 0x20 or ch == '<' or ch == '>'
+      valid_email = false
+      break
+    end
+    if ch == '@'
+      at_idx = k
+      at_count += 1
+    end
+    k += 1
+  end
+  if valid_email and at_count == 1 and at_idx > 0 and at_idx + 1 < inner.len
+    has_dot = false
+    d = at_idx + 1
+    while d < inner.len
+      if inner[d] == '.'
+        has_dot = true
+      end
+      d += 1
+    end
+    if has_dot
+      return AutolinkHtmlMatch.new(true, true, "mailto:" + inner, inner, gt + 1)
+    end
+  end
+
+  # Check simple inline HTML tag <tag ...> or </tag>
+  if inner.len >= 1
+    t0 = inner[0]
+    is_tag = false
+    if is_ascii_alpha(t0)
+      is_tag = true
+    elsif t0 == '/' and inner.len >= 2 and is_ascii_alpha(inner[1])
+      is_tag = true
+    elsif t0 == '?' or t0 == '!'
+      is_tag = true
+    end
+    if is_tag
+      return AutolinkHtmlMatch.new(true, false, s.slice(lt_pos, gt + 1).to_string, "", gt + 1)
+    end
+  end
+
+  AutolinkHtmlMatch.new(false, false, "", "", lt_pos + 1)
+end
+
+def find_matching_bracket(s: String, open_pos: Usize) -> Usize?
+  depth: I32 = 1
+  i = open_pos + 1
+  while i < s.len
+    c = s[i]
+    if c == '\\' and i + 1 < s.len
+      i += 2
+      next
+    end
+    if c == '`'
+      run: Usize = 0
+      while i + run < s.len and s[i + run] == '`'
+        run += 1
+      end
+      close_bt = find_closing_backticks(s, i + run, run)
+      if close_bt != nil
+        i = close_bt + run
+        next
+      end
+      i += run
+      next
+    end
+    if c == '['
+      depth += 1
+    elsif c == ']'
+      depth -= 1
+      if depth == 0
+        return i
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+struct LinkDestParse
+  ok: Bool
+  url: String
+  title: String
+  next_pos: Usize
+end
+
+def parse_link_dest_and_title(s: String, paren_pos: Usize) -> LinkDestParse
+  if paren_pos >= s.len or s[paren_pos] != '('
+    return LinkDestParse.new(false, "", "", paren_pos)
+  end
+  i = paren_pos + 1
+  while i < s.len and is_ascii_ws(s[i])
+    i += 1
+  end
+  if i < s.len and s[i] == ')'
+    return LinkDestParse.new(true, "", "", i + 1)
+  end
+
+  url = ""
+  if i < s.len and s[i] == '<'
+    i += 1
+    u_start = i
+    closed = false
+    while i < s.len
+      c = s[i]
+      if c == '\\' and i + 1 < s.len
+        i += 2
+        next
+      end
+      if c == '<' or c == '\n' or c == '\r'
+        return LinkDestParse.new(false, "", "", paren_pos)
+      end
+      if c == '>'
+        url = unescape_md_string(s.slice(u_start, i).to_string)
+        i += 1
+        closed = true
+        break
+      end
+      i += 1
+    end
+    if !closed
+      return LinkDestParse.new(false, "", "", paren_pos)
+    end
+  else
+    u_start = i
+    p_depth: I32 = 0
+    while i < s.len
+      c = s[i]
+      if c == '\\' and i + 1 < s.len
+        i += 2
+        next
+      end
+      if is_ascii_ws(c) or c < 0x20
+        break
+      end
+      if c == '('
+        p_depth += 1
+        if p_depth > 32
+          return LinkDestParse.new(false, "", "", paren_pos)
+        end
+      elsif c == ')'
+        if p_depth == 0
+          break
+        end
+        p_depth -= 1
+      end
+      i += 1
+    end
+    if p_depth != 0
+      return LinkDestParse.new(false, "", "", paren_pos)
+    end
+    url = unescape_md_string(s.slice(u_start, i).to_string)
+  end
+
+  had_ws = false
+  while i < s.len and is_ascii_ws(s[i])
+    had_ws = true
+    i += 1
+  end
+
+  title = ""
+  if i < s.len and s[i] != ')'
+    if !had_ws
+      return LinkDestParse.new(false, "", "", paren_pos)
+    end
+    q = s[i]
+    end_q = q
+    if q == '"' or q == '\''
+      end_q = q
+    elsif q == '('
+      end_q = ')'
+    else
+      return LinkDestParse.new(false, "", "", paren_pos)
+    end
+    i += 1
+    t_start = i
+    closed_t = false
+    while i < s.len
+      c = s[i]
+      if c == '\\' and i + 1 < s.len
+        i += 2
+        next
+      end
+      if q == '(' and c == '('
+        return LinkDestParse.new(false, "", "", paren_pos)
+      end
+      if c == end_q
+        title = unescape_md_string(s.slice(t_start, i).to_string)
+        i += 1
+        closed_t = true
+        break
+      end
+      i += 1
+    end
+    if !closed_t
+      return LinkDestParse.new(false, "", "", paren_pos)
+    end
+    while i < s.len and is_ascii_ws(s[i])
+      i += 1
+    end
+  end
+
+  if i >= s.len or s[i] != ')'
+    return LinkDestParse.new(false, "", "", paren_pos)
+  end
+  LinkDestParse.new(true, url, title, i + 1)
+end
+
+def prev_char_for_flanking(s: String, pos: Usize) -> U8
+  if pos == 0
+    return ' '
+  end
+  s[pos - 1]
+end
+
+def next_char_for_flanking(s: String, pos: Usize) -> U8
+  if pos >= s.len
+    return ' '
+  end
+  s[pos]
+end
+
+def tokenize_inlines(s: String, refs: Array[MdRefDef], allow_links: Bool, depth: I32) -> Array[InlineTok]
+  toks = Array[InlineTok].new()
+  lit_buf = Array[U8].new()
+  i: Usize = 0
+
+  while i < s.len
+    c = s[i]
+
+    # Backslash escape or hard break
+    if c == '\\' and i + 1 < s.len
+      nx = s[i + 1]
+      if nx == '\n'
+        if lit_buf.len > 0
+          toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
+          lit_buf = Array[U8].new()
+        end
+        toks.push(InlineTok.new(TokKind.hard_break))
+        i += 2
+        while i < s.len and is_horiz_ws(s[i])
+          i += 1
+        end
+        next
+      end
+      if is_ascii_punct(nx)
+        lit_buf.push(nx)
+        i += 2
+        next
+      end
+    end
+
+    # Line break (check >= 2 trailing spaces on lit_buf for hard break)
+    if c == '\n'
+      trailing_spaces: Usize = 0
+      k = lit_buf.len
+      while k > 0 and lit_buf[k - 1] == ' '
+        trailing_spaces += 1
+        k -= 1
+      end
+      while lit_buf.len > 0 and (lit_buf[lit_buf.len - 1] == ' ' or lit_buf[lit_buf.len - 1] == '\t')
+        _ = lit_buf.pop()
+      end
+      if lit_buf.len > 0
+        toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
+        lit_buf = Array[U8].new()
+      end
+      if trailing_spaces >= 2
+        toks.push(InlineTok.new(TokKind.hard_break))
+      else
+        toks.push(InlineTok.new(TokKind.soft_break))
+      end
+      i += 1
+      while i < s.len and is_horiz_ws(s[i])
+        i += 1
+      end
+      next
+    end
+
+    # Inline code span
+    if c == '`'
+      run: Usize = 0
+      while i + run < s.len and s[i + run] == '`'
+        run += 1
+      end
+      close_bt = find_closing_backticks(s, i + run, run)
+      if close_bt != nil
+        if lit_buf.len > 0
+          toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
+          lit_buf = Array[U8].new()
+        end
+        raw_code = s.slice(i + run, close_bt).to_string
+        toks.push(InlineTok.new(TokKind.code, normalize_code_span(raw_code)))
+        i = close_bt + run
+        next
+      end
+      r: Usize = 0
+      while r < run
+        lit_buf.push('`')
+        r += 1
+      end
+      i += run
+      next
+    end
+
+    # Autolink or inline raw HTML
+    if c == '<'
+      am = match_autolink_or_html(s, i)
+      if am.matched
+        if lit_buf.len > 0
+          toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
+          lit_buf = Array[U8].new()
+        end
+        if am.is_autolink
+          children = Array[MdInline].new()
+          children.push(MdInline.text(am.display))
+          lk = MdLink.new(am.primary, "", children)
+          toks.push(InlineTok.new(TokKind.link_node, "", lk))
+        else
+          toks.push(InlineTok.new(TokKind.raw_html, am.primary))
+        end
+        i = am.next_pos
+        next
+      end
+    end
+
+    # Image ![alt](url "title")
+    if c == '!' and i + 1 < s.len and s[i + 1] == '[' and depth < md_max_depth
+      close_br = find_matching_bracket(s, i + 1)
+      if close_br != nil
+        inner_txt = s.slice(i + 2, close_br).to_string
+        after = close_br + 1
+        if after < s.len and s[after] == '('
+          dp = parse_link_dest_and_title(s, after)
+          if dp.ok
+            if lit_buf.len > 0
+              toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
+              lit_buf = Array[U8].new()
+            end
+            alt_inlines = parse_inlines_inner(inner_txt, refs, false, depth + 1)
+            img = MdImage.new(dp.url, dp.title, alt_inlines)
+            toks.push(InlineTok.new(TokKind.image_node, "", nil, img))
+            i = dp.next_pos
+            next
+          end
+        elsif after < s.len and s[after] == '['
+          close_ref = find_matching_bracket(s, after)
+          if close_ref != nil
+            lbl = s.slice(after + 1, close_ref).to_string
+            if lbl.len == 0
+              lbl = inner_txt
+            end
+            rdef = lookup_ref_def(refs, lbl)
+            if rdef != nil
+              if lit_buf.len > 0
+                toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
+                lit_buf = Array[U8].new()
+              end
+              alt_inlines = parse_inlines_inner(inner_txt, refs, false, depth + 1)
+              img = MdImage.new(rdef.url, rdef.title, alt_inlines)
+              toks.push(InlineTok.new(TokKind.image_node, "", nil, img))
+              i = close_ref + 1
+              next
+            end
+          end
+        end
+      end
+    end
+
+    # Link [text](url "title") or reference link
+    if c == '[' and allow_links and depth < md_max_depth
+      close_br = find_matching_bracket(s, i)
+      if close_br != nil
+        inner_txt = s.slice(i + 1, close_br).to_string
+        after = close_br + 1
+        if after < s.len and s[after] == '('
+          dp = parse_link_dest_and_title(s, after)
+          if dp.ok
+            if lit_buf.len > 0
+              toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
+              lit_buf = Array[U8].new()
+            end
+            child_inlines = parse_inlines_inner(inner_txt, refs, false, depth + 1)
+            lk = MdLink.new(dp.url, dp.title, child_inlines)
+            toks.push(InlineTok.new(TokKind.link_node, "", lk))
+            i = dp.next_pos
+            next
+          end
+        elsif after < s.len and s[after] == '['
+          close_ref = find_matching_bracket(s, after)
+          if close_ref != nil
+            lbl = s.slice(after + 1, close_ref).to_string
+            if lbl.len == 0
+              lbl = inner_txt
+            end
+            rdef = lookup_ref_def(refs, lbl)
+            if rdef != nil
+              if lit_buf.len > 0
+                toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
+                lit_buf = Array[U8].new()
+              end
+              child_inlines = parse_inlines_inner(inner_txt, refs, false, depth + 1)
+              lk = MdLink.new(rdef.url, rdef.title, child_inlines)
+              toks.push(InlineTok.new(TokKind.link_node, "", lk))
+              i = close_ref + 1
+              next
+            end
+          end
+        else
+          # Shortcut reference link [label]
+          rdef = lookup_ref_def(refs, inner_txt)
+          if rdef != nil
+            if lit_buf.len > 0
+              toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
+              lit_buf = Array[U8].new()
+            end
+            child_inlines = parse_inlines_inner(inner_txt, refs, false, depth + 1)
+            lk = MdLink.new(rdef.url, rdef.title, child_inlines)
+            toks.push(InlineTok.new(TokKind.link_node, "", lk))
+            i = close_br + 1
+            next
+          end
+        end
+      end
+    end
+
+    # Delimiter runs: *, _, ~
+    if c == '*' or c == '_' or c == '~'
+      run: Usize = 0
+      while i + run < s.len and s[i + run] == c
+        run += 1
+      end
+      before = prev_char_for_flanking(s, i)
+      after = next_char_for_flanking(s, i + run)
+      before_ws = is_ascii_ws(before)
+      after_ws = is_ascii_ws(after)
+      before_punct = is_ascii_punct(before)
+      after_punct = is_ascii_punct(after)
+
+      left_flank = !after_ws and (!after_punct or before_ws or before_punct)
+      right_flank = !before_ws and (!before_punct or after_ws or after_punct)
+
+      can_open = false
+      can_close = false
+      if c == '*'
+        can_open = left_flank
+        can_close = right_flank
+      elsif c == '_'
+        can_open = left_flank and (!right_flank or before_punct)
+        can_close = right_flank and (!left_flank or after_punct)
+      elsif c == '~'
+        if run == 2
+          can_open = left_flank
+          can_close = right_flank
+        end
+      end
+
+      if can_open or can_close
+        if lit_buf.len > 0
+          toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
+          lit_buf = Array[U8].new()
+        end
+        toks.push(InlineTok.new(TokKind.delim, "", nil, nil, c, run, run, can_open, can_close, true))
+      else
+        r: Usize = 0
+        while r < run
+          lit_buf.push(c)
+          r += 1
+        end
+      end
+      i += run
+      next
+    end
+
+    lit_buf.push(c)
+    i += 1
+  end
+
+  if lit_buf.len > 0
+    toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
+  end
+  toks
+end
+
+def push_inline_coalesced(out: Array[MdInline], item: MdInline) -> Void
+  match item
+  when .text(s)
+    if s.len == 0
+      return
+    end
+    if out.len > 0
+      match out[out.len - 1]
+      when .text(prev)
+        out[out.len - 1] = MdInline.text(prev + s)
+        return
+      else
+      end
+    end
+    out.push(item)
+  else
+    out.push(item)
+  end
+end
+
+def tok_to_inline(tk: InlineTok) -> MdInline?
+  match tk.kind
+  when .lit
+    MdInline.text(tk.text)
+  when .code
+    MdInline.code(tk.text)
+  when .link_node
+    lv = tk.link_val
+    if lv != nil
+      return MdInline.link(lv)
+    end
+    nil
+  when .image_node
+    iv = tk.img_val
+    if iv != nil
+      return MdInline.image(iv)
+    end
+    nil
+  when .raw_html
+    MdInline.raw_html(tk.text)
+  when .soft_break
+    MdInline.soft_break
+  when .hard_break
+    MdInline.hard_break
+  when .resolved
+    tk.resolved_val
+  when .delim
+    if tk.delim_count > 0
+      buf = Array[U8].new()
+      r: Usize = 0
+      while r < tk.delim_count
+        buf.push(tk.delim_ch)
+        r += 1
+      end
+      return MdInline.text(buf.as_slice.to_string)
+    end
+    nil
+  end
+end
+
+def resolve_inline_tokens(toks: Array[InlineTok]) -> Array[MdInline]
+  items = toks
+  cl: Usize = 0
+
+  while cl < items.len
+    ct = items[cl]
+    if ct.kind == TokKind.delim and ct.can_close and ct.delim_count > 0
+      op_idx: I64 = cl.to_i64 - 1
+      matched_op: I64 = -1
+      while op_idx >= 0
+        ot = items[op_idx.to_usize]
+        if ot.kind == TokKind.delim and ot.active and ot.can_open and ot.delim_count > 0 and ot.delim_ch == ct.delim_ch
+          if ct.delim_ch == '~'
+            if ot.delim_count == 2 and ct.delim_count == 2
+              matched_op = op_idx
+              break
+            end
+          else
+            rule3_fail = false
+            if (ot.can_open and ot.can_close) or (ct.can_open and ct.can_close)
+              if (ot.delim_orig + ct.delim_orig) % 3 == 0 and (ot.delim_orig % 3 != 0 or ct.delim_orig % 3 != 0)
+                rule3_fail = true
+              end
+            end
+            if !rule3_fail
+              matched_op = op_idx
+              break
+            end
+          end
+        end
+        op_idx -= 1
+      end
+
+      if matched_op >= 0
+        oi = matched_op.to_usize
+        ot = items[oi]
+        use_n: Usize = 1
+        if ot.delim_ch == '~'
+          use_n = 2
+        elsif ot.delim_count >= 2 and ct.delim_count >= 2
+          use_n = 2
+        end
+        ot.delim_count -= use_n
+        ct.delim_count -= use_n
+
+        # Collect inner nodes between oi and cl (unused inner delimiters become literal text)
+        inner = Array[MdInline].new()
+        mid = oi + 1
+        while mid < cl
+          node_opt = tok_to_inline(items[mid])
+          if node_opt != nil
+            push_inline_coalesced(inner, node_opt)
+          end
+          mid += 1
+        end
+
+        wrapped = MdInline.text("")
+        if ot.delim_ch == '~'
+          wrapped = MdInline.strike(inner)
+        elsif use_n == 2
+          wrapped = MdInline.strong(inner)
+        else
+          wrapped = MdInline.emph(inner)
+        end
+        wrapped_tok = InlineTok.new(TokKind.resolved, "", nil, nil, 0, 0, 0, false, false, true, wrapped)
+
+        next_items = Array[InlineTok].new()
+        k: Usize = 0
+        while k < oi
+          next_items.push(items[k])
+          k += 1
+        end
+        if ot.delim_count > 0
+          next_items.push(ot)
+        end
+        wrapped_idx = next_items.len
+        next_items.push(wrapped_tok)
+        next_cl = next_items.len
+        if ct.delim_count > 0
+          next_items.push(ct)
+        end
+        k = cl + 1
+        while k < items.len
+          next_items.push(items[k])
+          k += 1
+        end
+
+        items = next_items
+        if ct.delim_count > 0
+          cl = next_cl
+        else
+          cl = wrapped_idx + 1
+        end
+        next
+      end
+    end
+    cl += 1
+  end
+
+  out = Array[MdInline].new()
+  i: Usize = 0
+  while i < items.len
+    node_opt = tok_to_inline(items[i])
+    if node_opt != nil
+      push_inline_coalesced(out, node_opt)
+    end
+    i += 1
+  end
+  out
+end
+
+def parse_inlines_inner(s: String, refs: Array[MdRefDef], allow_links: Bool, depth: I32) -> Array[MdInline]
+  toks = tokenize_inlines(s, refs, allow_links, depth)
+  resolve_inline_tokens(toks)
+end
+
+def parse_inlines(s: String, refs: Array[MdRefDef]) -> Array[MdInline]
+  parse_inlines_inner(s, refs, true, 0)
+end
+
+# --- Block Parser ---
+
+def parse_thematic_break(line: String) -> Bool
+  if line_indent_cols(line) > 3
+    return false
+  end
+  idx = first_non_horiz_idx(line)
+  if idx >= line.len
+    return false
+  end
+  ch = line[idx]
+  if ch != '-' and ch != '*' and ch != '_'
+    return false
+  end
+  count: I64 = 0
+  i = idx
+  while i < line.len
+    c = line[i]
+    if c == ch
+      count += 1
+    elsif !is_horiz_ws(c)
+      return false
+    end
+    i += 1
+  end
+  count >= 3
+end
+
+struct AtxHeadingParse
+  ok: Bool
+  level: I32
+  text: String
+end
+
+def parse_atx_heading(line: String) -> AtxHeadingParse
+  if line_indent_cols(line) > 3
+    return AtxHeadingParse.new(false, 0, "")
+  end
+  idx = first_non_horiz_idx(line)
+  hashes: I32 = 0
+  while idx < line.len and line[idx] == '#'
+    hashes += 1
+    idx += 1
+  end
+  if hashes < 1 or hashes > 6
+    return AtxHeadingParse.new(false, 0, "")
+  end
+  if idx < line.len and !is_horiz_ws(line[idx])
+    return AtxHeadingParse.new(false, 0, "")
+  end
+  rest = trim_horiz(line.slice(idx, line.len).to_string)
+  # Strip optional closing sequence of '#' preceded by whitespace (or entire line of '#')
+  if rest.len > 0
+    end_pos = rest.len
+    while end_pos > 0 and rest[end_pos - 1] == '#'
+      end_pos -= 1
+    end
+    if end_pos == 0
+      rest = ""
+    elsif end_pos < rest.len and is_horiz_ws(rest[end_pos - 1])
+      rest = trim_horiz(rest.slice(0, end_pos).to_string)
+    end
+  end
+  AtxHeadingParse.new(true, hashes, rest)
+end
+
+def parse_setext_underline(line: String) -> I32
+  if line_indent_cols(line) > 3
+    return 0
+  end
+  t = trim_horiz(line)
+  if t.len == 0
+    return 0
+  end
+  ch = t[0]
+  if ch != '=' and ch != '-'
+    return 0
+  end
+  i: Usize = 0
+  while i < t.len
+    if t[i] != ch
+      return 0
+    end
+    i += 1
+  end
+  if ch == '='
+    return 1
+  end
+  2
+end
+
+struct FenceStart
+  ok: Bool
+  ch: U8
+  len: Usize
+  indent: I64
+  info: String
+end
+
+def parse_fence_open(line: String) -> FenceStart
+  indent = line_indent_cols(line)
+  if indent > 3
+    return FenceStart.new(false, 0, 0, 0, "")
+  end
+  idx = first_non_horiz_idx(line)
+  if idx >= line.len
+    return FenceStart.new(false, 0, 0, 0, "")
+  end
+  ch = line[idx]
+  if ch != '`' and ch != '~'
+    return FenceStart.new(false, 0, 0, 0, "")
+  end
+  flen: Usize = 0
+  while idx + flen < line.len and line[idx + flen] == ch
+    flen += 1
+  end
+  if flen < 3
+    return FenceStart.new(false, 0, 0, 0, "")
+  end
+  info = trim_horiz(line.slice(idx + flen, line.len).to_string)
+  if ch == '`' and str.contains(info, "`")
+    return FenceStart.new(false, 0, 0, 0, "")
+  end
+  FenceStart.new(true, ch, flen, indent, unescape_md_string(info))
+end
+
+def is_fence_close(line: String, fence_ch: U8, fence_len: Usize) -> Bool
+  if line_indent_cols(line) > 3
+    return false
+  end
+  idx = first_non_horiz_idx(line)
+  if idx >= line.len or line[idx] != fence_ch
+    return false
+  end
+  flen: Usize = 0
+  while idx + flen < line.len and line[idx + flen] == fence_ch
+    flen += 1
+  end
+  if flen < fence_len
+    return false
+  end
+  i = idx + flen
+  while i < line.len
+    if !is_horiz_ws(line[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def is_blockquote_line(line: String) -> Bool
+  if line_indent_cols(line) > 3
+    return false
+  end
+  idx = first_non_horiz_idx(line)
+  idx < line.len and line[idx] == '>'
+end
+
+def strip_blockquote_prefix(line: String) -> String
+  idx = first_non_horiz_idx(line)
+  if idx >= line.len or line[idx] != '>'
+    return line
+  end
+  after = idx + 1
+  if after < line.len
+    if line[after] == ' '
+      return line.slice(after + 1, line.len).to_string
+    end
+    if line[after] == '\t'
+      # Expand tab stop after '>' at column indent+1, consume 1 space
+      col_after = line_indent_cols(line) + 1
+      tab_w = 4 - (col_after % 4)
+      rem = tab_w - 1
+      out = Array[U8].new()
+      r: I64 = 0
+      while r < rem
+        out.push(' ')
+        r += 1
+      end
+      push_str(out, line.slice(after + 1, line.len).to_string)
+      return out.as_slice.to_string
+    end
+  end
+  line.slice(after, line.len).to_string
+end
+
+struct ListMarker
+  ok: Bool
+  ordered: Bool
+  start: I64
+  delimiter: U8
+  content_col: I64
+  first_rest: String
+  empty_after: Bool
+end
+
+def parse_list_marker(line: String) -> ListMarker
+  indent = line_indent_cols(line)
+  if indent > 3
+    return ListMarker.new(false, false, 1, 0, 0, "", false)
+  end
+  idx = first_non_horiz_idx(line)
+  if idx >= line.len
+    return ListMarker.new(false, false, 1, 0, 0, "", false)
+  end
+
+  ordered = false
+  start: I64 = 1
+  delim: U8 = 0
+  after_marker: Usize = 0
+
+  c = line[idx]
+  if c == '-' or c == '*' or c == '+'
+    delim = c
+    after_marker = idx + 1
+  elsif is_ascii_digit(c)
+    ordered = true
+    num: I64 = 0
+    digits: Usize = 0
+    j = idx
+    while j < line.len and is_ascii_digit(line[j]) and digits < 9
+      num = num * 10 + (line[j] - '0').to_i64
+      digits += 1
+      j += 1
+    end
+    if j >= line.len or (line[j] != '.' and line[j] != ')')
+      return ListMarker.new(false, false, 1, 0, 0, "", false)
+    end
+    delim = line[j]
+    start = num
+    after_marker = j + 1
+  else
+    return ListMarker.new(false, false, 1, 0, 0, "", false)
+  end
+
+  marker_end_col = indent + (after_marker - idx).to_i64
+  if after_marker >= line.len
+    return ListMarker.new(true, ordered, start, delim, marker_end_col + 1, "", true)
+  end
+  if !is_horiz_ws(line[after_marker])
+    return ListMarker.new(false, false, 1, 0, 0, "", false)
+  end
+
+  # Measure whitespace columns after marker
+  col = marker_end_col
+  p = after_marker
+  while p < line.len and is_horiz_ws(line[p])
+    if line[p] == ' '
+      col += 1
+    else
+      col += 4 - (col % 4)
+    end
+    p += 1
+  end
+
+  post_cols = col - marker_end_col
+  if p >= line.len
+    return ListMarker.new(true, ordered, start, delim, marker_end_col + 1, "", true)
+  end
+
+  content_col = col
+  if post_cols >= 5
+    content_col = marker_end_col + 1
+  end
+  rest = strip_indent_from_col(line.slice(after_marker, line.len).to_string, marker_end_col, content_col - marker_end_col)
+  ListMarker.new(true, ordered, start, delim, content_col, rest, false)
+end
+
+def can_list_interrupt_para(mk: ListMarker, line: String) -> Bool
+  if !mk.ok
+    return false
+  end
+  if parse_thematic_break(line)
+    return false
+  end
+  if mk.empty_after
+    return false
+  end
+  if mk.ordered and mk.start != 1
+    return false
+  end
+  true
+end
+
+# --- GFM Pipe Tables ---
+
+def line_has_unescaped_pipe(line: String) -> Bool
+  i: Usize = 0
+  while i < line.len
+    if line[i] == '\\' and i + 1 < line.len
+      i += 2
+      next
+    end
+    if line[i] == '|'
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def split_table_row(line: String) -> Array[String]
+  s = trim_horiz(line)
+  cells = Array[String].new()
+  if s.len == 0
+    return cells
+  end
+
+  cur = Array[U8].new()
+  raw_cells = Array[String].new()
+  i: Usize = 0
+  started_pipe = s[0] == '|'
+  ended_pipe = false
+
+  while i < s.len
+    c = s[i]
+    if c == '\\' and i + 1 < s.len and s[i + 1] == '|'
+      cur.push('|')
+      i += 2
+      next
+    end
+    if c == '|'
+      raw_cells.push(trim_horiz(cur.as_slice.to_string))
+      cur = Array[U8].new()
+      if i + 1 == s.len
+        ended_pipe = true
+      end
+      i += 1
+      next
+    end
+    cur.push(c)
+    i += 1
+  end
+  if !ended_pipe
+    raw_cells.push(trim_horiz(cur.as_slice.to_string))
+  end
+
+  start_idx: Usize = 0
+  if started_pipe and raw_cells.len > 0 and raw_cells[0].len == 0
+    start_idx = 1
+  end
+  j = start_idx
+  while j < raw_cells.len
+    cells.push(raw_cells[j])
+    j += 1
+  end
+  cells
+end
+
+def parse_table_delimiter_row(line: String) -> Array[MdAlign]?
+  if line_indent_cols(line) > 3
+    return nil
+  end
+  cells = split_table_row(line)
+  if cells.len == 0
+    return nil
+  end
+  aligns = Array[MdAlign].new()
+  i: Usize = 0
+  while i < cells.len
+    c = cells[i]
+    if c.len == 0
+      return nil
+    end
+    left_colon = false
+    right_colon = false
+    s_idx: Usize = 0
+    e_idx = c.len
+    if c[0] == ':'
+      left_colon = true
+      s_idx = 1
+    end
+    if e_idx > s_idx and c[e_idx - 1] == ':'
+      right_colon = true
+      e_idx -= 1
+    end
+    if e_idx <= s_idx
+      return nil
+    end
+    k = s_idx
+    while k < e_idx
+      if c[k] != '-'
+        return nil
+      end
+      k += 1
+    end
+    if left_colon and right_colon
+      aligns.push(MdAlign.center)
+    elsif left_colon
+      aligns.push(MdAlign.left)
+    elsif right_colon
+      aligns.push(MdAlign.right)
+    else
+      aligns.push(MdAlign.none)
+    end
+    i += 1
+  end
+  aligns
+end
+
+def is_html_block_start(line: String) -> Bool
+  if line_indent_cols(line) > 3
+    return false
+  end
+  idx = first_non_horiz_idx(line)
+  if idx + 1 >= line.len or line[idx] != '<'
+    return false
+  end
+  if idx + 3 < line.len and line[idx + 1] == '!' and line[idx + 2] == '-' and line[idx + 3] == '-'
+    return true
+  end
+  p = idx + 1
+  if line[p] == '/'
+    p += 1
+  end
+  if p >= line.len or !is_ascii_alpha(line[p])
+    return false
+  end
+  tag_start = p
+  while p < line.len and (is_ascii_alnum(line[p]) or line[p] == '-')
+    p += 1
+  end
+  tag = str.to_lower(line.slice(tag_start, p).to_string)
+  # Autolinks <https://...> start with scheme followed by ':'
+  if p < line.len and line[p] == ':'
+    return false
+  end
+  # Email autolinks <user@host>
+  q = p
+  while q < line.len and line[q] != '>'
+    if line[q] == '@'
+      return false
+    end
+    q += 1
+  end
+  # Block-level tags or standalone HTML lines (<tag ...> at line end)
+  if tag == "address" or tag == "article" or tag == "aside" or tag == "blockquote" or \
+      tag == "details" or tag == "dialog" or tag == "dd" or tag == "div" or \
+      tag == "dl" or tag == "dt" or tag == "fieldset" or tag == "figcaption" or \
+      tag == "figure" or tag == "footer" or tag == "form" or tag == "h1" or \
+      tag == "h2" or tag == "h3" or tag == "h4" or tag == "h5" or tag == "h6" or \
+      tag == "header" or tag == "hr" or tag == "li" or tag == "main" or tag == "nav" or \
+      tag == "ol" or tag == "p" or tag == "pre" or tag == "script" or tag == "section" or \
+      tag == "style" or tag == "table" or tag == "tbody" or tag == "td" or tag == "th" or \
+      tag == "thead" or tag == "tr" or tag == "ul"
+    return p >= line.len or is_horiz_ws(line[p]) or line[p] == '>' or (line[p] == '/' and p + 1 < line.len and line[p + 1] == '>')
+  end
+  false
+end
+
+def is_block_interrupt(line: String, in_para: Bool) -> Bool
+  if is_blank_line(line)
+    return true
+  end
+  if parse_thematic_break(line)
+    return true
+  end
+  if parse_atx_heading(line).ok
+    return true
+  end
+  if parse_fence_open(line).ok
+    return true
+  end
+  if is_blockquote_line(line)
+    return true
+  end
+  mk = parse_list_marker(line)
+  if mk.ok
+    if in_para
+      return can_list_interrupt_para(mk, line)
+    end
+    return true
+  end
+  if !in_para and is_html_block_start(line)
+    return true
+  end
+  false
+end
+
+struct RefDefParse
+  ok: Bool
+  def_val: MdRefDef
+  lines_used: Usize
+end
+
+def try_parse_ref_def(lines: Array[String], start_idx: Usize) -> RefDefParse
+  if start_idx >= lines.len or line_indent_cols(lines[start_idx]) > 3
+    return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
+  end
+  first = lines[start_idx]
+  idx = first_non_horiz_idx(first)
+  if idx >= first.len or first[idx] != '['
+    return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
+  end
+  # Do not mistake task checkbox [ ] or [x] for a reference definition
+  close_br: Usize = 0
+  found_br = false
+  j = idx + 1
+  while j < first.len
+    c = first[j]
+    if c == '\\' and j + 1 < first.len
+      j += 2
+      next
+    end
+    if c == '['
+      return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
+    end
+    if c == ']'
+      close_br = j
+      found_br = true
+      break
+    end
+    j += 1
+  end
+  if !found_br or close_br + 1 >= first.len or first[close_br + 1] != ':'
+    return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
+  end
+  label = normalize_ref_label(first.slice(idx + 1, close_br).to_string)
+  if label.len == 0
+    return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
+  end
+  rest = trim_horiz(first.slice(close_br + 2, first.len).to_string)
+  if rest.len == 0
+    return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
+  end
+
+  url = ""
+  title = ""
+  p: Usize = 0
+  if rest[0] == '<'
+    p = 1
+    closed = false
+    while p < rest.len
+      if rest[p] == '\\' and p + 1 < rest.len
+        p += 2
+        next
+      end
+      if rest[p] == '>'
+        url = unescape_md_string(rest.slice(1, p).to_string)
+        p += 1
+        closed = true
+        break
+      end
+      p += 1
+    end
+    if !closed
+      return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
+    end
+  else
+    u_start = p
+    while p < rest.len and !is_horiz_ws(rest[p])
+      p += 1
+    end
+    url = unescape_md_string(rest.slice(u_start, p).to_string)
+  end
+  if url.len == 0
+    return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
+  end
+  tail = trim_horiz(rest.slice(p, rest.len).to_string)
+  if tail.len > 0
+    q = tail[0]
+    end_q = q
+    if q == '"' or q == '\''
+      end_q = q
+    elsif q == '('
+      end_q = ')'
+    else
+      return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
+    end
+    if tail.len < 2 or tail[tail.len - 1] != end_q
+      return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
+    end
+    title = unescape_md_string(tail.slice(1, tail.len - 1).to_string)
+  end
+  RefDefParse.new(true, MdRefDef.new(label, url, title), 1)
+end
+
+struct TaskStripResult
+  checked: Bool?
+  text: String
+end
+
+def strip_task_prefix(raw_para: String) -> TaskStripResult
+  if raw_para.len >= 3 and raw_para[0] == '[' and raw_para[2] == ']'
+    state = raw_para[1]
+    if state == ' ' or state == 'x' or state == 'X'
+      if raw_para.len == 3
+        return TaskStripResult.new(state == 'x' or state == 'X', "")
+      end
+      if is_horiz_ws(raw_para[3]) or raw_para[3] == '\n'
+        rest = raw_para.slice(4, raw_para.len).to_string
+        return TaskStripResult.new(state == 'x' or state == 'X', trim_horiz(rest))
+      end
+    end
+  end
+  TaskStripResult.new(nil, raw_para)
+end
+
+def collect_ref_defs_pass(lines: Array[String], refs: Array[MdRefDef], depth: I32) -> Void
+  if depth > md_max_depth
+    return
+  end
+  i: Usize = 0
+  in_fence = false
+  fence_ch: U8 = 0
+  fence_len: Usize = 0
+
+  while i < lines.len
+    line = lines[i]
+    if in_fence
+      if is_fence_close(line, fence_ch, fence_len)
+        in_fence = false
+      end
+      i += 1
+      next
+    end
+    fo = parse_fence_open(line)
+    if fo.ok
+      in_fence = true
+      fence_ch = fo.ch
+      fence_len = fo.len
+      i += 1
+      next
+    end
+    if line_indent_cols(line) < 4
+      rd = try_parse_ref_def(lines, i)
+      if rd.ok
+        if lookup_ref_def(refs, rd.def_val.label) == nil
+          refs.push(rd.def_val)
+        end
+        i += rd.lines_used
+        next
+      end
+    end
+    i += 1
+  end
+end
+
+struct BlockParseResult
+  blocks: Array[MdBlock]
+  task_checked: Bool?
+end
+
+def parse_blocks_with_raw_first(lines: Array[String], refs: Array[MdRefDef], depth: I32) -> BlockParseResult
+  blocks = Array[MdBlock].new()
+  if depth > md_max_depth
+    return BlockParseResult.new(blocks, nil)
+  end
+
+  first_task_checked: Bool? = nil
+  is_first_block = true
+  i: Usize = 0
+
+  while i < lines.len
+    line = lines[i]
+
+    if is_blank_line(line)
+      i += 1
+      next
+    end
+
+    # Reference definition outside paragraph
+    rd = try_parse_ref_def(lines, i)
+    if rd.ok
+      if lookup_ref_def(refs, rd.def_val.label) == nil
+        refs.push(rd.def_val)
+      end
+      i += rd.lines_used
+      next
+    end
+
+    # 1. Fenced code block
+    fo = parse_fence_open(line)
+    if fo.ok
+      i += 1
+      code_lines = Array[String].new()
+      while i < lines.len
+        if is_fence_close(lines[i], fo.ch, fo.len)
+          i += 1
+          break
+        end
+        code_lines.push(strip_indent_cols(lines[i], fo.indent))
+        i += 1
+      end
+      code_txt = ""
+      if code_lines.len > 0
+        code_txt = str.join(code_lines, "\n") + "\n"
+      end
+      blocks.push(MdBlock.code_block(MdCodeBlock.new(fo.info, code_txt, true)))
+      is_first_block = false
+      next
+    end
+
+    # 2. ATX Heading
+    atx = parse_atx_heading(line)
+    if atx.ok
+      blocks.push(MdBlock.heading(MdHeading.new(atx.level, parse_inlines(atx.text, refs))))
+      is_first_block = false
+      i += 1
+      next
+    end
+
+    # 3. Thematic break
+    if parse_thematic_break(line)
+      blocks.push(MdBlock.thematic_break)
+      is_first_block = false
+      i += 1
+      next
+    end
+
+    # 4. Blockquote
+    if is_blockquote_line(line)
+      bq_lines = Array[String].new()
+      bq_in_fence = false
+      bq_fence_ch: U8 = 0
+      bq_fence_len: Usize = 0
+      while i < lines.len
+        cur_line = lines[i]
+        if is_blockquote_line(cur_line)
+          stripped = strip_blockquote_prefix(cur_line)
+          if bq_in_fence
+            if is_fence_close(stripped, bq_fence_ch, bq_fence_len)
+              bq_in_fence = false
+            end
+          else
+            bfo = parse_fence_open(stripped)
+            if bfo.ok
+              bq_in_fence = true
+              bq_fence_ch = bfo.ch
+              bq_fence_len = bfo.len
+            end
+          end
+          bq_lines.push(stripped)
+          i += 1
+          next
+        end
+        if is_blank_line(cur_line) or bq_in_fence
+          break
+        end
+        if is_block_interrupt(cur_line, true)
+          break
+        end
+        if bq_lines.len == 0 or is_blank_line(bq_lines[bq_lines.len - 1])
+          break
+        end
+        last_bq = bq_lines[bq_lines.len - 1]
+        if parse_thematic_break(last_bq) or parse_atx_heading(last_bq).ok
+          break
+        end
+        bq_lines.push(cur_line)
+        i += 1
+      end
+      bq_res = parse_blocks_with_raw_first(bq_lines, refs, depth + 1)
+      blocks.push(MdBlock.blockquote(bq_res.blocks))
+      is_first_block = false
+      next
+    end
+
+    # 5. List (unordered or ordered)
+    mk = parse_list_marker(line)
+    if mk.ok
+      list_ordered = mk.ordered
+      list_start = mk.start
+      list_delim = mk.delimiter
+      items = Array[MdListItem].new()
+      any_blank_between = false
+
+      while i < lines.len
+        cur_mk = parse_list_marker(lines[i])
+        if !cur_mk.ok or cur_mk.ordered != list_ordered or cur_mk.delimiter != list_delim
+          break
+        end
+        if parse_thematic_break(lines[i])
+          break
+        end
+
+        item_lines = Array[String].new()
+        item_lines.push(cur_mk.first_rest)
+        content_col = cur_mk.content_col
+        i += 1
+
+        item_has_blank = false
+        item_in_fence = false
+        item_fence_ch: U8 = 0
+        item_fence_len: Usize = 0
+        fo0 = parse_fence_open(cur_mk.first_rest)
+        if fo0.ok
+          item_in_fence = true
+          item_fence_ch = fo0.ch
+          item_fence_len = fo0.len
+        end
+
+        while i < lines.len
+          nl = lines[i]
+          if is_blank_line(nl)
+            # Look ahead to next non-blank line
+            look = i + 1
+            while look < lines.len and is_blank_line(lines[look])
+              look += 1
+            end
+            if look >= lines.len
+              break
+            end
+            if line_indent_cols(lines[look]) >= content_col
+              while i < look
+                item_lines.push("")
+                i += 1
+              end
+              item_has_blank = true
+              next
+            end
+            # Blank line before next sibling item makes list loose
+            next_mk = parse_list_marker(lines[look])
+            if next_mk.ok and next_mk.ordered == list_ordered and next_mk.delimiter == list_delim and !parse_thematic_break(lines[look])
+              any_blank_between = true
+            end
+            i = look
+            break
+          end
+
+          nl_indent = line_indent_cols(nl)
+          if nl_indent >= content_col
+            stripped_item = strip_indent_cols(nl, content_col)
+            if item_in_fence
+              if is_fence_close(stripped_item, item_fence_ch, item_fence_len)
+                item_in_fence = false
+              end
+            else
+              ifo = parse_fence_open(stripped_item)
+              if ifo.ok
+                item_in_fence = true
+                item_fence_ch = ifo.ch
+                item_fence_len = ifo.len
+              end
+            end
+            item_lines.push(stripped_item)
+            i += 1
+            next
+          end
+
+          # Lazy continuation check
+          if item_in_fence or item_lines.len == 0 or is_blank_line(item_lines[item_lines.len - 1])
+            break
+          end
+          if is_block_interrupt(nl, true) or parse_list_marker(nl).ok
+            break
+          end
+          last_il = item_lines[item_lines.len - 1]
+          if parse_thematic_break(last_il) or parse_atx_heading(last_il).ok
+            break
+          end
+          item_lines.push(nl)
+          i += 1
+        end
+
+        item_res = parse_blocks_with_raw_first(item_lines, refs, depth + 1)
+        if item_has_blank and item_res.blocks.len > 1
+          any_blank_between = true
+        end
+        items.push(MdListItem.new(item_res.task_checked, item_res.blocks))
+      end
+
+      blocks.push(MdBlock.list(MdList.new(list_ordered, list_start, list_delim, !any_blank_between, items)))
+      is_first_block = false
+      next
+    end
+
+    # 6. 4-space indented code block (cannot interrupt paragraph)
+    if line_indent_cols(line) >= 4
+      code_lines = Array[String].new()
+      last_non_blank: Usize = 0
+      while i < lines.len
+        cur_line = lines[i]
+        if is_blank_line(cur_line)
+          code_lines.push("")
+          i += 1
+        elsif line_indent_cols(cur_line) >= 4
+          code_lines.push(strip_indent_cols(cur_line, 4))
+          last_non_blank = code_lines.len
+          i += 1
+        else
+          break
+        end
+      end
+      trimmed_code = Array[String].new()
+      k: Usize = 0
+      while k < last_non_blank
+        trimmed_code.push(code_lines[k])
+        k += 1
+      end
+      code_txt = ""
+      if trimmed_code.len > 0
+        code_txt = str.join(trimmed_code, "\n") + "\n"
+      end
+      blocks.push(MdBlock.code_block(MdCodeBlock.new("", code_txt, false)))
+      is_first_block = false
+      next
+    end
+
+    # 7. HTML block
+    if is_html_block_start(line)
+      html_lines = Array[String].new()
+      is_comment_block = str.contains(line, "<!--")
+      while i < lines.len
+        if is_blank_line(lines[i]) and !is_comment_block
+          break
+        end
+        html_lines.push(lines[i])
+        if is_comment_block and str.contains(lines[i], "-->")
+          i += 1
+          break
+        end
+        i += 1
+      end
+      blocks.push(MdBlock.html_block(str.join(html_lines, "\n") + "\n"))
+      is_first_block = false
+      next
+    end
+
+    # 8. GFM Pipe Table (header row + delimiter row)
+    if i + 1 < lines.len and (line_has_unescaped_pipe(line) or line_has_unescaped_pipe(lines[i + 1]))
+      aligns = parse_table_delimiter_row(lines[i + 1])
+      if aligns != nil
+        hdr_cells = split_table_row(line)
+        if hdr_cells.len == aligns.len and hdr_cells.len > 0
+          headers = Array[Array[MdInline]].new()
+          c_idx: Usize = 0
+          while c_idx < hdr_cells.len
+            headers.push(parse_inlines(hdr_cells[c_idx], refs))
+            c_idx += 1
+          end
+          i += 2
+          rows = Array[Array[Array[MdInline]]].new()
+          while i < lines.len
+            rl = lines[i]
+            if is_blank_line(rl) or is_block_interrupt(rl, true)
+              break
+            end
+            if !line_has_unescaped_pipe(rl)
+              break
+            end
+            raw_cells = split_table_row(rl)
+            row_cells = Array[Array[MdInline]].new()
+            col_i: Usize = 0
+            while col_i < aligns.len
+              if col_i < raw_cells.len
+                row_cells.push(parse_inlines(raw_cells[col_i], refs))
+              else
+                row_cells.push(Array[MdInline].new())
+              end
+              col_i += 1
+            end
+            rows.push(row_cells)
+            i += 1
+          end
+          blocks.push(MdBlock.table(MdTable.new(aligns, headers, rows)))
+          is_first_block = false
+          next
+        end
+      end
+    end
+
+    # 9. Paragraph or Setext Heading
+    para_lines = Array[String].new()
+    para_lines.push(trim_leading_horiz(line))
+    i += 1
+    setext_level: I32 = 0
+
+    while i < lines.len
+      nl = lines[i]
+      if is_blank_line(nl)
+        break
+      end
+      sl = parse_setext_underline(nl)
+      if sl > 0
+        setext_level = sl
+        i += 1
+        break
+      end
+      # Stop if next pair of lines starts a GFM table
+      if i + 1 < lines.len and (line_has_unescaped_pipe(nl) or line_has_unescaped_pipe(lines[i + 1]))
+        maybe_aligns = parse_table_delimiter_row(lines[i + 1])
+        if maybe_aligns != nil and split_table_row(nl).len == maybe_aligns.len
+          break
+        end
+      end
+      if is_block_interrupt(nl, true)
+        break
+      end
+      para_lines.push(trim_leading_horiz(nl))
+      i += 1
+    end
+
+    raw_para = trim_trailing_horiz(str.join(para_lines, "\n"))
+    if setext_level > 0
+      blocks.push(MdBlock.heading(MdHeading.new(setext_level, parse_inlines(raw_para, refs))))
+    else
+      if is_first_block
+        tsr = strip_task_prefix(raw_para)
+        if tsr.checked != nil
+          first_task_checked = tsr.checked
+          raw_para = tsr.text
+        end
+      end
+      blocks.push(MdBlock.paragraph(parse_inlines(raw_para, refs)))
+    end
+    is_first_block = false
+  end
+
+  BlockParseResult.new(blocks, first_task_checked)
+end
+
+def parse(src: String) -> MdDoc
+  lines = split_lines_norm(src)
+  refs = Array[MdRefDef].new()
+  collect_ref_defs_pass(lines, refs, 0)
+  res = parse_blocks_with_raw_first(lines, refs, 0)
+  MdDoc.new(res.blocks)
+end
+
+# --- Safety & Slug Helpers ---
+
+def escape_html(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '&'
+      push_str(out, "&amp;")
+    elsif c == '<'
+      push_str(out, "&lt;")
+    elsif c == '>'
+      push_str(out, "&gt;")
+    elsif c == '"'
+      push_str(out, "&quot;")
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def normalize_url_for_scheme_check(url: String) -> String
+  # Strip ASCII whitespace/control bytes and decode simple &#...; char refs before ':'
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < url.len
+    c = url[i]
+    if c <= 0x20 or c == 0x7F
+      i += 1
+      next
+    end
+    if c == '&' and i + 2 < url.len and url[i + 1] == '#'
+      semi: Usize = 0
+      found_s = false
+      lim = i + 12
+      if lim > url.len
+        lim = url.len
+      end
+      j = i + 2
+      while j < lim
+        if url[j] == ';'
+          semi = j
+          found_s = true
+          break
+        end
+        j += 1
+      end
+      if found_s
+        inner = url.slice(i + 2, semi).to_string
+        cp: U64 = 0
+        valid_num = true
+        if inner.len >= 2 and (inner[0] == 'x' or inner[0] == 'X')
+          k: Usize = 1
+          while k < inner.len
+            ch = inner[k]
+            if ch >= '0' and ch <= '9'
+              cp = cp * 16 + (ch - '0').to_u64
+            elsif ch >= 'a' and ch <= 'f'
+              cp = cp * 16 + (ch - 'a').to_u64 + 10
+            elsif ch >= 'A' and ch <= 'F'
+              cp = cp * 16 + (ch - 'A').to_u64 + 10
+            else
+              valid_num = false
+              break
+            end
+            k += 1
+          end
+        elsif inner.len >= 1
+          k: Usize = 0
+          while k < inner.len
+            ch = inner[k]
+            if ch >= '0' and ch <= '9'
+              cp = cp * 10 + (ch - '0').to_u64
+            else
+              valid_num = false
+              break
+            end
+            k += 1
+          end
+        else
+          valid_num = false
+        end
+        if valid_num and (cp <= 0x20 or cp == 0x7F)
+          i = semi + 1
+          next
+        end
+        if valid_num and cp >= 0x21 and cp <= 0x7E
+          out.push(ascii_lower(cp.to_u8))
+          i = semi + 1
+          next
+        end
+      end
+    end
+    out.push(ascii_lower(c))
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def is_safe_url(url: String) -> Bool
+  norm = normalize_url_for_scheme_check(url)
+  if norm.len == 0
+    return true
+  end
+  # Also handle &colon; obfuscation before first slash/query/fragment
+  if str.contains(norm, "&colon;")
+    return false
+  end
+  colon_pos: I64 = -1
+  i: Usize = 0
+  while i < norm.len
+    c = norm[i]
+    if c == '/' or c == '?' or c == '#'
+      break
+    end
+    if c == ':'
+      colon_pos = i.to_i64
+      break
+    end
+    i += 1
+  end
+  if colon_pos < 0
+    return true
+  end
+  scheme = norm.slice(0, colon_pos.to_usize).to_string
+  scheme == "http" or scheme == "https" or scheme == "mailto" or scheme == "tel" or scheme == "ftp" or scheme == "irc"
+end
+
+def inline_plain_text_into(inlines: Array[MdInline], out: Array[U8]) -> Void
+  i: Usize = 0
+  while i < inlines.len
+    match inlines[i]
+    when .text(s)
+      push_str(out, s)
+    when .code(s)
+      push_str(out, s)
+    when .emph(ch)
+      inline_plain_text_into(ch, out)
+    when .strong(ch)
+      inline_plain_text_into(ch, out)
+    when .strike(ch)
+      inline_plain_text_into(ch, out)
+    when .link(lk)
+      inline_plain_text_into(lk.children, out)
+    when .image(im)
+      inline_plain_text_into(im.alt, out)
+    when .soft_break
+      out.push(' ')
+    when .hard_break
+      out.push('\n')
+    when .raw_html(s)
+      push_str(out, s)
+    end
+    i += 1
+  end
+end
+
+def inline_plain_text(inlines: Array[MdInline]) -> String
+  out = Array[U8].new()
+  inline_plain_text_into(inlines, out)
+  out.as_slice.to_string
+end
+
+def slugify(text: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < text.len
+    c = text[i]
+    if is_ascii_alpha(c)
+      out.push(ascii_lower(c))
+    elsif is_ascii_digit(c) or c == '_' or c == '-'
+      out.push(c)
+    elsif c == ' ' or c == '\t'
+      out.push('-')
+    end
+    i += 1
+  end
+  if out.len == 0
+    return "section"
+  end
+  out.as_slice.to_string
+end
+
+# --- HTML Renderer ---
+
+class SlugTracker
+  names: Array[String]
+  counts: Array[I64]
+
+  def initialize()
+    @names = Array[String].new()
+    @counts = Array[I64].new()
+  end
+
+  def next_slug(raw_text: String) -> String
+    base = slugify(raw_text)
+    i: Usize = 0
+    while i < @names.len
+      if @names[i] == base
+        n = @counts[i]
+        @counts[i] = n + 1
+        return "#{base}-#{n}"
+      end
+      i += 1
+    end
+    @names.push(base)
+    @counts.push(1)
+    base
+  end
+end
+
+def render_inlines_html(inlines: Array[MdInline], out: Array[U8], opts: MdHtmlOptions) -> Void
+  i: Usize = 0
+  while i < inlines.len
+    match inlines[i]
+    when .text(s)
+      push_str(out, escape_html(s))
+    when .code(s)
+      push_str(out, "<code>")
+      push_str(out, escape_html(s))
+      push_str(out, "</code>")
+    when .emph(ch)
+      push_str(out, "<em>")
+      render_inlines_html(ch, out, opts)
+      push_str(out, "</em>")
+    when .strong(ch)
+      push_str(out, "<strong>")
+      render_inlines_html(ch, out, opts)
+      push_str(out, "</strong>")
+    when .strike(ch)
+      push_str(out, "<del>")
+      render_inlines_html(ch, out, opts)
+      push_str(out, "</del>")
+    when .link(lk)
+      href = lk.url
+      if opts.safe_links_only and !is_safe_url(href)
+        href = ""
+      end
+      push_str(out, "<a href=\"")
+      push_str(out, escape_html(href))
+      out.push('"')
+      if lk.title.len > 0
+        push_str(out, " title=\"")
+        push_str(out, escape_html(lk.title))
+        out.push('"')
+      end
+      out.push('>')
+      render_inlines_html(lk.children, out, opts)
+      push_str(out, "</a>")
+    when .image(im)
+      src_url = im.url
+      if opts.safe_links_only and !is_safe_url(src_url)
+        src_url = ""
+      end
+      push_str(out, "<img src=\"")
+      push_str(out, escape_html(src_url))
+      push_str(out, "\" alt=\"")
+      push_str(out, escape_html(inline_plain_text(im.alt)))
+      out.push('"')
+      if im.title.len > 0
+        push_str(out, " title=\"")
+        push_str(out, escape_html(im.title))
+        out.push('"')
+      end
+      push_str(out, " />")
+    when .soft_break
+      if opts.hard_breaks
+        push_str(out, "<br />\n")
+      else
+        out.push('\n')
+      end
+    when .hard_break
+      push_str(out, "<br />\n")
+    when .raw_html(raw)
+      if opts.escape_raw_html
+        push_str(out, escape_html(raw))
+      else
+        push_str(out, raw)
+      end
+    end
+    i += 1
+  end
+end
+
+def first_info_lang(info: String) -> String
+  t = trim_horiz(info)
+  i: Usize = 0
+  while i < t.len and !is_horiz_ws(t[i])
+    i += 1
+  end
+  t.slice(0, i).to_string
+end
+
+def align_attr(a: MdAlign) -> String
+  match a
+  when .left
+    " align=\"left\""
+  when .center
+    " align=\"center\""
+  when .right
+    " align=\"right\""
+  when .none
+    ""
+  end
+end
+
+def render_blocks_html(
+    blocks: Array[MdBlock],
+    out: Array[U8],
+    opts: MdHtmlOptions,
+    slugs: SlugTracker,
+    tight: Bool
+  ) -> Void
+  i: Usize = 0
+  while i < blocks.len
+    match blocks[i]
+    when .heading(h)
+      lvl = h.level
+      if lvl < 1
+        lvl = 1
+      elsif lvl > 6
+        lvl = 6
+      end
+      if opts.heading_ids
+        slug = slugs.next_slug(inline_plain_text(h.inlines))
+        push_str(out, "<h#{lvl} id=\"")
+        push_str(out, escape_html(slug))
+        push_str(out, "\">")
+      else
+        push_str(out, "<h#{lvl}>")
+      end
+      render_inlines_html(h.inlines, out, opts)
+      push_str(out, "</h#{lvl}>\n")
+    when .paragraph(inlines)
+      if tight
+        render_inlines_html(inlines, out, opts)
+      else
+        push_str(out, "<p>")
+        render_inlines_html(inlines, out, opts)
+        push_str(out, "</p>\n")
+      end
+    when .code_block(cb)
+      lang = first_info_lang(cb.info)
+      if lang.len > 0
+        push_str(out, "<pre><code class=\"language-")
+        push_str(out, escape_html(lang))
+        push_str(out, "\">")
+      else
+        push_str(out, "<pre><code>")
+      end
+      push_str(out, escape_html(cb.code))
+      push_str(out, "</code></pre>\n")
+    when .blockquote(inner)
+      push_str(out, "<blockquote>\n")
+      render_blocks_html(inner, out, opts, slugs, false)
+      push_str(out, "</blockquote>\n")
+    when .list(lst)
+      if lst.ordered
+        if lst.start != 1
+          push_str(out, "<ol start=\"#{lst.start}\">\n")
+        else
+          push_str(out, "<ol>\n")
+        end
+      else
+        push_str(out, "<ul>\n")
+      end
+      j: Usize = 0
+      while j < lst.items.len
+        it = lst.items[j]
+        chk = it.checked
+        if chk != nil
+          push_str(out, "<li class=\"task-list-item\">")
+          if chk
+            push_str(out, "<input type=\"checkbox\" checked disabled /> ")
+          else
+            push_str(out, "<input type=\"checkbox\" disabled /> ")
+          end
+        else
+          push_str(out, "<li>")
+        end
+        if it.blocks.len > 0
+          first_is_para = false
+          match it.blocks[0]
+          when .paragraph(_)
+            first_is_para = true
+          else
+          end
+          if lst.tight and first_is_para
+            match it.blocks[0]
+            when .paragraph(pinlines)
+              render_inlines_html(pinlines, out, opts)
+            else
+            end
+            if it.blocks.len > 1
+              out.push('\n')
+              rest_blocks = Array[MdBlock].new()
+              bi: Usize = 1
+              while bi < it.blocks.len
+                rest_blocks.push(it.blocks[bi])
+                bi += 1
+              end
+              render_blocks_html(rest_blocks, out, opts, slugs, true)
+            end
+          else
+            out.push('\n')
+            render_blocks_html(it.blocks, out, opts, slugs, lst.tight)
+          end
+        end
+        push_str(out, "</li>\n")
+        j += 1
+      end
+      if lst.ordered
+        push_str(out, "</ol>\n")
+      else
+        push_str(out, "</ul>\n")
+      end
+    when .table(tbl)
+      push_str(out, "<table>\n<thead>\n<tr>\n")
+      c: Usize = 0
+      while c < tbl.headers.len
+        al = MdAlign.none
+        if c < tbl.alignments.len
+          al = tbl.alignments[c]
+        end
+        push_str(out, "<th")
+        push_str(out, align_attr(al))
+        out.push('>')
+        render_inlines_html(tbl.headers[c], out, opts)
+        push_str(out, "</th>\n")
+        c += 1
+      end
+      push_str(out, "</tr>\n</thead>\n")
+      if tbl.rows.len > 0
+        push_str(out, "<tbody>\n")
+        r: Usize = 0
+        while r < tbl.rows.len
+          push_str(out, "<tr>\n")
+          row = tbl.rows[r]
+          c = 0
+          while c < tbl.alignments.len
+            al = tbl.alignments[c]
+            push_str(out, "<td")
+            push_str(out, align_attr(al))
+            out.push('>')
+            if c < row.len
+              render_inlines_html(row[c], out, opts)
+            end
+            push_str(out, "</td>\n")
+            c += 1
+          end
+          push_str(out, "</tr>\n")
+          r += 1
+        end
+        push_str(out, "</tbody>\n")
+      end
+      push_str(out, "</table>\n")
+    when .thematic_break
+      push_str(out, "<hr />\n")
+    when .html_block(raw)
+      if opts.escape_raw_html
+        push_str(out, escape_html(raw))
+      else
+        push_str(out, raw)
+      end
+    end
+    i += 1
+  end
+end
+
+def to_html(doc: MdDoc, opts: MdHtmlOptions? = nil) -> String
+  o = opts ?? default_html_options()
+  out = Array[U8].new()
+  slugs = SlugTracker.new()
+  render_blocks_html(doc.blocks, out, o, slugs, false)
+  out.as_slice.to_string
+end
+
+# --- Plain Text Renderer ---
+
+def render_blocks_plain(blocks: Array[MdBlock], out: Array[U8]) -> Void
+  i: Usize = 0
+  while i < blocks.len
+    if i > 0
+      out.push('\n')
+    end
+    match blocks[i]
+    when .heading(h)
+      inline_plain_text_into(h.inlines, out)
+      out.push('\n')
+    when .paragraph(inlines)
+      inline_plain_text_into(inlines, out)
+      out.push('\n')
+    when .code_block(cb)
+      push_str(out, cb.code)
+      if cb.code.len == 0 or cb.code[cb.code.len - 1] != '\n'
+        out.push('\n')
+      end
+    when .blockquote(inner)
+      render_blocks_plain(inner, out)
+    when .list(lst)
+      j: Usize = 0
+      while j < lst.items.len
+        it = lst.items[j]
+        if j > 0
+          out.push('\n')
+        end
+        render_blocks_plain(it.blocks, out)
+        j += 1
+      end
+    when .table(tbl)
+      c: Usize = 0
+      while c < tbl.headers.len
+        if c > 0
+          out.push('\t')
+        end
+        inline_plain_text_into(tbl.headers[c], out)
+        c += 1
+      end
+      out.push('\n')
+      r: Usize = 0
+      while r < tbl.rows.len
+        row = tbl.rows[r]
+        c = 0
+        while c < row.len
+          if c > 0
+            out.push('\t')
+          end
+          inline_plain_text_into(row[c], out)
+          c += 1
+        end
+        out.push('\n')
+        r += 1
+      end
+    when .thematic_break
+      push_str(out, "---\n")
+    when .html_block(raw)
+      push_str(out, raw)
+    end
+    i += 1
+  end
+end
+
+def to_plain_text(doc: MdDoc) -> String
+  out = Array[U8].new()
+  render_blocks_plain(doc.blocks, out)
+  out.as_slice.to_string
+end

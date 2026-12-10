@@ -314,6 +314,258 @@ class Image
       end)
     Result[Image, String].ok(dst)
   end
+
+  def flip_h() -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    dst = create_image(@width, @height)?
+    w = @width.to_usize
+    h = @height.to_usize
+    y: Usize = 0
+    while y < h
+      x: Usize = 0
+      while x < w
+        sx = (w - 1) - x
+        soff = (y * w + sx) * 4
+        doff = (y * w + x) * 4
+        dst.pixels[doff] = @pixels[soff]
+        dst.pixels[doff + 1] = @pixels[soff + 1]
+        dst.pixels[doff + 2] = @pixels[soff + 2]
+        dst.pixels[doff + 3] = @pixels[soff + 3]
+        x += 1
+      end
+      y += 1
+    end
+    Result[Image, String].ok(dst)
+  end
+
+  def flip_v() -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    dst = create_image(@width, @height)?
+    w = @width.to_usize
+    h = @height.to_usize
+    row_bytes = w * 4
+    y: Usize = 0
+    while y < h
+      sy = (h - 1) - y
+      sb = sy * row_bytes
+      db = y * row_bytes
+      i: Usize = 0
+      while i < row_bytes
+        dst.pixels[db + i] = @pixels[sb + i]
+        i += 1
+      end
+      y += 1
+    end
+    Result[Image, String].ok(dst)
+  end
+
+  def rotate_90_cw() -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    dst = create_image(@height, @width)?
+    sw = @width.to_usize
+    sh = @height.to_usize
+    dw = dst.width.to_usize
+    y: Usize = 0
+    while y < sh
+      x: Usize = 0
+      while x < sw
+        dx = (sh - 1) - y
+        dy = x
+        soff = (y * sw + x) * 4
+        doff = (dy * dw + dx) * 4
+        dst.pixels[doff] = @pixels[soff]
+        dst.pixels[doff + 1] = @pixels[soff + 1]
+        dst.pixels[doff + 2] = @pixels[soff + 2]
+        dst.pixels[doff + 3] = @pixels[soff + 3]
+        x += 1
+      end
+      y += 1
+    end
+    Result[Image, String].ok(dst)
+  end
+
+  def rotate_180() -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    dst = create_image(@width, @height)?
+    w = @width.to_usize
+    h = @height.to_usize
+    total = w * h
+    i: Usize = 0
+    while i < total
+      soff = (total - 1 - i) * 4
+      doff = i * 4
+      dst.pixels[doff] = @pixels[soff]
+      dst.pixels[doff + 1] = @pixels[soff + 1]
+      dst.pixels[doff + 2] = @pixels[soff + 2]
+      dst.pixels[doff + 3] = @pixels[soff + 3]
+      i += 1
+    end
+    Result[Image, String].ok(dst)
+  end
+
+  def rotate_270_cw() -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    dst = create_image(@height, @width)?
+    sw = @width.to_usize
+    sh = @height.to_usize
+    dw = dst.width.to_usize
+    y: Usize = 0
+    while y < sh
+      x: Usize = 0
+      while x < sw
+        dx = y
+        dy = (sw - 1) - x
+        soff = (y * sw + x) * 4
+        doff = (dy * dw + dx) * 4
+        dst.pixels[doff] = @pixels[soff]
+        dst.pixels[doff + 1] = @pixels[soff + 1]
+        dst.pixels[doff + 2] = @pixels[soff + 2]
+        dst.pixels[doff + 3] = @pixels[soff + 3]
+        x += 1
+      end
+      y += 1
+    end
+    Result[Image, String].ok(dst)
+  end
+
+  def blend_over(src: Image, dst_x: I64, dst_y: I64) -> Void
+    if !self.is_valid() or !src.is_valid()
+      return
+    end
+    dw = @width.to_i64
+    dh = @height.to_i64
+    sw = src.width.to_i64
+    sh = src.height.to_i64
+
+    sy: I64 = 0
+    while sy < sh
+      dy = dst_y + sy
+      if dy >= 0 and dy < dh
+        sx: I64 = 0
+        while sx < sw
+          dx = dst_x + sx
+          if dx >= 0 and dx < dw
+            soff = (sy.to_usize * src.width.to_usize + sx.to_usize) * 4
+            doff = (dy.to_usize * @width.to_usize + dx.to_usize) * 4
+            sa = src.pixels[soff + 3].to_u32
+            if sa == 255
+              @pixels[doff] = src.pixels[soff]
+              @pixels[doff + 1] = src.pixels[soff + 1]
+              @pixels[doff + 2] = src.pixels[soff + 2]
+              @pixels[doff + 3] = 255
+            elsif sa > 0
+              sr = src.pixels[soff].to_u32
+              sg = src.pixels[soff + 1].to_u32
+              sb = src.pixels[soff + 2].to_u32
+              dr = @pixels[doff].to_u32
+              dg = @pixels[doff + 1].to_u32
+              db = @pixels[doff + 2].to_u32
+              da = @pixels[doff + 3].to_u32
+              inv_sa = 255 - sa
+              out_a = sa + (da * inv_sa + 127) / 255
+              if out_a == 0
+                @pixels[doff] = 0
+                @pixels[doff + 1] = 0
+                @pixels[doff + 2] = 0
+                @pixels[doff + 3] = 0
+              else
+                num_r = sr * sa * 255 + dr * da * inv_sa
+                num_g = sg * sa * 255 + dg * da * inv_sa
+                num_b = sb * sa * 255 + db * da * inv_sa
+                den = out_a * 255
+                @pixels[doff] = ((num_r + den / 2) / den).to_u8
+                @pixels[doff + 1] = ((num_g + den / 2) / den).to_u8
+                @pixels[doff + 2] = ((num_b + den / 2) / den).to_u8
+                @pixels[doff + 3] = out_a.to_u8
+              end
+            end
+          end
+          sx += 1
+        end
+      end
+      sy += 1
+    end
+  end
+
+  def adjust_brightness(delta: I32) -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    dst = create_image(@width, @height)?
+    npx = @width.to_usize * @height.to_usize
+    i: Usize = 0
+    while i < npx
+      off = i * 4
+      dst.pixels[off] = clamp_i64(@pixels[off].to_i64 + delta.to_i64, 0, 255).to_u8
+      dst.pixels[off + 1] = clamp_i64(@pixels[off + 1].to_i64 + delta.to_i64, 0, 255).to_u8
+      dst.pixels[off + 2] = clamp_i64(@pixels[off + 2].to_i64 + delta.to_i64, 0, 255).to_u8
+      dst.pixels[off + 3] = @pixels[off + 3]
+      i += 1
+    end
+    Result[Image, String].ok(dst)
+  end
+
+  def convolve_3x3(kernel: Slice[F64], scale: F64 = 1.0, bias: F64 = 0.0) -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    if kernel.len != 9
+      return Result[Image, String].err("convolve_3x3: kernel must have 9 weights")
+    end
+    dst = create_image(@width, @height)?
+    w = @width.to_i64
+    h = @height.to_i64
+    y: I64 = 0
+    while y < h
+      x: I64 = 0
+      while x < w
+        ar: F64 = 0.0
+        ag: F64 = 0.0
+        ab: F64 = 0.0
+        ky: I64 = -1
+        while ky <= 1
+          kx: I64 = -1
+          while kx <= 1
+            wt = kernel[((ky + 1) * 3 + (kx + 1)).to_usize]
+            p = self.get_pixel_clamped(x + kx, y + ky)
+            ar += p.r.to_f64 * wt
+            ag += p.g.to_f64 * wt
+            ab += p.b.to_f64 * wt
+            kx += 1
+          end
+          ky += 1
+        end
+        doff = (y.to_usize * @width.to_usize + x.to_usize) * 4
+        dst.pixels[doff] = clamp_u8_f64(ar * scale + bias)
+        dst.pixels[doff + 1] = clamp_u8_f64(ag * scale + bias)
+        dst.pixels[doff + 2] = clamp_u8_f64(ab * scale + bias)
+        dst.pixels[doff + 3] = @pixels[doff + 3]
+        x += 1
+      end
+      y += 1
+    end
+    Result[Image, String].ok(dst)
+  end
+
+  def gaussian_blur_3x3() -> Result[Image, String]
+    k = [1.0, 2.0, 1.0, 2.0, 4.0, 2.0, 1.0, 2.0, 1.0]
+    self.convolve_3x3(k.as_slice, 1.0 / 16.0, 0.0)
+  end
+
+  def sharpen_3x3() -> Result[Image, String]
+    k = [0.0, -1.0, 0.0, -1.0, 5.0, -1.0, 0.0, -1.0, 0.0]
+    self.convolve_3x3(k.as_slice, 1.0, 0.0)
+  end
 end
 
 @[nogc]

@@ -187,3 +187,153 @@ def test_http_date_formatting() -> Void
   t.assert_eq_str(dt.format_http_date(dt.from_unix_ms(0, 0)), "Thu, 01 Jan 1970 00:00:00 GMT", "epoch HTTP-date")
   t.assert(dt.to_unix_ms(dt.now_utc()) > 1700000000000, "now_utc returns valid modern unix ms")
 end
+
+def test_parse_http_date_all_formats_and_validation() -> Void
+  # 1. IMF-fixdate
+  match dt.parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT")
+  when .ok(d1)
+    t.assert_eq_i64(d1.year.to_i64, 1994, "IMF year 1994")
+    t.assert_eq_i64(d1.month.to_i64, 11, "IMF month 11")
+    t.assert_eq_i64(d1.day.to_i64, 6, "IMF day 6")
+    t.assert_eq_i64(d1.hour.to_i64, 8, "IMF hour 8")
+    t.assert_eq_i64(d1.minute.to_i64, 49, "IMF minute 49")
+    t.assert_eq_i64(d1.second.to_i64, 37, "IMF second 37")
+    t.assert_eq_str(d1.to_http_date(), "Sun, 06 Nov 1994 08:49:37 GMT", "IMF roundtrip")
+  when .err(e)
+    t.fail("IMF-fixdate parse failed: #{e}")
+  end
+
+  # 2. RFC 850 (two-digit year rule + full weekday)
+  match dt.parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT")
+  when .ok(d2)
+    t.assert_eq_i64(d2.year.to_i64, 1994, "RFC850 94 -> 1994")
+    t.assert_eq_str(d2.to_rfc3339(), "1994-11-06T08:49:37Z", "RFC850 rfc3339")
+  when .err(e)
+    t.fail("RFC850 parse failed: #{e}")
+  end
+
+  match dt.parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT")
+  when .ok(ep)
+    t.assert_eq_i64(ep.to_unix_ms(), 0, "epoch HTTP-date -> 0 ms")
+  when .err(e)
+    t.fail("epoch HTTP-date parse failed: #{e}")
+  end
+
+  match dt.parse_http_date("Sunday, 01-Mar-26 12:00:00 GMT")
+  when .ok(d26)
+    t.assert_eq_i64(d26.year.to_i64, 2026, "RFC850 26 -> 2026")
+  when .err(e)
+    t.fail("RFC850 2026 parse failed: #{e}")
+  end
+
+  # 3. ANSI C asctime (single-digit space-padded & two-digit day)
+  match dt.parse_http_date("Sun Nov  6 08:49:37 1994")
+  when .ok(d3)
+    t.assert_eq_str(d3.to_http_date(), "Sun, 06 Nov 1994 08:49:37 GMT", "asctime single-digit day roundtrip")
+  when .err(e)
+    t.fail("asctime 6 failed: #{e}")
+  end
+
+  match dt.parse_http_date("Sun Nov 13 08:49:37 1994")
+  when .ok(d4)
+    t.assert_eq_i64(d4.day.to_i64, 13, "asctime 13 parsed")
+  when .err(e)
+    t.fail("asctime 13 failed: #{e}")
+  end
+
+  # Reject weekday mismatch, bad TZ, invalid leap day
+  t.assert(result.is_err(dt.parse_http_date("Mon, 06 Nov 1994 08:49:37 GMT")), "reject mismatched weekday")
+  t.assert(result.is_err(dt.parse_http_date("Sun, 06 Nov 1994 08:49:37 UTC")), "reject non-GMT zone")
+  t.assert(result.is_err(dt.parse_http_date("Thu, 29 Feb 1900 00:00:00 GMT")), "reject 1900-02-29")
+end
+
+def test_calendar_months_years_parse_and_operators() -> Void
+  d_jan31 = dt.Date.new(2024, 1, 31)
+  t.assert(d_jan31.add_months(1) == dt.Date.new(2024, 2, 29), "leap Jan 31 + 1m -> Feb 29")
+  t.assert(dt.Date.new(2023, 1, 31).add_months(1) == dt.Date.new(2023, 2, 28), "non-leap Jan 31 + 1m -> Feb 28")
+  t.assert(dt.Date.new(2024, 3, 31).add_months(-1) == dt.Date.new(2024, 2, 29), "Mar 31 - 1m -> Feb 29")
+  t.assert(dt.Date.new(2024, 2, 29).add_years(1) == dt.Date.new(2025, 2, 28), "leap Feb 29 + 1y -> Feb 28")
+  t.assert(dt.Date.new(2024, 2, 29).add_years(4) == dt.Date.new(2028, 2, 29), "leap Feb 29 + 4y -> Feb 29")
+  t.assert(d_jan31.start_of_month() == dt.Date.new(2024, 1, 1), "start_of_month")
+  t.assert(dt.Date.new(2024, 2, 5).end_of_month() == dt.Date.new(2024, 2, 29), "end_of_month leap")
+  t.assert_eq_i64(dt.Date.new(2024, 10, 1).quarter().to_i64, 4, "Oct in Q4")
+  t.assert(dt.Date.new(2024, 1, 6).is_weekend(), "2024-01-06 is Saturday weekend")
+  t.assert(!dt.Date.new(2024, 1, 8).is_weekend(), "2024-01-08 is Monday weekday")
+  t.assert_eq_i64(dt.Date.new(2024, 1, 1).days_between(dt.Date.new(2024, 3, 1)), 60, "60 days Jan 1 -> Mar 1 leap")
+  t.assert(dt.Date.new(2024, 1, 1) < dt.Date.new(2024, 1, 2) and dt.Date.new(2024, 1, 2) >= dt.Date.new(2024, 1, 2), "Date ordering ops")
+  t.assert_eq_str(dt.Date.new(2024, 2, 9).format(), "2024-02-09", "Date.format")
+
+  match dt.parse_date("2024-02-29")
+  when .ok(pd)
+    t.assert(pd == dt.Date.new(2024, 2, 29), "parse_date 2024-02-29")
+  when .err(e)
+    t.fail("parse_date err: #{e}")
+  end
+  t.assert(result.is_err(dt.parse_date("2023-02-29")), "parse_date rejects non-leap Feb 29")
+
+  match dt.parse_time("23:59:59.05")
+  when .ok(pt)
+    t.assert(pt == dt.TimeOfDay.new(23, 59, 59, 50), "parse_time .05 -> 50ms")
+    t.assert_eq_str(pt.format(), "23:59:59.050", "TimeOfDay.format")
+    t.assert(pt.add_ms(2000) == dt.TimeOfDay.new(0, 0, 1, 50), "TimeOfDay wrap midnight")
+    t.assert(dt.TimeOfDay.new(8, 0, 0, 0) < pt, "TimeOfDay <")
+  when .err(e)
+    t.fail("parse_time err: #{e}")
+  end
+  t.assert(result.is_ok(dt.parse_time("07:30")), "parse_time HH:MM")
+  t.assert(result.is_err(dt.parse_time("24:00:00")), "parse_time rejects 24:00:00")
+
+  # DateTime instant comparison across timezones
+  dt_utc = dt.parse_rfc3339("2025-05-01T12:00:00Z")
+  dt_plus2_earlier = dt.parse_rfc3339("2025-05-01T13:30:00+02:00")
+  dt_plus2_same = dt.parse_rfc3339("2025-05-01T14:00:00+02:00")
+  match dt_utc
+  when .ok(u)
+    match dt_plus2_earlier
+    when .ok(e)
+      t.assert(e < u and u > e, "DateTime < / > compares instants")
+    when .err(_)
+    end
+    match dt_plus2_same
+    when .ok(s)
+      t.assert(u <= s and u >= s, "DateTime <= / >= equal instant different offsets")
+    when .err(_)
+    end
+  when .err(_)
+  end
+end
+
+def test_duration_operators_and_iso8601() -> Void
+  d1 = dt.duration_seconds(30)
+  d2 = dt.duration_minutes(2)
+  sum = d1 + d2
+  t.assert_eq_i64(sum.as_ms(), 150000, "Duration +")
+  t.assert((d1 - d2).abs() == dt.duration_seconds(90), "Duration - and abs")
+  t.assert((d1 * 3) == dt.duration_seconds(90), "Duration *")
+  t.assert((d2 / 4) == dt.duration_seconds(30), "Duration /")
+  t.assert(-d1 == dt.duration_ms(-30000), "Duration unary -")
+  t.assert(d1 < d2 and d2 >= d1, "Duration < and >=")
+
+  t.assert_eq_str(dt.duration_ms(0).format_iso(), "PT0S", "ISO 0s")
+  t.assert_eq_str(dt.duration_ms(3661500).format_iso(), "PT1H1M1.5S", "ISO 1H1M1.5S")
+  t.assert_eq_str(dt.duration_ms(-5000).format_iso(), "-PT5S", "ISO -PT5S")
+
+  match dt.parse_iso_duration("P2DT3H4M5.25S")
+  when .ok(pd)
+    expected = (2 * 86400 + 3 * 3600 + 4 * 60 + 5) * 1000 + 250
+    t.assert_eq_i64(pd.as_ms(), expected, "parse P2DT3H4M5.25S")
+  when .err(e)
+    t.fail("parse P2DT3H4M5.25S failed: #{e}")
+  end
+
+  match dt.parse_iso_duration("-PT500S")
+  when .ok(pn)
+    t.assert_eq_i64(pn.as_ms(), -500000, "parse -PT500S")
+  when .err(e)
+    t.fail("parse -PT500S failed: #{e}")
+  end
+
+  t.assert(result.is_err(dt.parse_iso_duration("P1Y")), "reject non-fixed P1Y")
+  t.assert(result.is_err(dt.parse_iso_duration("PT")), "reject empty PT")
+  t.assert(result.is_err(dt.parse_iso_duration("P")), "reject empty P")
+end

@@ -1,0 +1,289 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Constant-time RFC 7748 X25519 Elliptic-Curve Diffie-Hellman (Curve25519).
+
+import "std/rand" as rand
+import "std/result" as result
+
+struct X25519Keypair
+  secret_key: StaticArray[U8, 32]
+  public_key: StaticArray[U8, 32]
+end
+
+@[nogc]
+def fe_zero() -> StaticArray[I64, 16]
+  StaticArray[I64, 16].zero()
+end
+
+@[nogc]
+def fe_one() -> StaticArray[I64, 16]
+  r = StaticArray[I64, 16].zero()
+  r[0] = 1
+  r
+end
+
+@[nogc]
+def fe_car25519(o: Ptr[I64]) -> Void
+  i: Usize = 0
+  while i < 16
+    v = o[i]
+    rem = v & 0xFFFF
+    c = (v - rem) / 65536
+    o[i] = rem
+    if i < 15
+      o[i + 1] += c
+    else
+      o[0] += 38 * c
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def fe_sel25519(p: Ptr[I64], q: Ptr[I64], b: I64) -> Void
+  c = 0 - b
+  i: Usize = 0
+  while i < 16
+    t = c & (p[i] ^ q[i])
+    p[i] ^= t
+    q[i] ^= t
+    i += 1
+  end
+end
+
+@[nogc]
+def fe_unpack25519(o: Ptr[I64], n: Slice[U8]) -> Void
+  i: Usize = 0
+  while i < 16
+    lo = n[2 * i].to_i64
+    hi = n[2 * i + 1].to_i64
+    if i == 15
+      hi = hi & 0x7F
+    end
+    o[i] = lo + (hi << 8)
+    i += 1
+  end
+end
+
+@[nogc]
+def fe_pack25519(o: Slice[U8], n: Ptr[I64]) -> Void
+  t = StaticArray[I64, 16].zero()
+  m = StaticArray[I64, 16].zero()
+  i: Usize = 0
+  while i < 16
+    t[i] = n[i]
+    i += 1
+  end
+  fe_car25519(&t[0])
+  fe_car25519(&t[0])
+  fe_car25519(&t[0])
+
+  j: Usize = 0
+  while j < 2
+    m[0] = t[0] - 0xFFED
+    i = 1
+    while i < 15
+      m[i] = t[i] - 0xFFFF - ((m[i - 1] >> 16) & 1)
+      m[i - 1] &= 0xFFFF
+      i += 1
+    end
+    m[15] = t[15] - 0x7FFF - ((m[14] >> 16) & 1)
+    b = (m[15] >> 16) & 1
+    m[14] &= 0xFFFF
+    fe_sel25519(&t[0], &m[0], 1 - b)
+    j += 1
+  end
+
+  i = 0
+  while i < 16
+    o[2 * i] = (t[i] & 0xFF).to_u8
+    o[2 * i + 1] = ((t[i] >> 8) & 0xFF).to_u8
+    i += 1
+  end
+end
+
+@[nogc]
+def fe_add(o: Ptr[I64], a: Ptr[I64], b: Ptr[I64]) -> Void
+  i: Usize = 0
+  while i < 16
+    o[i] = a[i] + b[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def fe_sub(o: Ptr[I64], a: Ptr[I64], b: Ptr[I64]) -> Void
+  i: Usize = 0
+  while i < 16
+    o[i] = a[i] - b[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def fe_mul(o: Ptr[I64], a: Ptr[I64], b: Ptr[I64]) -> Void
+  t = StaticArray[I64, 31].zero()
+  i: Usize = 0
+  while i < 16
+    ai = a[i]
+    j: Usize = 0
+    while j < 16
+      t[i + j] += ai * b[j]
+      j += 1
+    end
+    i += 1
+  end
+  i = 0
+  while i < 15
+    t[i] += 38 * t[i + 16]
+    i += 1
+  end
+  i = 0
+  while i < 16
+    o[i] = t[i]
+    i += 1
+  end
+  fe_car25519(o)
+  fe_car25519(o)
+end
+
+@[nogc]
+def fe_sq(o: Ptr[I64], a: Ptr[I64]) -> Void
+  fe_mul(o, a, a)
+end
+
+@[nogc]
+def fe_inv25519(o: Ptr[I64], i_in: Ptr[I64]) -> Void
+  c = StaticArray[I64, 16].zero()
+  a: Usize = 0
+  while a < 16
+    c[a] = i_in[a]
+    a += 1
+  end
+  b = 253
+  while b >= 0
+    fe_sq(&c[0], &c[0])
+    if b != 2 and b != 4
+      fe_mul(&c[0], &c[0], i_in)
+    end
+    b -= 1
+  end
+  a = 0
+  while a < 16
+    o[a] = c[a]
+    a += 1
+  end
+end
+
+@[nogc]
+def x25519_raw(scalar: Slice[U8], u_coord: Slice[U8]) -> StaticArray[U8, 32]
+  z = StaticArray[U8, 32].zero()
+  i: Usize = 0
+  while i < 32
+    z[i] = scalar[i]
+    i += 1
+  end
+  z[31] = (z[31] & 127) | 64
+  z[0] &= 248
+
+  x = StaticArray[I64, 16].zero()
+  fe_unpack25519(&x[0], u_coord)
+
+  a = fe_one()
+  b = StaticArray[I64, 16].zero()
+  i = 0
+  while i < 16
+    b[i] = x[i]
+    i += 1
+  end
+  c = fe_zero()
+  d = fe_one()
+  e = fe_zero()
+  f = fe_zero()
+
+  _121665 = StaticArray[I64, 16].zero()
+  _121665[0] = 0xDB41
+  _121665[1] = 1
+
+  bit_idx: I32 = 254
+  while bit_idx >= 0
+    r = ((z[(bit_idx >> 3).to_usize].to_i64 >> (bit_idx & 7).to_i64) & 1)
+    fe_sel25519(&a[0], &b[0], r)
+    fe_sel25519(&c[0], &d[0], r)
+    fe_add(&e[0], &a[0], &c[0])
+    fe_sub(&a[0], &a[0], &c[0])
+    fe_add(&c[0], &b[0], &d[0])
+    fe_sub(&b[0], &b[0], &d[0])
+    fe_sq(&d[0], &e[0])
+    fe_sq(&f[0], &a[0])
+    fe_mul(&a[0], &c[0], &a[0])
+    fe_mul(&c[0], &b[0], &e[0])
+    fe_add(&e[0], &a[0], &c[0])
+    fe_sub(&a[0], &a[0], &c[0])
+    fe_sq(&b[0], &a[0])
+    fe_sub(&c[0], &d[0], &f[0])
+    fe_mul(&a[0], &c[0], &_121665[0])
+    fe_add(&a[0], &a[0], &d[0])
+    fe_mul(&c[0], &c[0], &a[0])
+    fe_mul(&a[0], &d[0], &f[0])
+    fe_mul(&d[0], &b[0], &x[0])
+    fe_sq(&b[0], &e[0])
+    fe_sel25519(&a[0], &b[0], r)
+    fe_sel25519(&c[0], &d[0], r)
+    bit_idx -= 1
+  end
+
+  inv_c = fe_zero()
+  fe_inv25519(&inv_c[0], &c[0])
+  fe_mul(&a[0], &a[0], &inv_c[0])
+
+  out = StaticArray[U8, 32].zero()
+  fe_pack25519(out.as_slice, &a[0])
+  out
+end
+
+def x25519(scalar: Slice[U8], u_coord: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  if scalar.len != 32
+    return Result[StaticArray[U8, 32], String].err("x25519: scalar must be 32 bytes")
+  end
+  if u_coord.len != 32
+    return Result[StaticArray[U8, 32], String].err("x25519: u-coordinate must be 32 bytes")
+  end
+  Result[StaticArray[U8, 32], String].ok(x25519_raw(scalar, u_coord))
+end
+
+def x25519_public_key(secret_key: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  if secret_key.len != 32
+    return Result[StaticArray[U8, 32], String].err("x25519: secret_key must be 32 bytes")
+  end
+  basepoint = StaticArray[U8, 32].zero()
+  basepoint[0] = 9
+  Result[StaticArray[U8, 32], String].ok(x25519_raw(secret_key, basepoint.as_slice))
+end
+
+# Computes RFC 7748 X25519 ECDH shared secret and rejects all-zero low-order points.
+def x25519_shared_secret(my_secret: Slice[U8], peer_public: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  ss = x25519(my_secret, peer_public)?
+  acc: U8 = 0
+  i: Usize = 0
+  while i < 32
+    acc |= ss[i]
+    i += 1
+  end
+  if acc == 0
+    return Result[StaticArray[U8, 32], String].err("x25519: contributory behavior violated (all-zero shared secret)")
+  end
+  Result[StaticArray[U8, 32], String].ok(ss)
+end
+
+def x25519_keypair() -> Result[X25519Keypair, String]
+  sk = StaticArray[U8, 32].zero()
+  if !rand.fill_bytes(sk.as_slice)
+    return Result[X25519Keypair, String].err("x25519: OS CSPRNG failed")
+  end
+  sk[31] = (sk[31] & 127) | 64
+  sk[0] &= 248
+  pk = x25519_public_key(sk.as_slice)?
+  Result[X25519Keypair, String].ok(X25519Keypair.new(sk, pk))
+end
