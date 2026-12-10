@@ -1,0 +1,778 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# High-level immediate-mode GUI toolkit in H.
+# Built on hlgraphics (2D SDF/gradient/FreeType canvas) and hlwin (Wayland & X11/XWayland).
+
+import "hlgraphics/color"
+import "hlgraphics/font"
+import "hlgraphics/canvas"
+import "hlwin/events"
+
+@[repr(U32)]
+enum LayoutDir
+  vertical = 0
+  horizontal = 1
+end
+
+class LayoutFrame
+  bounds: Rect
+  cursor_x: I32
+  cursor_y: I32
+  gap: I32
+  dir: LayoutDir
+  max_cross: I32
+
+  def initialize(bounds: Rect, gap: I32, dir: LayoutDir)
+    @bounds = bounds
+    @cursor_x = bounds.x
+    @cursor_y = bounds.y
+    @gap = gap
+    @dir = dir
+    @max_cross = 0
+  end
+end
+
+class InputState
+  mouse_x: I32
+  mouse_y: I32
+  mouse_down: Bool
+  mouse_pressed: Bool
+  mouse_released: Bool
+  scroll_y: I32
+  typed_chars: Array[U8]
+  backspace_count: U32
+  enter_pressed: Bool
+  escape_pressed: Bool
+  tab_pressed: Bool
+
+  def initialize()
+    @mouse_x = -1
+    @mouse_y = -1
+    @mouse_down = false
+    @mouse_pressed = false
+    @mouse_released = false
+    @scroll_y = 0
+    @typed_chars = Array[U8].new()
+    @backspace_count = 0
+    @enter_pressed = false
+    @escape_pressed = false
+    @tab_pressed = false
+  end
+
+  def clear_frame_edges() -> Void
+    @mouse_pressed = false
+    @mouse_released = false
+    @scroll_y = 0
+    @typed_chars = Array[U8].new()
+    @backspace_count = 0
+    @enter_pressed = false
+    @escape_pressed = false
+    @tab_pressed = false
+  end
+
+  def sync_from_win(ev: WinInput) -> Void
+    @mouse_x = ev.mouse_x
+    @mouse_y = ev.mouse_y
+    @mouse_down = ev.mouse_down
+    @mouse_pressed = ev.mouse_pressed
+    @mouse_released = ev.mouse_released
+    @scroll_y = ev.scroll_y
+    @typed_chars = Array[U8].new()
+    i: Usize = 0
+    while i < ev.key_char_count
+      @typed_chars.push(ev.key_chars[i])
+      i += 1
+    end
+    @backspace_count = ev.backspace_count
+    @enter_pressed = ev.enter_pressed
+    @escape_pressed = ev.escape_pressed
+    @tab_pressed = ev.tab_pressed
+  end
+end
+
+class Ui
+  canvas: Canvas
+  theme: Theme
+  input: InputState
+  layouts: Array[LayoutFrame]
+  focused_id: U32
+  active_id: U32
+  next_id: U32
+  cursor_hint: CursorShape
+
+  def initialize(canvas: Canvas, theme: Theme, input: InputState)
+    @canvas = canvas
+    @theme = theme
+    @input = input
+    @layouts = Array[LayoutFrame].new()
+    @focused_id = 0
+    @active_id = 0
+    @next_id = 1
+    @cursor_hint = CursorShape.default
+  end
+
+  def begin_frame(canvas: Canvas, theme: Theme, input: InputState) -> Void
+    @canvas = canvas
+    @theme = theme
+    @input = input
+    @next_id = 1
+    @cursor_hint = CursorShape.default
+    @layouts = Array[LayoutFrame].new()
+    canvas_clear_gradient(&@canvas, @theme.bg, @theme.bg_bottom)
+    pad: I32 = 22
+    root = Rect.new(pad, pad, @canvas.width - pad * 2, @canvas.height - pad * 2)
+    @layouts.push(LayoutFrame.new(root, 12, LayoutDir.vertical))
+  end
+
+  def end_frame() -> Void
+    if @input.mouse_released
+      @active_id = 0
+    end
+  end
+
+  def alloc_widget_id() -> U32
+    id = @next_id
+    @next_id = @next_id + 1
+    id
+  end
+
+  def current_layout() -> LayoutFrame
+    @layouts[@layouts.len - 1]
+  end
+
+  def available_width() -> I32
+    lf = self.current_layout()
+    if lf.dir == LayoutDir.vertical
+      return lf.bounds.w
+    end
+    rem = (lf.bounds.x + lf.bounds.w) - lf.cursor_x
+    if rem < 0
+      rem = 0
+    end
+    rem
+  end
+
+  def allocate(w: I32, h: I32) -> Rect
+    lf = self.current_layout()
+    rw = w
+    if rw <= 0
+      if lf.dir == LayoutDir.vertical
+        rw = lf.bounds.w
+      else
+        rw = 120
+      end
+    end
+    r = Rect.new(lf.cursor_x, lf.cursor_y, rw, h)
+    if lf.dir == LayoutDir.vertical
+      lf.cursor_y = lf.cursor_y + h + lf.gap
+      if rw > lf.max_cross
+        lf.max_cross = rw
+      end
+    else
+      lf.cursor_x = lf.cursor_x + rw + lf.gap
+      if h > lf.max_cross
+        lf.max_cross = h
+      end
+    end
+    r
+  end
+
+  def space(px: I32) -> Void
+    lf = self.current_layout()
+    if lf.dir == LayoutDir.vertical
+      lf.cursor_y = lf.cursor_y + px
+    else
+      lf.cursor_x = lf.cursor_x + px
+    end
+  end
+
+  def vstack(gap: I32) -> Void
+    parent = self.current_layout()
+    rem_h = (parent.bounds.y + parent.bounds.h) - parent.cursor_y
+    if rem_h < 0
+      rem_h = 0
+    end
+    inner = Rect.new(parent.cursor_x, parent.cursor_y, parent.bounds.w, rem_h)
+    frame = LayoutFrame.new(inner, gap, LayoutDir.vertical)
+    @layouts.push(frame)
+    yield self
+    _ = @layouts.pop()
+    used_h = frame.cursor_y - inner.y
+    if used_h > gap
+      used_h = used_h - gap
+    end
+    _ = self.allocate(inner.w, used_h)
+  end
+
+  def hstack(height: I32, gap: I32) -> Void
+    parent = self.current_layout()
+    row_rect = Rect.new(parent.cursor_x, parent.cursor_y, parent.bounds.w, height)
+    frame = LayoutFrame.new(row_rect, gap, LayoutDir.horizontal)
+    @layouts.push(frame)
+    yield self
+    _ = @layouts.pop()
+    used_h = height
+    if frame.max_cross > used_h
+      used_h = frame.max_cross
+    end
+    _ = self.allocate(row_rect.w, used_h)
+  end
+
+  def columns(height: I32, gap: I32) -> Void
+    parent = self.current_layout()
+    row_rect = Rect.new(parent.cursor_x, parent.cursor_y, parent.bounds.w, height)
+    frame = LayoutFrame.new(row_rect, gap, LayoutDir.horizontal)
+    @layouts.push(frame)
+    yield self
+    _ = @layouts.pop()
+    used_h = height
+    if frame.max_cross > used_h
+      used_h = frame.max_cross
+    end
+    _ = self.allocate(row_rect.w, used_h)
+  end
+
+  def header_bar(title: String, subtitle: String) -> Void
+    r = self.allocate(0, 56)
+    canvas_fill_shadow(&@canvas, r, 12, 8, 3, @theme.shadow)
+    canvas_fill_rounded_gradient(
+      &@canvas, r, 12,
+      @theme.panel_header_bg, @theme.panel_bg,
+      false, 1, @theme.panel_border, @theme.panel_highlight
+    )
+
+    # Gradient H brand emblem pill
+    logo = Rect.new(r.x + 12, r.y + 10, 36, 36)
+    canvas_fill_rounded_gradient(
+      &@canvas, logo, 9,
+      @theme.accent, @theme.accent_end,
+      true, 0, @theme.accent, rgba(255, 255, 255, 70)
+    )
+    lw = canvas_measure_text_px(&@canvas, "H", 20, true)
+    lh = canvas_text_height_px(&@canvas, 20, true)
+    canvas_draw_text_px(&@canvas, logo.x + (logo.w - lw) / 2, logo.y + (logo.h - lh) / 2 + 1, "H", 20, true, @theme.accent_text)
+
+    # Title + subtitle
+    canvas_draw_text_px(&@canvas, r.x + 58, r.y + 9, title, 18, true, @theme.text)
+    canvas_draw_text_px(&@canvas, r.x + 58, r.y + 32, subtitle, 12, false, @theme.text_muted)
+
+    # Right-side action/badge slot
+    slot_x = r.x + 270
+    slot_w = (r.x + r.w - 14) - slot_x
+    if slot_w > 60
+      slot = Rect.new(slot_x, r.y + 13, slot_w, 30)
+      @layouts.push(LayoutFrame.new(slot, 8, LayoutDir.horizontal))
+      yield self
+      _ = @layouts.pop()
+    end
+  end
+
+  def push_right(reserve_w: I32) -> Void
+    lf = self.current_layout()
+    if lf.dir == LayoutDir.horizontal
+      rem = (lf.bounds.x + lf.bounds.w) - lf.cursor_x - reserve_w
+      if rem > 0
+        lf.cursor_x = lf.cursor_x + rem
+      end
+    end
+  end
+
+  def badge(text: String, tint: Color) -> Void
+    tw = canvas_measure_text_px(&@canvas, text, 12, true)
+    th = canvas_text_height_px(&@canvas, 12, true)
+    bw = tw + 26
+    r = self.allocate(bw, 28)
+    bg = color_with_alpha(tint, 32)
+    bdr = color_with_alpha(tint, 110)
+    canvas_fill_rounded_rect(&@canvas, r, 14, bg, 1, bdr)
+    canvas_fill_circle(&@canvas, r.x + 11, r.y + r.h / 2, 3, tint)
+    canvas_draw_text_px(&@canvas, r.x + 19, r.y + (r.h - th) / 2 + 1, text, 12, true, @theme.text)
+  end
+
+  def tabs(labels: Array[String], active: I32) -> I32
+    r = self.allocate(0, 40)
+    canvas_fill_rounded_rect(&@canvas, r, 10, @theme.input_bg, 1, @theme.panel_border)
+    n = labels.len.to_i32
+    if n <= 0
+      return active
+    end
+    pad: I32 = 4
+    gap: I32 = 4
+    inner_w = r.w - pad * 2 - gap * (n - 1)
+    tab_w = inner_w / n
+    next_active = active
+    i: I32 = 0
+    while i < n
+      id = self.alloc_widget_id()
+      tr = Rect.new(r.x + pad + i * (tab_w + gap), r.y + pad, tab_w, r.h - pad * 2)
+      hovered = rect_contains(tr, @input.mouse_x, @input.mouse_y)
+      if hovered
+        @cursor_hint = CursorShape.pointer
+      end
+      if hovered and @input.mouse_pressed
+        @active_id = id
+        @focused_id = id
+      end
+      if hovered and @input.mouse_released and @active_id == id
+        next_active = i
+      end
+
+      is_sel = (i == next_active)
+      if is_sel
+        canvas_fill_rounded_gradient(
+          &@canvas, tr, 7,
+          @theme.accent, @theme.accent_end,
+          true, 0, @theme.accent, rgba(255, 255, 255, 65)
+        )
+      elsif hovered
+        canvas_fill_rounded_rect(&@canvas, tr, 7, @theme.surface_hover, 0, @theme.surface_hover)
+      end
+
+      lbl = labels[i.to_usize]
+      tw = canvas_measure_text_px(&@canvas, lbl, 14, is_sel)
+      th = canvas_text_height_px(&@canvas, 14, is_sel)
+      tcol = @theme.text_muted
+      if is_sel
+        tcol = @theme.accent_text
+      elsif hovered
+        tcol = @theme.text
+      end
+      canvas_draw_text_px(&@canvas, tr.x + (tr.w - tw) / 2, tr.y + (tr.h - th) / 2 + 1, lbl, 14, is_sel, tcol)
+      i += 1
+    end
+    next_active
+  end
+
+  def panel_w(title: String, width: I32, height: I32) -> Void
+    outer = self.allocate(width, height)
+    canvas_fill_shadow(&@canvas, outer, @theme.corner_radius, 10, 4, @theme.shadow)
+    canvas_fill_rounded_gradient(
+      &@canvas, outer, @theme.corner_radius,
+      @theme.panel_header_bg, @theme.panel_bg,
+      false, 1, @theme.panel_border, @theme.panel_highlight
+    )
+
+    pad: I32 = 16
+    top_y = outer.y + pad
+    if title.len > 0
+      # Accent bar + crisp bold section heading
+      canvas_fill_rounded_gradient(
+        &@canvas, Rect.new(outer.x + pad, top_y + 2, 4, 16), 2,
+        @theme.accent, @theme.accent_end,
+        false, 0, @theme.accent, rgba(0, 0, 0, 0)
+      )
+      canvas_draw_text_px(&@canvas, outer.x + pad + 12, top_y, title, 15, true, @theme.text)
+      top_y = top_y + 26
+      canvas_fill_rect(&@canvas, Rect.new(outer.x + pad, top_y, outer.w - pad * 2, 1), @theme.panel_border)
+      top_y = top_y + 12
+    end
+
+    inner_h = (outer.y + outer.h - pad) - top_y
+    if inner_h < 0
+      inner_h = 0
+    end
+    inner = Rect.new(outer.x + pad, top_y, outer.w - pad * 2, inner_h)
+    canvas_push_clip(&@canvas, inner)
+    @layouts.push(LayoutFrame.new(inner, 8, LayoutDir.vertical))
+    yield self
+    _ = @layouts.pop()
+    canvas_pop_clip(&@canvas)
+  end
+
+  def panel(title: String, height: I32) -> Void
+    self.panel_w(title, 0, height) do |p|
+      yield p
+    end
+  end
+
+  def separator() -> Void
+    r = self.allocate(0, 2)
+    canvas_fill_rect(&@canvas, Rect.new(r.x, r.y, r.w, 1), @theme.panel_border)
+  end
+
+  def heading(text: String) -> Void
+    tw = canvas_measure_text_px(&@canvas, text, 24, true)
+    r = self.allocate(tw, 30)
+    canvas_draw_text_px(&@canvas, r.x, r.y + 1, text, 24, true, @theme.text)
+  end
+
+  def subheading(text: String) -> Void
+    tw = canvas_measure_text_px(&@canvas, text, 17, true)
+    r = self.allocate(tw, 24)
+    canvas_draw_text_px(&@canvas, r.x, r.y + 1, text, 17, true, @theme.text)
+  end
+
+  def label(text: String) -> Void
+    tw = canvas_measure_text_px(&@canvas, text, 14, false)
+    th = canvas_text_height_px(&@canvas, 14, false)
+    lf = self.current_layout()
+    lh: I32 = 20
+    if lf.dir == LayoutDir.horizontal and lf.bounds.h > lh
+      lh = lf.bounds.h
+    end
+    r = self.allocate(tw, lh)
+    canvas_draw_text_px(&@canvas, r.x, r.y + (r.h - th) / 2 + 1, text, 14, false, @theme.text)
+  end
+
+  def muted_label(text: String) -> Void
+    tw = canvas_measure_text_px(&@canvas, text, 12, false)
+    r = self.allocate(tw, 17)
+    canvas_draw_text_px(&@canvas, r.x, r.y + 1, text, 12, false, @theme.text_muted)
+  end
+
+  def kv_row(key: String, value: String, val_col: Color) -> Void
+    r = self.allocate(0, 22)
+    canvas_draw_text_px(&@canvas, r.x, r.y + 2, key, 13, false, @theme.text_muted)
+    vw = canvas_measure_text_px(&@canvas, value, 13, true)
+    vx = r.x + r.w - vw
+    if vx < r.x + 110
+      vx = r.x + 110
+    end
+    canvas_draw_text_px(&@canvas, vx, r.y + 2, value, 13, true, val_col)
+  end
+
+  def button(text: String) -> Bool
+    id = self.alloc_widget_id()
+    tw = canvas_measure_text_px(&@canvas, text, 14, true)
+    th = canvas_text_height_px(&@canvas, 14, true)
+    bw = tw + 28
+    if bw < 84
+      bw = 84
+    end
+    r = self.allocate(bw, 34)
+    hovered = rect_contains(r, @input.mouse_x, @input.mouse_y)
+    if hovered
+      @cursor_hint = CursorShape.pointer
+    end
+    clicked = false
+    if hovered and @input.mouse_pressed
+      @active_id = id
+      @focused_id = id
+    end
+    if hovered and @input.mouse_released and @active_id == id
+      clicked = true
+    end
+
+    top_c = @theme.surface_hover
+    bot_c = @theme.surface
+    if @active_id == id and @input.mouse_down
+      top_c = @theme.surface_active
+      bot_c = @theme.surface_active
+    elsif hovered
+      top_c = color_lerp(@theme.surface_hover, @theme.accent, 0.16.to_f32)
+      bot_c = @theme.surface_hover
+    end
+
+    border = @theme.panel_border
+    if hovered or @focused_id == id
+      border = @theme.accent
+    end
+
+    canvas_fill_rounded_gradient(&@canvas, r, 8, top_c, bot_c, false, 1, border, @theme.panel_highlight)
+    tx = r.x + (r.w - tw) / 2
+    ty = r.y + (r.h - th) / 2 + 1
+    canvas_draw_text_px(&@canvas, tx, ty, text, 14, true, @theme.text)
+    clicked
+  end
+
+  def compact_button(text: String) -> Bool
+    id = self.alloc_widget_id()
+    tw = canvas_measure_text_px(&@canvas, text, 12, true)
+    th = canvas_text_height_px(&@canvas, 12, true)
+    bw = tw + 22
+    if bw < 64
+      bw = 64
+    end
+    r = self.allocate(bw, 28)
+    hovered = rect_contains(r, @input.mouse_x, @input.mouse_y)
+    if hovered
+      @cursor_hint = CursorShape.pointer
+    end
+    clicked = false
+    if hovered and @input.mouse_pressed
+      @active_id = id
+      @focused_id = id
+    end
+    if hovered and @input.mouse_released and @active_id == id
+      clicked = true
+    end
+
+    fill = @theme.surface
+    if @active_id == id and @input.mouse_down
+      fill = @theme.surface_active
+    elsif hovered
+      fill = @theme.surface_hover
+    end
+    border = @theme.panel_border
+    if hovered
+      border = @theme.accent
+    end
+    canvas_fill_rounded_rect(&@canvas, r, 7, fill, 1, border)
+    canvas_draw_text_px(&@canvas, r.x + (r.w - tw) / 2, r.y + (r.h - th) / 2 + 1, text, 12, true, @theme.text)
+    clicked
+  end
+
+  def accent_button(text: String) -> Bool
+    id = self.alloc_widget_id()
+    tw = canvas_measure_text_px(&@canvas, text, 14, true)
+    th = canvas_text_height_px(&@canvas, 14, true)
+    bw = tw + 28
+    if bw < 92
+      bw = 92
+    end
+    r = self.allocate(bw, 34)
+    hovered = rect_contains(r, @input.mouse_x, @input.mouse_y)
+    if hovered
+      @cursor_hint = CursorShape.pointer
+    end
+    clicked = false
+    if hovered and @input.mouse_pressed
+      @active_id = id
+      @focused_id = id
+    end
+    if hovered and @input.mouse_released and @active_id == id
+      clicked = true
+    end
+
+    c0 = @theme.accent
+    c1 = @theme.accent_end
+    if @active_id == id and @input.mouse_down
+      c0 = @theme.accent_active
+      c1 = @theme.accent_active
+    elsif hovered
+      c0 = @theme.accent_hover
+      c1 = color_lerp(@theme.accent_end, rgb(255, 255, 255), 0.14.to_f32)
+    end
+
+    canvas_fill_rounded_gradient(&@canvas, r, 8, c0, c1, true, 0, c0, rgba(255, 255, 255, 75))
+    tx = r.x + (r.w - tw) / 2
+    ty = r.y + (r.h - th) / 2 + 1
+    canvas_draw_text_px(&@canvas, tx, ty, text, 14, true, @theme.accent_text)
+    clicked
+  end
+
+  def toggle(text: String, on: Bool) -> Bool
+    id = self.alloc_widget_id()
+    r = self.allocate(0, 28)
+    pill = Rect.new(r.x, r.y + 3, 42, 22)
+    hovered = rect_contains(r, @input.mouse_x, @input.mouse_y)
+    if hovered
+      @cursor_hint = CursorShape.pointer
+    end
+    next_val = on
+    if hovered and @input.mouse_pressed
+      @active_id = id
+      @focused_id = id
+    end
+    if hovered and @input.mouse_released and @active_id == id
+      next_val = !on
+    end
+
+    if next_val
+      canvas_fill_rounded_gradient(&@canvas, pill, 11, @theme.accent, @theme.accent_end, true, 0, @theme.accent, rgba(255, 255, 255, 45))
+    else
+      bdr = @theme.panel_border
+      if hovered
+        bdr = @theme.accent
+      end
+      canvas_fill_rounded_rect(&@canvas, pill, 11, @theme.input_bg, 1, bdr)
+    end
+
+    knob_x = pill.x + 11
+    if next_val
+      knob_x = pill.x + pill.w - 11
+    end
+    canvas_fill_circle(&@canvas, knob_x, pill.y + 11, 8, rgb(255, 255, 255))
+    th = canvas_text_height_px(&@canvas, 14, false)
+    canvas_draw_text_px(&@canvas, pill.x + pill.w + 12, r.y + (r.h - th) / 2 + 1, text, 14, false, @theme.text)
+    next_val
+  end
+
+  def checkbox(text: String, checked: Bool) -> Bool
+    id = self.alloc_widget_id()
+    tw = canvas_measure_text_px(&@canvas, text, 14, false)
+    r = self.allocate(24 + 10 + tw, 26)
+    hovered = rect_contains(r, @input.mouse_x, @input.mouse_y)
+    if hovered
+      @cursor_hint = CursorShape.pointer
+    end
+    next_val = checked
+    if hovered and @input.mouse_pressed
+      @active_id = id
+      @focused_id = id
+    end
+    if hovered and @input.mouse_released and @active_id == id
+      next_val = !checked
+    end
+
+    box = Rect.new(r.x, r.y + 2, 22, 22)
+    if next_val
+      canvas_fill_rounded_gradient(&@canvas, box, 6, @theme.accent, @theme.accent_end, true, 0, @theme.accent, rgba(255, 255, 255, 55))
+      canvas_draw_checkmark(&@canvas, box, @theme.accent_text)
+    else
+      box_border = @theme.panel_border
+      if hovered
+        box_border = @theme.accent
+      end
+      canvas_fill_rounded_rect(&@canvas, box, 6, @theme.input_bg, 1, box_border)
+    end
+    th = canvas_text_height_px(&@canvas, 14, false)
+    canvas_draw_text_px(&@canvas, r.x + 32, r.y + (r.h - th) / 2 + 1, text, 14, false, @theme.text)
+    next_val
+  end
+
+  def slider(text: String, value: F32, min_v: F32, max_v: F32) -> F32
+    id = self.alloc_widget_id()
+    r = self.allocate(0, 40)
+    val = value
+    if val < min_v
+      val = min_v
+    elsif val > max_v
+      val = max_v
+    end
+
+    track = Rect.new(r.x, r.y + 22, r.w, 10)
+    hit = Rect.new(track.x - 8, track.y - 10, track.w + 16, track.h + 20)
+    hovered = rect_contains(hit, @input.mouse_x, @input.mouse_y)
+    if hovered or @active_id == id
+      @cursor_hint = CursorShape.pointer
+    end
+    if hovered and @input.mouse_pressed
+      @active_id = id
+      @focused_id = id
+    end
+    if @active_id == id and @input.mouse_down and track.w > 0
+      t = (@input.mouse_x - track.x).to_f32 / track.w.to_f32
+      if t < 0.0.to_f32
+        t = 0.0.to_f32
+      elsif t > 1.0.to_f32
+        t = 1.0.to_f32
+      end
+      val = min_v + (max_v - min_v) * t
+    end
+
+    pct_i = (val + 0.5.to_f32).to_i32
+    val_str = "#{pct_i}"
+    canvas_draw_text_px(&@canvas, r.x, r.y + 1, text, 13, false, @theme.text)
+    vw = canvas_measure_text_px(&@canvas, val_str, 13, true)
+    canvas_draw_text_px(&@canvas, r.x + r.w - vw, r.y + 1, val_str, 13, true, @theme.accent)
+
+    canvas_fill_rounded_rect(&@canvas, track, 5, @theme.input_bg, 1, @theme.panel_border)
+
+    frac: F32 = 0.0.to_f32
+    if max_v > min_v
+      frac = (val - min_v) / (max_v - min_v)
+    end
+    fill_w = (track.w.to_f32 * frac + 0.5.to_f32).to_i32
+    if fill_w > 0
+      canvas_fill_rounded_gradient(&@canvas, Rect.new(track.x, track.y, fill_w, track.h), 5, @theme.accent, @theme.accent_end, true, 0, @theme.accent, rgba(255, 255, 255, 50))
+    end
+    knob_x = track.x + fill_w
+    knob_y = track.y + track.h / 2
+    if hovered or @active_id == id
+      canvas_fill_circle(&@canvas, knob_x, knob_y, 12, color_with_alpha(@theme.accent, 65))
+    end
+    canvas_fill_circle(&@canvas, knob_x, knob_y, 8, rgb(255, 255, 255))
+    canvas_fill_circle(&@canvas, knob_x, knob_y, 4, @theme.accent)
+    val
+  end
+
+  def progress_bar(label_text: String, fraction: F32) -> Void
+    f = fraction
+    if f < 0.0.to_f32
+      f = 0.0.to_f32
+    elsif f > 1.0.to_f32
+      f = 1.0.to_f32
+    end
+    r = self.allocate(0, 38)
+    pct = (f * 100.0.to_f32 + 0.5.to_f32).to_i32
+    pct_str = "#{pct}%"
+    canvas_draw_text_px(&@canvas, r.x, r.y, label_text, 12, false, @theme.text_muted)
+    pw = canvas_measure_text_px(&@canvas, pct_str, 12, true)
+    canvas_draw_text_px(&@canvas, r.x + r.w - pw, r.y, pct_str, 12, true, @theme.accent)
+
+    bar = Rect.new(r.x, r.y + 18, r.w, 14)
+    canvas_fill_rounded_rect(&@canvas, bar, 7, @theme.input_bg, 1, @theme.panel_border)
+    fw = (bar.w.to_f32 * f + 0.5.to_f32).to_i32
+    if fw > 0
+      canvas_fill_rounded_gradient(&@canvas, Rect.new(bar.x, bar.y, fw, bar.h), 7, @theme.accent, @theme.accent_end, true, 0, @theme.accent, rgba(255, 255, 255, 65))
+    end
+  end
+
+  def gradient_preview(label_text: String, col_a: Color, col_b: Color, height: I32) -> Void
+    r = self.allocate(0, height)
+    canvas_fill_rounded_gradient(&@canvas, r, 10, col_a, col_b, true, 1, rgba(255, 255, 255, 50), rgba(255, 255, 255, 70))
+    th = canvas_text_height_px(&@canvas, 13, true)
+    canvas_draw_text_px(&@canvas, r.x + 12, r.y + (r.h - th) / 2 + 1, label_text, 13, true, rgb(255, 255, 255))
+  end
+
+  def viewport_box(width: I32, height: I32) -> Rect
+    r = self.allocate(width, height)
+    if rect_contains(r, @input.mouse_x, @input.mouse_y)
+      @cursor_hint = CursorShape.pointer
+    end
+    r
+  end
+
+  def text_input(label_text: String, value: String) -> String
+    id = self.alloc_widget_id()
+    r = self.allocate(0, 56)
+    canvas_draw_text_px(&@canvas, r.x, r.y, label_text, 12, false, @theme.text_muted)
+    box = Rect.new(r.x, r.y + 18, r.w, 36)
+    hovered = rect_contains(box, @input.mouse_x, @input.mouse_y)
+    if hovered
+      @cursor_hint = CursorShape.text
+    end
+    if hovered and @input.mouse_pressed
+      @focused_id = id
+    end
+
+    out = value
+    focused = (@focused_id == id)
+    if focused
+      b_left = @input.backspace_count
+      while b_left > 0 and out.len > 0
+        out = out.slice(0, out.len - 1).to_string
+        b_left -= 1
+      end
+      if @input.typed_chars.len > 0
+        buf = Array[U8].new()
+        i: Usize = 0
+        while i < out.len
+          buf.push(out[i])
+          i += 1
+        end
+        ci: Usize = 0
+        while ci < @input.typed_chars.len
+          if buf.len < 64
+            buf.push(@input.typed_chars[ci])
+          end
+          ci += 1
+        end
+        out = buf.as_slice.to_string
+      end
+    end
+
+    border = @theme.panel_border
+    bw: I32 = 1
+    if focused
+      border = @theme.input_focus_border
+      bw = 2
+    elsif hovered
+      border = @theme.text_muted
+    end
+    canvas_fill_rounded_rect(&@canvas, box, 8, @theme.input_bg, bw, border)
+
+    canvas_push_clip(&@canvas, Rect.new(box.x + 10, box.y + 4, box.w - 20, box.h - 8))
+    th = canvas_text_height_px(&@canvas, 14, false)
+    ty = box.y + (box.h - th) / 2 + 1
+    canvas_draw_text_px(&@canvas, box.x + 12, ty, out, 14, false, @theme.text)
+    if focused
+      caret_x = box.x + 12 + canvas_measure_text_px(&@canvas, out, 14, false) + 2
+      canvas_fill_rect(&@canvas, Rect.new(caret_x, box.y + 8, 2, 20), @theme.accent)
+    end
+    canvas_pop_clip(&@canvas)
+    out
+  end
+end

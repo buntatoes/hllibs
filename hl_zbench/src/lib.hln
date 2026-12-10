@@ -1,0 +1,355 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# hl-zbench library: corpus generators, hl-zip compression benchmarks,
+# and hltensor tensor compression/quantization/GEMV/GEMM benchmarks.
+
+import "std/fs" as fs
+import "std/time" as time
+import "std/result" as res
+import "hl_zip/codec" as codec
+import fmt
+import tensor_bench
+
+const zbench_version: String = "0.2.0"
+
+def detect_cpus() -> I32
+  fmt.detect_cpus()
+end
+
+def parse_int(s: String) -> I32?
+  fmt.parse_int(s)
+end
+
+def pad_right(s: String, w: Usize) -> String
+  fmt.pad_right(s, w)
+end
+
+def pad_left(s: String, w: Usize) -> String
+  fmt.pad_left(s, w)
+end
+
+def fmt_fixed1(tenths: I64) -> String
+  fmt.fmt_fixed1(tenths)
+end
+
+def fmt_fixed2(v: F64) -> String
+  fmt.fmt_fixed2(v)
+end
+
+def fmt_fixed4(v: F64) -> String
+  fmt.fmt_fixed4(v)
+end
+
+def fmt_pct(comp: Usize, raw: Usize) -> String
+  fmt.fmt_pct(comp, raw)
+end
+
+def fmt_mbs(bytes: Usize, total_ns: I64, iters: I32) -> String
+  fmt.fmt_mbs(bytes, total_ns, iters)
+end
+
+def fmt_gbs(bytes: Usize, total_ns: I64, iters: I32) -> String
+  fmt.fmt_gbs(bytes, total_ns, iters)
+end
+
+def parse_levels_arg(spec: String) -> Array[I32]?
+  out = Array[I32].new()
+  if spec == "all"
+    lv: I32 = 1
+    while lv <= 9
+      out.push(lv)
+      lv += 1
+    end
+    return out
+  end
+  start: Usize = 0
+  i: Usize = 0
+  while i <= spec.len
+    at_end = (i == spec.len)
+    if at_end or spec[i] == ','
+      pv = fmt.parse_int_range(spec, start, i)
+      if pv == nil or pv < 1 or pv > 9
+        return nil
+      end
+      out.push(pv)
+      start = i + 1
+    end
+    i += 1
+  end
+  if out.len == 0
+    return nil
+  end
+  out
+end
+
+struct BenchStats
+  raw_len: Usize
+  comp_len: Usize
+  comp_ns: I64
+  dec_ns: I64
+  comp_iters: I32
+  dec_iters: I32
+end
+
+# Synthetic corpus builders matching common entropy classes
+def make_text_corpus(sz: Usize) -> BenchBuffer
+  sl = Heap.alloc_slice[U8](sz)
+  t0 = "{\"ts\":1733640000,\"node\":\"worker-04\",\"op\":\"compress\",\"mode\":\"lz_tans\",\"crc\":true,\"bytes\":"
+  t1 = "def encode_block(idx: Usize, flags: U8) -> Result[Usize, String]\n  return Result.ok(idx * 4)\nend\n"
+  t2 = "GET /v1/blocks/status?stream=01&verify=1 HTTP/1.1\nHost: storage.local\nAccept-Encoding: hlz\n\n"
+  s0 = t0.slice(0, t0.len)
+  s1 = t1.slice(0, t1.len)
+  s2 = t2.slice(0, t2.len)
+
+  st: U64 = 0x9E3779B97F4A7C15.to_u64
+  p: Usize = 0
+  row: U64 = 0
+  while p < sz
+    sel = fmt.next_xorshift64(&st) & 7
+    tmpl = s0
+    if sel == 1 or sel == 2
+      tmpl = s1
+    elsif sel == 3
+      tmpl = s2
+    end
+    j: Usize = 0
+    while j < tmpl.len and p < sz
+      sl[p] = tmpl[j]
+      p += 1
+      j += 1
+    end
+    if p + 8 < sz
+      r = fmt.next_xorshift64(&st) ^ row
+      k: Usize = 0
+      while k < 6 and p < sz
+        sl[p] = ('0'.to_u64 + ((r >> (k * 4)) % 10)).to_u8
+        p += 1
+        k += 1
+      end
+      if p < sz
+        sl[p] = '\n'
+        p += 1
+      end
+    end
+    row += 1
+  end
+  BenchBuffer.new("text", sl, true)
+end
+
+def make_elf_corpus(sz: Usize) -> BenchBuffer
+  sl = Heap.alloc_slice[U8](sz)
+  st: U64 = 0xCAFEBABE12345678.to_u64
+  p: Usize = 0
+  fn_id: U64 = 0
+  while p + 16 <= sz
+    mode = (fn_id % 5).to_i32
+    if mode <= 2
+      sl[p] = 0x55.to_u8
+      sl[p + 1] = 0x48.to_u8
+      sl[p + 2] = 0x89.to_u8
+      sl[p + 3] = 0xE5.to_u8
+      sl[p + 4] = 0xE8.to_u8
+      target = (fn_id & 31) * 96 + 0x1200
+      rel = (target.to_i64 - p.to_i64).to_u32
+      sl[p + 5] = (rel & 0xFF).to_u8
+      sl[p + 6] = ((rel >> 8) & 0xFF).to_u8
+      sl[p + 7] = ((rel >> 16) & 0xFF).to_u8
+      sl[p + 8] = ((rel >> 24) & 0xFF).to_u8
+      sl[p + 9] = 0x48.to_u8
+      sl[p + 10] = 0x85.to_u8
+      sl[p + 11] = 0xC0.to_u8
+      sl[p + 12] = 0xE9.to_u8
+      rel2 = (0x8000.to_i64 - (p.to_i64 + 12)).to_u32
+      sl[p + 13] = (rel2 & 0xFF).to_u8
+      sl[p + 14] = ((rel2 >> 8) & 0xFF).to_u8
+      sl[p + 15] = ((rel2 >> 16) & 0xFF).to_u8
+      if p + 16 < sz
+        sl[p + 16] = ((rel2 >> 24) & 0xFF).to_u8
+      end
+      p += 17
+    else
+      r = fmt.next_xorshift64(&st)
+      k: Usize = 0
+      while k < 16 and p < sz
+        sl[p] = ((r >> ((k & 7) * 8)) & 0xFF).to_u8
+        p += 1
+        k += 1
+      end
+    end
+    fn_id += 1
+  end
+  while p < sz
+    sl[p] = 0x90.to_u8
+    p += 1
+  end
+  BenchBuffer.new("elf-x86", sl, true)
+end
+
+def make_telemetry_corpus(sz: Usize) -> BenchBuffer
+  sl = Heap.alloc_slice[U8](sz)
+  st: U64 = 0x7777111122223333.to_u64
+  v0: U32 = 100000
+  p: Usize = 0
+  while p + 4 <= sz
+    r = fmt.next_xorshift64(&st)
+    step = ((r & 31).to_i32 - 12) * 3
+    v0 = (v0.to_i32 + step).to_u32
+    sl[p] = (v0 & 0xFF).to_u8
+    sl[p + 1] = ((v0 >> 8) & 0xFF).to_u8
+    sl[p + 2] = ((v0 >> 16) & 0xFF).to_u8
+    sl[p + 3] = ((v0 >> 24) & 0xFF).to_u8
+    p += 4
+  end
+  while p < sz
+    sl[p] = (v0 & 0xFF).to_u8
+    p += 1
+  end
+  BenchBuffer.new("telemetry", sl, true)
+end
+
+def make_random_corpus(sz: Usize) -> BenchBuffer
+  sl = Heap.alloc_slice[U8](sz)
+  st: U64 = 0xD1B54A32D192ED03.to_u64
+  p: Usize = 0
+  while p + 8 <= sz
+    r = fmt.next_xorshift64(&st)
+    k: Usize = 0
+    while k < 8
+      sl[p + k] = ((r >> (k * 8)) & 0xFF).to_u8
+      k += 1
+    end
+    p += 8
+  end
+  while p < sz
+    sl[p] = (fmt.next_xorshift64(&st) & 0xFF).to_u8
+    p += 1
+  end
+  BenchBuffer.new("random", sl, true)
+end
+
+def make_bf16_dense_corpus(sz: Usize) -> BenchBuffer
+  tensor_bench.make_bf16_dense_corpus(sz)
+end
+
+def make_bf16_sparse_corpus(sz: Usize) -> BenchBuffer
+  tensor_bench.make_bf16_sparse_corpus(sz)
+end
+
+def make_fp16_corpus(sz: Usize) -> BenchBuffer
+  tensor_bench.make_fp16_corpus(sz)
+end
+
+def make_fp32_corpus(sz: Usize) -> BenchBuffer
+  tensor_bench.make_fp32_corpus(sz)
+end
+
+def read_corpus_file(path: String) -> Result[BenchBuffer, String]
+  f = fs.open_read(path)?
+  defer f.close()
+  sz_i64 = f.size()?
+  if sz_i64 < 0
+    return Result[BenchBuffer, String].err("cannot size '#{path}'")
+  end
+  sz = sz_i64.to_usize
+  if sz == 0
+    return Result[BenchBuffer, String].ok(BenchBuffer.new(path, "".slice(0, 0), false))
+  end
+  sl = Heap.alloc_slice[U8](sz)
+  got = f.read_full(sl)?
+  if got != sz
+    Heap.free_slice(sl)
+    return Result[BenchBuffer, String].err("short read on '#{path}'")
+  end
+  Result[BenchBuffer, String].ok(BenchBuffer.new(path, sl, true))
+end
+
+def run_bench(data: Slice[U8], level: I32, threads: I32, filter_ov: I32, min_iters: I32) -> Result[BenchStats, String]
+  cfg = codec.default_config(level, threads)
+  cfg.filter_override = filter_ov
+
+  # Warmup + byte-exact verification
+  wres = codec.compress_bytes(data, cfg)
+  comp_len: Usize = 0
+  match wres
+  when .err(e)
+    return Result[BenchStats, String].err("compress failed: #{e}")
+  when .ok(cb)
+    defer cb.free_buf()
+    comp_len = cb.len
+    wd = codec.decompress_bytes(cb.as_slice(), threads)
+    match wd
+    when .err(de)
+      return Result[BenchStats, String].err("decompress failed: #{de}")
+    when .ok(db)
+      defer db.free_buf()
+      if db.len != data.len or (data.len > 0 and fmt.zb_memcmp(db.as_slice().ptr, data.ptr, data.len) != 0)
+        return Result[BenchStats, String].err("roundtrip verification mismatch at level #{level}")
+      end
+    end
+  end
+
+  comp_ns: I64 = 0
+  comp_iters: I32 = 0
+  saved_cb_opt: DecodedBuffer? = nil
+  while comp_iters < min_iters or (comp_ns < 150000000 and comp_iters < 64)
+    if saved_cb_opt != nil
+      prev_cb = saved_cb_opt
+      prev_cb.free_buf()
+      saved_cb_opt = nil
+    end
+    t0 = time.monotonic_ns()
+    cr = codec.compress_bytes(data, cfg)
+    t1 = time.monotonic_ns()
+    match cr
+    when .err(e)
+      return Result[BenchStats, String].err("compress failed: #{e}")
+    when .ok(cb)
+      comp_len = cb.len
+      saved_cb_opt = cb
+    end
+    comp_ns += (t1 - t0)
+    comp_iters += 1
+  end
+
+  dec_ns: I64 = 0
+  dec_iters: I32 = 0
+  cb_final = saved_cb_opt
+  if cb_final == nil
+    return Result[BenchStats, String].err("internal empty compressed buffer")
+  end
+  defer cb_final.free_buf()
+  csl = cb_final.as_slice()
+
+  while dec_iters < min_iters or (dec_ns < 150000000 and dec_iters < 128)
+    t2 = time.monotonic_ns()
+    dr = codec.decompress_bytes(csl, threads)
+    t3 = time.monotonic_ns()
+    match dr
+    when .err(de)
+      return Result[BenchStats, String].err("decompress failed: #{de}")
+    when .ok(db)
+      db.free_buf()
+    end
+    dec_ns += (t3 - t2)
+    dec_iters += 1
+  end
+
+  Result[BenchStats, String].ok(BenchStats.new(data.len, comp_len, comp_ns, dec_ns, comp_iters, dec_iters))
+end
+
+def run_hlt1_bench(data: Slice[U8], min_iters: I32, threads: I32 = 1, dtype_kind: I32 = 0) -> Result[TensorCompStats, String]
+  tensor_bench.run_hlt1_bench(data, min_iters, threads, dtype_kind)
+end
+
+def run_plane_hlz_bench(data: Slice[U8], dtype_kind: I32, level: I32, threads: I32, min_iters: I32) -> Result[TensorCompStats, String]
+  tensor_bench.run_plane_hlz_bench(data, dtype_kind, level, threads, min_iters)
+end
+
+def run_quant_matrix_suite(rows: Usize, cols: Usize, batch: Usize, threads: I32, min_iters: I32) -> Array[QuantBenchRow]
+  tensor_bench.run_quant_matrix_suite(rows, cols, batch, threads, min_iters)
+end
+
+def run_dram_gemv_suite(rows: Usize, cols: Usize, n_layers: Usize, threads: I32, min_passes: I32) -> Array[DramSweepRow]
+  tensor_bench.run_dram_gemv_suite(rows, cols, n_layers, threads, min_passes)
+end

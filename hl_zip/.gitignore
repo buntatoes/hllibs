@@ -1,0 +1,7 @@
+/build/
+/hlz
+*.hlz
+*.o
+*.obj
+*.exe
+*.tmp

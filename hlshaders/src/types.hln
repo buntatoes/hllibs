@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Shared C-ABI geometry/push-constant contracts and @[nogc] SPIR-V 1.0 binary validator.
+
+const spv_magic: U32 = 0x07230203
+
+# Standard 36-byte (9-float) interleaved vertex layout consumed by PBR, ocean,
+# cloth, flat_unlit, and shadow_depth shaders: (px, py, pz, nx, ny, nz, cr, cg, cb).
+@[repr(C)]
+struct Vertex3D
+  px: F32
+  py: F32
+  pz: F32
+  nx: F32
+  ny: F32
+  nz: F32
+  cr: F32
+  cg: F32
+  cb: F32
+end
+
+static_assert(sizeof[Vertex3D]() == 36, "Vertex3D must be 36 bytes")
+static_assert(alignof[Vertex3D]() == 4, "Vertex3D must be 4-byte aligned")
+
+# Material procedural micro-texture style indices understood by pbr.frag.
+@[repr(U32)]
+enum TexStyle
+  brushed_metal = 0
+  gold_hammered = 1
+  obsidian_marble = 2
+  woven_fabric = 3
+  liquid_chrome = 4
+  terracotta = 5
+end
+
+# 128-byte push-constant block layout matching pbr, fluid, ocean, sky,
+# flat_unlit, and shadow_depth shaders (mat4 mvp + four vec4 slots).
+@[repr(C)]
+struct PushFrame
+  mvp: StaticArray[F32, 16]
+  p1: StaticArray[F32, 4]
+  p2: StaticArray[F32, 4]
+  p3: StaticArray[F32, 4]
+  p4: StaticArray[F32, 4]
+end
+
+static_assert(sizeof[PushFrame]() == 128, "PushFrame must be 128 bytes")
+
+# 16-byte push-constant block for fullscreen ACES tonemap post-processing.
+@[repr(C)]
+struct PushTonemap
+  exposure: F32
+  gamma: F32
+  vignette: F32
+  mode: U32
+end
+
+static_assert(sizeof[PushTonemap]() == 16, "PushTonemap must be 16 bytes")
+
+struct SpvHeaderInfo
+  valid: Bool
+  version: U32
+  major: U32
+  minor: U32
+  id_bound: U32
+  word_count: Usize
+  instruction_count: Usize
+end
+
+@[nogc]
+def spv_inspect(words: Slice[U32]) -> SpvHeaderInfo
+  info = SpvHeaderInfo.zero()
+  info.word_count = words.len
+  if words.len < 5
+    return info
+  end
+  if words[0] != spv_magic
+    return info
+  end
+  ver = words[1]
+  # SPIR-V version word: 0x00<major><minor>00
+  if (ver & 0xFF0000FF.to_u32) != 0
+    return info
+  end
+  maj = (ver >> 16) & 0xFF
+  min = (ver >> 8) & 0xFF
+  if maj == 0 or words[3] == 0 or words[4] != 0
+    return info
+  end
+
+  pos: Usize = 5
+  insts: Usize = 0
+  while pos < words.len
+    w0 = words[pos]
+    wc = (w0 >> 16).to_usize
+    op = w0 & 0xFFFF
+    if wc == 0 or op == 0 or pos + wc > words.len
+      return info
+    end
+    pos += wc
+    insts += 1
+  end
+
+  info.valid = true
+  info.version = ver
+  info.major = maj
+  info.minor = min
+  info.id_bound = words[3]
+  info.instruction_count = insts
+  info
+end
+
+@[nogc]
+def spv_validate_structure(words: Slice[U32]) -> Bool
+  spv_inspect(words).valid
+end

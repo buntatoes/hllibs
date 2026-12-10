@@ -1,0 +1,5415 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# x86_64 AVX2 / AVX-512 VNNI assembly kernels and runtime CPUID dispatch
+# for Q4_K x Q8_K, Q8_K x Q8_K, Q4_0 x Q8_0, and Q8_0 x Q8_0 dot/GEMV/GEMM.
+
+import "std/sync" as sync
+
+const simd_tier_scalar: I32 = 0
+const simd_tier_avx2: I32 = 1
+const simd_tier_avx512: I32 = 2
+
+g_hw_tier_cache: AtomicI32 = AtomicI32.new(-1)
+g_tier_override: AtomicI32 = AtomicI32.new(-1)
+
+@[repr(C)]
+struct CpuidRegs
+  eax: U32
+  ebx: U32
+  ecx: U32
+  edx: U32
+end
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+def probe_hw_tier() -> I32
+  r0 = asm[CpuidRegs](
+    "cpuid",
+    "={eax},={ebx},={ecx},={edx},{eax},{ecx},~{dirflag},~{fpsr},~{flags}",
+    0.to_u32,
+    0.to_u32
+  )
+  if r0.eax < 7
+    return simd_tier_scalar
+  end
+
+  r1 = asm[CpuidRegs](
+    "cpuid",
+    "={eax},={ebx},={ecx},={edx},{eax},{ecx},~{dirflag},~{fpsr},~{flags}",
+    1.to_u32,
+    0.to_u32
+  )
+  # Require FMA (bit 12), OSXSAVE (bit 27), AVX (bit 28), F16C (bit 29)
+  req1: U32 = (1.to_u32 << 12) | (1.to_u32 << 27) | (1.to_u32 << 28) | (1.to_u32 << 29)
+  if (r1.ecx & req1) != req1
+    return simd_tier_scalar
+  end
+
+  xcr = asm[CpuidRegs](
+    "xgetbv",
+    "={eax},={ebx},={ecx},={edx},{ecx},~{dirflag},~{fpsr},~{flags}",
+    0.to_u32
+  )
+  # OS must enable XMM (bit 1) + YMM (bit 2)
+  if (xcr.eax & 0x6.to_u32) != 0x6.to_u32
+    return simd_tier_scalar
+  end
+
+  r7 = asm[CpuidRegs](
+    "cpuid",
+    "={eax},={ebx},={ecx},={edx},{eax},{ecx},~{dirflag},~{fpsr},~{flags}",
+    7.to_u32,
+    0.to_u32
+  )
+  # Require AVX2 (EBX bit 5)
+  if (r7.ebx & (1.to_u32 << 5)) == 0
+    return simd_tier_scalar
+  end
+
+  # Check AVX-512F (16), AVX-512BW (30), AVX-512VL (31), AVX-512_VNNI (ECX 11), XCR0 opmask+ZMM (0xE6)
+  req7_ebx: U32 = (1.to_u32 << 16) | (1.to_u32 << 30) | (1.to_u32 << 31)
+  if (xcr.eax & 0xE6.to_u32) == 0xE6.to_u32 and (r7.ebx & req7_ebx) == req7_ebx and (r7.ecx & (1.to_u32 << 11)) != 0
+    return simd_tier_avx512
+  end
+  simd_tier_avx2
+end
+
+@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[nogc]
+def probe_hw_tier() -> I32
+  simd_tier_scalar
+end
+
+@[nogc]
+def simd_tier() -> I32
+  hw = (&g_hw_tier_cache).load()
+  if hw < 0
+    hw = probe_hw_tier()
+    (&g_hw_tier_cache).store(hw)
+  end
+  ov = (&g_tier_override).load()
+  if ov >= 0
+    if ov < hw
+      return ov
+    end
+  end
+  hw
+end
+
+@[nogc]
+def set_simd_tier_override(tier: I32) -> Void
+  (&g_tier_override).store(tier)
+end
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+global_asm("
+.rodata
+.p2align 6
+.Lhlt_0f_b:
+  .fill 64, 1, 0x0f
+.Lhlt_80_b:
+  .fill 64, 1, 0x80
+.Lhlt_08_b:
+  .fill 32, 1, 0x08
+.Lhlt_ones_w:
+  .fill 16, 2, 1
+.Lhlt_q4k_sh:
+  .long 0, 6, 12, 18, 0, 6, 12, 18, 0, 6, 12, 18, 0, 6, 12, 18
+.Lhlt_q4k_3f:
+  .fill 16, 4, 0x3f
+.Lhlt_p02:
+  .long 0,0,0,0,0,0,0,0, 2,2,2,2,2,2,2,2
+.Lhlt_p13:
+  .long 1,1,1,1,1,1,1,1, 3,3,3,3,3,3,3,3
+.Lhlt_p46:
+  .long 4,4,4,4,4,4,4,4, 6,6,6,6,6,6,6,6
+.Lhlt_p57:
+  .long 5,5,5,5,5,5,5,5, 7,7,7,7,7,7,7,7
+.Lhlt_p01:
+  .long 0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1
+.Lhlt_p23:
+  .long 2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3
+.Lhlt_p45:
+  .long 4,4,4,4,4,4,4,4, 5,5,5,5,5,5,5,5
+.Lhlt_p67:
+  .long 6,6,6,6,6,6,6,6, 7,7,7,7,7,7,7,7
+
+.text
+.p2align 4
+.globl hlt_dot_q4k_q8k_avx512
+.type hlt_dot_q4k_q8k_avx512, @function
+hlt_dot_q4k_q8k_avx512:
+  # rdi = q_w, rsi = q_x, rdx = n_blocks -> xmm0 (F32)
+  vxorps %zmm16, %zmm16, %zmm16
+  vxorps %ymm20, %ymm20, %ymm20
+  testq %rdx, %rdx
+  jz .Lq4k_dot512_done
+  vmovdqa64 .Lhlt_0f_b(%rip), %zmm24
+  vmovdqa64 .Lhlt_q4k_sh(%rip), %zmm25
+  vmovdqa64 .Lhlt_q4k_3f(%rip), %zmm26
+  vmovdqa64 .Lhlt_p02(%rip), %zmm27
+  vmovdqa64 .Lhlt_p13(%rip), %zmm28
+  vmovdqa64 .Lhlt_p46(%rip), %zmm29
+  vmovdqa64 .Lhlt_p57(%rip), %zmm30
+  vmovdqu32 .Lhlt_ones_w(%rip), %ymm31
+.Lq4k_dot512_blk:
+  vmovdqu 4(%rsi), %ymm0
+  vinserti64x4 $1, 68(%rsi), %zmm0, %zmm0
+  vmovdqu 36(%rsi), %ymm1
+  vinserti64x4 $1, 100(%rsi), %zmm1, %zmm1
+  vmovdqu 132(%rsi), %ymm2
+  vinserti64x4 $1, 196(%rsi), %zmm2, %zmm2
+  vmovdqu 164(%rsi), %ymm3
+  vinserti64x4 $1, 228(%rsi), %zmm3, %zmm3
+  vpmaddwd 260(%rsi), %ymm31, %ymm4
+  vmovss (%rsi), %xmm5
+  vshufps $0, %xmm5, %xmm5, %xmm5
+
+  vbroadcastss 4(%rdi), %xmm6
+  vbroadcastss 7(%rdi), %xmm7
+  vinserti128 $1, %xmm7, %ymm6, %ymm6
+  vbroadcastss 10(%rdi), %xmm8
+  vbroadcastss 13(%rdi), %xmm9
+  vinserti128 $1, %xmm9, %ymm8, %ymm8
+  vinserti64x4 $1, %ymm8, %zmm6, %zmm6
+  vpsrlvd %zmm25, %zmm6, %zmm6
+  vpandd %zmm26, %zmm6, %zmm6
+
+  vextracti64x4 $1, %zmm6, %ymm7
+  vpmulld %ymm4, %ymm7, %ymm7
+  vcvtdq2ps %ymm7, %ymm7
+
+  vmovd (%rdi), %xmm8
+  vcvtph2ps %xmm8, %xmm8
+  vmulps %xmm5, %xmm8, %xmm8
+  vbroadcastss %xmm8, %zmm9
+  vpermilps $0x55, %xmm8, %xmm8
+  vbroadcastss %xmm8, %ymm8
+  vfmadd231ps %ymm8, %ymm7, %ymm20
+
+  vmovdqu8 16(%rdi), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm0, %zmm11, %zmm13
+  vpdpbusd %zmm1, %zmm12, %zmm14
+  vpermd %zmm6, %zmm27, %zmm10
+  vpermd %zmm6, %zmm28, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm14, %zmm13, %zmm15
+
+  vmovdqu8 80(%rdi), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm2, %zmm11, %zmm13
+  vpdpbusd %zmm3, %zmm12, %zmm14
+  vpermd %zmm6, %zmm29, %zmm10
+  vpermd %zmm6, %zmm30, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm13, %zmm15, %zmm15
+  vpaddd %zmm14, %zmm15, %zmm15
+  vcvtdq2ps %zmm15, %zmm15
+  vfmadd231ps %zmm9, %zmm15, %zmm16
+
+  addq $144, %rdi
+  addq $292, %rsi
+  decq %rdx
+  jnz .Lq4k_dot512_blk
+.Lq4k_dot512_done:
+  vextractf32x8 $1, %zmm16, %ymm6
+  vaddps %ymm16, %ymm6, %ymm6
+  vsubps %ymm20, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm0
+  vzeroupper
+  ret
+.size hlt_dot_q4k_q8k_avx512, .-hlt_dot_q4k_q8k_avx512
+
+.p2align 4
+.globl hlt_gemv_q4k_q8k_avx512
+.type hlt_gemv_q4k_q8k_avx512, @function
+hlt_gemv_q4k_q8k_avx512:
+  # rdi = q_w, rsi = q_x, rdx = y, rcx = meta [r_start, r_end, n_blocks, row_bytes]
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  movq 0(%rcx), %r8     # r = r_start
+  movq 8(%rcx), %r9     # r_end
+  movq 16(%rcx), %r10   # n_blocks
+  movq 24(%rcx), %r11   # row_bytes
+  cmpq %r9, %r8
+  jae .Lq4k_v512_exit
+  testq %r10, %r10
+  jnz .Lq4k_v512_init
+  xorl %eax, %eax
+.Lq4k_v512_zero:
+  movl %eax, (%rdx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq4k_v512_zero
+  jmp .Lq4k_v512_exit
+.Lq4k_v512_init:
+  vmovdqa64 .Lhlt_0f_b(%rip), %zmm24
+  vmovdqa64 .Lhlt_q4k_sh(%rip), %zmm25
+  vmovdqa64 .Lhlt_q4k_3f(%rip), %zmm26
+  vmovdqa64 .Lhlt_p02(%rip), %zmm27
+  vmovdqa64 .Lhlt_p13(%rip), %zmm28
+  vmovdqa64 .Lhlt_p46(%rip), %zmm29
+  vmovdqa64 .Lhlt_p57(%rip), %zmm30
+  vmovdqu32 .Lhlt_ones_w(%rip), %ymm31
+.Lq4k_v512_row4:
+  leaq 3(%r8), %rax
+  cmpq %r9, %rax
+  jae .Lq4k_v512_row1_chk
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r12
+  leaq (%r12, %r11), %r13
+  leaq (%r13, %r11), %r14
+  leaq (%r14, %r11), %r15
+  movq %rsi, %rbx       # qx cursor
+  movq %r10, %rbp       # b count
+  vxorps %zmm16, %zmm16, %zmm16
+  vxorps %zmm17, %zmm17, %zmm17
+  vxorps %zmm18, %zmm18, %zmm18
+  vxorps %zmm19, %zmm19, %zmm19
+  vxorps %ymm20, %ymm20, %ymm20
+  vxorps %ymm21, %ymm21, %ymm21
+  vxorps %ymm22, %ymm22, %ymm22
+  vxorps %ymm23, %ymm23, %ymm23
+.Lq4k_v512_r4_blk:
+  vmovdqu 4(%rbx), %ymm0
+  vinserti64x4 $1, 68(%rbx), %zmm0, %zmm0
+  vmovdqu 36(%rbx), %ymm1
+  vinserti64x4 $1, 100(%rbx), %zmm1, %zmm1
+  vmovdqu 132(%rbx), %ymm2
+  vinserti64x4 $1, 196(%rbx), %zmm2, %zmm2
+  vmovdqu 164(%rbx), %ymm3
+  vinserti64x4 $1, 228(%rbx), %zmm3, %zmm3
+  vpmaddwd 260(%rbx), %ymm31, %ymm4
+  vmovss (%rbx), %xmm5
+  vshufps $0, %xmm5, %xmm5, %xmm5
+
+  # row 0
+  vbroadcastss 4(%r12), %xmm6
+  vbroadcastss 7(%r12), %xmm7
+  vinserti128 $1, %xmm7, %ymm6, %ymm6
+  vbroadcastss 10(%r12), %xmm8
+  vbroadcastss 13(%r12), %xmm9
+  vinserti128 $1, %xmm9, %ymm8, %ymm8
+  vinserti64x4 $1, %ymm8, %zmm6, %zmm6
+  vpsrlvd %zmm25, %zmm6, %zmm6
+  vpandd %zmm26, %zmm6, %zmm6
+  vextracti64x4 $1, %zmm6, %ymm7
+  vpmulld %ymm4, %ymm7, %ymm7
+  vcvtdq2ps %ymm7, %ymm7
+  vmovd (%r12), %xmm8
+  vcvtph2ps %xmm8, %xmm8
+  vmulps %xmm5, %xmm8, %xmm8
+  vbroadcastss %xmm8, %zmm9
+  vpermilps $0x55, %xmm8, %xmm8
+  vbroadcastss %xmm8, %ymm8
+  vfmadd231ps %ymm8, %ymm7, %ymm20
+  vmovdqu8 16(%r12), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm0, %zmm11, %zmm13
+  vpdpbusd %zmm1, %zmm12, %zmm14
+  vpermd %zmm6, %zmm27, %zmm10
+  vpermd %zmm6, %zmm28, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm14, %zmm13, %zmm15
+  vmovdqu8 80(%r12), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm2, %zmm11, %zmm13
+  vpdpbusd %zmm3, %zmm12, %zmm14
+  vpermd %zmm6, %zmm29, %zmm10
+  vpermd %zmm6, %zmm30, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm13, %zmm15, %zmm15
+  vpaddd %zmm14, %zmm15, %zmm15
+  vcvtdq2ps %zmm15, %zmm15
+  vfmadd231ps %zmm9, %zmm15, %zmm16
+
+  # row 1
+  vbroadcastss 4(%r13), %xmm6
+  vbroadcastss 7(%r13), %xmm7
+  vinserti128 $1, %xmm7, %ymm6, %ymm6
+  vbroadcastss 10(%r13), %xmm8
+  vbroadcastss 13(%r13), %xmm9
+  vinserti128 $1, %xmm9, %ymm8, %ymm8
+  vinserti64x4 $1, %ymm8, %zmm6, %zmm6
+  vpsrlvd %zmm25, %zmm6, %zmm6
+  vpandd %zmm26, %zmm6, %zmm6
+  vextracti64x4 $1, %zmm6, %ymm7
+  vpmulld %ymm4, %ymm7, %ymm7
+  vcvtdq2ps %ymm7, %ymm7
+  vmovd (%r13), %xmm8
+  vcvtph2ps %xmm8, %xmm8
+  vmulps %xmm5, %xmm8, %xmm8
+  vbroadcastss %xmm8, %zmm9
+  vpermilps $0x55, %xmm8, %xmm8
+  vbroadcastss %xmm8, %ymm8
+  vfmadd231ps %ymm8, %ymm7, %ymm21
+  vmovdqu8 16(%r13), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm0, %zmm11, %zmm13
+  vpdpbusd %zmm1, %zmm12, %zmm14
+  vpermd %zmm6, %zmm27, %zmm10
+  vpermd %zmm6, %zmm28, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm14, %zmm13, %zmm15
+  vmovdqu8 80(%r13), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm2, %zmm11, %zmm13
+  vpdpbusd %zmm3, %zmm12, %zmm14
+  vpermd %zmm6, %zmm29, %zmm10
+  vpermd %zmm6, %zmm30, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm13, %zmm15, %zmm15
+  vpaddd %zmm14, %zmm15, %zmm15
+  vcvtdq2ps %zmm15, %zmm15
+  vfmadd231ps %zmm9, %zmm15, %zmm17
+
+  # row 2
+  vbroadcastss 4(%r14), %xmm6
+  vbroadcastss 7(%r14), %xmm7
+  vinserti128 $1, %xmm7, %ymm6, %ymm6
+  vbroadcastss 10(%r14), %xmm8
+  vbroadcastss 13(%r14), %xmm9
+  vinserti128 $1, %xmm9, %ymm8, %ymm8
+  vinserti64x4 $1, %ymm8, %zmm6, %zmm6
+  vpsrlvd %zmm25, %zmm6, %zmm6
+  vpandd %zmm26, %zmm6, %zmm6
+  vextracti64x4 $1, %zmm6, %ymm7
+  vpmulld %ymm4, %ymm7, %ymm7
+  vcvtdq2ps %ymm7, %ymm7
+  vmovd (%r14), %xmm8
+  vcvtph2ps %xmm8, %xmm8
+  vmulps %xmm5, %xmm8, %xmm8
+  vbroadcastss %xmm8, %zmm9
+  vpermilps $0x55, %xmm8, %xmm8
+  vbroadcastss %xmm8, %ymm8
+  vfmadd231ps %ymm8, %ymm7, %ymm22
+  vmovdqu8 16(%r14), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm0, %zmm11, %zmm13
+  vpdpbusd %zmm1, %zmm12, %zmm14
+  vpermd %zmm6, %zmm27, %zmm10
+  vpermd %zmm6, %zmm28, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm14, %zmm13, %zmm15
+  vmovdqu8 80(%r14), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm2, %zmm11, %zmm13
+  vpdpbusd %zmm3, %zmm12, %zmm14
+  vpermd %zmm6, %zmm29, %zmm10
+  vpermd %zmm6, %zmm30, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm13, %zmm15, %zmm15
+  vpaddd %zmm14, %zmm15, %zmm15
+  vcvtdq2ps %zmm15, %zmm15
+  vfmadd231ps %zmm9, %zmm15, %zmm18
+
+  # row 3
+  vbroadcastss 4(%r15), %xmm6
+  vbroadcastss 7(%r15), %xmm7
+  vinserti128 $1, %xmm7, %ymm6, %ymm6
+  vbroadcastss 10(%r15), %xmm8
+  vbroadcastss 13(%r15), %xmm9
+  vinserti128 $1, %xmm9, %ymm8, %ymm8
+  vinserti64x4 $1, %ymm8, %zmm6, %zmm6
+  vpsrlvd %zmm25, %zmm6, %zmm6
+  vpandd %zmm26, %zmm6, %zmm6
+  vextracti64x4 $1, %zmm6, %ymm7
+  vpmulld %ymm4, %ymm7, %ymm7
+  vcvtdq2ps %ymm7, %ymm7
+  vmovd (%r15), %xmm8
+  vcvtph2ps %xmm8, %xmm8
+  vmulps %xmm5, %xmm8, %xmm8
+  vbroadcastss %xmm8, %zmm9
+  vpermilps $0x55, %xmm8, %xmm8
+  vbroadcastss %xmm8, %ymm8
+  vfmadd231ps %ymm8, %ymm7, %ymm23
+  vmovdqu8 16(%r15), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm0, %zmm11, %zmm13
+  vpdpbusd %zmm1, %zmm12, %zmm14
+  vpermd %zmm6, %zmm27, %zmm10
+  vpermd %zmm6, %zmm28, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm14, %zmm13, %zmm15
+  vmovdqu8 80(%r15), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm2, %zmm11, %zmm13
+  vpdpbusd %zmm3, %zmm12, %zmm14
+  vpermd %zmm6, %zmm29, %zmm10
+  vpermd %zmm6, %zmm30, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm13, %zmm15, %zmm15
+  vpaddd %zmm14, %zmm15, %zmm15
+  vcvtdq2ps %zmm15, %zmm15
+  vfmadd231ps %zmm9, %zmm15, %zmm19
+
+  addq $144, %r12
+  addq $144, %r13
+  addq $144, %r14
+  addq $144, %r15
+  addq $292, %rbx
+  decq %rbp
+  jnz .Lq4k_v512_r4_blk
+
+  vextractf32x8 $1, %zmm16, %ymm6
+  vaddps %ymm16, %ymm6, %ymm6
+  vsubps %ymm20, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, 0(%rdx, %r8, 4)
+
+  vextractf32x8 $1, %zmm17, %ymm6
+  vaddps %ymm17, %ymm6, %ymm6
+  vsubps %ymm21, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, 4(%rdx, %r8, 4)
+
+  vextractf32x8 $1, %zmm18, %ymm6
+  vaddps %ymm18, %ymm6, %ymm6
+  vsubps %ymm22, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, 8(%rdx, %r8, 4)
+
+  vextractf32x8 $1, %zmm19, %ymm6
+  vaddps %ymm19, %ymm6, %ymm6
+  vsubps %ymm23, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, 12(%rdx, %r8, 4)
+
+  addq $4, %r8
+  jmp .Lq4k_v512_row4
+
+.Lq4k_v512_row1_chk:
+  cmpq %r9, %r8
+  jae .Lq4k_v512_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r12
+  movq %rsi, %rbx
+  movq %r10, %rbp
+  vxorps %zmm16, %zmm16, %zmm16
+  vxorps %ymm20, %ymm20, %ymm20
+.Lq4k_v512_r1_blk:
+  vmovdqu 4(%rbx), %ymm0
+  vinserti64x4 $1, 68(%rbx), %zmm0, %zmm0
+  vmovdqu 36(%rbx), %ymm1
+  vinserti64x4 $1, 100(%rbx), %zmm1, %zmm1
+  vmovdqu 132(%rbx), %ymm2
+  vinserti64x4 $1, 196(%rbx), %zmm2, %zmm2
+  vmovdqu 164(%rbx), %ymm3
+  vinserti64x4 $1, 228(%rbx), %zmm3, %zmm3
+  vpmaddwd 260(%rbx), %ymm31, %ymm4
+  vmovss (%rbx), %xmm5
+  vshufps $0, %xmm5, %xmm5, %xmm5
+
+  vbroadcastss 4(%r12), %xmm6
+  vbroadcastss 7(%r12), %xmm7
+  vinserti128 $1, %xmm7, %ymm6, %ymm6
+  vbroadcastss 10(%r12), %xmm8
+  vbroadcastss 13(%r12), %xmm9
+  vinserti128 $1, %xmm9, %ymm8, %ymm8
+  vinserti64x4 $1, %ymm8, %zmm6, %zmm6
+  vpsrlvd %zmm25, %zmm6, %zmm6
+  vpandd %zmm26, %zmm6, %zmm6
+  vextracti64x4 $1, %zmm6, %ymm7
+  vpmulld %ymm4, %ymm7, %ymm7
+  vcvtdq2ps %ymm7, %ymm7
+  vmovd (%r12), %xmm8
+  vcvtph2ps %xmm8, %xmm8
+  vmulps %xmm5, %xmm8, %xmm8
+  vbroadcastss %xmm8, %zmm9
+  vpermilps $0x55, %xmm8, %xmm8
+  vbroadcastss %xmm8, %ymm8
+  vfmadd231ps %ymm8, %ymm7, %ymm20
+  vmovdqu8 16(%r12), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm0, %zmm11, %zmm13
+  vpdpbusd %zmm1, %zmm12, %zmm14
+  vpermd %zmm6, %zmm27, %zmm10
+  vpermd %zmm6, %zmm28, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm14, %zmm13, %zmm15
+  vmovdqu8 80(%r12), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm2, %zmm11, %zmm13
+  vpdpbusd %zmm3, %zmm12, %zmm14
+  vpermd %zmm6, %zmm29, %zmm10
+  vpermd %zmm6, %zmm30, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm13, %zmm15, %zmm15
+  vpaddd %zmm14, %zmm15, %zmm15
+  vcvtdq2ps %zmm15, %zmm15
+  vfmadd231ps %zmm9, %zmm15, %zmm16
+  addq $144, %r12
+  addq $292, %rbx
+  decq %rbp
+  jnz .Lq4k_v512_r1_blk
+  vextractf32x8 $1, %zmm16, %ymm6
+  vaddps %ymm16, %ymm6, %ymm6
+  vsubps %ymm20, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, 0(%rdx, %r8, 4)
+  incq %r8
+  jmp .Lq4k_v512_row1_chk
+.Lq4k_v512_exit:
+  vzeroupper
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemv_q4k_q8k_avx512, .-hlt_gemv_q4k_q8k_avx512
+
+.p2align 4
+.globl hlt_gemm4_q4k_q8k_avx512
+.type hlt_gemm4_q4k_q8k_avx512, @function
+hlt_gemm4_q4k_q8k_avx512:
+  # rdi = q_w, rsi = x0, rdx = y0, rcx = meta [r_start, r_end, n_blocks, w_row_bytes, x_row_bytes, y_stride_bytes]
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  movq 0(%rcx), %r8     # r = r_start
+  movq 8(%rcx), %r9     # r_end
+  movq 16(%rcx), %r10   # n_blocks
+  movq 24(%rcx), %r11   # w_row_bytes
+  movq 32(%rcx), %r12   # x_row_bytes
+  movq 40(%rcx), %r13   # y_stride_bytes
+  cmpq %r9, %r8
+  jae .Lq4k_m512_exit
+  testq %r10, %r10
+  jnz .Lq4k_m512_init
+  xorl %eax, %eax
+  leaq (%rdx, %r13), %r14
+  leaq (%r14, %r13), %r15
+  leaq (%r15, %r13), %rbx
+.Lq4k_m512_zero:
+  movl %eax, (%rdx, %r8, 4)
+  movl %eax, (%r14, %r8, 4)
+  movl %eax, (%r15, %r8, 4)
+  movl %eax, (%rbx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq4k_m512_zero
+  jmp .Lq4k_m512_exit
+.Lq4k_m512_init:
+  vmovdqa64 .Lhlt_0f_b(%rip), %zmm24
+  vmovdqa64 .Lhlt_q4k_sh(%rip), %zmm25
+  vmovdqa64 .Lhlt_q4k_3f(%rip), %zmm26
+  vmovdqa64 .Lhlt_p02(%rip), %zmm27
+  vmovdqa64 .Lhlt_p13(%rip), %zmm28
+  vmovdqa64 .Lhlt_p46(%rip), %zmm29
+  vmovdqa64 .Lhlt_p57(%rip), %zmm30
+  vmovdqu32 .Lhlt_ones_w(%rip), %ymm31
+.Lq4k_m512_row:
+  cmpq %r9, %r8
+  jae .Lq4k_m512_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r14   # wr cursor
+  movq %rsi, %r15           # x0 cursor
+  movq %r10, %rbp           # block count
+  vxorps %zmm16, %zmm16, %zmm16
+  vxorps %zmm17, %zmm17, %zmm17
+  vxorps %zmm18, %zmm18, %zmm18
+  vxorps %zmm19, %zmm19, %zmm19
+  vxorps %ymm20, %ymm20, %ymm20
+  vxorps %ymm21, %ymm21, %ymm21
+  vxorps %ymm22, %ymm22, %ymm22
+  vxorps %ymm23, %ymm23, %ymm23
+.Lq4k_m512_blk:
+  # Decode weight super-block wr ONCE and reuse across all 4 tokens
+  vbroadcastss 4(%r14), %xmm4
+  vbroadcastss 7(%r14), %xmm5
+  vinserti128 $1, %xmm5, %ymm4, %ymm4
+  vbroadcastss 10(%r14), %xmm6
+  vbroadcastss 13(%r14), %xmm7
+  vinserti128 $1, %xmm7, %ymm6, %ymm6
+  vinserti64x4 $1, %ymm6, %zmm4, %zmm4
+  vpsrlvd %zmm25, %zmm4, %zmm4
+  vpandd %zmm26, %zmm4, %zmm4     # zmm4 = [sc0..sc7, mn0..mn7]
+  vmovd (%r14), %xmm5
+  vcvtph2ps %xmm5, %xmm5          # xmm5 = [dw, dm, 0, 0]
+
+  vmovdqu8 16(%r14), %zmm6
+  vpandd %zmm24, %zmm6, %zmm0     # w lo02
+  vpsrlw $4, %zmm6, %zmm6
+  vpandd %zmm24, %zmm6, %zmm1     # w hi13
+  vmovdqu8 80(%r14), %zmm6
+  vpandd %zmm24, %zmm6, %zmm2     # w lo46
+  vpsrlw $4, %zmm6, %zmm6
+  vpandd %zmm24, %zmm6, %zmm3     # w hi57
+
+  vpermd %zmm4, %zmm27, %zmm6     # sc02
+  vpermd %zmm4, %zmm28, %zmm7     # sc13
+  vpermd %zmm4, %zmm29, %zmm8     # sc46
+  vpermd %zmm4, %zmm30, %zmm9     # sc57
+  vextracti64x4 $1, %zmm4, %ymm10 # mn0..7
+
+  # Token 0 (r15)
+  vmovss (%r15), %xmm11
+  vshufps $0, %xmm11, %xmm11, %xmm11
+  vmulps %xmm5, %xmm11, %xmm11
+  vbroadcastss %xmm11, %zmm12
+  vpermilps $0x55, %xmm11, %xmm11
+  vbroadcastss %xmm11, %ymm11
+  vpmaddwd 260(%r15), %ymm31, %ymm13
+  vpmulld %ymm10, %ymm13, %ymm13
+  vcvtdq2ps %ymm13, %ymm13
+  vfmadd231ps %ymm11, %ymm13, %ymm20
+
+  vmovdqu 4(%r15), %ymm13
+  vinserti64x4 $1, 68(%r15), %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm13, %zmm0, %zmm14
+  vpmulld %zmm6, %zmm14, %zmm14
+  vmovdqu 36(%r15), %ymm13
+  vinserti64x4 $1, 100(%r15), %zmm13, %zmm13
+  vpxord %zmm15, %zmm15, %zmm15
+  vpdpbusd %zmm13, %zmm1, %zmm15
+  vpmulld %zmm7, %zmm15, %zmm15
+  vpaddd %zmm15, %zmm14, %zmm14
+  vmovdqu 132(%r15), %ymm13
+  vinserti64x4 $1, 196(%r15), %zmm13, %zmm13
+  vpxord %zmm15, %zmm15, %zmm15
+  vpdpbusd %zmm13, %zmm2, %zmm15
+  vpmulld %zmm8, %zmm15, %zmm15
+  vpaddd %zmm15, %zmm14, %zmm14
+  vmovdqu 164(%r15), %ymm13
+  vinserti64x4 $1, 228(%r15), %zmm13, %zmm13
+  vpxord %zmm15, %zmm15, %zmm15
+  vpdpbusd %zmm13, %zmm3, %zmm15
+  vpmulld %zmm9, %zmm15, %zmm15
+  vpaddd %zmm15, %zmm14, %zmm14
+  vcvtdq2ps %zmm14, %zmm14
+  vfmadd231ps %zmm12, %zmm14, %zmm16
+
+  # Token 1 (rbx = r15 + x_row_bytes)
+  leaq (%r15, %r12), %rbx
+  vmovss (%rbx), %xmm11
+  vshufps $0, %xmm11, %xmm11, %xmm11
+  vmulps %xmm5, %xmm11, %xmm11
+  vbroadcastss %xmm11, %zmm12
+  vpermilps $0x55, %xmm11, %xmm11
+  vbroadcastss %xmm11, %ymm11
+  vpmaddwd 260(%rbx), %ymm31, %ymm13
+  vpmulld %ymm10, %ymm13, %ymm13
+  vcvtdq2ps %ymm13, %ymm13
+  vfmadd231ps %ymm11, %ymm13, %ymm21
+
+  vmovdqu 4(%rbx), %ymm13
+  vinserti64x4 $1, 68(%rbx), %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm13, %zmm0, %zmm14
+  vpmulld %zmm6, %zmm14, %zmm14
+  vmovdqu 36(%rbx), %ymm13
+  vinserti64x4 $1, 100(%rbx), %zmm13, %zmm13
+  vpxord %zmm15, %zmm15, %zmm15
+  vpdpbusd %zmm13, %zmm1, %zmm15
+  vpmulld %zmm7, %zmm15, %zmm15
+  vpaddd %zmm15, %zmm14, %zmm14
+  vmovdqu 132(%rbx), %ymm13
+  vinserti64x4 $1, 196(%rbx), %zmm13, %zmm13
+  vpxord %zmm15, %zmm15, %zmm15
+  vpdpbusd %zmm13, %zmm2, %zmm15
+  vpmulld %zmm8, %zmm15, %zmm15
+  vpaddd %zmm15, %zmm14, %zmm14
+  vmovdqu 164(%rbx), %ymm13
+  vinserti64x4 $1, 228(%rbx), %zmm13, %zmm13
+  vpxord %zmm15, %zmm15, %zmm15
+  vpdpbusd %zmm13, %zmm3, %zmm15
+  vpmulld %zmm9, %zmm15, %zmm15
+  vpaddd %zmm15, %zmm14, %zmm14
+  vcvtdq2ps %zmm14, %zmm14
+  vfmadd231ps %zmm12, %zmm14, %zmm17
+
+  # Token 2 (rbx += x_row_bytes)
+  addq %r12, %rbx
+  vmovss (%rbx), %xmm11
+  vshufps $0, %xmm11, %xmm11, %xmm11
+  vmulps %xmm5, %xmm11, %xmm11
+  vbroadcastss %xmm11, %zmm12
+  vpermilps $0x55, %xmm11, %xmm11
+  vbroadcastss %xmm11, %ymm11
+  vpmaddwd 260(%rbx), %ymm31, %ymm13
+  vpmulld %ymm10, %ymm13, %ymm13
+  vcvtdq2ps %ymm13, %ymm13
+  vfmadd231ps %ymm11, %ymm13, %ymm22
+
+  vmovdqu 4(%rbx), %ymm13
+  vinserti64x4 $1, 68(%rbx), %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm13, %zmm0, %zmm14
+  vpmulld %zmm6, %zmm14, %zmm14
+  vmovdqu 36(%rbx), %ymm13
+  vinserti64x4 $1, 100(%rbx), %zmm13, %zmm13
+  vpxord %zmm15, %zmm15, %zmm15
+  vpdpbusd %zmm13, %zmm1, %zmm15
+  vpmulld %zmm7, %zmm15, %zmm15
+  vpaddd %zmm15, %zmm14, %zmm14
+  vmovdqu 132(%rbx), %ymm13
+  vinserti64x4 $1, 196(%rbx), %zmm13, %zmm13
+  vpxord %zmm15, %zmm15, %zmm15
+  vpdpbusd %zmm13, %zmm2, %zmm15
+  vpmulld %zmm8, %zmm15, %zmm15
+  vpaddd %zmm15, %zmm14, %zmm14
+  vmovdqu 164(%rbx), %ymm13
+  vinserti64x4 $1, 228(%rbx), %zmm13, %zmm13
+  vpxord %zmm15, %zmm15, %zmm15
+  vpdpbusd %zmm13, %zmm3, %zmm15
+  vpmulld %zmm9, %zmm15, %zmm15
+  vpaddd %zmm15, %zmm14, %zmm14
+  vcvtdq2ps %zmm14, %zmm14
+  vfmadd231ps %zmm12, %zmm14, %zmm18
+
+  # Token 3 (rbx += x_row_bytes)
+  addq %r12, %rbx
+  vmovss (%rbx), %xmm11
+  vshufps $0, %xmm11, %xmm11, %xmm11
+  vmulps %xmm5, %xmm11, %xmm11
+  vbroadcastss %xmm11, %zmm12
+  vpermilps $0x55, %xmm11, %xmm11
+  vbroadcastss %xmm11, %ymm11
+  vpmaddwd 260(%rbx), %ymm31, %ymm13
+  vpmulld %ymm10, %ymm13, %ymm13
+  vcvtdq2ps %ymm13, %ymm13
+  vfmadd231ps %ymm11, %ymm13, %ymm23
+
+  vmovdqu 4(%rbx), %ymm13
+  vinserti64x4 $1, 68(%rbx), %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm13, %zmm0, %zmm14
+  vpmulld %zmm6, %zmm14, %zmm14
+  vmovdqu 36(%rbx), %ymm13
+  vinserti64x4 $1, 100(%rbx), %zmm13, %zmm13
+  vpxord %zmm15, %zmm15, %zmm15
+  vpdpbusd %zmm13, %zmm1, %zmm15
+  vpmulld %zmm7, %zmm15, %zmm15
+  vpaddd %zmm15, %zmm14, %zmm14
+  vmovdqu 132(%rbx), %ymm13
+  vinserti64x4 $1, 196(%rbx), %zmm13, %zmm13
+  vpxord %zmm15, %zmm15, %zmm15
+  vpdpbusd %zmm13, %zmm2, %zmm15
+  vpmulld %zmm8, %zmm15, %zmm15
+  vpaddd %zmm15, %zmm14, %zmm14
+  vmovdqu 164(%rbx), %ymm13
+  vinserti64x4 $1, 228(%rbx), %zmm13, %zmm13
+  vpxord %zmm15, %zmm15, %zmm15
+  vpdpbusd %zmm13, %zmm3, %zmm15
+  vpmulld %zmm9, %zmm15, %zmm15
+  vpaddd %zmm15, %zmm14, %zmm14
+  vcvtdq2ps %zmm14, %zmm14
+  vfmadd231ps %zmm12, %zmm14, %zmm19
+
+  addq $144, %r14
+  addq $292, %r15
+  decq %rbp
+  jnz .Lq4k_m512_blk
+
+  leaq (%rdx, %r8, 4), %rax
+  vextractf32x8 $1, %zmm16, %ymm6
+  vaddps %ymm16, %ymm6, %ymm6
+  vsubps %ymm20, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, (%rax)
+
+  addq %r13, %rax
+  vextractf32x8 $1, %zmm17, %ymm6
+  vaddps %ymm17, %ymm6, %ymm6
+  vsubps %ymm21, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, (%rax)
+
+  addq %r13, %rax
+  vextractf32x8 $1, %zmm18, %ymm6
+  vaddps %ymm18, %ymm6, %ymm6
+  vsubps %ymm22, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, (%rax)
+
+  addq %r13, %rax
+  vextractf32x8 $1, %zmm19, %ymm6
+  vaddps %ymm19, %ymm6, %ymm6
+  vsubps %ymm23, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, (%rax)
+
+  incq %r8
+  jmp .Lq4k_m512_row
+.Lq4k_m512_exit:
+  vzeroupper
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemm4_q4k_q8k_avx512, .-hlt_gemm4_q4k_q8k_avx512
+
+.p2align 4
+.globl hlt_dot_q8k_q8k_avx512
+.type hlt_dot_q8k_q8k_avx512, @function
+hlt_dot_q8k_q8k_avx512:
+  # rdi = q_w, rsi = q_x, rdx = n_blocks -> xmm0 (F32)
+  vxorps %xmm0, %xmm0, %xmm0
+  testq %rdx, %rdx
+  jz .Lq8k_dot512_done
+  vmovdqa64 .Lhlt_80_b(%rip), %zmm24
+  vmovdqu32 .Lhlt_ones_w(%rip), %ymm25
+.Lq8k_dot512_blk:
+  vpmaddwd 260(%rsi), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  shll $7, %eax
+
+  vmovdqu8 4(%rdi), %zmm6
+  vpxord %zmm24, %zmm6, %zmm6
+  vpxord %zmm10, %zmm10, %zmm10
+  vpdpbusd 4(%rsi), %zmm6, %zmm10
+
+  vmovdqu8 68(%rdi), %zmm7
+  vpxord %zmm24, %zmm7, %zmm7
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 68(%rsi), %zmm7, %zmm11
+
+  vmovdqu8 132(%rdi), %zmm8
+  vpxord %zmm24, %zmm8, %zmm8
+  vpdpbusd 132(%rsi), %zmm8, %zmm10
+
+  vmovdqu8 196(%rdi), %zmm9
+  vpxord %zmm24, %zmm9, %zmm9
+  vpdpbusd 196(%rsi), %zmm9, %zmm11
+
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %ecx
+  subl %eax, %ecx
+  vcvtsi2ss %ecx, %xmm5, %xmm5
+  vmovss (%rdi), %xmm6
+  vmulss (%rsi), %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm0
+  addq $292, %rdi
+  addq $292, %rsi
+  decq %rdx
+  jnz .Lq8k_dot512_blk
+.Lq8k_dot512_done:
+  vzeroupper
+  ret
+.size hlt_dot_q8k_q8k_avx512, .-hlt_dot_q8k_q8k_avx512
+
+.p2align 4
+.globl hlt_gemv_q8k_q8k_avx512
+.type hlt_gemv_q8k_q8k_avx512, @function
+hlt_gemv_q8k_q8k_avx512:
+  # rdi = q_w, rsi = q_x, rdx = y, rcx = meta [r_start, r_end, n_blocks, row_bytes]
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  movq 0(%rcx), %r8     # r_start
+  movq 8(%rcx), %r9     # r_end
+  movq 16(%rcx), %r10   # n_blocks
+  movq 24(%rcx), %r11   # row_bytes
+  cmpq %r9, %r8
+  jae .Lq8k_v512_exit
+  testq %r10, %r10
+  jnz .Lq8k_v512_init
+  xorl %eax, %eax
+.Lq8k_v512_zero:
+  movl %eax, (%rdx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq8k_v512_zero
+  jmp .Lq8k_v512_exit
+.Lq8k_v512_init:
+  vmovdqa64 .Lhlt_80_b(%rip), %zmm24
+  vmovdqu32 .Lhlt_ones_w(%rip), %ymm25
+.Lq8k_v512_row4:
+  leaq 3(%r8), %rax
+  cmpq %r9, %rax
+  jae .Lq8k_v512_row1_chk
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r12
+  leaq (%r12, %r11), %r13
+  leaq (%r13, %r11), %r14
+  leaq (%r14, %r11), %r15
+  movq %rsi, %rbx
+  movq %r10, %rbp
+  vxorps %xmm16, %xmm16, %xmm16
+  vxorps %xmm17, %xmm17, %xmm17
+  vxorps %xmm18, %xmm18, %xmm18
+  vxorps %xmm19, %xmm19, %xmm19
+.Lq8k_v512_r4_blk:
+  vmovdqu8 4(%rbx), %zmm0
+  vmovdqu8 68(%rbx), %zmm1
+  vmovdqu8 132(%rbx), %zmm2
+  vmovdqu8 196(%rbx), %zmm3
+  vpmaddwd 260(%rbx), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %ecx
+  shll $7, %ecx
+  vmovss (%rbx), %xmm20
+
+  # row 0
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vmovdqu8 4(%r12), %zmm6
+  vpxord %zmm24, %zmm6, %zmm6
+  vpdpbusd %zmm0, %zmm6, %zmm10
+  vmovdqu8 68(%r12), %zmm7
+  vpxord %zmm24, %zmm7, %zmm7
+  vpdpbusd %zmm1, %zmm7, %zmm11
+  vmovdqu8 132(%r12), %zmm8
+  vpxord %zmm24, %zmm8, %zmm8
+  vpdpbusd %zmm2, %zmm8, %zmm10
+  vmovdqu8 196(%r12), %zmm9
+  vpxord %zmm24, %zmm9, %zmm9
+  vpdpbusd %zmm3, %zmm9, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %eax
+  subl %ecx, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r12), %xmm6
+  vmulss %xmm20, %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm16
+
+  # row 1
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vmovdqu8 4(%r13), %zmm6
+  vpxord %zmm24, %zmm6, %zmm6
+  vpdpbusd %zmm0, %zmm6, %zmm10
+  vmovdqu8 68(%r13), %zmm7
+  vpxord %zmm24, %zmm7, %zmm7
+  vpdpbusd %zmm1, %zmm7, %zmm11
+  vmovdqu8 132(%r13), %zmm8
+  vpxord %zmm24, %zmm8, %zmm8
+  vpdpbusd %zmm2, %zmm8, %zmm10
+  vmovdqu8 196(%r13), %zmm9
+  vpxord %zmm24, %zmm9, %zmm9
+  vpdpbusd %zmm3, %zmm9, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %eax
+  subl %ecx, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r13), %xmm6
+  vmulss %xmm20, %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm17
+
+  # row 2
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vmovdqu8 4(%r14), %zmm6
+  vpxord %zmm24, %zmm6, %zmm6
+  vpdpbusd %zmm0, %zmm6, %zmm10
+  vmovdqu8 68(%r14), %zmm7
+  vpxord %zmm24, %zmm7, %zmm7
+  vpdpbusd %zmm1, %zmm7, %zmm11
+  vmovdqu8 132(%r14), %zmm8
+  vpxord %zmm24, %zmm8, %zmm8
+  vpdpbusd %zmm2, %zmm8, %zmm10
+  vmovdqu8 196(%r14), %zmm9
+  vpxord %zmm24, %zmm9, %zmm9
+  vpdpbusd %zmm3, %zmm9, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %eax
+  subl %ecx, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r14), %xmm6
+  vmulss %xmm20, %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm18
+
+  # row 3
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vmovdqu8 4(%r15), %zmm6
+  vpxord %zmm24, %zmm6, %zmm6
+  vpdpbusd %zmm0, %zmm6, %zmm10
+  vmovdqu8 68(%r15), %zmm7
+  vpxord %zmm24, %zmm7, %zmm7
+  vpdpbusd %zmm1, %zmm7, %zmm11
+  vmovdqu8 132(%r15), %zmm8
+  vpxord %zmm24, %zmm8, %zmm8
+  vpdpbusd %zmm2, %zmm8, %zmm10
+  vmovdqu8 196(%r15), %zmm9
+  vpxord %zmm24, %zmm9, %zmm9
+  vpdpbusd %zmm3, %zmm9, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %eax
+  subl %ecx, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r15), %xmm6
+  vmulss %xmm20, %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm19
+
+  addq $292, %r12
+  addq $292, %r13
+  addq $292, %r14
+  addq $292, %r15
+  addq $292, %rbx
+  decq %rbp
+  jnz .Lq8k_v512_r4_blk
+
+  vmovss %xmm16, 0(%rdx, %r8, 4)
+  vmovss %xmm17, 4(%rdx, %r8, 4)
+  vmovss %xmm18, 8(%rdx, %r8, 4)
+  vmovss %xmm19, 12(%rdx, %r8, 4)
+  addq $4, %r8
+  jmp .Lq8k_v512_row4
+
+.Lq8k_v512_row1_chk:
+  cmpq %r9, %r8
+  jae .Lq8k_v512_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r12
+  movq %rsi, %rbx
+  movq %r10, %rbp
+  vxorps %xmm16, %xmm16, %xmm16
+.Lq8k_v512_r1_blk:
+  vpmaddwd 260(%rbx), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %ecx
+  shll $7, %ecx
+
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vmovdqu8 4(%r12), %zmm6
+  vpxord %zmm24, %zmm6, %zmm6
+  vpdpbusd 4(%rbx), %zmm6, %zmm10
+  vmovdqu8 68(%r12), %zmm7
+  vpxord %zmm24, %zmm7, %zmm7
+  vpdpbusd 68(%rbx), %zmm7, %zmm11
+  vmovdqu8 132(%r12), %zmm8
+  vpxord %zmm24, %zmm8, %zmm8
+  vpdpbusd 132(%rbx), %zmm8, %zmm10
+  vmovdqu8 196(%r12), %zmm9
+  vpxord %zmm24, %zmm9, %zmm9
+  vpdpbusd 196(%rbx), %zmm9, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %eax
+  subl %ecx, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r12), %xmm6
+  vmulss (%rbx), %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm16
+  addq $292, %r12
+  addq $292, %rbx
+  decq %rbp
+  jnz .Lq8k_v512_r1_blk
+  vmovss %xmm16, 0(%rdx, %r8, 4)
+  incq %r8
+  jmp .Lq8k_v512_row1_chk
+.Lq8k_v512_exit:
+  vzeroupper
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemv_q8k_q8k_avx512, .-hlt_gemv_q8k_q8k_avx512
+
+.p2align 4
+.globl hlt_gemm4_q8k_q8k_avx512
+.type hlt_gemm4_q8k_q8k_avx512, @function
+hlt_gemm4_q8k_q8k_avx512:
+  # rdi = q_w, rsi = x0, rdx = y0, rcx = meta [r_start, r_end, n_blocks, w_row_bytes, x_row_bytes, y_stride_bytes]
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  movq 32(%rcx), %r12
+  movq 40(%rcx), %r13
+  cmpq %r9, %r8
+  jae .Lq8k_m512_exit
+  testq %r10, %r10
+  jnz .Lq8k_m512_init
+  xorl %eax, %eax
+  leaq (%rdx, %r13), %r14
+  leaq (%r14, %r13), %r15
+  leaq (%r15, %r13), %rbx
+.Lq8k_m512_zero:
+  movl %eax, (%rdx, %r8, 4)
+  movl %eax, (%r14, %r8, 4)
+  movl %eax, (%r15, %r8, 4)
+  movl %eax, (%rbx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq8k_m512_zero
+  jmp .Lq8k_m512_exit
+.Lq8k_m512_init:
+  vmovdqa64 .Lhlt_80_b(%rip), %zmm24
+  vmovdqu32 .Lhlt_ones_w(%rip), %ymm25
+.Lq8k_m512_row:
+  cmpq %r9, %r8
+  jae .Lq8k_m512_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r14
+  movq %rsi, %r15
+  movq %r10, %rbp
+  vxorps %xmm16, %xmm16, %xmm16
+  vxorps %xmm17, %xmm17, %xmm17
+  vxorps %xmm18, %xmm18, %xmm18
+  vxorps %xmm19, %xmm19, %xmm19
+.Lq8k_m512_blk:
+  vmovdqu8 4(%r14), %zmm0
+  vpxord %zmm24, %zmm0, %zmm0
+  vmovdqu8 68(%r14), %zmm1
+  vpxord %zmm24, %zmm1, %zmm1
+  vmovdqu8 132(%r14), %zmm2
+  vpxord %zmm24, %zmm2, %zmm2
+  vmovdqu8 196(%r14), %zmm3
+  vpxord %zmm24, %zmm3, %zmm3
+  vmovss (%r14), %xmm20
+
+  # Token 0 (r15)
+  vpmaddwd 260(%r15), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  shll $7, %eax
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 4(%r15), %zmm0, %zmm10
+  vpdpbusd 68(%r15), %zmm1, %zmm11
+  vpdpbusd 132(%r15), %zmm2, %zmm10
+  vpdpbusd 196(%r15), %zmm3, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %ecx
+  subl %eax, %ecx
+  vcvtsi2ss %ecx, %xmm5, %xmm5
+  vmulss (%r15), %xmm20, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm16
+
+  # Token 1
+  leaq (%r15, %r12), %rbx
+  vpmaddwd 260(%rbx), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  shll $7, %eax
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpdpbusd 68(%rbx), %zmm1, %zmm11
+  vpdpbusd 132(%rbx), %zmm2, %zmm10
+  vpdpbusd 196(%rbx), %zmm3, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %ecx
+  subl %eax, %ecx
+  vcvtsi2ss %ecx, %xmm5, %xmm5
+  vmulss (%rbx), %xmm20, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm17
+
+  # Token 2
+  addq %r12, %rbx
+  vpmaddwd 260(%rbx), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  shll $7, %eax
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpdpbusd 68(%rbx), %zmm1, %zmm11
+  vpdpbusd 132(%rbx), %zmm2, %zmm10
+  vpdpbusd 196(%rbx), %zmm3, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %ecx
+  subl %eax, %ecx
+  vcvtsi2ss %ecx, %xmm5, %xmm5
+  vmulss (%rbx), %xmm20, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm18
+
+  # Token 3
+  addq %r12, %rbx
+  vpmaddwd 260(%rbx), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  shll $7, %eax
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpdpbusd 68(%rbx), %zmm1, %zmm11
+  vpdpbusd 132(%rbx), %zmm2, %zmm10
+  vpdpbusd 196(%rbx), %zmm3, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %ecx
+  subl %eax, %ecx
+  vcvtsi2ss %ecx, %xmm5, %xmm5
+  vmulss (%rbx), %xmm20, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm19
+
+  addq $292, %r14
+  addq $292, %r15
+  decq %rbp
+  jnz .Lq8k_m512_blk
+
+  leaq (%rdx, %r8, 4), %rax
+  vmovss %xmm16, (%rax)
+  addq %r13, %rax
+  vmovss %xmm17, (%rax)
+  addq %r13, %rax
+  vmovss %xmm18, (%rax)
+  addq %r13, %rax
+  vmovss %xmm19, (%rax)
+  incq %r8
+  jmp .Lq8k_m512_row
+.Lq8k_m512_exit:
+  vzeroupper
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemm4_q8k_q8k_avx512, .-hlt_gemm4_q8k_q8k_avx512
+
+.p2align 4
+.globl hlt_gemv_q8_q8_avx512
+.type hlt_gemv_q8_q8_avx512, @function
+hlt_gemv_q8_q8_avx512:
+  # rdi = q_w, rsi = q_x, rdx = y, rcx = meta [r_start, r_end, n_blocks, row_bytes]
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  cmpq %r9, %r8
+  jae .Lq8_v512_exit
+  testq %r10, %r10
+  jnz .Lq8_v512_row4
+  xorl %eax, %eax
+.Lq8_v512_zero:
+  movl %eax, (%rdx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq8_v512_zero
+  jmp .Lq8_v512_exit
+.Lq8_v512_row4:
+  leaq 3(%r8), %rax
+  cmpq %r9, %rax
+  jae .Lq8_v512_row1_chk
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r12
+  leaq (%r12, %r11), %r13
+  leaq (%r13, %r11), %r14
+  leaq (%r14, %r11), %r15
+  movq %rsi, %rbx
+  movq %r10, %rbp
+  vxorps %xmm16, %xmm16, %xmm16
+  vxorps %xmm17, %xmm17, %xmm17
+  vxorps %xmm18, %xmm18, %xmm18
+  vxorps %xmm19, %xmm19, %xmm19
+.Lq8_v512_r4_blk:
+  vmovdqu 4(%rbx), %ymm0
+  vmovss (%rbx), %xmm20
+
+  vmovdqu 4(%r12), %ymm1
+  vpabsb %ymm1, %ymm2
+  vpsignb %ymm1, %ymm0, %ymm3
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm3, %ymm2, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r12), %xmm6
+  vmulss %xmm20, %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm16
+
+  vmovdqu 4(%r13), %ymm1
+  vpabsb %ymm1, %ymm2
+  vpsignb %ymm1, %ymm0, %ymm3
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm3, %ymm2, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r13), %xmm6
+  vmulss %xmm20, %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm17
+
+  vmovdqu 4(%r14), %ymm1
+  vpabsb %ymm1, %ymm2
+  vpsignb %ymm1, %ymm0, %ymm3
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm3, %ymm2, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r14), %xmm6
+  vmulss %xmm20, %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm18
+
+  vmovdqu 4(%r15), %ymm1
+  vpabsb %ymm1, %ymm2
+  vpsignb %ymm1, %ymm0, %ymm3
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm3, %ymm2, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r15), %xmm6
+  vmulss %xmm20, %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm19
+
+  addq $36, %r12
+  addq $36, %r13
+  addq $36, %r14
+  addq $36, %r15
+  addq $36, %rbx
+  decq %rbp
+  jnz .Lq8_v512_r4_blk
+  vmovss %xmm16, 0(%rdx, %r8, 4)
+  vmovss %xmm17, 4(%rdx, %r8, 4)
+  vmovss %xmm18, 8(%rdx, %r8, 4)
+  vmovss %xmm19, 12(%rdx, %r8, 4)
+  addq $4, %r8
+  jmp .Lq8_v512_row4
+.Lq8_v512_row1_chk:
+  cmpq %r9, %r8
+  jae .Lq8_v512_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r12
+  movq %rsi, %rbx
+  movq %r10, %rbp
+  vxorps %xmm16, %xmm16, %xmm16
+.Lq8_v512_r1_blk:
+  vmovdqu 4(%rbx), %ymm0
+  vmovdqu 4(%r12), %ymm1
+  vpabsb %ymm1, %ymm2
+  vpsignb %ymm1, %ymm0, %ymm3
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm3, %ymm2, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r12), %xmm6
+  vmulss (%rbx), %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm16
+  addq $36, %r12
+  addq $36, %rbx
+  decq %rbp
+  jnz .Lq8_v512_r1_blk
+  vmovss %xmm16, 0(%rdx, %r8, 4)
+  incq %r8
+  jmp .Lq8_v512_row1_chk
+.Lq8_v512_exit:
+  vzeroupper
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemv_q8_q8_avx512, .-hlt_gemv_q8_q8_avx512
+
+.p2align 4
+.globl hlt_gemv_q4_q8_avx512
+.type hlt_gemv_q4_q8_avx512, @function
+hlt_gemv_q4_q8_avx512:
+  # rdi = q_w, rsi = q_x, rdx = y, rcx = meta [r_start, r_end, n_blocks, row_bytes]
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  cmpq %r9, %r8
+  jae .Lq4_v512_exit
+  testq %r10, %r10
+  jnz .Lq4_v512_init
+  xorl %eax, %eax
+.Lq4_v512_zero:
+  movl %eax, (%rdx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq4_v512_zero
+  jmp .Lq4_v512_exit
+.Lq4_v512_init:
+  vmovdqu .Lhlt_0f_b(%rip), %xmm14
+  vmovdqu .Lhlt_08_b(%rip), %ymm15
+.Lq4_v512_row4:
+  leaq 3(%r8), %rax
+  cmpq %r9, %rax
+  jae .Lq4_v512_row1_chk
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r12
+  leaq (%r12, %r11), %r13
+  leaq (%r13, %r11), %r14
+  leaq (%r14, %r11), %r15
+  movq %rsi, %rbx
+  movq %r10, %rbp
+  vxorps %xmm10, %xmm10, %xmm10
+  vxorps %xmm11, %xmm11, %xmm11
+  vxorps %xmm12, %xmm12, %xmm12
+  vxorps %xmm13, %xmm13, %xmm13
+.Lq4_v512_r4_blk:
+  vmovdqu 4(%rbx), %ymm0
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm0, %ymm15, %ymm4     # 8 * sum(x) across 32 weights!
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %ecx                  # ecx = 8 * sx_sum
+  vmovss (%rbx), %xmm9
+
+  # row 0
+  vmovdqu 4(%r12), %xmm1
+  vpand %xmm14, %xmm1, %xmm2
+  vpsrlw $4, %xmm1, %xmm3
+  vpand %xmm14, %xmm3, %xmm3
+  vinserti128 $1, %xmm3, %ymm2, %ymm2
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm0, %ymm2, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  subl %ecx, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r12), %xmm6
+  vmulss %xmm9, %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm10
+
+  # row 1
+  vmovdqu 4(%r13), %xmm1
+  vpand %xmm14, %xmm1, %xmm2
+  vpsrlw $4, %xmm1, %xmm3
+  vpand %xmm14, %xmm3, %xmm3
+  vinserti128 $1, %xmm3, %ymm2, %ymm2
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm0, %ymm2, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  subl %ecx, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r13), %xmm6
+  vmulss %xmm9, %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm11
+
+  # row 2
+  vmovdqu 4(%r14), %xmm1
+  vpand %xmm14, %xmm1, %xmm2
+  vpsrlw $4, %xmm1, %xmm3
+  vpand %xmm14, %xmm3, %xmm3
+  vinserti128 $1, %xmm3, %ymm2, %ymm2
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm0, %ymm2, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  subl %ecx, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r14), %xmm6
+  vmulss %xmm9, %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm12
+
+  # row 3
+  vmovdqu 4(%r15), %xmm1
+  vpand %xmm14, %xmm1, %xmm2
+  vpsrlw $4, %xmm1, %xmm3
+  vpand %xmm14, %xmm3, %xmm3
+  vinserti128 $1, %xmm3, %ymm2, %ymm2
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm0, %ymm2, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  subl %ecx, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r15), %xmm6
+  vmulss %xmm9, %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm13
+
+  addq $20, %r12
+  addq $20, %r13
+  addq $20, %r14
+  addq $20, %r15
+  addq $36, %rbx
+  decq %rbp
+  jnz .Lq4_v512_r4_blk
+  vmovss %xmm10, 0(%rdx, %r8, 4)
+  vmovss %xmm11, 4(%rdx, %r8, 4)
+  vmovss %xmm12, 8(%rdx, %r8, 4)
+  vmovss %xmm13, 12(%rdx, %r8, 4)
+  addq $4, %r8
+  jmp .Lq4_v512_row4
+.Lq4_v512_row1_chk:
+  cmpq %r9, %r8
+  jae .Lq4_v512_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r12
+  movq %rsi, %rbx
+  movq %r10, %rbp
+  vxorps %xmm10, %xmm10, %xmm10
+.Lq4_v512_r1_blk:
+  vmovdqu 4(%rbx), %ymm0
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm0, %ymm15, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %ecx
+  vmovdqu 4(%r12), %xmm1
+  vpand %xmm14, %xmm1, %xmm2
+  vpsrlw $4, %xmm1, %xmm3
+  vpand %xmm14, %xmm3, %xmm3
+  vinserti128 $1, %xmm3, %ymm2, %ymm2
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm0, %ymm2, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  subl %ecx, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r12), %xmm6
+  vmulss (%rbx), %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm10
+  addq $20, %r12
+  addq $36, %rbx
+  decq %rbp
+  jnz .Lq4_v512_r1_blk
+  vmovss %xmm10, 0(%rdx, %r8, 4)
+  incq %r8
+  jmp .Lq4_v512_row1_chk
+.Lq4_v512_exit:
+  vzeroupper
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemv_q4_q8_avx512, .-hlt_gemv_q4_q8_avx512
+
+# AVX2 kernels (work on any x86-64-v3 CPU without AVX-512)
+.p2align 4
+.globl hlt_dot_q4k_q8k_avx2
+.type hlt_dot_q4k_q8k_avx2, @function
+hlt_dot_q4k_q8k_avx2:
+  # rdi = q_w, rsi = q_x, rdx = n_blocks -> xmm0 (F32)
+  vxorps %ymm0, %ymm0, %ymm0
+  vxorps %ymm1, %ymm1, %ymm1
+  testq %rdx, %rdx
+  jz .Lq4k_dot2_done
+  vmovdqu .Lhlt_0f_b(%rip), %ymm12
+  vmovdqu .Lhlt_ones_w(%rip), %ymm13
+  vmovdqu .Lhlt_q4k_sh(%rip), %ymm14
+  vmovdqu .Lhlt_q4k_3f(%rip), %ymm15
+.Lq4k_dot2_blk:
+  vbroadcastss 4(%rdi), %xmm2
+  vbroadcastss 7(%rdi), %xmm3
+  vinserti128 $1, %xmm3, %ymm2, %ymm2
+  vpsrlvd %ymm14, %ymm2, %ymm2
+  vpand %ymm15, %ymm2, %ymm2      # ymm2 = [sc0..sc7]
+
+  vbroadcastss 10(%rdi), %xmm3
+  vbroadcastss 13(%rdi), %xmm4
+  vinserti128 $1, %xmm4, %ymm3, %ymm3
+  vpsrlvd %ymm14, %ymm3, %ymm3
+  vpand %ymm15, %ymm3, %ymm3      # ymm3 = [mn0..mn7]
+  vpmaddwd 260(%rsi), %ymm13, %ymm4
+  vpmulld %ymm4, %ymm3, %ymm3
+  vcvtdq2ps %ymm3, %ymm3
+
+  vmovss (%rsi), %xmm4
+  vshufps $0, %xmm4, %xmm4, %xmm4
+  vmovd (%rdi), %xmm5
+  vcvtph2ps %xmm5, %xmm5
+  vmulps %xmm4, %xmm5, %xmm5
+  vbroadcastss %xmm5, %ymm4       # dw * dx
+  vpermilps $0x55, %xmm5, %xmm5
+  vbroadcastss %xmm5, %ymm5       # dm * dx
+  vfmadd231ps %ymm5, %ymm3, %ymm1 # acc_min
+  vextracti128 $1, %ymm2, %xmm3    # xmm3 = [sc4..sc7]
+
+  vpxor %ymm11, %ymm11, %ymm11
+  # group 0: bytes 16..47 -> sb0 (x+4), sb1 (x+36), sc0/sc1
+  vmovdqu 16(%rdi), %ymm6
+  vpand %ymm12, %ymm6, %ymm7
+  vpsrlw $4, %ymm6, %ymm8
+  vpand %ymm12, %ymm8, %ymm8
+  vpmaddubsw 4(%rsi), %ymm7, %ymm7
+  vpmaddwd %ymm13, %ymm7, %ymm7
+  vpmaddubsw 36(%rsi), %ymm8, %ymm8
+  vpmaddwd %ymm13, %ymm8, %ymm8
+  vbroadcastss %xmm2, %ymm9
+  vpmulld %ymm9, %ymm7, %ymm7
+  vpshufd $0x55, %xmm2, %xmm10
+  vbroadcastss %xmm10, %ymm10
+  vpmulld %ymm10, %ymm8, %ymm8
+  vpaddd %ymm7, %ymm11, %ymm11
+  vpaddd %ymm8, %ymm11, %ymm11
+
+  # group 1: bytes 48..79 -> sb2 (x+68), sb3 (x+100), sc2/sc3
+  vmovdqu 48(%rdi), %ymm6
+  vpand %ymm12, %ymm6, %ymm7
+  vpsrlw $4, %ymm6, %ymm8
+  vpand %ymm12, %ymm8, %ymm8
+  vpmaddubsw 68(%rsi), %ymm7, %ymm7
+  vpmaddwd %ymm13, %ymm7, %ymm7
+  vpmaddubsw 100(%rsi), %ymm8, %ymm8
+  vpmaddwd %ymm13, %ymm8, %ymm8
+  vpshufd $0xaa, %xmm2, %xmm9
+  vbroadcastss %xmm9, %ymm9
+  vpmulld %ymm9, %ymm7, %ymm7
+  vpshufd $0xff, %xmm2, %xmm10
+  vbroadcastss %xmm10, %ymm10
+  vpmulld %ymm10, %ymm8, %ymm8
+  vpaddd %ymm7, %ymm11, %ymm11
+  vpaddd %ymm8, %ymm11, %ymm11
+
+  # group 2: bytes 80..111 -> sb4 (x+132), sb5 (x+164), sc4/sc5
+  vmovdqu 80(%rdi), %ymm6
+  vpand %ymm12, %ymm6, %ymm7
+  vpsrlw $4, %ymm6, %ymm8
+  vpand %ymm12, %ymm8, %ymm8
+  vpmaddubsw 132(%rsi), %ymm7, %ymm7
+  vpmaddwd %ymm13, %ymm7, %ymm7
+  vpmaddubsw 164(%rsi), %ymm8, %ymm8
+  vpmaddwd %ymm13, %ymm8, %ymm8
+  vbroadcastss %xmm3, %ymm9
+  vpmulld %ymm9, %ymm7, %ymm7
+  vpshufd $0x55, %xmm3, %xmm10
+  vbroadcastss %xmm10, %ymm10
+  vpmulld %ymm10, %ymm8, %ymm8
+  vpaddd %ymm7, %ymm11, %ymm11
+  vpaddd %ymm8, %ymm11, %ymm11
+
+  # group 3: bytes 112..143 -> sb6 (x+196), sb7 (x+228), sc6/sc7
+  vmovdqu 112(%rdi), %ymm6
+  vpand %ymm12, %ymm6, %ymm7
+  vpsrlw $4, %ymm6, %ymm8
+  vpand %ymm12, %ymm8, %ymm8
+  vpmaddubsw 196(%rsi), %ymm7, %ymm7
+  vpmaddwd %ymm13, %ymm7, %ymm7
+  vpmaddubsw 228(%rsi), %ymm8, %ymm8
+  vpmaddwd %ymm13, %ymm8, %ymm8
+  vpshufd $0xaa, %xmm3, %xmm9
+  vbroadcastss %xmm9, %ymm9
+  vpmulld %ymm9, %ymm7, %ymm7
+  vpshufd $0xff, %xmm3, %xmm10
+  vbroadcastss %xmm10, %ymm10
+  vpmulld %ymm10, %ymm8, %ymm8
+  vpaddd %ymm7, %ymm11, %ymm11
+  vpaddd %ymm8, %ymm11, %ymm11
+
+  vcvtdq2ps %ymm11, %ymm11
+  vfmadd231ps %ymm4, %ymm11, %ymm0
+
+  addq $144, %rdi
+  addq $292, %rsi
+  decq %rdx
+  jnz .Lq4k_dot2_blk
+.Lq4k_dot2_done:
+  vsubps %ymm1, %ymm0, %ymm0
+  vextractf128 $1, %ymm0, %xmm2
+  vaddps %xmm2, %xmm0, %xmm0
+  vmovshdup %xmm0, %xmm2
+  vaddps %xmm2, %xmm0, %xmm0
+  vmovhlps %xmm0, %xmm0, %xmm2
+  vaddss %xmm2, %xmm0, %xmm0
+  vzeroupper
+  ret
+.size hlt_dot_q4k_q8k_avx2, .-hlt_dot_q4k_q8k_avx2
+
+.p2align 4
+.globl hlt_gemv_q4k_q8k_avx2
+.type hlt_gemv_q4k_q8k_avx2, @function
+hlt_gemv_q4k_q8k_avx2:
+  # rdi = q_w, rsi = q_x, rdx = y, rcx = meta [r_start, r_end, n_blocks, row_bytes]
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  cmpq %r9, %r8
+  jae .Lq4k_v2_exit
+  testq %r10, %r10
+  jnz .Lq4k_v2_init
+  xorl %eax, %eax
+.Lq4k_v2_zero:
+  movl %eax, (%rdx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq4k_v2_zero
+  jmp .Lq4k_v2_exit
+.Lq4k_v2_init:
+  vmovdqu .Lhlt_0f_b(%rip), %ymm12
+  vmovdqu .Lhlt_ones_w(%rip), %ymm13
+  vmovdqu .Lhlt_q4k_sh(%rip), %ymm14
+  vmovdqu .Lhlt_q4k_3f(%rip), %ymm15
+.Lq4k_v2_row:
+  cmpq %r9, %r8
+  jae .Lq4k_v2_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r12
+  movq %rsi, %rbx
+  movq %r10, %rbp
+  vxorps %ymm0, %ymm0, %ymm0
+  vxorps %ymm1, %ymm1, %ymm1
+.Lq4k_v2_blk:
+  vbroadcastss 4(%r12), %xmm2
+  vbroadcastss 7(%r12), %xmm3
+  vinserti128 $1, %xmm3, %ymm2, %ymm2
+  vpsrlvd %ymm14, %ymm2, %ymm2
+  vpand %ymm15, %ymm2, %ymm2
+
+  vbroadcastss 10(%r12), %xmm3
+  vbroadcastss 13(%r12), %xmm4
+  vinserti128 $1, %xmm4, %ymm3, %ymm3
+  vpsrlvd %ymm14, %ymm3, %ymm3
+  vpand %ymm15, %ymm3, %ymm3
+  vpmaddwd 260(%rbx), %ymm13, %ymm4
+  vpmulld %ymm4, %ymm3, %ymm3
+  vcvtdq2ps %ymm3, %ymm3
+
+  vmovss (%rbx), %xmm4
+  vshufps $0, %xmm4, %xmm4, %xmm4
+  vmovd (%r12), %xmm5
+  vcvtph2ps %xmm5, %xmm5
+  vmulps %xmm4, %xmm5, %xmm5
+  vbroadcastss %xmm5, %ymm4
+  vpermilps $0x55, %xmm5, %xmm5
+  vbroadcastss %xmm5, %ymm5
+  vfmadd231ps %ymm5, %ymm3, %ymm1
+  vextracti128 $1, %ymm2, %xmm3
+
+  vpxor %ymm11, %ymm11, %ymm11
+  vmovdqu 16(%r12), %ymm6
+  vpand %ymm12, %ymm6, %ymm7
+  vpsrlw $4, %ymm6, %ymm8
+  vpand %ymm12, %ymm8, %ymm8
+  vpmaddubsw 4(%rbx), %ymm7, %ymm7
+  vpmaddwd %ymm13, %ymm7, %ymm7
+  vpmaddubsw 36(%rbx), %ymm8, %ymm8
+  vpmaddwd %ymm13, %ymm8, %ymm8
+  vbroadcastss %xmm2, %ymm9
+  vpmulld %ymm9, %ymm7, %ymm7
+  vpshufd $0x55, %xmm2, %xmm10
+  vbroadcastss %xmm10, %ymm10
+  vpmulld %ymm10, %ymm8, %ymm8
+  vpaddd %ymm7, %ymm11, %ymm11
+  vpaddd %ymm8, %ymm11, %ymm11
+
+  vmovdqu 48(%r12), %ymm6
+  vpand %ymm12, %ymm6, %ymm7
+  vpsrlw $4, %ymm6, %ymm8
+  vpand %ymm12, %ymm8, %ymm8
+  vpmaddubsw 68(%rbx), %ymm7, %ymm7
+  vpmaddwd %ymm13, %ymm7, %ymm7
+  vpmaddubsw 100(%rbx), %ymm8, %ymm8
+  vpmaddwd %ymm13, %ymm8, %ymm8
+  vpshufd $0xaa, %xmm2, %xmm9
+  vbroadcastss %xmm9, %ymm9
+  vpmulld %ymm9, %ymm7, %ymm7
+  vpshufd $0xff, %xmm2, %xmm10
+  vbroadcastss %xmm10, %ymm10
+  vpmulld %ymm10, %ymm8, %ymm8
+  vpaddd %ymm7, %ymm11, %ymm11
+  vpaddd %ymm8, %ymm11, %ymm11
+
+  vmovdqu 80(%r12), %ymm6
+  vpand %ymm12, %ymm6, %ymm7
+  vpsrlw $4, %ymm6, %ymm8
+  vpand %ymm12, %ymm8, %ymm8
+  vpmaddubsw 132(%rbx), %ymm7, %ymm7
+  vpmaddwd %ymm13, %ymm7, %ymm7
+  vpmaddubsw 164(%rbx), %ymm8, %ymm8
+  vpmaddwd %ymm13, %ymm8, %ymm8
+  vbroadcastss %xmm3, %ymm9
+  vpmulld %ymm9, %ymm7, %ymm7
+  vpshufd $0x55, %xmm3, %xmm10
+  vbroadcastss %xmm10, %ymm10
+  vpmulld %ymm10, %ymm8, %ymm8
+  vpaddd %ymm7, %ymm11, %ymm11
+  vpaddd %ymm8, %ymm11, %ymm11
+
+  vmovdqu 112(%r12), %ymm6
+  vpand %ymm12, %ymm6, %ymm7
+  vpsrlw $4, %ymm6, %ymm8
+  vpand %ymm12, %ymm8, %ymm8
+  vpmaddubsw 196(%rbx), %ymm7, %ymm7
+  vpmaddwd %ymm13, %ymm7, %ymm7
+  vpmaddubsw 228(%rbx), %ymm8, %ymm8
+  vpmaddwd %ymm13, %ymm8, %ymm8
+  vpshufd $0xaa, %xmm3, %xmm9
+  vbroadcastss %xmm9, %ymm9
+  vpmulld %ymm9, %ymm7, %ymm7
+  vpshufd $0xff, %xmm3, %xmm10
+  vbroadcastss %xmm10, %ymm10
+  vpmulld %ymm10, %ymm8, %ymm8
+  vpaddd %ymm7, %ymm11, %ymm11
+  vpaddd %ymm8, %ymm11, %ymm11
+
+  vcvtdq2ps %ymm11, %ymm11
+  vfmadd231ps %ymm4, %ymm11, %ymm0
+  addq $144, %r12
+  addq $292, %rbx
+  decq %rbp
+  jnz .Lq4k_v2_blk
+
+  vsubps %ymm1, %ymm0, %ymm0
+  vextractf128 $1, %ymm0, %xmm2
+  vaddps %xmm2, %xmm0, %xmm0
+  vmovshdup %xmm0, %xmm2
+  vaddps %xmm2, %xmm0, %xmm0
+  vmovhlps %xmm0, %xmm0, %xmm2
+  vaddss %xmm2, %xmm0, %xmm0
+  vmovss %xmm0, (%rdx, %r8, 4)
+  incq %r8
+  jmp .Lq4k_v2_row
+.Lq4k_v2_exit:
+  vzeroupper
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemv_q4k_q8k_avx2, .-hlt_gemv_q4k_q8k_avx2
+
+.p2align 4
+.globl hlt_dot_q8k_q8k_avx2
+.type hlt_dot_q8k_q8k_avx2, @function
+hlt_dot_q8k_q8k_avx2:
+  # rdi = q_w, rsi = q_x, rdx = n_blocks -> xmm0 (F32)
+  vxorps %xmm0, %xmm0, %xmm0
+  testq %rdx, %rdx
+  jz .Lq8k_dot2_done
+  vmovdqu .Lhlt_ones_w(%rip), %ymm15
+.Lq8k_dot2_blk:
+  vpxor %ymm10, %ymm10, %ymm10
+  xorl %eax, %eax
+.Lq8k_dot2_chunk:
+  vmovdqu 4(%rdi, %rax), %ymm1
+  vmovdqu 4(%rsi, %rax), %ymm2
+  vpabsb %ymm1, %ymm3
+  vpsignb %ymm1, %ymm2, %ymm4
+  vpmaddubsw %ymm4, %ymm3, %ymm3
+  vpmaddwd %ymm15, %ymm3, %ymm3
+  vpaddd %ymm3, %ymm10, %ymm10
+  addq $32, %rax
+  cmpq $256, %rax
+  jb .Lq8k_dot2_chunk
+  vextracti128 $1, %ymm10, %xmm1
+  vpaddd %xmm1, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm1
+  vpaddd %xmm1, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm1
+  vpaddd %xmm1, %xmm10, %xmm10
+  vmovd %xmm10, %eax
+  vcvtsi2ss %eax, %xmm1, %xmm1
+  vmovss (%rdi), %xmm2
+  vmulss (%rsi), %xmm2, %xmm2
+  vfmadd231ss %xmm2, %xmm1, %xmm0
+  addq $292, %rdi
+  addq $292, %rsi
+  decq %rdx
+  jnz .Lq8k_dot2_blk
+.Lq8k_dot2_done:
+  vzeroupper
+  ret
+.size hlt_dot_q8k_q8k_avx2, .-hlt_dot_q8k_q8k_avx2
+
+.p2align 4
+.globl hlt_gemv_q8k_q8k_avx2
+.type hlt_gemv_q8k_q8k_avx2, @function
+hlt_gemv_q8k_q8k_avx2:
+  # rdi = q_w, rsi = q_x, rdx = y, rcx = meta [r_start, r_end, n_blocks, row_bytes]
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  cmpq %r9, %r8
+  jae .Lq8k_v2_exit
+  testq %r10, %r10
+  jnz .Lq8k_v2_init
+  xorl %eax, %eax
+.Lq8k_v2_zero:
+  movl %eax, (%rdx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq8k_v2_zero
+  jmp .Lq8k_v2_exit
+.Lq8k_v2_init:
+  vmovdqu .Lhlt_ones_w(%rip), %ymm15
+.Lq8k_v2_row:
+  cmpq %r9, %r8
+  jae .Lq8k_v2_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r12
+  movq %rsi, %rbx
+  movq %r10, %rbp
+  vxorps %xmm0, %xmm0, %xmm0
+.Lq8k_v2_blk:
+  vpxor %ymm10, %ymm10, %ymm10
+  xorl %eax, %eax
+.Lq8k_v2_chunk:
+  vmovdqu 4(%r12, %rax), %ymm1
+  vmovdqu 4(%rbx, %rax), %ymm2
+  vpabsb %ymm1, %ymm3
+  vpsignb %ymm1, %ymm2, %ymm4
+  vpmaddubsw %ymm4, %ymm3, %ymm3
+  vpmaddwd %ymm15, %ymm3, %ymm3
+  vpaddd %ymm3, %ymm10, %ymm10
+  addq $32, %rax
+  cmpq $256, %rax
+  jb .Lq8k_v2_chunk
+  vextracti128 $1, %ymm10, %xmm1
+  vpaddd %xmm1, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm1
+  vpaddd %xmm1, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm1
+  vpaddd %xmm1, %xmm10, %xmm10
+  vmovd %xmm10, %eax
+  vcvtsi2ss %eax, %xmm1, %xmm1
+  vmovss (%r12), %xmm2
+  vmulss (%rbx), %xmm2, %xmm2
+  vfmadd231ss %xmm2, %xmm1, %xmm0
+  addq $292, %r12
+  addq $292, %rbx
+  decq %rbp
+  jnz .Lq8k_v2_blk
+  vmovss %xmm0, (%rdx, %r8, 4)
+  incq %r8
+  jmp .Lq8k_v2_row
+.Lq8k_v2_exit:
+  vzeroupper
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemv_q8k_q8k_avx2, .-hlt_gemv_q8k_q8k_avx2
+
+.p2align 4
+.globl hlt_gemv_q8_q8_avx2
+.type hlt_gemv_q8_q8_avx2, @function
+hlt_gemv_q8_q8_avx2:
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  cmpq %r9, %r8
+  jae .Lq8_v2_exit
+  testq %r10, %r10
+  jnz .Lq8_v2_init
+  xorl %eax, %eax
+.Lq8_v2_zero:
+  movl %eax, (%rdx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq8_v2_zero
+  jmp .Lq8_v2_exit
+.Lq8_v2_init:
+  vmovdqu .Lhlt_ones_w(%rip), %ymm15
+.Lq8_v2_row:
+  cmpq %r9, %r8
+  jae .Lq8_v2_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r12
+  movq %rsi, %rbx
+  movq %r10, %rbp
+  vxorps %xmm0, %xmm0, %xmm0
+.Lq8_v2_blk:
+  vmovdqu 4(%r12), %ymm1
+  vmovdqu 4(%rbx), %ymm2
+  vpabsb %ymm1, %ymm3
+  vpsignb %ymm1, %ymm2, %ymm4
+  vpmaddubsw %ymm4, %ymm3, %ymm3
+  vpmaddwd %ymm15, %ymm3, %ymm3
+  vextracti128 $1, %ymm3, %xmm1
+  vpaddd %xmm1, %xmm3, %xmm3
+  vpshufd $0x4e, %xmm3, %xmm1
+  vpaddd %xmm1, %xmm3, %xmm3
+  vpshufd $0xb1, %xmm3, %xmm1
+  vpaddd %xmm1, %xmm3, %xmm3
+  vmovd %xmm3, %eax
+  vcvtsi2ss %eax, %xmm1, %xmm1
+  vmovss (%r12), %xmm2
+  vmulss (%rbx), %xmm2, %xmm2
+  vfmadd231ss %xmm2, %xmm1, %xmm0
+  addq $36, %r12
+  addq $36, %rbx
+  decq %rbp
+  jnz .Lq8_v2_blk
+  vmovss %xmm0, (%rdx, %r8, 4)
+  incq %r8
+  jmp .Lq8_v2_row
+.Lq8_v2_exit:
+  vzeroupper
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemv_q8_q8_avx2, .-hlt_gemv_q8_q8_avx2
+
+.p2align 4
+.globl hlt_gemv_q4_q8_avx2
+.type hlt_gemv_q4_q8_avx2, @function
+hlt_gemv_q4_q8_avx2:
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  cmpq %r9, %r8
+  jae .Lq4_v2_exit
+  testq %r10, %r10
+  jnz .Lq4_v2_init
+  xorl %eax, %eax
+.Lq4_v2_zero:
+  movl %eax, (%rdx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq4_v2_zero
+  jmp .Lq4_v2_exit
+.Lq4_v2_init:
+  vmovdqu .Lhlt_0f_b(%rip), %xmm12
+  vmovdqu .Lhlt_08_b(%rip), %ymm13
+  vmovdqu .Lhlt_ones_w(%rip), %ymm15
+.Lq4_v2_row:
+  cmpq %r9, %r8
+  jae .Lq4_v2_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r12
+  movq %rsi, %rbx
+  movq %r10, %rbp
+  vxorps %xmm0, %xmm0, %xmm0
+.Lq4_v2_blk:
+  vmovdqu 4(%rbx), %ymm1
+  vpmaddubsw %ymm1, %ymm13, %ymm2
+  vpmaddwd %ymm15, %ymm2, %ymm2
+  vextracti128 $1, %ymm2, %xmm3
+  vpaddd %xmm3, %xmm2, %xmm2
+  vpshufd $0x4e, %xmm2, %xmm3
+  vpaddd %xmm3, %xmm2, %xmm2
+  vpshufd $0xb1, %xmm2, %xmm3
+  vpaddd %xmm3, %xmm2, %xmm2
+  vmovd %xmm2, %eax                  # eax = 8 * sx_sum
+
+  vmovdqu 4(%r12), %xmm4
+  vpand %xmm12, %xmm4, %xmm5
+  vpsrlw $4, %xmm4, %xmm6
+  vpand %xmm12, %xmm6, %xmm6
+  vinserti128 $1, %xmm6, %ymm5, %ymm5
+  vpmaddubsw %ymm1, %ymm5, %ymm5
+  vpmaddwd %ymm15, %ymm5, %ymm5
+  vextracti128 $1, %ymm5, %xmm3
+  vpaddd %xmm3, %xmm5, %xmm5
+  vpshufd $0x4e, %xmm5, %xmm3
+  vpaddd %xmm3, %xmm5, %xmm5
+  vpshufd $0xb1, %xmm5, %xmm3
+  vpaddd %xmm3, %xmm5, %xmm5
+  vmovd %xmm5, %ecx
+  subl %eax, %ecx
+  vcvtsi2ss %ecx, %xmm3, %xmm3
+  vmovss (%r12), %xmm4
+  vmulss (%rbx), %xmm4, %xmm4
+  vfmadd231ss %xmm4, %xmm3, %xmm0
+  addq $20, %r12
+  addq $36, %rbx
+  decq %rbp
+  jnz .Lq4_v2_blk
+  vmovss %xmm0, (%rdx, %r8, 4)
+  incq %r8
+  jmp .Lq4_v2_row
+.Lq4_v2_exit:
+  vzeroupper
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemv_q4_q8_avx2, .-hlt_gemv_q4_q8_avx2
+
+.p2align 4
+.globl hlt_gemm4_q8_q8_avx512
+.type hlt_gemm4_q8_q8_avx512, @function
+hlt_gemm4_q8_q8_avx512:
+  # rdi = q_w, rsi = x0, rdx = y0, rcx = meta [r_start, r_end, n_blocks, w_row_bytes, x_row_bytes, y_stride_bytes]
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  movq 32(%rcx), %r12
+  movq 40(%rcx), %r13
+  cmpq %r9, %r8
+  jae .Lq8_m512_exit
+  testq %r10, %r10
+  jnz .Lq8_m512_row
+  xorl %eax, %eax
+  leaq (%rdx, %r13), %r14
+  leaq (%r14, %r13), %r15
+  leaq (%r15, %r13), %rbx
+.Lq8_m512_zero:
+  movl %eax, (%rdx, %r8, 4)
+  movl %eax, (%r14, %r8, 4)
+  movl %eax, (%r15, %r8, 4)
+  movl %eax, (%rbx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq8_m512_zero
+  jmp .Lq8_m512_exit
+.Lq8_m512_row:
+  cmpq %r9, %r8
+  jae .Lq8_m512_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r14
+  movq %rsi, %r15
+  movq %r10, %rbp
+  vxorps %xmm16, %xmm16, %xmm16
+  vxorps %xmm17, %xmm17, %xmm17
+  vxorps %xmm18, %xmm18, %xmm18
+  vxorps %xmm19, %xmm19, %xmm19
+.Lq8_m512_blk:
+  vmovdqu 4(%r14), %ymm0
+  vpabsb %ymm0, %ymm1
+  vmovss (%r14), %xmm20
+
+  # Token 0 (r15)
+  vmovdqu 4(%r15), %ymm2
+  vpsignb %ymm0, %ymm2, %ymm3
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm3, %ymm1, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmulss (%r15), %xmm20, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm16
+
+  # Token 1
+  leaq (%r15, %r12), %rbx
+  vmovdqu 4(%rbx), %ymm2
+  vpsignb %ymm0, %ymm2, %ymm3
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm3, %ymm1, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmulss (%rbx), %xmm20, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm17
+
+  # Token 2
+  addq %r12, %rbx
+  vmovdqu 4(%rbx), %ymm2
+  vpsignb %ymm0, %ymm2, %ymm3
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm3, %ymm1, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmulss (%rbx), %xmm20, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm18
+
+  # Token 3
+  addq %r12, %rbx
+  vmovdqu 4(%rbx), %ymm2
+  vpsignb %ymm0, %ymm2, %ymm3
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm3, %ymm1, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmulss (%rbx), %xmm20, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm19
+
+  addq $36, %r14
+  addq $36, %r15
+  decq %rbp
+  jnz .Lq8_m512_blk
+
+  leaq (%rdx, %r8, 4), %rax
+  vmovss %xmm16, (%rax)
+  addq %r13, %rax
+  vmovss %xmm17, (%rax)
+  addq %r13, %rax
+  vmovss %xmm18, (%rax)
+  addq %r13, %rax
+  vmovss %xmm19, (%rax)
+  incq %r8
+  jmp .Lq8_m512_row
+.Lq8_m512_exit:
+  vzeroupper
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemm4_q8_q8_avx512, .-hlt_gemm4_q8_q8_avx512
+
+.p2align 4
+.globl hlt_gemm4_q4_q8_avx512
+.type hlt_gemm4_q4_q8_avx512, @function
+hlt_gemm4_q4_q8_avx512:
+  # rdi = q_w, rsi = x0, rdx = y0, rcx = meta [r_start, r_end, n_blocks, w_row_bytes, x_row_bytes, y_stride_bytes]
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  movq 32(%rcx), %r12
+  movq 40(%rcx), %r13
+  cmpq %r9, %r8
+  jae .Lq4_m512_exit
+  testq %r10, %r10
+  jnz .Lq4_m512_init
+  xorl %eax, %eax
+  leaq (%rdx, %r13), %r14
+  leaq (%r14, %r13), %r15
+  leaq (%r15, %r13), %rbx
+.Lq4_m512_zero:
+  movl %eax, (%rdx, %r8, 4)
+  movl %eax, (%r14, %r8, 4)
+  movl %eax, (%r15, %r8, 4)
+  movl %eax, (%rbx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq4_m512_zero
+  jmp .Lq4_m512_exit
+.Lq4_m512_init:
+  vmovdqu .Lhlt_0f_b(%rip), %xmm14
+  vmovdqu .Lhlt_08_b(%rip), %ymm15
+.Lq4_m512_row:
+  cmpq %r9, %r8
+  jae .Lq4_m512_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r14
+  movq %rsi, %r15
+  movq %r10, %rbp
+  vxorps %xmm10, %xmm10, %xmm10
+  vxorps %xmm11, %xmm11, %xmm11
+  vxorps %xmm12, %xmm12, %xmm12
+  vxorps %xmm13, %xmm13, %xmm13
+.Lq4_m512_blk:
+  vmovdqu 4(%r14), %xmm0
+  vpand %xmm14, %xmm0, %xmm1
+  vpsrlw $4, %xmm0, %xmm2
+  vpand %xmm14, %xmm2, %xmm2
+  vinserti128 $1, %xmm2, %ymm1, %ymm1  # ymm1 = 32 u8 nibbles
+  vmovss (%r14), %xmm9                 # dw
+
+  # Token 0 (r15)
+  vmovdqu 4(%r15), %ymm2
+  vpxor %ymm3, %ymm3, %ymm3
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm2, %ymm1, %ymm3
+  vpdpbusd %ymm2, %ymm15, %ymm4
+  vpsubd %ymm4, %ymm3, %ymm3
+  vextracti128 $1, %ymm3, %xmm5
+  vpaddd %xmm5, %xmm3, %xmm3
+  vpshufd $0x4e, %xmm3, %xmm5
+  vpaddd %xmm5, %xmm3, %xmm3
+  vpshufd $0xb1, %xmm3, %xmm5
+  vpaddd %xmm5, %xmm3, %xmm3
+  vmovd %xmm3, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmulss (%r15), %xmm9, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm10
+
+  # Token 1
+  leaq (%r15, %r12), %rbx
+  vmovdqu 4(%rbx), %ymm2
+  vpxor %ymm3, %ymm3, %ymm3
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm2, %ymm1, %ymm3
+  vpdpbusd %ymm2, %ymm15, %ymm4
+  vpsubd %ymm4, %ymm3, %ymm3
+  vextracti128 $1, %ymm3, %xmm5
+  vpaddd %xmm5, %xmm3, %xmm3
+  vpshufd $0x4e, %xmm3, %xmm5
+  vpaddd %xmm5, %xmm3, %xmm3
+  vpshufd $0xb1, %xmm3, %xmm5
+  vpaddd %xmm5, %xmm3, %xmm3
+  vmovd %xmm3, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmulss (%rbx), %xmm9, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm11
+
+  # Token 2
+  addq %r12, %rbx
+  vmovdqu 4(%rbx), %ymm2
+  vpxor %ymm3, %ymm3, %ymm3
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm2, %ymm1, %ymm3
+  vpdpbusd %ymm2, %ymm15, %ymm4
+  vpsubd %ymm4, %ymm3, %ymm3
+  vextracti128 $1, %ymm3, %xmm5
+  vpaddd %xmm5, %xmm3, %xmm3
+  vpshufd $0x4e, %xmm3, %xmm5
+  vpaddd %xmm5, %xmm3, %xmm3
+  vpshufd $0xb1, %xmm3, %xmm5
+  vpaddd %xmm5, %xmm3, %xmm3
+  vmovd %xmm3, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmulss (%rbx), %xmm9, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm12
+
+  # Token 3
+  addq %r12, %rbx
+  vmovdqu 4(%rbx), %ymm2
+  vpxor %ymm3, %ymm3, %ymm3
+  vpxor %ymm4, %ymm4, %ymm4
+  vpdpbusd %ymm2, %ymm1, %ymm3
+  vpdpbusd %ymm2, %ymm15, %ymm4
+  vpsubd %ymm4, %ymm3, %ymm3
+  vextracti128 $1, %ymm3, %xmm5
+  vpaddd %xmm5, %xmm3, %xmm3
+  vpshufd $0x4e, %xmm3, %xmm5
+  vpaddd %xmm5, %xmm3, %xmm3
+  vpshufd $0xb1, %xmm3, %xmm5
+  vpaddd %xmm5, %xmm3, %xmm3
+  vmovd %xmm3, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmulss (%rbx), %xmm9, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm13
+
+  addq $20, %r14
+  addq $36, %r15
+  decq %rbp
+  jnz .Lq4_m512_blk
+
+  leaq (%rdx, %r8, 4), %rax
+  vmovss %xmm10, (%rax)
+  addq %r13, %rax
+  vmovss %xmm11, (%rax)
+  addq %r13, %rax
+  vmovss %xmm12, (%rax)
+  addq %r13, %rax
+  vmovss %xmm13, (%rax)
+  incq %r8
+  jmp .Lq4_m512_row
+.Lq4_m512_exit:
+  vzeroupper
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemm4_q4_q8_avx512, .-hlt_gemm4_q4_q8_avx512
+
+.p2align 4
+.globl hlt_gemm4_q8k_q8k_avx2
+.type hlt_gemm4_q8k_q8k_avx2, @function
+hlt_gemm4_q8k_q8k_avx2:
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  pushq %rdx            # 8(%rsp) = y0
+  pushq %rsi            # 0(%rsp) = x0
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  movq 32(%rcx), %r12
+  movq 40(%rcx), %r13
+  cmpq %r9, %r8
+  jae .Lq8k_m2_exit
+  testq %r10, %r10
+  jnz .Lq8k_m2_init
+  xorl %eax, %eax
+  movq 8(%rsp), %rdx
+  leaq (%rdx, %r13), %r14
+  leaq (%r14, %r13), %r15
+  leaq (%r15, %r13), %rbx
+.Lq8k_m2_zero:
+  movl %eax, (%rdx, %r8, 4)
+  movl %eax, (%r14, %r8, 4)
+  movl %eax, (%r15, %r8, 4)
+  movl %eax, (%rbx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq8k_m2_zero
+  jmp .Lq8k_m2_exit
+.Lq8k_m2_init:
+  vmovdqu .Lhlt_ones_w(%rip), %ymm15
+.Lq8k_m2_row:
+  cmpq %r9, %r8
+  jae .Lq8k_m2_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r14
+  movq 0(%rsp), %r15
+  movq %r10, %rbp
+  vxorps %xmm0, %xmm0, %xmm0
+  vxorps %xmm1, %xmm1, %xmm1
+  vxorps %xmm2, %xmm2, %xmm2
+  vxorps %xmm3, %xmm3, %xmm3
+.Lq8k_m2_blk:
+  vpxor %ymm4, %ymm4, %ymm4
+  vpxor %ymm5, %ymm5, %ymm5
+  vpxor %ymm6, %ymm6, %ymm6
+  vpxor %ymm7, %ymm7, %ymm7
+  leaq (%r15, %r12), %rbx
+  leaq (%rbx, %r12), %rcx
+  leaq (%rcx, %r12), %rax
+  xorl %esi, %esi
+.Lq8k_m2_chunk:
+  vmovdqu 4(%r14, %rsi), %ymm8
+  vpabsb %ymm8, %ymm9
+
+  vmovdqu 4(%r15, %rsi), %ymm10
+  vpsignb %ymm8, %ymm10, %ymm10
+  vpmaddubsw %ymm10, %ymm9, %ymm10
+  vpmaddwd %ymm15, %ymm10, %ymm10
+  vpaddd %ymm10, %ymm4, %ymm4
+
+  vmovdqu 4(%rbx, %rsi), %ymm10
+  vpsignb %ymm8, %ymm10, %ymm10
+  vpmaddubsw %ymm10, %ymm9, %ymm10
+  vpmaddwd %ymm15, %ymm10, %ymm10
+  vpaddd %ymm10, %ymm5, %ymm5
+
+  vmovdqu 4(%rcx, %rsi), %ymm10
+  vpsignb %ymm8, %ymm10, %ymm10
+  vpmaddubsw %ymm10, %ymm9, %ymm10
+  vpmaddwd %ymm15, %ymm10, %ymm10
+  vpaddd %ymm10, %ymm6, %ymm6
+
+  vmovdqu 4(%rax, %rsi), %ymm10
+  vpsignb %ymm8, %ymm10, %ymm10
+  vpmaddubsw %ymm10, %ymm9, %ymm10
+  vpmaddwd %ymm15, %ymm10, %ymm10
+  vpaddd %ymm10, %ymm7, %ymm7
+
+  addq $32, %rsi
+  cmpq $256, %rsi
+  jb .Lq8k_m2_chunk
+
+  vmovss (%r14), %xmm11
+  vextracti128 $1, %ymm4, %xmm8
+  vpaddd %xmm8, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm8
+  vpaddd %xmm8, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm8
+  vpaddd %xmm8, %xmm4, %xmm4
+  vmovd %xmm4, %edx
+  vcvtsi2ss %edx, %xmm8, %xmm8
+  vmulss (%r15), %xmm11, %xmm9
+  vfmadd231ss %xmm9, %xmm8, %xmm0
+
+  vextracti128 $1, %ymm5, %xmm8
+  vpaddd %xmm8, %xmm5, %xmm5
+  vpshufd $0x4e, %xmm5, %xmm8
+  vpaddd %xmm8, %xmm5, %xmm5
+  vpshufd $0xb1, %xmm5, %xmm8
+  vpaddd %xmm8, %xmm5, %xmm5
+  vmovd %xmm5, %edx
+  vcvtsi2ss %edx, %xmm8, %xmm8
+  vmulss (%rbx), %xmm11, %xmm9
+  vfmadd231ss %xmm9, %xmm8, %xmm1
+
+  vextracti128 $1, %ymm6, %xmm8
+  vpaddd %xmm8, %xmm6, %xmm6
+  vpshufd $0x4e, %xmm6, %xmm8
+  vpaddd %xmm8, %xmm6, %xmm6
+  vpshufd $0xb1, %xmm6, %xmm8
+  vpaddd %xmm8, %xmm6, %xmm6
+  vmovd %xmm6, %edx
+  vcvtsi2ss %edx, %xmm8, %xmm8
+  vmulss (%rcx), %xmm11, %xmm9
+  vfmadd231ss %xmm9, %xmm8, %xmm2
+
+  vextracti128 $1, %ymm7, %xmm8
+  vpaddd %xmm8, %xmm7, %xmm7
+  vpshufd $0x4e, %xmm7, %xmm8
+  vpaddd %xmm8, %xmm7, %xmm7
+  vpshufd $0xb1, %xmm7, %xmm8
+  vpaddd %xmm8, %xmm7, %xmm7
+  vmovd %xmm7, %edx
+  vcvtsi2ss %edx, %xmm8, %xmm8
+  vmulss (%rax), %xmm11, %xmm9
+  vfmadd231ss %xmm9, %xmm8, %xmm3
+
+  addq $292, %r14
+  addq $292, %r15
+  decq %rbp
+  jnz .Lq8k_m2_blk
+
+  movq 8(%rsp), %rdx
+  leaq (%rdx, %r8, 4), %rax
+  vmovss %xmm0, (%rax)
+  addq %r13, %rax
+  vmovss %xmm1, (%rax)
+  addq %r13, %rax
+  vmovss %xmm2, (%rax)
+  addq %r13, %rax
+  vmovss %xmm3, (%rax)
+  incq %r8
+  jmp .Lq8k_m2_row
+.Lq8k_m2_exit:
+  vzeroupper
+  addq $16, %rsp
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemm4_q8k_q8k_avx2, .-hlt_gemm4_q8k_q8k_avx2
+
+.p2align 4
+.globl hlt_gemm4_q8_q8_avx2
+.type hlt_gemm4_q8_q8_avx2, @function
+hlt_gemm4_q8_q8_avx2:
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  pushq %rdx
+  pushq %rsi
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  movq 32(%rcx), %r12
+  movq 40(%rcx), %r13
+  cmpq %r9, %r8
+  jae .Lq8_m2_exit
+  testq %r10, %r10
+  jnz .Lq8_m2_init
+  xorl %eax, %eax
+  movq 8(%rsp), %rdx
+  leaq (%rdx, %r13), %r14
+  leaq (%r14, %r13), %r15
+  leaq (%r15, %r13), %rbx
+.Lq8_m2_zero:
+  movl %eax, (%rdx, %r8, 4)
+  movl %eax, (%r14, %r8, 4)
+  movl %eax, (%r15, %r8, 4)
+  movl %eax, (%rbx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq8_m2_zero
+  jmp .Lq8_m2_exit
+.Lq8_m2_init:
+  vmovdqu .Lhlt_ones_w(%rip), %ymm15
+.Lq8_m2_row:
+  cmpq %r9, %r8
+  jae .Lq8_m2_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r14
+  movq 0(%rsp), %r15
+  movq %r10, %rbp
+  vxorps %xmm0, %xmm0, %xmm0
+  vxorps %xmm1, %xmm1, %xmm1
+  vxorps %xmm2, %xmm2, %xmm2
+  vxorps %xmm3, %xmm3, %xmm3
+.Lq8_m2_blk:
+  vmovdqu 4(%r14), %ymm8
+  vpabsb %ymm8, %ymm9
+  vmovss (%r14), %xmm11
+  leaq (%r15, %r12), %rbx
+  leaq (%rbx, %r12), %rcx
+  leaq (%rcx, %r12), %rax
+
+  vmovdqu 4(%r15), %ymm10
+  vpsignb %ymm8, %ymm10, %ymm10
+  vpmaddubsw %ymm10, %ymm9, %ymm10
+  vpmaddwd %ymm15, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm12
+  vpaddd %xmm12, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm12
+  vpaddd %xmm12, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm12
+  vpaddd %xmm12, %xmm10, %xmm10
+  vmovd %xmm10, %edx
+  vcvtsi2ss %edx, %xmm12, %xmm12
+  vmulss (%r15), %xmm11, %xmm13
+  vfmadd231ss %xmm13, %xmm12, %xmm0
+
+  vmovdqu 4(%rbx), %ymm10
+  vpsignb %ymm8, %ymm10, %ymm10
+  vpmaddubsw %ymm10, %ymm9, %ymm10
+  vpmaddwd %ymm15, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm12
+  vpaddd %xmm12, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm12
+  vpaddd %xmm12, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm12
+  vpaddd %xmm12, %xmm10, %xmm10
+  vmovd %xmm10, %edx
+  vcvtsi2ss %edx, %xmm12, %xmm12
+  vmulss (%rbx), %xmm11, %xmm13
+  vfmadd231ss %xmm13, %xmm12, %xmm1
+
+  vmovdqu 4(%rcx), %ymm10
+  vpsignb %ymm8, %ymm10, %ymm10
+  vpmaddubsw %ymm10, %ymm9, %ymm10
+  vpmaddwd %ymm15, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm12
+  vpaddd %xmm12, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm12
+  vpaddd %xmm12, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm12
+  vpaddd %xmm12, %xmm10, %xmm10
+  vmovd %xmm10, %edx
+  vcvtsi2ss %edx, %xmm12, %xmm12
+  vmulss (%rcx), %xmm11, %xmm13
+  vfmadd231ss %xmm13, %xmm12, %xmm2
+
+  vmovdqu 4(%rax), %ymm10
+  vpsignb %ymm8, %ymm10, %ymm10
+  vpmaddubsw %ymm10, %ymm9, %ymm10
+  vpmaddwd %ymm15, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm12
+  vpaddd %xmm12, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm12
+  vpaddd %xmm12, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm12
+  vpaddd %xmm12, %xmm10, %xmm10
+  vmovd %xmm10, %edx
+  vcvtsi2ss %edx, %xmm12, %xmm12
+  vmulss (%rax), %xmm11, %xmm13
+  vfmadd231ss %xmm13, %xmm12, %xmm3
+
+  addq $36, %r14
+  addq $36, %r15
+  decq %rbp
+  jnz .Lq8_m2_blk
+
+  movq 8(%rsp), %rdx
+  leaq (%rdx, %r8, 4), %rax
+  vmovss %xmm0, (%rax)
+  addq %r13, %rax
+  vmovss %xmm1, (%rax)
+  addq %r13, %rax
+  vmovss %xmm2, (%rax)
+  addq %r13, %rax
+  vmovss %xmm3, (%rax)
+  incq %r8
+  jmp .Lq8_m2_row
+.Lq8_m2_exit:
+  vzeroupper
+  addq $16, %rsp
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemm4_q8_q8_avx2, .-hlt_gemm4_q8_q8_avx2
+
+.p2align 4
+.globl hlt_gemm4_q4_q8_avx2
+.type hlt_gemm4_q4_q8_avx2, @function
+hlt_gemm4_q4_q8_avx2:
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  pushq %rdx
+  pushq %rsi
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  movq 32(%rcx), %r12
+  movq 40(%rcx), %r13
+  cmpq %r9, %r8
+  jae .Lq4_m2_exit
+  testq %r10, %r10
+  jnz .Lq4_m2_init
+  xorl %eax, %eax
+  movq 8(%rsp), %rdx
+  leaq (%rdx, %r13), %r14
+  leaq (%r14, %r13), %r15
+  leaq (%r15, %r13), %rbx
+.Lq4_m2_zero:
+  movl %eax, (%rdx, %r8, 4)
+  movl %eax, (%r14, %r8, 4)
+  movl %eax, (%r15, %r8, 4)
+  movl %eax, (%rbx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq4_m2_zero
+  jmp .Lq4_m2_exit
+.Lq4_m2_init:
+  vmovdqu .Lhlt_0f_b(%rip), %xmm13
+  vmovdqu .Lhlt_08_b(%rip), %ymm14
+  vmovdqu .Lhlt_ones_w(%rip), %ymm15
+.Lq4_m2_row:
+  cmpq %r9, %r8
+  jae .Lq4_m2_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r14
+  movq 0(%rsp), %r15
+  movq %r10, %rbp
+  vxorps %xmm0, %xmm0, %xmm0
+  vxorps %xmm1, %xmm1, %xmm1
+  vxorps %xmm2, %xmm2, %xmm2
+  vxorps %xmm3, %xmm3, %xmm3
+.Lq4_m2_blk:
+  vmovdqu 4(%r14), %xmm4
+  vpand %xmm13, %xmm4, %xmm5
+  vpsrlw $4, %xmm4, %xmm6
+  vpand %xmm13, %xmm6, %xmm6
+  vinserti128 $1, %xmm6, %ymm5, %ymm5  # ymm5 = 32 u8 nibbles
+  vmovss (%r14), %xmm11
+  leaq (%r15, %r12), %rbx
+  leaq (%rbx, %r12), %rcx
+  leaq (%rcx, %r12), %rax
+
+  # Token 0 (r15)
+  vmovdqu 4(%r15), %ymm6
+  vpmaddubsw %ymm6, %ymm5, %ymm7
+  vpmaddubsw %ymm6, %ymm14, %ymm8
+  vpmaddwd %ymm15, %ymm7, %ymm7
+  vpmaddwd %ymm15, %ymm8, %ymm8
+  vpsubd %ymm8, %ymm7, %ymm7
+  vextracti128 $1, %ymm7, %xmm8
+  vpaddd %xmm8, %xmm7, %xmm7
+  vpshufd $0x4e, %xmm7, %xmm8
+  vpaddd %xmm8, %xmm7, %xmm7
+  vpshufd $0xb1, %xmm7, %xmm8
+  vpaddd %xmm8, %xmm7, %xmm7
+  vmovd %xmm7, %edx
+  vcvtsi2ss %edx, %xmm8, %xmm8
+  vmulss (%r15), %xmm11, %xmm9
+  vfmadd231ss %xmm9, %xmm8, %xmm0
+
+  # Token 1 (rbx)
+  vmovdqu 4(%rbx), %ymm6
+  vpmaddubsw %ymm6, %ymm5, %ymm7
+  vpmaddubsw %ymm6, %ymm14, %ymm8
+  vpmaddwd %ymm15, %ymm7, %ymm7
+  vpmaddwd %ymm15, %ymm8, %ymm8
+  vpsubd %ymm8, %ymm7, %ymm7
+  vextracti128 $1, %ymm7, %xmm8
+  vpaddd %xmm8, %xmm7, %xmm7
+  vpshufd $0x4e, %xmm7, %xmm8
+  vpaddd %xmm8, %xmm7, %xmm7
+  vpshufd $0xb1, %xmm7, %xmm8
+  vpaddd %xmm8, %xmm7, %xmm7
+  vmovd %xmm7, %edx
+  vcvtsi2ss %edx, %xmm8, %xmm8
+  vmulss (%rbx), %xmm11, %xmm9
+  vfmadd231ss %xmm9, %xmm8, %xmm1
+
+  # Token 2 (rcx)
+  vmovdqu 4(%rcx), %ymm6
+  vpmaddubsw %ymm6, %ymm5, %ymm7
+  vpmaddubsw %ymm6, %ymm14, %ymm8
+  vpmaddwd %ymm15, %ymm7, %ymm7
+  vpmaddwd %ymm15, %ymm8, %ymm8
+  vpsubd %ymm8, %ymm7, %ymm7
+  vextracti128 $1, %ymm7, %xmm8
+  vpaddd %xmm8, %xmm7, %xmm7
+  vpshufd $0x4e, %xmm7, %xmm8
+  vpaddd %xmm8, %xmm7, %xmm7
+  vpshufd $0xb1, %xmm7, %xmm8
+  vpaddd %xmm8, %xmm7, %xmm7
+  vmovd %xmm7, %edx
+  vcvtsi2ss %edx, %xmm8, %xmm8
+  vmulss (%rcx), %xmm11, %xmm9
+  vfmadd231ss %xmm9, %xmm8, %xmm2
+
+  # Token 3 (rax)
+  vmovdqu 4(%rax), %ymm6
+  vpmaddubsw %ymm6, %ymm5, %ymm7
+  vpmaddubsw %ymm6, %ymm14, %ymm8
+  vpmaddwd %ymm15, %ymm7, %ymm7
+  vpmaddwd %ymm15, %ymm8, %ymm8
+  vpsubd %ymm8, %ymm7, %ymm7
+  vextracti128 $1, %ymm7, %xmm8
+  vpaddd %xmm8, %xmm7, %xmm7
+  vpshufd $0x4e, %xmm7, %xmm8
+  vpaddd %xmm8, %xmm7, %xmm7
+  vpshufd $0xb1, %xmm7, %xmm8
+  vpaddd %xmm8, %xmm7, %xmm7
+  vmovd %xmm7, %edx
+  vcvtsi2ss %edx, %xmm8, %xmm8
+  vmulss (%rax), %xmm11, %xmm9
+  vfmadd231ss %xmm9, %xmm8, %xmm3
+
+  addq $20, %r14
+  addq $36, %r15
+  decq %rbp
+  jnz .Lq4_m2_blk
+
+  movq 8(%rsp), %rdx
+  leaq (%rdx, %r8, 4), %rax
+  vmovss %xmm0, (%rax)
+  addq %r13, %rax
+  vmovss %xmm1, (%rax)
+  addq %r13, %rax
+  vmovss %xmm2, (%rax)
+  addq %r13, %rax
+  vmovss %xmm3, (%rax)
+  incq %r8
+  jmp .Lq4_m2_row
+.Lq4_m2_exit:
+  vzeroupper
+  addq $16, %rsp
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemm4_q4_q8_avx2, .-hlt_gemm4_q4_q8_avx2
+
+.p2align 4
+.globl hlt_gemm4_q4k_q8k_avx2
+.type hlt_gemm4_q4k_q8k_avx2, @function
+hlt_gemm4_q4k_q8k_avx2:
+  # 32B stack frame for (sc0..sc7), x0, y0
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  subq $48, %rsp
+  # [rsp+0..31] = sc[0..7] temp, [rsp+32] = x0, [rsp+40] = y0
+  movq %rsi, 32(%rsp)
+  movq %rdx, 40(%rsp)
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  movq 32(%rcx), %r12
+  movq 40(%rcx), %r13
+  cmpq %r9, %r8
+  jae .Lq4k_m2_exit
+  testq %r10, %r10
+  jnz .Lq4k_m2_init
+  xorl %eax, %eax
+  movq 40(%rsp), %rdx
+  leaq (%rdx, %r13), %r14
+  leaq (%r14, %r13), %r15
+  leaq (%r15, %r13), %rbx
+.Lq4k_m2_zero:
+  movl %eax, (%rdx, %r8, 4)
+  movl %eax, (%r14, %r8, 4)
+  movl %eax, (%r15, %r8, 4)
+  movl %eax, (%rbx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq4k_m2_zero
+  jmp .Lq4k_m2_exit
+.Lq4k_m2_init:
+  vmovdqu .Lhlt_ones_w(%rip), %ymm15
+.Lq4k_m2_row:
+  cmpq %r9, %r8
+  jae .Lq4k_m2_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r14
+  movq 32(%rsp), %r15
+  movq %r10, %rbp
+  vxorps %ymm0, %ymm0, %ymm0
+  vxorps %ymm1, %ymm1, %ymm1
+  vxorps %ymm2, %ymm2, %ymm2
+  vxorps %ymm3, %ymm3, %ymm3
+  vxorps %ymm4, %ymm4, %ymm4
+  vxorps %ymm5, %ymm5, %ymm5
+  vxorps %ymm6, %ymm6, %ymm6
+  vxorps %ymm7, %ymm7, %ymm7
+.Lq4k_m2_blk:
+  vbroadcastss 4(%r14), %xmm8
+  vbroadcastss 7(%r14), %xmm9
+  vinserti128 $1, %xmm9, %ymm8, %ymm8
+  vpsrlvd .Lhlt_q4k_sh(%rip), %ymm8, %ymm8
+  vpand .Lhlt_q4k_3f(%rip), %ymm8, %ymm8
+  vmovdqu %ymm8, 0(%rsp)                 # sc0..sc7 on stack
+
+  vbroadcastss 10(%r14), %xmm8
+  vbroadcastss 13(%r14), %xmm9
+  vinserti128 $1, %xmm9, %ymm8, %ymm8
+  vpsrlvd .Lhlt_q4k_sh(%rip), %ymm8, %ymm8
+  vpand .Lhlt_q4k_3f(%rip), %ymm8, %ymm13 # ymm13 = mn0..mn7
+
+  vmovd (%r14), %xmm14
+  vcvtph2ps %xmm14, %xmm14               # xmm14 = [dw, dm]
+
+  # Token pointers
+  leaq (%r15, %r12), %rbx
+  leaq (%rbx, %r12), %rcx
+  leaq (%rcx, %r12), %rax
+
+  # Update min accumulators for all 4 tokens
+  vpmaddwd 260(%r15), %ymm15, %ymm8
+  vpmulld %ymm13, %ymm8, %ymm8
+  vcvtdq2ps %ymm8, %ymm8
+  vmovss (%r15), %xmm9
+  vshufps $0, %xmm9, %xmm9, %xmm9
+  vmulps %xmm14, %xmm9, %xmm9
+  vpermilps $0x55, %xmm9, %xmm9
+  vbroadcastss %xmm9, %ymm9
+  vfmadd231ps %ymm9, %ymm8, %ymm4
+
+  vpmaddwd 260(%rbx), %ymm15, %ymm8
+  vpmulld %ymm13, %ymm8, %ymm8
+  vcvtdq2ps %ymm8, %ymm8
+  vmovss (%rbx), %xmm9
+  vshufps $0, %xmm9, %xmm9, %xmm9
+  vmulps %xmm14, %xmm9, %xmm9
+  vpermilps $0x55, %xmm9, %xmm9
+  vbroadcastss %xmm9, %ymm9
+  vfmadd231ps %ymm9, %ymm8, %ymm5
+
+  vpmaddwd 260(%rcx), %ymm15, %ymm8
+  vpmulld %ymm13, %ymm8, %ymm8
+  vcvtdq2ps %ymm8, %ymm8
+  vmovss (%rcx), %xmm9
+  vshufps $0, %xmm9, %xmm9, %xmm9
+  vmulps %xmm14, %xmm9, %xmm9
+  vpermilps $0x55, %xmm9, %xmm9
+  vbroadcastss %xmm9, %ymm9
+  vfmadd231ps %ymm9, %ymm8, %ymm6
+
+  vpmaddwd 260(%rax), %ymm15, %ymm8
+  vpmulld %ymm13, %ymm8, %ymm8
+  vcvtdq2ps %ymm8, %ymm8
+  vmovss (%rax), %xmm9
+  vshufps $0, %xmm9, %xmm9, %xmm9
+  vmulps %xmm14, %xmm9, %xmm9
+  vpermilps $0x55, %xmm9, %xmm9
+  vbroadcastss %xmm9, %ymm9
+  vfmadd231ps %ymm9, %ymm8, %ymm7
+
+  # Accumulate scaled integer dot products per token across 4 groups (g=0..3)
+  vpxor %ymm8, %ymm8, %ymm8              # pos0 i32
+  vpxor %ymm9, %ymm9, %ymm9              # pos1 i32
+  vpxor %ymm10, %ymm10, %ymm10           # pos2 i32
+  vpxor %ymm11, %ymm11, %ymm11           # pos3 i32
+  xorl %esi, %esi                        # 0, 32, 64, 96 (x2 via SIB = 0, 64, 128, 192)
+  xorl %edx, %edx                        # 0, 8, 16, 24
+.Lq4k_m2_grp:
+  vmovdqu 16(%r14, %rsi), %ymm13
+  vpand .Lhlt_0f_b(%rip), %ymm13, %ymm13 # lo nibbles
+  vpbroadcastd 0(%rsp, %rdx), %ymm12     # sc_even
+
+  vpmaddubsw 4(%r15, %rsi, 2), %ymm13, %ymm14
+  vpmaddwd %ymm15, %ymm14, %ymm14
+  vpmulld %ymm12, %ymm14, %ymm14
+  vpaddd %ymm14, %ymm8, %ymm8
+
+  vpmaddubsw 4(%rbx, %rsi, 2), %ymm13, %ymm14
+  vpmaddwd %ymm15, %ymm14, %ymm14
+  vpmulld %ymm12, %ymm14, %ymm14
+  vpaddd %ymm14, %ymm9, %ymm9
+
+  vpmaddubsw 4(%rcx, %rsi, 2), %ymm13, %ymm14
+  vpmaddwd %ymm15, %ymm14, %ymm14
+  vpmulld %ymm12, %ymm14, %ymm14
+  vpaddd %ymm14, %ymm10, %ymm10
+
+  vpmaddubsw 4(%rax, %rsi, 2), %ymm13, %ymm14
+  vpmaddwd %ymm15, %ymm14, %ymm14
+  vpmulld %ymm12, %ymm14, %ymm14
+  vpaddd %ymm14, %ymm11, %ymm11
+
+  vmovdqu 16(%r14, %rsi), %ymm13
+  vpsrlw $4, %ymm13, %ymm13
+  vpand .Lhlt_0f_b(%rip), %ymm13, %ymm13 # hi nibbles
+  vpbroadcastd 4(%rsp, %rdx), %ymm12     # sc_odd
+
+  vpmaddubsw 36(%r15, %rsi, 2), %ymm13, %ymm14
+  vpmaddwd %ymm15, %ymm14, %ymm14
+  vpmulld %ymm12, %ymm14, %ymm14
+  vpaddd %ymm14, %ymm8, %ymm8
+
+  vpmaddubsw 36(%rbx, %rsi, 2), %ymm13, %ymm14
+  vpmaddwd %ymm15, %ymm14, %ymm14
+  vpmulld %ymm12, %ymm14, %ymm14
+  vpaddd %ymm14, %ymm9, %ymm9
+
+  vpmaddubsw 36(%rcx, %rsi, 2), %ymm13, %ymm14
+  vpmaddwd %ymm15, %ymm14, %ymm14
+  vpmulld %ymm12, %ymm14, %ymm14
+  vpaddd %ymm14, %ymm10, %ymm10
+
+  vpmaddubsw 36(%rax, %rsi, 2), %ymm13, %ymm14
+  vpmaddwd %ymm15, %ymm14, %ymm14
+  vpmulld %ymm12, %ymm14, %ymm14
+  vpaddd %ymm14, %ymm11, %ymm11
+
+  addq $32, %rsi
+  addq $8, %rdx
+  cmpq $128, %rsi
+  jb .Lq4k_m2_grp
+
+  vmovd (%r14), %xmm14
+  vcvtph2ps %xmm14, %xmm14
+
+  vcvtdq2ps %ymm8, %ymm8
+  vbroadcastss (%r15), %ymm12
+  vbroadcastss %xmm14, %ymm13
+  vmulps %ymm12, %ymm13, %ymm12
+  vfmadd231ps %ymm12, %ymm8, %ymm0
+
+  vcvtdq2ps %ymm9, %ymm9
+  vbroadcastss (%rbx), %ymm12
+  vmulps %ymm12, %ymm13, %ymm12
+  vfmadd231ps %ymm12, %ymm9, %ymm1
+
+  vcvtdq2ps %ymm10, %ymm10
+  vbroadcastss (%rcx), %ymm12
+  vmulps %ymm12, %ymm13, %ymm12
+  vfmadd231ps %ymm12, %ymm10, %ymm2
+
+  vcvtdq2ps %ymm11, %ymm11
+  vbroadcastss (%rax), %ymm12
+  vmulps %ymm12, %ymm13, %ymm12
+  vfmadd231ps %ymm12, %ymm11, %ymm3
+
+  addq $144, %r14
+  addq $292, %r15
+  decq %rbp
+  jnz .Lq4k_m2_blk
+
+  movq 40(%rsp), %rdx
+  leaq (%rdx, %r8, 4), %rax
+
+  vsubps %ymm4, %ymm0, %ymm0
+  vextractf128 $1, %ymm0, %xmm8
+  vaddps %xmm8, %xmm0, %xmm0
+  vmovshdup %xmm0, %xmm8
+  vaddps %xmm8, %xmm0, %xmm0
+  vmovhlps %xmm0, %xmm0, %xmm8
+  vaddss %xmm8, %xmm0, %xmm0
+  vmovss %xmm0, (%rax)
+
+  addq %r13, %rax
+  vsubps %ymm5, %ymm1, %ymm1
+  vextractf128 $1, %ymm1, %xmm8
+  vaddps %xmm8, %xmm1, %xmm1
+  vmovshdup %xmm1, %xmm8
+  vaddps %xmm8, %xmm1, %xmm1
+  vmovhlps %xmm1, %xmm1, %xmm8
+  vaddss %xmm8, %xmm1, %xmm1
+  vmovss %xmm1, (%rax)
+
+  addq %r13, %rax
+  vsubps %ymm6, %ymm2, %ymm2
+  vextractf128 $1, %ymm2, %xmm8
+  vaddps %xmm8, %xmm2, %xmm2
+  vmovshdup %xmm2, %xmm8
+  vaddps %xmm8, %xmm2, %xmm2
+  vmovhlps %xmm2, %xmm2, %xmm8
+  vaddss %xmm8, %xmm2, %xmm2
+  vmovss %xmm2, (%rax)
+
+  addq %r13, %rax
+  vsubps %ymm7, %ymm3, %ymm3
+  vextractf128 $1, %ymm3, %xmm8
+  vaddps %xmm8, %xmm3, %xmm3
+  vmovshdup %xmm3, %xmm8
+  vaddps %xmm8, %xmm3, %xmm3
+  vmovhlps %xmm3, %xmm3, %xmm8
+  vaddss %xmm8, %xmm3, %xmm3
+  vmovss %xmm3, (%rax)
+
+  incq %r8
+  jmp .Lq4k_m2_row
+.Lq4k_m2_exit:
+  vzeroupper
+  addq $48, %rsp
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemm4_q4k_q8k_avx2, .-hlt_gemm4_q4k_q8k_avx2
+
+# Online-repacked Q8_K (260 B/block: F32 d + 256 u8 weights (w^0x80))
+.p2align 4
+.globl hlt_gemv_q8k_rep_avx512
+.type hlt_gemv_q8k_rep_avx512, @function
+hlt_gemv_q8k_rep_avx512:
+  # rdi = rep_w, rsi = q_x, rdx = y, rcx = meta [r_start, r_end, n_blocks, row_bytes]
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  cmpq %r9, %r8
+  jae .Lq8kr_v512_exit
+  testq %r10, %r10
+  jnz .Lq8kr_v512_init
+  xorl %eax, %eax
+.Lq8kr_v512_zero:
+  movl %eax, (%rdx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq8kr_v512_zero
+  jmp .Lq8kr_v512_exit
+.Lq8kr_v512_init:
+  vmovdqu32 .Lhlt_ones_w(%rip), %ymm25
+.Lq8kr_v512_row4:
+  leaq 3(%r8), %rax
+  cmpq %r9, %rax
+  jae .Lq8kr_v512_row1_chk
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r12
+  leaq (%r12, %r11), %r13
+  leaq (%r13, %r11), %r14
+  leaq (%r14, %r11), %r15
+  movq %rsi, %rbx
+  movq %r10, %rbp
+  vxorps %xmm16, %xmm16, %xmm16
+  vxorps %xmm17, %xmm17, %xmm17
+  vxorps %xmm18, %xmm18, %xmm18
+  vxorps %xmm19, %xmm19, %xmm19
+.Lq8kr_v512_r4_blk:
+  vmovdqu8 4(%rbx), %zmm0
+  vmovdqu8 68(%rbx), %zmm1
+  vmovdqu8 132(%rbx), %zmm2
+  vmovdqu8 196(%rbx), %zmm3
+  vpmaddwd 260(%rbx), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %ecx
+  shll $7, %ecx
+  vmovss (%rbx), %xmm20
+
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vmovdqu8 4(%r12), %zmm6
+  vpdpbusd %zmm0, %zmm6, %zmm10
+  vmovdqu8 68(%r12), %zmm7
+  vpdpbusd %zmm1, %zmm7, %zmm11
+  vmovdqu8 132(%r12), %zmm8
+  vpdpbusd %zmm2, %zmm8, %zmm10
+  vmovdqu8 196(%r12), %zmm9
+  vpdpbusd %zmm3, %zmm9, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %eax
+  subl %ecx, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r12), %xmm6
+  vmulss %xmm20, %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm16
+
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vmovdqu8 4(%r13), %zmm6
+  vpdpbusd %zmm0, %zmm6, %zmm10
+  vmovdqu8 68(%r13), %zmm7
+  vpdpbusd %zmm1, %zmm7, %zmm11
+  vmovdqu8 132(%r13), %zmm8
+  vpdpbusd %zmm2, %zmm8, %zmm10
+  vmovdqu8 196(%r13), %zmm9
+  vpdpbusd %zmm3, %zmm9, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %eax
+  subl %ecx, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r13), %xmm6
+  vmulss %xmm20, %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm17
+
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vmovdqu8 4(%r14), %zmm6
+  vpdpbusd %zmm0, %zmm6, %zmm10
+  vmovdqu8 68(%r14), %zmm7
+  vpdpbusd %zmm1, %zmm7, %zmm11
+  vmovdqu8 132(%r14), %zmm8
+  vpdpbusd %zmm2, %zmm8, %zmm10
+  vmovdqu8 196(%r14), %zmm9
+  vpdpbusd %zmm3, %zmm9, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %eax
+  subl %ecx, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r14), %xmm6
+  vmulss %xmm20, %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm18
+
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vmovdqu8 4(%r15), %zmm6
+  vpdpbusd %zmm0, %zmm6, %zmm10
+  vmovdqu8 68(%r15), %zmm7
+  vpdpbusd %zmm1, %zmm7, %zmm11
+  vmovdqu8 132(%r15), %zmm8
+  vpdpbusd %zmm2, %zmm8, %zmm10
+  vmovdqu8 196(%r15), %zmm9
+  vpdpbusd %zmm3, %zmm9, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %eax
+  subl %ecx, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r15), %xmm6
+  vmulss %xmm20, %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm19
+
+  addq $260, %r12
+  addq $260, %r13
+  addq $260, %r14
+  addq $260, %r15
+  addq $292, %rbx
+  decq %rbp
+  jnz .Lq8kr_v512_r4_blk
+  vmovss %xmm16, 0(%rdx, %r8, 4)
+  vmovss %xmm17, 4(%rdx, %r8, 4)
+  vmovss %xmm18, 8(%rdx, %r8, 4)
+  vmovss %xmm19, 12(%rdx, %r8, 4)
+  addq $4, %r8
+  jmp .Lq8kr_v512_row4
+.Lq8kr_v512_row1_chk:
+  cmpq %r9, %r8
+  jae .Lq8kr_v512_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r12
+  movq %rsi, %rbx
+  movq %r10, %rbp
+  vxorps %xmm16, %xmm16, %xmm16
+.Lq8kr_v512_r1_blk:
+  vpmaddwd 260(%rbx), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %ecx
+  shll $7, %ecx
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vmovdqu8 4(%r12), %zmm6
+  vpdpbusd 4(%rbx), %zmm6, %zmm10
+  vmovdqu8 68(%r12), %zmm7
+  vpdpbusd 68(%rbx), %zmm7, %zmm11
+  vmovdqu8 132(%r12), %zmm8
+  vpdpbusd 132(%rbx), %zmm8, %zmm10
+  vmovdqu8 196(%r12), %zmm9
+  vpdpbusd 196(%rbx), %zmm9, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %eax
+  subl %ecx, %eax
+  vcvtsi2ss %eax, %xmm5, %xmm5
+  vmovss (%r12), %xmm6
+  vmulss (%rbx), %xmm6, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm16
+  addq $260, %r12
+  addq $292, %rbx
+  decq %rbp
+  jnz .Lq8kr_v512_r1_blk
+  vmovss %xmm16, 0(%rdx, %r8, 4)
+  incq %r8
+  jmp .Lq8kr_v512_row1_chk
+.Lq8kr_v512_exit:
+  vzeroupper
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemv_q8k_rep_avx512, .-hlt_gemv_q8k_rep_avx512
+
+.p2align 4
+.globl hlt_gemm8_q8k_rep_avx512
+.type hlt_gemm8_q8k_rep_avx512, @function
+hlt_gemm8_q8k_rep_avx512:
+  # rdi = rep_w, rsi = x0, rdx = y0, rcx = meta [r_start, r_end, n_blocks, w_row_bytes, x_row_bytes, y_stride_bytes]
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  movq 32(%rcx), %r12
+  movq 40(%rcx), %r13
+  cmpq %r9, %r8
+  jae .Lq8kr_m8_exit
+  testq %r10, %r10
+  jnz .Lq8kr_m8_init
+  xorl %eax, %eax
+.Lq8kr_m8_zero:
+  leaq (%rdx, %r8, 4), %rbx
+  movq $8, %rcx
+.Lq8kr_m8_zloop:
+  movl %eax, (%rbx)
+  addq %r13, %rbx
+  decq %rcx
+  jnz .Lq8kr_m8_zloop
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq8kr_m8_zero
+  jmp .Lq8kr_m8_exit
+.Lq8kr_m8_init:
+  vmovdqu32 .Lhlt_ones_w(%rip), %ymm25
+.Lq8kr_m8_row:
+  cmpq %r9, %r8
+  jae .Lq8kr_m8_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r14
+  movq %rsi, %r15
+  movq %r10, %rbp
+  vxorps %xmm16, %xmm16, %xmm16
+  vxorps %xmm17, %xmm17, %xmm17
+  vxorps %xmm18, %xmm18, %xmm18
+  vxorps %xmm19, %xmm19, %xmm19
+  vxorps %xmm20, %xmm20, %xmm20
+  vxorps %xmm21, %xmm21, %xmm21
+  vxorps %xmm22, %xmm22, %xmm22
+  vxorps %xmm23, %xmm23, %xmm23
+.Lq8kr_m8_blk:
+  vmovdqu8 4(%r14), %zmm0
+  vmovdqu8 68(%r14), %zmm1
+  vmovdqu8 132(%r14), %zmm2
+  vmovdqu8 196(%r14), %zmm3
+  vmovss (%r14), %xmm24
+
+  # Macro-like inline 8-token unroll using rbx walking x0..x7
+  movq %r15, %rbx
+  # tok 0
+  vpmaddwd 260(%rbx), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  shll $7, %eax
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpdpbusd 68(%rbx), %zmm1, %zmm11
+  vpdpbusd 132(%rbx), %zmm2, %zmm10
+  vpdpbusd 196(%rbx), %zmm3, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %ecx
+  subl %eax, %ecx
+  vcvtsi2ss %ecx, %xmm5, %xmm5
+  vmulss (%rbx), %xmm24, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm16
+
+  # tok 1
+  addq %r12, %rbx
+  vpmaddwd 260(%rbx), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  shll $7, %eax
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpdpbusd 68(%rbx), %zmm1, %zmm11
+  vpdpbusd 132(%rbx), %zmm2, %zmm10
+  vpdpbusd 196(%rbx), %zmm3, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %ecx
+  subl %eax, %ecx
+  vcvtsi2ss %ecx, %xmm5, %xmm5
+  vmulss (%rbx), %xmm24, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm17
+
+  # tok 2
+  addq %r12, %rbx
+  vpmaddwd 260(%rbx), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  shll $7, %eax
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpdpbusd 68(%rbx), %zmm1, %zmm11
+  vpdpbusd 132(%rbx), %zmm2, %zmm10
+  vpdpbusd 196(%rbx), %zmm3, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %ecx
+  subl %eax, %ecx
+  vcvtsi2ss %ecx, %xmm5, %xmm5
+  vmulss (%rbx), %xmm24, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm18
+
+  # tok 3
+  addq %r12, %rbx
+  vpmaddwd 260(%rbx), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  shll $7, %eax
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpdpbusd 68(%rbx), %zmm1, %zmm11
+  vpdpbusd 132(%rbx), %zmm2, %zmm10
+  vpdpbusd 196(%rbx), %zmm3, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %ecx
+  subl %eax, %ecx
+  vcvtsi2ss %ecx, %xmm5, %xmm5
+  vmulss (%rbx), %xmm24, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm19
+
+  # tok 4
+  addq %r12, %rbx
+  vpmaddwd 260(%rbx), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  shll $7, %eax
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpdpbusd 68(%rbx), %zmm1, %zmm11
+  vpdpbusd 132(%rbx), %zmm2, %zmm10
+  vpdpbusd 196(%rbx), %zmm3, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %ecx
+  subl %eax, %ecx
+  vcvtsi2ss %ecx, %xmm5, %xmm5
+  vmulss (%rbx), %xmm24, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm20
+
+  # tok 5
+  addq %r12, %rbx
+  vpmaddwd 260(%rbx), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  shll $7, %eax
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpdpbusd 68(%rbx), %zmm1, %zmm11
+  vpdpbusd 132(%rbx), %zmm2, %zmm10
+  vpdpbusd 196(%rbx), %zmm3, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %ecx
+  subl %eax, %ecx
+  vcvtsi2ss %ecx, %xmm5, %xmm5
+  vmulss (%rbx), %xmm24, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm21
+
+  # tok 6
+  addq %r12, %rbx
+  vpmaddwd 260(%rbx), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  shll $7, %eax
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpdpbusd 68(%rbx), %zmm1, %zmm11
+  vpdpbusd 132(%rbx), %zmm2, %zmm10
+  vpdpbusd 196(%rbx), %zmm3, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %ecx
+  subl %eax, %ecx
+  vcvtsi2ss %ecx, %xmm5, %xmm5
+  vmulss (%rbx), %xmm24, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm22
+
+  # tok 7
+  addq %r12, %rbx
+  vpmaddwd 260(%rbx), %ymm25, %ymm4
+  vextracti128 $1, %ymm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0x4e, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vpshufd $0xb1, %xmm4, %xmm5
+  vpaddd %xmm5, %xmm4, %xmm4
+  vmovd %xmm4, %eax
+  shll $7, %eax
+  vpxord %zmm10, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpdpbusd 68(%rbx), %zmm1, %zmm11
+  vpdpbusd 132(%rbx), %zmm2, %zmm10
+  vpdpbusd 196(%rbx), %zmm3, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vextracti64x4 $1, %zmm10, %ymm5
+  vpaddd %ymm5, %ymm10, %ymm10
+  vextracti128 $1, %ymm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0x4e, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vpshufd $0xb1, %xmm10, %xmm5
+  vpaddd %xmm5, %xmm10, %xmm10
+  vmovd %xmm10, %ecx
+  subl %eax, %ecx
+  vcvtsi2ss %ecx, %xmm5, %xmm5
+  vmulss (%rbx), %xmm24, %xmm6
+  vfmadd231ss %xmm6, %xmm5, %xmm23
+
+  addq $260, %r14
+  addq $292, %r15
+  decq %rbp
+  jnz .Lq8kr_m8_blk
+
+  leaq (%rdx, %r8, 4), %rax
+  vmovss %xmm16, (%rax)
+  addq %r13, %rax
+  vmovss %xmm17, (%rax)
+  addq %r13, %rax
+  vmovss %xmm18, (%rax)
+  addq %r13, %rax
+  vmovss %xmm19, (%rax)
+  addq %r13, %rax
+  vmovss %xmm20, (%rax)
+  addq %r13, %rax
+  vmovss %xmm21, (%rax)
+  addq %r13, %rax
+  vmovss %xmm22, (%rax)
+  addq %r13, %rax
+  vmovss %xmm23, (%rax)
+  incq %r8
+  jmp .Lq8kr_m8_row
+.Lq8kr_m8_exit:
+  vzeroupper
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemm8_q8k_rep_avx512, .-hlt_gemm8_q8k_rep_avx512
+
+# Online-repacked Q4_K (144 B/block: F16 d, F16 dm, 12B packed 6-bit sc/mn, qs[64] [sb0|4,sb1|5], qs[64] [sb2|6,sb3|7])
+.p2align 4
+.globl hlt_gemv_q4k_rep_avx512
+.type hlt_gemv_q4k_rep_avx512, @function
+hlt_gemv_q4k_rep_avx512:
+  # rdi = rep_w, rsi = q_x, rdx = y, rcx = meta [r_start, r_end, n_blocks, row_bytes]
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  cmpq %r9, %r8
+  jae .Lq4kr_v512_exit
+  testq %r10, %r10
+  jnz .Lq4kr_v512_init
+  xorl %eax, %eax
+.Lq4kr_v512_zero:
+  movl %eax, (%rdx, %r8, 4)
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq4kr_v512_zero
+  jmp .Lq4kr_v512_exit
+.Lq4kr_v512_init:
+  vmovdqa64 .Lhlt_0f_b(%rip), %zmm24
+  vmovdqa64 .Lhlt_q4k_sh(%rip), %zmm25
+  vmovdqa64 .Lhlt_q4k_3f(%rip), %zmm26
+  vmovdqa64 .Lhlt_p01(%rip), %zmm27
+  vmovdqa64 .Lhlt_p23(%rip), %zmm28
+  vmovdqa64 .Lhlt_p45(%rip), %zmm29
+  vmovdqa64 .Lhlt_p67(%rip), %zmm30
+  vmovdqu32 .Lhlt_ones_w(%rip), %ymm31
+.Lq4kr_v512_row4:
+  leaq 3(%r8), %rax
+  cmpq %r9, %rax
+  jae .Lq4kr_v512_row1_chk
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r12
+  leaq (%r12, %r11), %r13
+  leaq (%r13, %r11), %r14
+  leaq (%r14, %r11), %r15
+  movq %rsi, %rbx
+  movq %r10, %rbp
+  vxorps %zmm16, %zmm16, %zmm16
+  vxorps %zmm17, %zmm17, %zmm17
+  vxorps %zmm18, %zmm18, %zmm18
+  vxorps %zmm19, %zmm19, %zmm19
+  vxorps %ymm20, %ymm20, %ymm20
+  vxorps %ymm21, %ymm21, %ymm21
+  vxorps %ymm22, %ymm22, %ymm22
+  vxorps %ymm23, %ymm23, %ymm23
+.Lq4kr_v512_r4_blk:
+  vmovdqu8 4(%rbx), %zmm0
+  vmovdqu8 68(%rbx), %zmm1
+  vmovdqu8 132(%rbx), %zmm2
+  vmovdqu8 196(%rbx), %zmm3
+  vpmaddwd 260(%rbx), %ymm31, %ymm4
+  vmovss (%rbx), %xmm5
+  vshufps $0, %xmm5, %xmm5, %xmm5
+
+  # row 0
+  vbroadcastss 4(%r12), %xmm6
+  vbroadcastss 7(%r12), %xmm7
+  vinserti128 $1, %xmm7, %ymm6, %ymm6
+  vbroadcastss 10(%r12), %xmm8
+  vbroadcastss 13(%r12), %xmm9
+  vinserti128 $1, %xmm9, %ymm8, %ymm8
+  vinserti64x4 $1, %ymm8, %zmm6, %zmm6
+  vpsrlvd %zmm25, %zmm6, %zmm6
+  vpandd %zmm26, %zmm6, %zmm6
+  vextracti64x4 $1, %zmm6, %ymm7
+  vpmulld %ymm4, %ymm7, %ymm7
+  vcvtdq2ps %ymm7, %ymm7
+  vmovd (%r12), %xmm8
+  vcvtph2ps %xmm8, %xmm8
+  vmulps %xmm5, %xmm8, %xmm8
+  vbroadcastss %xmm8, %zmm9
+  vpermilps $0x55, %xmm8, %xmm8
+  vbroadcastss %xmm8, %ymm8
+  vfmadd231ps %ymm8, %ymm7, %ymm20
+  vmovdqu8 16(%r12), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm0, %zmm11, %zmm13
+  vpdpbusd %zmm2, %zmm12, %zmm14
+  vpermd %zmm6, %zmm27, %zmm10
+  vpermd %zmm6, %zmm29, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm14, %zmm13, %zmm15
+  vmovdqu8 80(%r12), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm1, %zmm11, %zmm13
+  vpdpbusd %zmm3, %zmm12, %zmm14
+  vpermd %zmm6, %zmm28, %zmm10
+  vpermd %zmm6, %zmm30, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm13, %zmm15, %zmm15
+  vpaddd %zmm14, %zmm15, %zmm15
+  vcvtdq2ps %zmm15, %zmm15
+  vfmadd231ps %zmm9, %zmm15, %zmm16
+
+  # row 1
+  vbroadcastss 4(%r13), %xmm6
+  vbroadcastss 7(%r13), %xmm7
+  vinserti128 $1, %xmm7, %ymm6, %ymm6
+  vbroadcastss 10(%r13), %xmm8
+  vbroadcastss 13(%r13), %xmm9
+  vinserti128 $1, %xmm9, %ymm8, %ymm8
+  vinserti64x4 $1, %ymm8, %zmm6, %zmm6
+  vpsrlvd %zmm25, %zmm6, %zmm6
+  vpandd %zmm26, %zmm6, %zmm6
+  vextracti64x4 $1, %zmm6, %ymm7
+  vpmulld %ymm4, %ymm7, %ymm7
+  vcvtdq2ps %ymm7, %ymm7
+  vmovd (%r13), %xmm8
+  vcvtph2ps %xmm8, %xmm8
+  vmulps %xmm5, %xmm8, %xmm8
+  vbroadcastss %xmm8, %zmm9
+  vpermilps $0x55, %xmm8, %xmm8
+  vbroadcastss %xmm8, %ymm8
+  vfmadd231ps %ymm8, %ymm7, %ymm21
+  vmovdqu8 16(%r13), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm0, %zmm11, %zmm13
+  vpdpbusd %zmm2, %zmm12, %zmm14
+  vpermd %zmm6, %zmm27, %zmm10
+  vpermd %zmm6, %zmm29, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm14, %zmm13, %zmm15
+  vmovdqu8 80(%r13), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm1, %zmm11, %zmm13
+  vpdpbusd %zmm3, %zmm12, %zmm14
+  vpermd %zmm6, %zmm28, %zmm10
+  vpermd %zmm6, %zmm30, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm13, %zmm15, %zmm15
+  vpaddd %zmm14, %zmm15, %zmm15
+  vcvtdq2ps %zmm15, %zmm15
+  vfmadd231ps %zmm9, %zmm15, %zmm17
+
+  # row 2
+  vbroadcastss 4(%r14), %xmm6
+  vbroadcastss 7(%r14), %xmm7
+  vinserti128 $1, %xmm7, %ymm6, %ymm6
+  vbroadcastss 10(%r14), %xmm8
+  vbroadcastss 13(%r14), %xmm9
+  vinserti128 $1, %xmm9, %ymm8, %ymm8
+  vinserti64x4 $1, %ymm8, %zmm6, %zmm6
+  vpsrlvd %zmm25, %zmm6, %zmm6
+  vpandd %zmm26, %zmm6, %zmm6
+  vextracti64x4 $1, %zmm6, %ymm7
+  vpmulld %ymm4, %ymm7, %ymm7
+  vcvtdq2ps %ymm7, %ymm7
+  vmovd (%r14), %xmm8
+  vcvtph2ps %xmm8, %xmm8
+  vmulps %xmm5, %xmm8, %xmm8
+  vbroadcastss %xmm8, %zmm9
+  vpermilps $0x55, %xmm8, %xmm8
+  vbroadcastss %xmm8, %ymm8
+  vfmadd231ps %ymm8, %ymm7, %ymm22
+  vmovdqu8 16(%r14), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm0, %zmm11, %zmm13
+  vpdpbusd %zmm2, %zmm12, %zmm14
+  vpermd %zmm6, %zmm27, %zmm10
+  vpermd %zmm6, %zmm29, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm14, %zmm13, %zmm15
+  vmovdqu8 80(%r14), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm1, %zmm11, %zmm13
+  vpdpbusd %zmm3, %zmm12, %zmm14
+  vpermd %zmm6, %zmm28, %zmm10
+  vpermd %zmm6, %zmm30, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm13, %zmm15, %zmm15
+  vpaddd %zmm14, %zmm15, %zmm15
+  vcvtdq2ps %zmm15, %zmm15
+  vfmadd231ps %zmm9, %zmm15, %zmm18
+
+  # row 3
+  vbroadcastss 4(%r15), %xmm6
+  vbroadcastss 7(%r15), %xmm7
+  vinserti128 $1, %xmm7, %ymm6, %ymm6
+  vbroadcastss 10(%r15), %xmm8
+  vbroadcastss 13(%r15), %xmm9
+  vinserti128 $1, %xmm9, %ymm8, %ymm8
+  vinserti64x4 $1, %ymm8, %zmm6, %zmm6
+  vpsrlvd %zmm25, %zmm6, %zmm6
+  vpandd %zmm26, %zmm6, %zmm6
+  vextracti64x4 $1, %zmm6, %ymm7
+  vpmulld %ymm4, %ymm7, %ymm7
+  vcvtdq2ps %ymm7, %ymm7
+  vmovd (%r15), %xmm8
+  vcvtph2ps %xmm8, %xmm8
+  vmulps %xmm5, %xmm8, %xmm8
+  vbroadcastss %xmm8, %zmm9
+  vpermilps $0x55, %xmm8, %xmm8
+  vbroadcastss %xmm8, %ymm8
+  vfmadd231ps %ymm8, %ymm7, %ymm23
+  vmovdqu8 16(%r15), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm0, %zmm11, %zmm13
+  vpdpbusd %zmm2, %zmm12, %zmm14
+  vpermd %zmm6, %zmm27, %zmm10
+  vpermd %zmm6, %zmm29, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm14, %zmm13, %zmm15
+  vmovdqu8 80(%r15), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm1, %zmm11, %zmm13
+  vpdpbusd %zmm3, %zmm12, %zmm14
+  vpermd %zmm6, %zmm28, %zmm10
+  vpermd %zmm6, %zmm30, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm13, %zmm15, %zmm15
+  vpaddd %zmm14, %zmm15, %zmm15
+  vcvtdq2ps %zmm15, %zmm15
+  vfmadd231ps %zmm9, %zmm15, %zmm19
+
+  addq $144, %r12
+  addq $144, %r13
+  addq $144, %r14
+  addq $144, %r15
+  addq $292, %rbx
+  decq %rbp
+  jnz .Lq4kr_v512_r4_blk
+
+  vextractf32x8 $1, %zmm16, %ymm6
+  vaddps %ymm16, %ymm6, %ymm6
+  vsubps %ymm20, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, 0(%rdx, %r8, 4)
+
+  vextractf32x8 $1, %zmm17, %ymm6
+  vaddps %ymm17, %ymm6, %ymm6
+  vsubps %ymm21, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, 4(%rdx, %r8, 4)
+
+  vextractf32x8 $1, %zmm18, %ymm6
+  vaddps %ymm18, %ymm6, %ymm6
+  vsubps %ymm22, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, 8(%rdx, %r8, 4)
+
+  vextractf32x8 $1, %zmm19, %ymm6
+  vaddps %ymm19, %ymm6, %ymm6
+  vsubps %ymm23, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, 12(%rdx, %r8, 4)
+  addq $4, %r8
+  jmp .Lq4kr_v512_row4
+
+.Lq4kr_v512_row1_chk:
+  cmpq %r9, %r8
+  jae .Lq4kr_v512_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r12
+  movq %rsi, %rbx
+  movq %r10, %rbp
+  vxorps %zmm16, %zmm16, %zmm16
+  vxorps %ymm20, %ymm20, %ymm20
+.Lq4kr_v512_r1_blk:
+  vmovdqu8 4(%rbx), %zmm0
+  vmovdqu8 68(%rbx), %zmm1
+  vmovdqu8 132(%rbx), %zmm2
+  vmovdqu8 196(%rbx), %zmm3
+  vpmaddwd 260(%rbx), %ymm31, %ymm4
+  vmovss (%rbx), %xmm5
+  vshufps $0, %xmm5, %xmm5, %xmm5
+
+  vbroadcastss 4(%r12), %xmm6
+  vbroadcastss 7(%r12), %xmm7
+  vinserti128 $1, %xmm7, %ymm6, %ymm6
+  vbroadcastss 10(%r12), %xmm8
+  vbroadcastss 13(%r12), %xmm9
+  vinserti128 $1, %xmm9, %ymm8, %ymm8
+  vinserti64x4 $1, %ymm8, %zmm6, %zmm6
+  vpsrlvd %zmm25, %zmm6, %zmm6
+  vpandd %zmm26, %zmm6, %zmm6
+  vextracti64x4 $1, %zmm6, %ymm7
+  vpmulld %ymm4, %ymm7, %ymm7
+  vcvtdq2ps %ymm7, %ymm7
+  vmovd (%r12), %xmm8
+  vcvtph2ps %xmm8, %xmm8
+  vmulps %xmm5, %xmm8, %xmm8
+  vbroadcastss %xmm8, %zmm9
+  vpermilps $0x55, %xmm8, %xmm8
+  vbroadcastss %xmm8, %ymm8
+  vfmadd231ps %ymm8, %ymm7, %ymm20
+  vmovdqu8 16(%r12), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm0, %zmm11, %zmm13
+  vpdpbusd %zmm2, %zmm12, %zmm14
+  vpermd %zmm6, %zmm27, %zmm10
+  vpermd %zmm6, %zmm29, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm14, %zmm13, %zmm15
+  vmovdqu8 80(%r12), %zmm10
+  vpandd %zmm24, %zmm10, %zmm11
+  vpsrlw $4, %zmm10, %zmm12
+  vpandd %zmm24, %zmm12, %zmm12
+  vpxord %zmm13, %zmm13, %zmm13
+  vpxord %zmm14, %zmm14, %zmm14
+  vpdpbusd %zmm1, %zmm11, %zmm13
+  vpdpbusd %zmm3, %zmm12, %zmm14
+  vpermd %zmm6, %zmm28, %zmm10
+  vpermd %zmm6, %zmm30, %zmm11
+  vpmulld %zmm10, %zmm13, %zmm13
+  vpmulld %zmm11, %zmm14, %zmm14
+  vpaddd %zmm13, %zmm15, %zmm15
+  vpaddd %zmm14, %zmm15, %zmm15
+  vcvtdq2ps %zmm15, %zmm15
+  vfmadd231ps %zmm9, %zmm15, %zmm16
+  addq $144, %r12
+  addq $292, %rbx
+  decq %rbp
+  jnz .Lq4kr_v512_r1_blk
+  vextractf32x8 $1, %zmm16, %ymm6
+  vaddps %ymm16, %ymm6, %ymm6
+  vsubps %ymm20, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, 0(%rdx, %r8, 4)
+  incq %r8
+  jmp .Lq4kr_v512_row1_chk
+.Lq4kr_v512_exit:
+  vzeroupper
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemv_q4k_rep_avx512, .-hlt_gemv_q4k_rep_avx512
+
+.p2align 4
+.globl hlt_gemm8_q4k_rep_avx512
+.type hlt_gemm8_q4k_rep_avx512, @function
+hlt_gemm8_q4k_rep_avx512:
+  # rdi = rep_w, rsi = x0, rdx = y0, rcx = meta [r_start, r_end, n_blocks, w_row_bytes, x_row_bytes, y_stride_bytes]
+  pushq %rbx
+  pushq %rbp
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  movq 0(%rcx), %r8
+  movq 8(%rcx), %r9
+  movq 16(%rcx), %r10
+  movq 24(%rcx), %r11
+  movq 32(%rcx), %r12
+  movq 40(%rcx), %r13
+  cmpq %r9, %r8
+  jae .Lq4kr_m8_exit
+  testq %r10, %r10
+  jnz .Lq4kr_m8_row
+  xorl %eax, %eax
+.Lq4kr_m8_zero:
+  leaq (%rdx, %r8, 4), %rbx
+  movq $8, %rcx
+.Lq4kr_m8_zloop:
+  movl %eax, (%rbx)
+  addq %r13, %rbx
+  decq %rcx
+  jnz .Lq4kr_m8_zloop
+  incq %r8
+  cmpq %r9, %r8
+  jb .Lq4kr_m8_zero
+  jmp .Lq4kr_m8_exit
+.Lq4kr_m8_row:
+  cmpq %r9, %r8
+  jae .Lq4kr_m8_exit
+  movq %r8, %rax
+  imulq %r11, %rax
+  leaq (%rdi, %rax), %r14
+  movq %rsi, %r15
+  movq %r10, %rbp
+  vxorps %zmm16, %zmm16, %zmm16
+  vxorps %zmm17, %zmm17, %zmm17
+  vxorps %zmm18, %zmm18, %zmm18
+  vxorps %zmm19, %zmm19, %zmm19
+  vxorps %zmm20, %zmm20, %zmm20
+  vxorps %zmm21, %zmm21, %zmm21
+  vxorps %zmm22, %zmm22, %zmm22
+  vxorps %zmm23, %zmm23, %zmm23
+  vxorps %ymm24, %ymm24, %ymm24
+  vxorps %ymm25, %ymm25, %ymm25
+  vxorps %ymm26, %ymm26, %ymm26
+  vxorps %ymm27, %ymm27, %ymm27
+  vxorps %ymm28, %ymm28, %ymm28
+  vxorps %ymm29, %ymm29, %ymm29
+  vxorps %ymm30, %ymm30, %ymm30
+  vxorps %ymm31, %ymm31, %ymm31
+.Lq4kr_m8_blk:
+  vmovdqu8 16(%r14), %zmm10
+  vpandd .Lhlt_0f_b(%rip), %zmm10, %zmm0     # w01 (sb0, sb1)
+  vpsrlw $4, %zmm10, %zmm1
+  vpandd .Lhlt_0f_b(%rip), %zmm1, %zmm1      # w45 (sb4, sb5)
+  vmovdqu8 80(%r14), %zmm10
+  vpandd .Lhlt_0f_b(%rip), %zmm10, %zmm2     # w23 (sb2, sb3)
+  vpsrlw $4, %zmm10, %zmm3
+  vpandd .Lhlt_0f_b(%rip), %zmm3, %zmm3      # w67 (sb6, sb7)
+
+  vbroadcastss 4(%r14), %xmm10
+  vbroadcastss 7(%r14), %xmm11
+  vinserti128 $1, %xmm11, %ymm10, %ymm10
+  vbroadcastss 10(%r14), %xmm12
+  vbroadcastss 13(%r14), %xmm13
+  vinserti128 $1, %xmm13, %ymm12, %ymm12
+  vinserti64x4 $1, %ymm12, %zmm10, %zmm10
+  vpsrlvd .Lhlt_q4k_sh(%rip), %zmm10, %zmm10
+  vpandd .Lhlt_q4k_3f(%rip), %zmm10, %zmm10
+  vmovdqa64 .Lhlt_p01(%rip), %zmm11
+  vpermd %zmm10, %zmm11, %zmm4               # sc01
+  vmovdqa64 .Lhlt_p23(%rip), %zmm11
+  vpermd %zmm10, %zmm11, %zmm5               # sc23
+  vmovdqa64 .Lhlt_p45(%rip), %zmm11
+  vpermd %zmm10, %zmm11, %zmm6               # sc45
+  vmovdqa64 .Lhlt_p67(%rip), %zmm11
+  vpermd %zmm10, %zmm11, %zmm7               # sc67
+  vextracti64x4 $1, %zmm10, %ymm8            # mn0..7
+  vmovd (%r14), %xmm9
+  vcvtph2ps %xmm9, %xmm9                     # [dw, dm]
+
+  # Tok 0 (rbx = r15)
+  movq %r15, %rbx
+  vpxord %zmm10, %zmm10, %zmm10
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpmulld %zmm4, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 68(%rbx), %zmm2, %zmm11
+  vpmulld %zmm5, %zmm11, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vpxord %zmm12, %zmm12, %zmm12
+  vpdpbusd 132(%rbx), %zmm1, %zmm12
+  vpmulld %zmm6, %zmm12, %zmm12
+  vpaddd %zmm12, %zmm10, %zmm10
+  vpxord %zmm13, %zmm13, %zmm13
+  vpdpbusd 196(%rbx), %zmm3, %zmm13
+  vpmulld %zmm7, %zmm13, %zmm13
+  vpaddd %zmm13, %zmm10, %zmm10
+  vmovss (%rbx), %xmm14
+  vshufps $0, %xmm14, %xmm14, %xmm14
+  vmulps %xmm9, %xmm14, %xmm14
+  vbroadcastss %xmm14, %zmm15
+  vpermilps $0x55, %xmm14, %xmm14
+  vbroadcastss %xmm14, %ymm14
+  vcvtdq2ps %zmm10, %zmm10
+  vfmadd231ps %zmm15, %zmm10, %zmm16
+  vmovdqu .Lhlt_ones_w(%rip), %ymm11
+  vpmaddwd 260(%rbx), %ymm11, %ymm11
+  vpmulld %ymm8, %ymm11, %ymm11
+  vcvtdq2ps %ymm11, %ymm11
+  vfmadd231ps %ymm14, %ymm11, %ymm24
+
+  # Tok 1
+  addq %r12, %rbx
+  vpxord %zmm10, %zmm10, %zmm10
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpmulld %zmm4, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 68(%rbx), %zmm2, %zmm11
+  vpmulld %zmm5, %zmm11, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vpxord %zmm12, %zmm12, %zmm12
+  vpdpbusd 132(%rbx), %zmm1, %zmm12
+  vpmulld %zmm6, %zmm12, %zmm12
+  vpaddd %zmm12, %zmm10, %zmm10
+  vpxord %zmm13, %zmm13, %zmm13
+  vpdpbusd 196(%rbx), %zmm3, %zmm13
+  vpmulld %zmm7, %zmm13, %zmm13
+  vpaddd %zmm13, %zmm10, %zmm10
+  vmovss (%rbx), %xmm14
+  vshufps $0, %xmm14, %xmm14, %xmm14
+  vmulps %xmm9, %xmm14, %xmm14
+  vbroadcastss %xmm14, %zmm15
+  vpermilps $0x55, %xmm14, %xmm14
+  vbroadcastss %xmm14, %ymm14
+  vcvtdq2ps %zmm10, %zmm10
+  vfmadd231ps %zmm15, %zmm10, %zmm17
+  vmovdqu .Lhlt_ones_w(%rip), %ymm11
+  vpmaddwd 260(%rbx), %ymm11, %ymm11
+  vpmulld %ymm8, %ymm11, %ymm11
+  vcvtdq2ps %ymm11, %ymm11
+  vfmadd231ps %ymm14, %ymm11, %ymm25
+
+  # Tok 2
+  addq %r12, %rbx
+  vpxord %zmm10, %zmm10, %zmm10
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpmulld %zmm4, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 68(%rbx), %zmm2, %zmm11
+  vpmulld %zmm5, %zmm11, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vpxord %zmm12, %zmm12, %zmm12
+  vpdpbusd 132(%rbx), %zmm1, %zmm12
+  vpmulld %zmm6, %zmm12, %zmm12
+  vpaddd %zmm12, %zmm10, %zmm10
+  vpxord %zmm13, %zmm13, %zmm13
+  vpdpbusd 196(%rbx), %zmm3, %zmm13
+  vpmulld %zmm7, %zmm13, %zmm13
+  vpaddd %zmm13, %zmm10, %zmm10
+  vmovss (%rbx), %xmm14
+  vshufps $0, %xmm14, %xmm14, %xmm14
+  vmulps %xmm9, %xmm14, %xmm14
+  vbroadcastss %xmm14, %zmm15
+  vpermilps $0x55, %xmm14, %xmm14
+  vbroadcastss %xmm14, %ymm14
+  vcvtdq2ps %zmm10, %zmm10
+  vfmadd231ps %zmm15, %zmm10, %zmm18
+  vmovdqu .Lhlt_ones_w(%rip), %ymm11
+  vpmaddwd 260(%rbx), %ymm11, %ymm11
+  vpmulld %ymm8, %ymm11, %ymm11
+  vcvtdq2ps %ymm11, %ymm11
+  vfmadd231ps %ymm14, %ymm11, %ymm26
+
+  # Tok 3
+  addq %r12, %rbx
+  vpxord %zmm10, %zmm10, %zmm10
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpmulld %zmm4, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 68(%rbx), %zmm2, %zmm11
+  vpmulld %zmm5, %zmm11, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vpxord %zmm12, %zmm12, %zmm12
+  vpdpbusd 132(%rbx), %zmm1, %zmm12
+  vpmulld %zmm6, %zmm12, %zmm12
+  vpaddd %zmm12, %zmm10, %zmm10
+  vpxord %zmm13, %zmm13, %zmm13
+  vpdpbusd 196(%rbx), %zmm3, %zmm13
+  vpmulld %zmm7, %zmm13, %zmm13
+  vpaddd %zmm13, %zmm10, %zmm10
+  vmovss (%rbx), %xmm14
+  vshufps $0, %xmm14, %xmm14, %xmm14
+  vmulps %xmm9, %xmm14, %xmm14
+  vbroadcastss %xmm14, %zmm15
+  vpermilps $0x55, %xmm14, %xmm14
+  vbroadcastss %xmm14, %ymm14
+  vcvtdq2ps %zmm10, %zmm10
+  vfmadd231ps %zmm15, %zmm10, %zmm19
+  vmovdqu .Lhlt_ones_w(%rip), %ymm11
+  vpmaddwd 260(%rbx), %ymm11, %ymm11
+  vpmulld %ymm8, %ymm11, %ymm11
+  vcvtdq2ps %ymm11, %ymm11
+  vfmadd231ps %ymm14, %ymm11, %ymm27
+
+  # Tok 4
+  addq %r12, %rbx
+  vpxord %zmm10, %zmm10, %zmm10
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpmulld %zmm4, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 68(%rbx), %zmm2, %zmm11
+  vpmulld %zmm5, %zmm11, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vpxord %zmm12, %zmm12, %zmm12
+  vpdpbusd 132(%rbx), %zmm1, %zmm12
+  vpmulld %zmm6, %zmm12, %zmm12
+  vpaddd %zmm12, %zmm10, %zmm10
+  vpxord %zmm13, %zmm13, %zmm13
+  vpdpbusd 196(%rbx), %zmm3, %zmm13
+  vpmulld %zmm7, %zmm13, %zmm13
+  vpaddd %zmm13, %zmm10, %zmm10
+  vmovss (%rbx), %xmm14
+  vshufps $0, %xmm14, %xmm14, %xmm14
+  vmulps %xmm9, %xmm14, %xmm14
+  vbroadcastss %xmm14, %zmm15
+  vpermilps $0x55, %xmm14, %xmm14
+  vbroadcastss %xmm14, %ymm14
+  vcvtdq2ps %zmm10, %zmm10
+  vfmadd231ps %zmm15, %zmm10, %zmm20
+  vmovdqu .Lhlt_ones_w(%rip), %ymm11
+  vpmaddwd 260(%rbx), %ymm11, %ymm11
+  vpmulld %ymm8, %ymm11, %ymm11
+  vcvtdq2ps %ymm11, %ymm11
+  vfmadd231ps %ymm14, %ymm11, %ymm28
+
+  # Tok 5
+  addq %r12, %rbx
+  vpxord %zmm10, %zmm10, %zmm10
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpmulld %zmm4, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 68(%rbx), %zmm2, %zmm11
+  vpmulld %zmm5, %zmm11, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vpxord %zmm12, %zmm12, %zmm12
+  vpdpbusd 132(%rbx), %zmm1, %zmm12
+  vpmulld %zmm6, %zmm12, %zmm12
+  vpaddd %zmm12, %zmm10, %zmm10
+  vpxord %zmm13, %zmm13, %zmm13
+  vpdpbusd 196(%rbx), %zmm3, %zmm13
+  vpmulld %zmm7, %zmm13, %zmm13
+  vpaddd %zmm13, %zmm10, %zmm10
+  vmovss (%rbx), %xmm14
+  vshufps $0, %xmm14, %xmm14, %xmm14
+  vmulps %xmm9, %xmm14, %xmm14
+  vbroadcastss %xmm14, %zmm15
+  vpermilps $0x55, %xmm14, %xmm14
+  vbroadcastss %xmm14, %ymm14
+  vcvtdq2ps %zmm10, %zmm10
+  vfmadd231ps %zmm15, %zmm10, %zmm21
+  vmovdqu .Lhlt_ones_w(%rip), %ymm11
+  vpmaddwd 260(%rbx), %ymm11, %ymm11
+  vpmulld %ymm8, %ymm11, %ymm11
+  vcvtdq2ps %ymm11, %ymm11
+  vfmadd231ps %ymm14, %ymm11, %ymm29
+
+  # Tok 6
+  addq %r12, %rbx
+  vpxord %zmm10, %zmm10, %zmm10
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpmulld %zmm4, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 68(%rbx), %zmm2, %zmm11
+  vpmulld %zmm5, %zmm11, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vpxord %zmm12, %zmm12, %zmm12
+  vpdpbusd 132(%rbx), %zmm1, %zmm12
+  vpmulld %zmm6, %zmm12, %zmm12
+  vpaddd %zmm12, %zmm10, %zmm10
+  vpxord %zmm13, %zmm13, %zmm13
+  vpdpbusd 196(%rbx), %zmm3, %zmm13
+  vpmulld %zmm7, %zmm13, %zmm13
+  vpaddd %zmm13, %zmm10, %zmm10
+  vmovss (%rbx), %xmm14
+  vshufps $0, %xmm14, %xmm14, %xmm14
+  vmulps %xmm9, %xmm14, %xmm14
+  vbroadcastss %xmm14, %zmm15
+  vpermilps $0x55, %xmm14, %xmm14
+  vbroadcastss %xmm14, %ymm14
+  vcvtdq2ps %zmm10, %zmm10
+  vfmadd231ps %zmm15, %zmm10, %zmm22
+  vmovdqu .Lhlt_ones_w(%rip), %ymm11
+  vpmaddwd 260(%rbx), %ymm11, %ymm11
+  vpmulld %ymm8, %ymm11, %ymm11
+  vcvtdq2ps %ymm11, %ymm11
+  vfmadd231ps %ymm14, %ymm11, %ymm30
+
+  # Tok 7
+  addq %r12, %rbx
+  vpxord %zmm10, %zmm10, %zmm10
+  vpdpbusd 4(%rbx), %zmm0, %zmm10
+  vpmulld %zmm4, %zmm10, %zmm10
+  vpxord %zmm11, %zmm11, %zmm11
+  vpdpbusd 68(%rbx), %zmm2, %zmm11
+  vpmulld %zmm5, %zmm11, %zmm11
+  vpaddd %zmm11, %zmm10, %zmm10
+  vpxord %zmm12, %zmm12, %zmm12
+  vpdpbusd 132(%rbx), %zmm1, %zmm12
+  vpmulld %zmm6, %zmm12, %zmm12
+  vpaddd %zmm12, %zmm10, %zmm10
+  vpxord %zmm13, %zmm13, %zmm13
+  vpdpbusd 196(%rbx), %zmm3, %zmm13
+  vpmulld %zmm7, %zmm13, %zmm13
+  vpaddd %zmm13, %zmm10, %zmm10
+  vmovss (%rbx), %xmm14
+  vshufps $0, %xmm14, %xmm14, %xmm14
+  vmulps %xmm9, %xmm14, %xmm14
+  vbroadcastss %xmm14, %zmm15
+  vpermilps $0x55, %xmm14, %xmm14
+  vbroadcastss %xmm14, %ymm14
+  vcvtdq2ps %zmm10, %zmm10
+  vfmadd231ps %zmm15, %zmm10, %zmm23
+  vmovdqu .Lhlt_ones_w(%rip), %ymm11
+  vpmaddwd 260(%rbx), %ymm11, %ymm11
+  vpmulld %ymm8, %ymm11, %ymm11
+  vcvtdq2ps %ymm11, %ymm11
+  vfmadd231ps %ymm14, %ymm11, %ymm31
+
+  addq $144, %r14
+  addq $292, %r15
+  decq %rbp
+  jnz .Lq4kr_m8_blk
+
+  leaq (%rdx, %r8, 4), %rax
+  vextractf32x8 $1, %zmm16, %ymm6
+  vaddps %ymm16, %ymm6, %ymm6
+  vsubps %ymm24, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, (%rax)
+
+  addq %r13, %rax
+  vextractf32x8 $1, %zmm17, %ymm6
+  vaddps %ymm17, %ymm6, %ymm6
+  vsubps %ymm25, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, (%rax)
+
+  addq %r13, %rax
+  vextractf32x8 $1, %zmm18, %ymm6
+  vaddps %ymm18, %ymm6, %ymm6
+  vsubps %ymm26, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, (%rax)
+
+  addq %r13, %rax
+  vextractf32x8 $1, %zmm19, %ymm6
+  vaddps %ymm19, %ymm6, %ymm6
+  vsubps %ymm27, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, (%rax)
+
+  addq %r13, %rax
+  vextractf32x8 $1, %zmm20, %ymm6
+  vaddps %ymm20, %ymm6, %ymm6
+  vsubps %ymm28, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, (%rax)
+
+  addq %r13, %rax
+  vextractf32x8 $1, %zmm21, %ymm6
+  vaddps %ymm21, %ymm6, %ymm6
+  vsubps %ymm29, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, (%rax)
+
+  addq %r13, %rax
+  vextractf32x8 $1, %zmm22, %ymm6
+  vaddps %ymm22, %ymm6, %ymm6
+  vsubps %ymm30, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, (%rax)
+
+  addq %r13, %rax
+  vextractf32x8 $1, %zmm23, %ymm6
+  vaddps %ymm23, %ymm6, %ymm6
+  vsubps %ymm31, %ymm6, %ymm6
+  vextractf128 $1, %ymm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovshdup %xmm6, %xmm7
+  vaddps %xmm7, %xmm6, %xmm6
+  vmovhlps %xmm6, %xmm6, %xmm7
+  vaddss %xmm7, %xmm6, %xmm6
+  vmovss %xmm6, (%rax)
+
+  incq %r8
+  jmp .Lq4kr_m8_row
+.Lq4kr_m8_exit:
+  vzeroupper
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbp
+  popq %rbx
+  ret
+.size hlt_gemm8_q4k_rep_avx512, .-hlt_gemm8_q4k_rep_avx512
+")
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_dot_q4k_q8k_avx512(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize) -> F32
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemv_q4k_q8k_avx512(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemm4_q4k_q8k_avx512(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_dot_q8k_q8k_avx512(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize) -> F32
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemv_q8k_q8k_avx512(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemm4_q8k_q8k_avx512(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemv_q8_q8_avx512(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemv_q4_q8_avx512(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemm4_q8_q8_avx512(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemm4_q4_q8_avx512(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_dot_q4k_q8k_avx2(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize) -> F32
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemv_q4k_q8k_avx2(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemm4_q4k_q8k_avx2(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_dot_q8k_q8k_avx2(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize) -> F32
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemv_q8k_q8k_avx2(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemm4_q8k_q8k_avx2(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemv_q8_q8_avx2(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemv_q4_q8_avx2(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemm4_q8_q8_avx2(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemm4_q4_q8_avx2(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemv_q8k_rep_avx512(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemm8_q8k_rep_avx512(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemv_q4k_rep_avx512(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+@[callconv("sysv64")]
+extern "C" def hlt_gemm8_q4k_rep_avx512(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+def try_dot_q4k_q8k(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize, out: Ptr[F32]) -> Bool
+  t = simd_tier()
+  if t >= simd_tier_avx512
+    out.* = hlt_dot_q4k_q8k_avx512(q_w, q_x, n_blocks)
+    return true
+  end
+  if t >= simd_tier_avx2
+    out.* = hlt_dot_q4k_q8k_avx2(q_w, q_x, n_blocks)
+    return true
+  end
+  false
+end
+
+@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[nogc]
+def try_dot_q4k_q8k(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize, out: Ptr[F32]) -> Bool
+  false
+end
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+def try_gemv_q4k_q8k(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  t = simd_tier()
+  if t == simd_tier_scalar
+    return false
+  end
+  meta = StaticArray[Usize, 4].zero()
+  meta[0] = r_start
+  meta[1] = r_end
+  meta[2] = n_blocks
+  meta[3] = row_bytes
+  if t >= simd_tier_avx512
+    hlt_gemv_q4k_q8k_avx512(q_w, q_x, y, &meta[0])
+    return true
+  end
+  hlt_gemv_q4k_q8k_avx2(q_w, q_x, y, &meta[0])
+  true
+end
+
+@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[nogc]
+def try_gemv_q4k_q8k(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  false
+end
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+def try_gemm4_q4k_q8k(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  t = simd_tier()
+  if t == simd_tier_scalar
+    return false
+  end
+  meta = StaticArray[Usize, 6].zero()
+  meta[0] = r_start
+  meta[1] = r_end
+  meta[2] = n_blocks
+  meta[3] = w_row_bytes
+  meta[4] = x_row_bytes
+  meta[5] = y_stride_bytes
+  if t >= simd_tier_avx512
+    hlt_gemm4_q4k_q8k_avx512(q_w, x0, y0, &meta[0])
+    return true
+  end
+  hlt_gemm4_q4k_q8k_avx2(q_w, x0, y0, &meta[0])
+  true
+end
+
+@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[nogc]
+def try_gemm4_q4k_q8k(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  false
+end
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+def try_dot_q8k_q8k(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize, out: Ptr[F32]) -> Bool
+  t = simd_tier()
+  if t >= simd_tier_avx512
+    out.* = hlt_dot_q8k_q8k_avx512(q_w, q_x, n_blocks)
+    return true
+  end
+  if t >= simd_tier_avx2
+    out.* = hlt_dot_q8k_q8k_avx2(q_w, q_x, n_blocks)
+    return true
+  end
+  false
+end
+
+@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[nogc]
+def try_dot_q8k_q8k(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize, out: Ptr[F32]) -> Bool
+  false
+end
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+def try_gemv_q8k_q8k(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  t = simd_tier()
+  if t == simd_tier_scalar
+    return false
+  end
+  meta = StaticArray[Usize, 4].zero()
+  meta[0] = r_start
+  meta[1] = r_end
+  meta[2] = n_blocks
+  meta[3] = row_bytes
+  if t >= simd_tier_avx512
+    hlt_gemv_q8k_q8k_avx512(q_w, q_x, y, &meta[0])
+    return true
+  end
+  hlt_gemv_q8k_q8k_avx2(q_w, q_x, y, &meta[0])
+  true
+end
+
+@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[nogc]
+def try_gemv_q8k_q8k(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  false
+end
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+def try_gemm4_q8k_q8k(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  t = simd_tier()
+  if t == simd_tier_scalar
+    return false
+  end
+  meta = StaticArray[Usize, 6].zero()
+  meta[0] = r_start
+  meta[1] = r_end
+  meta[2] = n_blocks
+  meta[3] = w_row_bytes
+  meta[4] = x_row_bytes
+  meta[5] = y_stride_bytes
+  if t >= simd_tier_avx512
+    hlt_gemm4_q8k_q8k_avx512(q_w, x0, y0, &meta[0])
+    return true
+  end
+  hlt_gemm4_q8k_q8k_avx2(q_w, x0, y0, &meta[0])
+  true
+end
+
+@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[nogc]
+def try_gemm4_q8k_q8k(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  false
+end
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+def try_gemv_q8_q8(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  t = simd_tier()
+  if t == simd_tier_scalar
+    return false
+  end
+  meta = StaticArray[Usize, 4].zero()
+  meta[0] = r_start
+  meta[1] = r_end
+  meta[2] = n_blocks
+  meta[3] = row_bytes
+  if t >= simd_tier_avx512
+    hlt_gemv_q8_q8_avx512(q_w, q_x, y, &meta[0])
+    return true
+  end
+  hlt_gemv_q8_q8_avx2(q_w, q_x, y, &meta[0])
+  true
+end
+
+@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[nogc]
+def try_gemv_q8_q8(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  false
+end
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+def try_gemv_q4_q8(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  t = simd_tier()
+  if t == simd_tier_scalar
+    return false
+  end
+  meta = StaticArray[Usize, 4].zero()
+  meta[0] = r_start
+  meta[1] = r_end
+  meta[2] = n_blocks
+  meta[3] = row_bytes
+  if t >= simd_tier_avx512
+    hlt_gemv_q4_q8_avx512(q_w, q_x, y, &meta[0])
+    return true
+  end
+  hlt_gemv_q4_q8_avx2(q_w, q_x, y, &meta[0])
+  true
+end
+
+@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[nogc]
+def try_gemv_q4_q8(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  false
+end
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+def try_gemm4_q8_q8(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  t = simd_tier()
+  if t == simd_tier_scalar
+    return false
+  end
+  meta = StaticArray[Usize, 6].zero()
+  meta[0] = r_start
+  meta[1] = r_end
+  meta[2] = n_blocks
+  meta[3] = w_row_bytes
+  meta[4] = x_row_bytes
+  meta[5] = y_stride_bytes
+  if t >= simd_tier_avx512
+    hlt_gemm4_q8_q8_avx512(q_w, x0, y0, &meta[0])
+    return true
+  end
+  hlt_gemm4_q8_q8_avx2(q_w, x0, y0, &meta[0])
+  true
+end
+
+@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[nogc]
+def try_gemm4_q8_q8(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  false
+end
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+def try_gemm4_q4_q8(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  t = simd_tier()
+  if t == simd_tier_scalar
+    return false
+  end
+  meta = StaticArray[Usize, 6].zero()
+  meta[0] = r_start
+  meta[1] = r_end
+  meta[2] = n_blocks
+  meta[3] = w_row_bytes
+  meta[4] = x_row_bytes
+  meta[5] = y_stride_bytes
+  if t >= simd_tier_avx512
+    hlt_gemm4_q4_q8_avx512(q_w, x0, y0, &meta[0])
+    return true
+  end
+  hlt_gemm4_q4_q8_avx2(q_w, x0, y0, &meta[0])
+  true
+end
+
+@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[nogc]
+def try_gemm4_q4_q8(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  false
+end
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+def try_gemv_q8k_rep(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  t = simd_tier()
+  if t < simd_tier_avx512
+    return false
+  end
+  meta = StaticArray[Usize, 4].zero()
+  meta[0] = r_start
+  meta[1] = r_end
+  meta[2] = n_blocks
+  meta[3] = row_bytes
+  hlt_gemv_q8k_rep_avx512(q_w, q_x, y, &meta[0])
+  true
+end
+
+@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[nogc]
+def try_gemv_q8k_rep(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  false
+end
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+def try_gemm8_q8k_rep(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  t = simd_tier()
+  if t < simd_tier_avx512
+    return false
+  end
+  meta = StaticArray[Usize, 6].zero()
+  meta[0] = r_start
+  meta[1] = r_end
+  meta[2] = n_blocks
+  meta[3] = w_row_bytes
+  meta[4] = x_row_bytes
+  meta[5] = y_stride_bytes
+  hlt_gemm8_q8k_rep_avx512(q_w, x0, y0, &meta[0])
+  true
+end
+
+@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[nogc]
+def try_gemm8_q8k_rep(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  false
+end
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+def try_gemv_q4k_rep(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  t = simd_tier()
+  if t < simd_tier_avx512
+    return false
+  end
+  meta = StaticArray[Usize, 4].zero()
+  meta[0] = r_start
+  meta[1] = r_end
+  meta[2] = n_blocks
+  meta[3] = row_bytes
+  hlt_gemv_q4k_rep_avx512(q_w, q_x, y, &meta[0])
+  true
+end
+
+@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[nogc]
+def try_gemv_q4k_rep(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  false
+end
+
+@[cfg(all(arch = "x86_64", os = "linux"))]
+@[nogc]
+def try_gemm8_q4k_rep(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  t = simd_tier()
+  if t < simd_tier_avx512
+    return false
+  end
+  meta = StaticArray[Usize, 6].zero()
+  meta[0] = r_start
+  meta[1] = r_end
+  meta[2] = n_blocks
+  meta[3] = w_row_bytes
+  meta[4] = x_row_bytes
+  meta[5] = y_stride_bytes
+  hlt_gemm8_q4k_rep_avx512(q_w, x0, y0, &meta[0])
+  true
+end
+
+@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[nogc]
+def try_gemm8_q4k_rep(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
+  false
+end

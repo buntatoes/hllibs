@@ -1,0 +1,500 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Official vector and edge-case tests for hl_crypto.
+
+import "std/test" as t
+import "std/hex" as hex
+import "std/result" as result
+import "lib" as crypto
+import "sha512" as sha512
+import "hmac" as hmac
+import "hkdf" as hkdf
+import "blake3" as blake3
+import "chacha20_poly1305" as aead
+
+def decode_hex(s: String) -> Array[U8]
+  match hex.decode(s)
+  when .ok(arr)
+    arr
+  when .err(_)
+    Array[U8].new()
+  end
+end
+
+def repeat_byte(val: U8, count: Usize) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < count
+    out.push(val)
+    i += 1
+  end
+  out
+end
+
+def blake3_pattern_input(len: Usize) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < len
+    out.push((i % 251).to_u8)
+    i += 1
+  end
+  out
+end
+
+@[nogc]
+def nogc_crypto_smoke() -> Bool
+  msg = "abc"
+  d512 = sha512.hash_bytes(msg.slice(0, msg.len))
+  st = sha512.new_state()
+  st.update(msg.slice(0, 1))
+  st.update(msg.slice(1, 3))
+  d512_s = st.finish()
+  if !hmac.constant_time_eq(d512.as_slice, d512_s.as_slice)
+    return false
+  end
+  key = StaticArray[U8, 32].zero()
+  m256 = hmac.hmac_sha256(key.as_slice, msg.slice(0, msg.len))
+  m512 = hmac.hmac_sha512(key.as_slice, msg.slice(0, msg.len))
+  prk = hkdf.hkdf_sha256_extract(key.as_slice, msg.slice(0, msg.len))
+  b3 = blake3.hash(msg.slice(0, msg.len))
+  b3k = blake3.keyed_hash32(key, msg.slice(0, msg.len))
+  b3d = blake3.derive_key("ctx", msg.slice(0, msg.len))
+  _ = m256
+  _ = m512
+  _ = prk
+  _ = b3
+  _ = b3k
+  _ = b3d
+  true
+end
+
+def test_sha512_fips_180_4_and_streaming() -> Void
+  t.assert_eq_str(
+    sha512.hash("".slice(0, 0)),
+    "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+    "SHA-512 FIPS 180-4 empty string"
+  )
+  t.assert_eq_str(
+    sha512.hash_str("abc"),
+    "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+    "SHA-512 FIPS 180-4 'abc'"
+  )
+
+  msg896 = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+  expected896 = "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
+  t.assert_eq_str(sha512.hash_str(msg896), expected896, "SHA-512 FIPS 180-4 896-bit multi-block")
+
+  # Streaming @[nogc] Sha512State across unaligned chunks + zero-init check
+  st = sha512.new_state()
+  st.update_str(msg896.slice(0, 17).to_string)
+  st.update_str(msg896.slice(17, 100).to_string)
+  st.update_str(msg896.slice(100, msg896.len).to_string)
+  t.assert_eq_str(st.finish_hex(), expected896, "SHA-512 streaming unaligned chunks")
+
+  zst = Sha512State.zero()
+  zst.update_str("abc")
+  t.assert_eq_str(
+    zst.finish_hex(),
+    "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+    "SHA-512 zero-initialized state auto-resets"
+  )
+  t.assert(nogc_crypto_smoke(), "@[nogc] crypto smoke passes")
+end
+
+def test_hmac_rfc_4231_and_constant_time_eq() -> Void
+  # Case 1
+  k1 = repeat_byte(0x0b, 20)
+  d1 = "Hi There"
+  t.assert_eq_str(
+    hex.encode(hmac.hmac_sha256(k1.as_slice, d1.slice(0, d1.len)).as_slice),
+    "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+    "RFC 4231 Case 1 HMAC-SHA256"
+  )
+  t.assert_eq_str(
+    hex.encode(hmac.hmac_sha512(k1.as_slice, d1.slice(0, d1.len)).as_slice),
+    "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854",
+    "RFC 4231 Case 1 HMAC-SHA512"
+  )
+
+  # Case 2
+  k2 = "Jefe"
+  d2 = "what do ya want for nothing?"
+  t.assert_eq_str(
+    hmac.hmac_sha256_hex(k2.slice(0, k2.len), d2.slice(0, d2.len)),
+    "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    "RFC 4231 Case 2 HMAC-SHA256"
+  )
+  t.assert_eq_str(
+    hmac.hmac_sha512_hex(k2.slice(0, k2.len), d2.slice(0, d2.len)),
+    "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737",
+    "RFC 4231 Case 2 HMAC-SHA512"
+  )
+
+  # Case 3
+  k3 = repeat_byte(0xaa, 20)
+  d3 = repeat_byte(0xdd, 50)
+  t.assert_eq_str(
+    hmac.hmac_sha256_hex(k3.as_slice, d3.as_slice),
+    "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+    "RFC 4231 Case 3 HMAC-SHA256"
+  )
+  t.assert_eq_str(
+    hmac.hmac_sha512_hex(k3.as_slice, d3.as_slice),
+    "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb",
+    "RFC 4231 Case 3 HMAC-SHA512"
+  )
+
+  # Case 4
+  k4 = decode_hex("0102030405060708090a0b0c0d0e0f10111213141516171819")
+  d4 = repeat_byte(0xcd, 50)
+  t.assert_eq_str(
+    hmac.hmac_sha256_hex(k4.as_slice, d4.as_slice),
+    "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b",
+    "RFC 4231 Case 4 HMAC-SHA256"
+  )
+  t.assert_eq_str(
+    hmac.hmac_sha512_hex(k4.as_slice, d4.as_slice),
+    "b0ba465637458c6990e5a8c5f61d4af7e576d97ff94b872de76f8050361ee3dba91ca5c11aa25eb4d679275cc5788063a5f19741120c4f2de2adebeb10a298dd",
+    "RFC 4231 Case 4 HMAC-SHA512"
+  )
+
+  # Long key (> block size) consistency check
+  long_key = repeat_byte(0x55, 150)
+  t.assert_eq_i64(hmac.hmac_sha256(long_key.as_slice, d1.slice(0, d1.len)).len.to_i64, 32, "HMAC-SHA256 long key")
+  t.assert_eq_i64(hmac.hmac_sha512(long_key.as_slice, d1.slice(0, d1.len)).len.to_i64, 64, "HMAC-SHA512 long key")
+
+  # constant_time_eq checks
+  a = "secret-token-123"
+  b = "secret-token-123"
+  c = "secret-token-124"
+  d = "secret-token"
+  t.assert(hmac.constant_time_eq(a.slice(0, a.len), b.slice(0, b.len)), "constant_time_eq equal")
+  t.assert(!hmac.constant_time_eq(a.slice(0, a.len), c.slice(0, c.len)), "constant_time_eq 1-byte diff")
+  t.assert(!hmac.constant_time_eq(a.slice(0, a.len), d.slice(0, d.len)), "constant_time_eq length diff")
+end
+
+def test_hkdf_rfc_5869_cases_1_to_3() -> Void
+  # Case 1
+  ikm1 = repeat_byte(0x0b, 22)
+  salt1 = decode_hex("000102030405060708090a0b0c")
+  info1 = decode_hex("f0f1f2f3f4f5f6f7f8f9")
+  prk1 = hkdf.hkdf_sha256_extract(salt1.as_slice, ikm1.as_slice)
+  t.assert_eq_str(
+    hex.encode(prk1.as_slice),
+    "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+    "RFC 5869 Case 1 PRK"
+  )
+  match hkdf.hkdf_sha256(salt1.as_slice, ikm1.as_slice, info1.as_slice, 42)
+  when .ok(okm1)
+    t.assert_eq_str(
+      hex.encode(okm1.as_slice),
+      "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+      "RFC 5869 Case 1 OKM"
+    )
+  when .err(e)
+    t.fail("RFC 5869 Case 1 unexpected err: #{e}")
+  end
+
+  # Case 2 (longer inputs/outputs)
+  ikm2 = Array[U8].new()
+  i: Usize = 0
+  while i < 0x50
+    ikm2.push(i.to_u8)
+    i += 1
+  end
+  salt2 = Array[U8].new()
+  i = 0x60
+  while i < 0xb0
+    salt2.push(i.to_u8)
+    i += 1
+  end
+  info2 = Array[U8].new()
+  i = 0xb0
+  while i < 0x100
+    info2.push(i.to_u8)
+    i += 1
+  end
+  prk2 = hkdf.hkdf_sha256_extract(salt2.as_slice, ikm2.as_slice)
+  t.assert_eq_str(
+    hex.encode(prk2.as_slice),
+    "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244",
+    "RFC 5869 Case 2 PRK"
+  )
+  match hkdf.hkdf_sha256(salt2.as_slice, ikm2.as_slice, info2.as_slice, 82)
+  when .ok(okm2)
+    t.assert_eq_str(
+      hex.encode(okm2.as_slice),
+      "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87",
+      "RFC 5869 Case 2 OKM"
+    )
+  when .err(e)
+    t.fail("RFC 5869 Case 2 unexpected err: #{e}")
+  end
+
+  # Case 3 (zero-length salt & info)
+  empty = "".slice(0, 0)
+  prk3 = hkdf.hkdf_sha256_extract(empty, ikm1.as_slice)
+  t.assert_eq_str(
+    hex.encode(prk3.as_slice),
+    "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04",
+    "RFC 5869 Case 3 PRK"
+  )
+  match hkdf.hkdf_sha256(empty, ikm1.as_slice, empty, 42)
+  when .ok(okm3)
+    t.assert_eq_str(
+      hex.encode(okm3.as_slice),
+      "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8",
+      "RFC 5869 Case 3 OKM"
+    )
+  when .err(e)
+    t.fail("RFC 5869 Case 3 unexpected err: #{e}")
+  end
+
+  # Error boundary: > 255 * 32 bytes rejected
+  t.assert(result.is_err(hkdf.hkdf_sha256_expand(prk1.as_slice, empty, 255 * 32 + 1)), "HKDF rejects > 8160 bytes")
+end
+
+def test_blake3_official_vectors() -> Void
+  in0 = blake3_pattern_input(0)
+  in3 = blake3_pattern_input(3)
+  in1024 = blake3_pattern_input(1024)
+  in1025 = blake3_pattern_input(1025)
+  in2049 = blake3_pattern_input(2049)
+  in4096 = blake3_pattern_input(4096)
+
+  t.assert_eq_str(
+    blake3.hash_hex(in0.as_slice),
+    "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+    "BLAKE3 len=0"
+  )
+  t.assert_eq_str(
+    blake3.hash_hex(in3.as_slice),
+    "e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f",
+    "BLAKE3 len=3"
+  )
+  t.assert_eq_str(
+    blake3.hash_hex(in1024.as_slice),
+    "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7",
+    "BLAKE3 len=1024 (single full chunk)"
+  )
+  t.assert_eq_str(
+    blake3.hash_hex(in1025.as_slice),
+    "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
+    "BLAKE3 len=1025 (2 chunks)"
+  )
+  t.assert_eq_str(
+    blake3.hash_hex(in2049.as_slice),
+    "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030",
+    "BLAKE3 len=2049 (3 chunks)"
+  )
+  t.assert_eq_str(
+    blake3.hash_hex(in4096.as_slice),
+    "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969",
+    "BLAKE3 len=4096 (4 chunks)"
+  )
+
+  # Streaming update across irregular splits matches one-shot
+  st = blake3.new_hasher()
+  st.update(in2049.as_slice.slice(0, 7))
+  st.update(in2049.as_slice.slice(7, 1024))
+  st.update(in2049.as_slice.slice(1024, 1500))
+  st.update(in2049.as_slice.slice(1500, 2049))
+  t.assert_eq_str(
+    hex.encode(st.finalize().as_slice),
+    "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030",
+    "BLAKE3 streaming matches multi-chunk one-shot"
+  )
+
+  # keyed_hash and derive_key official test vector inputs
+  test_key = "whats the Elvish word for friend"
+  test_ctx = "BLAKE3 2019-12-27 16:29:52 test vectors context"
+
+  match blake3.keyed_hash(test_key.slice(0, test_key.len), in0.as_slice)
+  when .ok(d)
+    t.assert_eq_str(hex.encode(d.as_slice), "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26", "BLAKE3 keyed len=0")
+  when .err(e)
+    t.fail(e)
+  end
+  match blake3.keyed_hash(test_key.slice(0, test_key.len), in1025.as_slice)
+  when .ok(d)
+    t.assert_eq_str(hex.encode(d.as_slice), "357dc55de0c7e382c900fd6e320acc04146be01db6a8ce7210b7189bd664ea69", "BLAKE3 keyed len=1025")
+  when .err(e)
+    t.fail(e)
+  end
+
+  t.assert_eq_str(
+    hex.encode(blake3.derive_key(test_ctx, in0.as_slice).as_slice),
+    "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d",
+    "BLAKE3 derive_key len=0"
+  )
+  t.assert_eq_str(
+    hex.encode(blake3.derive_key(test_ctx, in1025.as_slice).as_slice),
+    "effaa245f065fbf82ac186839a249707c3bddf6d3fdda22d1b95a3c970379bcb",
+    "BLAKE3 derive_key len=1025"
+  )
+
+  t.assert(result.is_err(blake3.keyed_hash("short".slice(0, 5), in0.as_slice)), "BLAKE3 keyed_hash rejects non-32-byte key")
+end
+
+def test_chacha20_poly1305_rfc_8439() -> Void
+  # RFC 8439 Section 2.5.2 Poly1305 test vector
+  pkey = decode_hex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
+  pmsg = "Cryptographic Forum Research Group"
+  match aead.poly1305_mac(pkey.as_slice, pmsg.slice(0, pmsg.len))
+  when .ok(pmac)
+    t.assert_eq_str(hex.encode(pmac.as_slice), "a8061dc1305136c6c22b8baf0c0127a9", "RFC 8439 2.5.2 Poly1305")
+  when .err(e)
+    t.fail(e)
+  end
+
+  # RFC 8439 Section 2.8.2 AEAD test vector
+  pt = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+  aad = decode_hex("50515253c0c1c2c3c4c5c6c7")
+  key = decode_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+  nonce = decode_hex("070000004041424344454647")
+  exp_ct = "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"
+  exp_tag = "1ae10b594f09e26a7e902ecbd0600691"
+
+  match aead.seal_detached(key.as_slice, nonce.as_slice, pt.slice(0, pt.len), aad.as_slice)
+  when .ok(sealed)
+    t.assert_eq_str(hex.encode(sealed.ciphertext.as_slice), exp_ct, "RFC 8439 2.8.2 ciphertext")
+    t.assert_eq_str(hex.encode(sealed.tag.as_slice), exp_tag, "RFC 8439 2.8.2 tag")
+  when .err(e)
+    t.fail("RFC 8439 seal_detached failed: #{e}")
+  end
+
+  match crypto.seal(key.as_slice, nonce.as_slice, pt.slice(0, pt.len), aad.as_slice)
+  when .ok(box)
+    t.assert_eq_str(hex.encode(box.as_slice), exp_ct + exp_tag, "RFC 8439 2.8.2 combined seal")
+    match crypto.open(key.as_slice, nonce.as_slice, box.as_slice, aad.as_slice)
+    when .ok(plain)
+      t.assert_eq_str(plain.as_slice.to_string, pt, "RFC 8439 2.8.2 open roundtrip")
+    when .err(e)
+      t.fail("RFC 8439 open failed: #{e}")
+    end
+
+    # Tamper ciphertext bit
+    bad_ct = decode_hex(exp_ct + exp_tag)
+    bad_ct[5] = bad_ct[5] ^ 0x01
+    t.assert(result.is_err(crypto.open(key.as_slice, nonce.as_slice, bad_ct.as_slice, aad.as_slice)), "AEAD rejects tampered ciphertext")
+
+    # Tamper tag bit
+    bad_tag = decode_hex(exp_ct + exp_tag)
+    bad_tag[bad_tag.len - 1] = bad_tag[bad_tag.len - 1] ^ 0x80
+    t.assert(result.is_err(crypto.open(key.as_slice, nonce.as_slice, bad_tag.as_slice, aad.as_slice)), "AEAD rejects tampered tag")
+
+    # Tamper AAD
+    bad_aad = decode_hex("50515253c0c1c2c3c4c5c6c8")
+    t.assert(result.is_err(crypto.open(key.as_slice, nonce.as_slice, box.as_slice, bad_aad.as_slice)), "AEAD rejects tampered AAD")
+  when .err(e)
+    t.fail("RFC 8439 combined seal failed: #{e}")
+  end
+
+  # Invalid key/nonce/short input rejections
+  t.assert(result.is_err(crypto.seal("short".slice(0, 5), nonce.as_slice, pt.slice(0, pt.len), aad.as_slice)), "AEAD rejects invalid key len")
+  t.assert(result.is_err(crypto.seal(key.as_slice, "short".slice(0, 5), pt.slice(0, pt.len), aad.as_slice)), "AEAD rejects invalid nonce len")
+  t.assert(result.is_err(crypto.open(key.as_slice, nonce.as_slice, "short".slice(0, 5), aad.as_slice)), "AEAD rejects truncated box")
+end
+
+def test_random_helpers() -> Void
+  match crypto.random_bytes(24)
+  when .ok(bs)
+    t.assert_eq_i64(bs.len.to_i64, 24, "random_bytes(24) length")
+  when .err(e)
+    t.fail("random_bytes failed: #{e}")
+  end
+
+  match crypto.random_key32()
+  when .ok(k1)
+    match crypto.random_nonce12()
+    when .ok(n1)
+      msg = "authenticated payload"
+      aad = "header"
+      match crypto.seal(k1.as_slice, n1.as_slice, msg.slice(0, msg.len), aad.slice(0, aad.len))
+      when .ok(box)
+        match crypto.open(k1.as_slice, n1.as_slice, box.as_slice, aad.slice(0, aad.len))
+        when .ok(dec)
+          t.assert_eq_str(dec.as_slice.to_string, msg, "random key+nonce AEAD roundtrip")
+        when .err(e)
+          t.fail("random open failed: #{e}")
+        end
+      when .err(e)
+        t.fail("random seal failed: #{e}")
+      end
+    when .err(e)
+      t.fail("random_nonce12 failed: #{e}")
+    end
+  when .err(e)
+    t.fail("random_key32 failed: #{e}")
+  end
+end
+
+def test_lib_top_level_api_and_chacha20_vector() -> Void
+  # RFC 8439 Section 2.4.2 ChaCha20 encryption test vector
+  k = decode_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+  n = decode_hex("000000000000004a00000000")
+  pt = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+  exp = "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d"
+  match aead.chacha20_encrypt(k.as_slice, 1, n.as_slice, pt.slice(0, pt.len))
+  when .ok(ct)
+    t.assert_eq_str(hex.encode(ct.as_slice), exp, "RFC 8439 2.4.2 ChaCha20 cipher")
+  when .err(e)
+    t.fail("chacha20_encrypt failed: #{e}")
+  end
+
+  # Empty plaintext AEAD with AAD
+  aad_only = "only-aad"
+  match crypto.seal(k.as_slice, n.as_slice, "".slice(0, 0), aad_only.slice(0, aad_only.len))
+  when .ok(box)
+    t.assert_eq_i64(box.len.to_i64, 16, "empty plaintext AEAD yields 16-byte tag")
+    match crypto.open(k.as_slice, n.as_slice, box.as_slice, aad_only.slice(0, aad_only.len))
+    when .ok(out_pt)
+      t.assert_eq_i64(out_pt.len.to_i64, 0, "empty plaintext AEAD opens cleanly")
+    when .err(e)
+      t.fail("empty plaintext AEAD open failed: #{e}")
+    end
+  when .err(e)
+    t.fail("empty plaintext AEAD seal failed: #{e}")
+  end
+
+  # Top-level hl_crypto (lib.hln) wrappers
+  abc = "abc"
+  t.assert_eq_str(
+    crypto.sha512_hash(abc.slice(0, 3)),
+    "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+    "crypto.sha512_hash"
+  )
+  t.assert(
+    crypto.constant_time_eq(
+      crypto.sha512_hash_bytes(abc.slice(0, 3)).as_slice,
+      sha512.hash_bytes(abc.slice(0, 3)).as_slice
+    ),
+    "crypto.sha512_hash_bytes"
+  )
+  t.assert(
+    crypto.constant_time_eq(
+      crypto.hmac_sha256(k.as_slice, abc.slice(0, 3)).as_slice,
+      hmac.hmac_sha256(k.as_slice, abc.slice(0, 3)).as_slice
+    ),
+    "crypto.hmac_sha256"
+  )
+  t.assert(
+    crypto.constant_time_eq(
+      crypto.hmac_sha512(k.as_slice, abc.slice(0, 3)).as_slice,
+      hmac.hmac_sha512(k.as_slice, abc.slice(0, 3)).as_slice
+    ),
+    "crypto.hmac_sha512"
+  )
+  prk = crypto.hkdf_sha256_extract(n.as_slice, abc.slice(0, 3))
+  t.assert_eq_i64(prk.len.to_i64, 32, "crypto.hkdf_sha256_extract len 32")
+  t.assert(result.is_ok(crypto.hkdf_sha256_expand(prk.as_slice, "".slice(0, 0), 16)), "crypto.hkdf_sha256_expand")
+  t.assert(result.is_ok(crypto.hkdf_sha256(n.as_slice, abc.slice(0, 3), "".slice(0, 0), 16)), "crypto.hkdf_sha256")
+  t.assert_eq_str(
+    hex.encode(crypto.blake3_hash("".slice(0, 0)).as_slice),
+    "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+    "crypto.blake3_hash"
+  )
+  t.assert(result.is_ok(crypto.blake3_keyed_hash(k.as_slice, abc.slice(0, 3))), "crypto.blake3_keyed_hash")
+  t.assert_eq_i64(crypto.blake3_derive_key("ctx", abc.slice(0, 3)).len.to_i64, 32, "crypto.blake3_derive_key")
+end

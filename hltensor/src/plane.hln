@@ -1,0 +1,2942 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# Lossless BF16 exponent/mantissa splitting, top-15 4-bit exponent & zero-block packing (HLT1),
+# FP32 4-byte lane transposition, and IEEE half/bfloat16 conversion helpers.
+
+import "std/result" as result
+import "std/thread" as thread
+import "std/sync" as sync
+import tans
+
+const hlt_magic0: U8 = 'H'
+const hlt_magic1: U8 = 'L'
+const hlt_magic2: U8 = 'T'
+const hlt_magic3: U8 = '1'
+
+const mode_raw: U8 = 0
+const mode_bf16_nib: U8 = 1
+const mode_bf16_zblk: U8 = 2
+const mode_bf16_tans: U8 = 3
+const mode_fp16_tans: U8 = 4
+const mode_fp32_tans: U8 = 5
+
+const zblk_elems: Usize = 32
+const zblk_bytes: Usize = 64
+
+extern "C" def hlt_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def hlt_memset(dst: Ptr[U8], val: I32, n: Usize) -> Ptr[U8] = "memset"
+extern "C" def hlt_memcmp(a: Ptr[U8], b: Ptr[U8], n: Usize) -> I32 = "memcmp"
+
+@[nogc]
+def write_u16_le(p: Ptr[U8], off: Usize, v: U16) -> Void
+  u = v.to_u32
+  p[off] = (u & 0xFF).to_u8
+  p[off + 1] = ((u >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+def read_u16_le(p: Ptr[U8], off: Usize) -> U16
+  (p[off].to_u32 | (p[off + 1].to_u32 << 8)).to_u16
+end
+
+@[nogc]
+def write_u32_le(p: Ptr[U8], off: Usize, v: U32) -> Void
+  p[off] = (v & 0xFF).to_u8
+  p[off + 1] = ((v >> 8) & 0xFF).to_u8
+  p[off + 2] = ((v >> 16) & 0xFF).to_u8
+  p[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def read_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def write_u64_le(p: Ptr[U8], off: Usize, v: U64) -> Void
+  write_u32_le(p, off, (v & 0xFFFFFFFF.to_u64).to_u32)
+  write_u32_le(p, off + 4, ((v >> 32) & 0xFFFFFFFF.to_u64).to_u32)
+end
+
+@[nogc]
+def read_u64_le(p: Ptr[U8], off: Usize) -> U64
+  lo = read_u32_le(p, off).to_u64
+  hi = read_u32_le(p, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+@[nogc]
+def bf16_to_f32(u: U16) -> F32
+  bitcast[F32](u.to_u32 << 16)
+end
+
+@[nogc]
+def f32_to_bf16(x: F32) -> U16
+  bits = bitcast[U32](x)
+  if (bits & 0x7FFFFFFF.to_u32) > 0x7F800000.to_u32
+    return ((bits >> 16) | 0x0040.to_u32).to_u16
+  end
+  lsb = (bits >> 16) & 1
+  ((bits + 0x7FFF.to_u32 + lsb) >> 16).to_u16
+end
+
+@[nogc]
+def fp16_to_f32(h: U16) -> F32
+  hu = h.to_u32
+  sign = (hu & 0x8000) << 16
+  exp = (hu >> 10) & 0x1F
+  mant = hu & 0x03FF
+  if exp == 0
+    if mant == 0
+      return bitcast[F32](sign)
+    end
+    e: U32 = 113
+    m = mant
+    while (m & 0x0400) == 0
+      m = m << 1
+      e -= 1
+    end
+    m = m & 0x03FF
+    return bitcast[F32](sign | (e << 23) | (m << 13))
+  elsif exp == 31
+    if mant == 0
+      return bitcast[F32](sign | 0x7F800000.to_u32)
+    end
+    return bitcast[F32](sign | 0x7FC00000.to_u32 | (mant << 13))
+  end
+  f_exp = exp + 112
+  bitcast[F32](sign | (f_exp << 23) | (mant << 13))
+end
+
+@[nogc]
+def f32_to_fp16(x: F32) -> U16
+  bits = bitcast[U32](x)
+  sign = (bits >> 16) & 0x8000
+  abs_bits = bits & 0x7FFFFFFF.to_u32
+  if abs_bits > 0x7F800000.to_u32
+    return (sign | 0x7E00).to_u16
+  end
+  if abs_bits >= 0x47800000.to_u32
+    return (sign | 0x7C00).to_u16
+  end
+  if abs_bits < 0x38800000.to_u32
+    if abs_bits < 0x33000000.to_u32
+      return sign.to_u16
+    end
+    shift = 125 - (abs_bits >> 23).to_i32
+    mant = (abs_bits & 0x007FFFFF.to_u32) | 0x00800000.to_u32
+    round_bit = 1.to_u32 << (shift - 1).to_u32
+    sticky_mask = round_bit - 1
+    half = mant >> shift.to_u32
+    rem = mant & (round_bit | sticky_mask)
+    if rem > round_bit or (rem == round_bit and (half & 1) != 0)
+      half += 1
+    end
+    return (sign | half).to_u16
+  end
+  exp = (abs_bits >> 23) - 112
+  mant = abs_bits & 0x007FFFFF.to_u32
+  half_m = mant >> 13
+  rem = mant & 0x1FFF
+  if rem > 0x1000 or (rem == 0x1000 and (half_m & 1) != 0)
+    half_m += 1
+    if half_m >= 0x0400
+      half_m = 0
+      exp += 1
+    end
+  end
+  if exp >= 31
+    return (sign | 0x7C00).to_u16
+  end
+  (sign | (exp << 10) | half_m).to_u16
+end
+
+@[nogc]
+def bf16_buffer_to_f32(src: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  i: Usize = 0
+  while i < n_elems
+    dst[i] = bf16_to_f32(read_u16_le(src, i * 2))
+    i += 1
+  end
+end
+
+@[nogc]
+def f32_buffer_to_bf16(src: Ptr[F32], n_elems: Usize, dst: Ptr[U8]) -> Void
+  i: Usize = 0
+  while i < n_elems
+    write_u16_le(dst, i * 2, f32_to_bf16(src[i]))
+    i += 1
+  end
+end
+
+@[nogc]
+def fp16_buffer_to_f32(src: Ptr[U8], n_elems: Usize, dst: Ptr[F32]) -> Void
+  i: Usize = 0
+  while i < n_elems
+    dst[i] = fp16_to_f32(read_u16_le(src, i * 2))
+    i += 1
+  end
+end
+
+@[nogc]
+def f32_buffer_to_fp16(src: Ptr[F32], n_elems: Usize, dst: Ptr[U8]) -> Void
+  i: Usize = 0
+  while i < n_elems
+    write_u16_le(dst, i * 2, f32_to_fp16(src[i]))
+    i += 1
+  end
+end
+
+# Bijective FP16 byte-plane split:
+# Input bytes (little-endian u16): [lo = M[7:0], hi = {S, E[4:0], M[9:8]}]
+# Output planes:
+#   hi_out[i] = hi
+#   lo_out[i] = lo
+@[nogc]
+def fp16_split_forward_range(src: Ptr[U8], start_elem: Usize, end_elem: Usize, hi_out: Ptr[U8], lo_out: Ptr[U8]) -> Void
+  i = start_elem
+  while i + 1 < end_elem
+    w = read_u32_le(src, i * 2)
+    lo_out[i] = (w & 0xFF).to_u8
+    hi_out[i] = ((w >> 8) & 0xFF).to_u8
+    lo_out[i + 1] = ((w >> 16) & 0xFF).to_u8
+    hi_out[i + 1] = ((w >> 24) & 0xFF).to_u8
+    i += 2
+  end
+  if i < end_elem
+    v = read_u16_le(src, i * 2).to_u32
+    lo_out[i] = (v & 0xFF).to_u8
+    hi_out[i] = ((v >> 8) & 0xFF).to_u8
+  end
+end
+
+@[nogc]
+def fp16_split_forward(src: Ptr[U8], n_elems: Usize, hi_out: Ptr[U8], lo_out: Ptr[U8]) -> Void
+  fp16_split_forward_range(src, 0, n_elems, hi_out, lo_out)
+end
+
+@[nogc]
+def fp16_split_inverse_range(hi_in: Ptr[U8], lo_in: Ptr[U8], start_elem: Usize, end_elem: Usize, dst: Ptr[U8]) -> Void
+  i = start_elem
+  while i + 1 < end_elem
+    w = lo_in[i].to_u32 | (hi_in[i].to_u32 << 8) | (lo_in[i + 1].to_u32 << 16) | (hi_in[i + 1].to_u32 << 24)
+    write_u32_le(dst, i * 2, w)
+    i += 2
+  end
+  if i < end_elem
+    v = lo_in[i].to_u32 | (hi_in[i].to_u32 << 8)
+    write_u16_le(dst, i * 2, v.to_u16)
+  end
+end
+
+@[nogc]
+def fp16_split_inverse(hi_in: Ptr[U8], lo_in: Ptr[U8], n_elems: Usize, dst: Ptr[U8]) -> Void
+  fp16_split_inverse_range(hi_in, lo_in, 0, n_elems, dst)
+end
+
+# Bijective BF16 rotation split:
+# Input bytes (little-endian u16): [lo, hi] = {M[6:0], E[0]} | {S, E[7:1]}
+# Output planes:
+#   exp_out[i] = E[7:0]
+#   sm_out[i]  = (S << 7) | M[6:0]
+@[nogc]
+def bf16_split_forward_range(src: Ptr[U8], start_elem: Usize, end_elem: Usize, exp_out: Ptr[U8], sm_out: Ptr[U8]) -> Void
+  i = start_elem
+  while i + 1 < end_elem
+    w = read_u32_le(src, i * 2)
+    v0 = w & 0xFFFF
+    v1 = w >> 16
+    exp_out[i] = ((v0 >> 7) & 0xFF).to_u8
+    exp_out[i + 1] = ((v1 >> 7) & 0xFF).to_u8
+    sm_out[i] = (((v0 >> 15) << 7) | (v0 & 0x7F)).to_u8
+    sm_out[i + 1] = (((v1 >> 15) << 7) | (v1 & 0x7F)).to_u8
+    i += 2
+  end
+  if i < end_elem
+    v = read_u16_le(src, i * 2).to_u32
+    exp_out[i] = ((v >> 7) & 0xFF).to_u8
+    sm_out[i] = (((v >> 15) << 7) | (v & 0x7F)).to_u8
+  end
+end
+
+@[nogc]
+def bf16_split_forward(src: Ptr[U8], n_elems: Usize, exp_out: Ptr[U8], sm_out: Ptr[U8]) -> Void
+  bf16_split_forward_range(src, 0, n_elems, exp_out, sm_out)
+end
+
+@[nogc]
+def bf16_split_inverse_range(exp_in: Ptr[U8], sm_in: Ptr[U8], start_elem: Usize, end_elem: Usize, dst: Ptr[U8]) -> Void
+  i = start_elem
+  while i + 1 < end_elem
+    e0 = exp_in[i].to_u32
+    e1 = exp_in[i + 1].to_u32
+    sm0 = sm_in[i].to_u32
+    sm1 = sm_in[i + 1].to_u32
+    v0 = ((sm0 >> 7) << 15) | (e0 << 7) | (sm0 & 0x7F)
+    v1 = ((sm1 >> 7) << 15) | (e1 << 7) | (sm1 & 0x7F)
+    write_u32_le(dst, i * 2, v0 | (v1 << 16))
+    i += 2
+  end
+  if i < end_elem
+    e = exp_in[i].to_u32
+    sm = sm_in[i].to_u32
+    v = ((sm >> 7) << 15) | (e << 7) | (sm & 0x7F)
+    write_u16_le(dst, i * 2, v.to_u16)
+  end
+end
+
+@[nogc]
+def bf16_split_inverse(exp_in: Ptr[U8], sm_in: Ptr[U8], n_elems: Usize, dst: Ptr[U8]) -> Void
+  bf16_split_inverse_range(exp_in, sm_in, 0, n_elems, dst)
+end
+
+# 4-byte lane transposition for FP32 tensors (trailing bytes 0..3 are copied unchanged).
+@[nogc]
+def fp32_split_forward_range(src: Ptr[U8], byte_len: Usize, start_elem: Usize, end_elem: Usize, dst: Ptr[U8]) -> Void
+  n_elems = byte_len / 4
+  p0 = dst
+  p1 = &dst[n_elems]
+  p2 = &dst[n_elems * 2]
+  p3 = &dst[n_elems * 3]
+  i = start_elem
+  while i < end_elem
+    off = i * 4
+    w = read_u32_le(src, off)
+    p0[i] = (w & 0xFF).to_u8
+    p1[i] = ((w >> 8) & 0xFF).to_u8
+    p2[i] = ((w >> 16) & 0xFF).to_u8
+    p3[i] = ((w >> 24) & 0xFF).to_u8
+    i += 1
+  end
+  if end_elem == n_elems and start_elem < end_elem
+    rem = n_elems * 4
+    while rem < byte_len
+      dst[rem] = src[rem]
+      rem += 1
+    end
+  end
+end
+
+@[nogc]
+def fp32_split_forward(src: Ptr[U8], byte_len: Usize, dst: Ptr[U8]) -> Void
+  n_elems = byte_len / 4
+  fp32_split_forward_range(src, byte_len, 0, n_elems, dst)
+  rem = n_elems * 4
+  if n_elems == 0
+    while rem < byte_len
+      dst[rem] = src[rem]
+      rem += 1
+    end
+  end
+end
+
+@[nogc]
+def fp32_split_inverse_range(src: Ptr[U8], byte_len: Usize, start_elem: Usize, end_elem: Usize, dst: Ptr[U8]) -> Void
+  n_elems = byte_len / 4
+  p0 = src
+  p1 = &src[n_elems]
+  p2 = &src[n_elems * 2]
+  p3 = &src[n_elems * 3]
+  i = start_elem
+  while i < end_elem
+    w = p0[i].to_u32 | (p1[i].to_u32 << 8) | (p2[i].to_u32 << 16) | (p3[i].to_u32 << 24)
+    write_u32_le(dst, i * 4, w)
+    i += 1
+  end
+  if end_elem == n_elems and start_elem < end_elem
+    rem = n_elems * 4
+    while rem < byte_len
+      dst[rem] = src[rem]
+      rem += 1
+    end
+  end
+end
+
+@[nogc]
+def fp32_split_inverse(src: Ptr[U8], byte_len: Usize, dst: Ptr[U8]) -> Void
+  n_elems = byte_len / 4
+  fp32_split_inverse_range(src, byte_len, 0, n_elems, dst)
+  rem = n_elems * 4
+  if n_elems == 0
+    while rem < byte_len
+      dst[rem] = src[rem]
+      rem += 1
+    end
+  end
+end
+
+@[nogc]
+def byte_hist_range(src: Ptr[U8], s0: Usize, s1: Usize, hist: Ptr[U32]) -> Void
+  k: Usize = 0
+  while k < 256
+    hist[k] = 0
+    k += 1
+  end
+  i = s0
+  while i < s1
+    b = src[i].to_usize
+    hist[b] = hist[b] + 1
+    i += 1
+  end
+end
+
+@[nogc]
+def is_zero_64b(p: Ptr[U8], off: Usize) -> Bool
+  k: Usize = 0
+  while k < 64
+    if read_u64_le(p, off + k) != 0
+      return false
+    end
+    k += 8
+  end
+  true
+end
+
+@[nogc]
+def write_hlt_raw_header(buf: Ptr[U8], raw_len: Usize) -> Void
+  buf[0] = hlt_magic0
+  buf[1] = hlt_magic1
+  buf[2] = hlt_magic2
+  buf[3] = hlt_magic3
+  buf[4] = mode_raw
+  write_u64_le(buf, 5, raw_len.to_u64)
+end
+
+def pack_raw_slice(src: Slice[U8]) -> Slice[U8]
+  total = 13 + src.len
+  buf = Heap.alloc_slice[U8](total)
+  write_hlt_raw_header(buf.ptr, src.len)
+  if src.len > 0
+    _ = hlt_memcpy(&buf.ptr[13], src.ptr, src.len)
+  end
+  buf
+end
+
+# Pack BF16 buffer using mode_bf16_nib if smaller than raw, else mode_raw.
+# Caller owns the returned Slice[U8] and must free it with Heap.free_slice.
+def pack_bf16_nib_or_raw_slice(src: Slice[U8]) -> Slice[U8]
+  raw_len = src.len
+  if raw_len < 64 or (raw_len % 2) != 0
+    return pack_raw_slice(src)
+  end
+
+  n_elems = raw_len / 2
+  exp_buf = Heap.alloc_slice[U8](n_elems)
+  defer Heap.free_slice(exp_buf)
+
+  hist = StaticArray[U32, 256].zero()
+  hlt_exp_hist_range(src.ptr, 0, n_elems, exp_buf.ptr, &hist[0])
+
+  # Select whichever of tANS exponent compression, top-15 4-bit nibbles, or raw produces smallest output
+  norm = StaticArray[U16, 256].zero()
+  distinct = tans.normalize_freqs(&hist[0], n_elems, &norm[0])
+  est_tans_bytes: Usize = raw_len + 1024
+  if distinct == 1
+    est_tans_bytes = 15 + n_elems
+  elsif distinct > 1
+    est_bits = tans.estimate_tans_bits(&hist[0], &norm[0])
+    est_tans_bytes = 16 + 128 + 4 + 9 + ((est_bits.to_usize + 7) / 8) + n_elems
+  end
+
+  if distinct == 1 and 15 + n_elems < 13 + raw_len
+    out1 = Heap.alloc_slice[U8](15 + n_elems)
+    out1[0] = hlt_magic0
+    out1[1] = hlt_magic1
+    out1[2] = hlt_magic2
+    out1[3] = hlt_magic3
+    out1[4] = mode_bf16_tans
+    write_u64_le(out1.ptr, 5, raw_len.to_u64)
+    out1[13] = tans.tans_sub_const
+    out1[14] = exp_buf[0]
+    hlt_sm_emit_range(src.ptr, 0, n_elems, &out1.ptr[15])
+    return out1
+  end
+
+  lut = StaticArray[U8, 15].zero()
+  sym_to_code = StaticArray[U8, 256].zero()
+  k = 0
+  while k < 256
+    sym_to_code[k] = 15
+    k += 1
+  end
+
+  top15_sum: Usize = 0
+  picked: Usize = 0
+  while picked < 15
+    best_sym: Usize = 0
+    best_cnt: U32 = 0
+    s: Usize = 0
+    while s < 256
+      if sym_to_code[s] == 15 and hist[s] > best_cnt
+        best_cnt = hist[s]
+        best_sym = s
+      end
+      s += 1
+    end
+    if best_cnt == 0
+      lut[picked] = picked.to_u8
+    else
+      lut[picked] = best_sym.to_u8
+      sym_to_code[best_sym] = picked.to_u8
+      top15_sum += best_cnt.to_usize
+    end
+    picked += 1
+  end
+
+  esc_count = n_elems - top15_sum
+  nib_bytes = (n_elems + 1) / 2
+  packed_size = 32 + nib_bytes + esc_count + n_elems
+
+  if distinct > 1 and est_tans_bytes < packed_size and est_tans_bytes < 13 + raw_len
+    sym_start = StaticArray[I32, 256].zero()
+    nb_hi_arr = StaticArray[U8, 256].zero()
+    split_arr = StaticArray[U16, 256].zero()
+    state_tbl = StaticArray[U16, 2048].zero()
+    dec_dummy: U32 = 0
+    tans.build_tans_tables(&norm[0], &dec_dummy, &sym_start[0], &nb_hi_arr[0], &split_arr[0], &state_tbl[0], true)
+
+    hdr_tmp = StaticArray[U8, 520].zero()
+    hdr_len = tans.write_norm_header(&norm[0], &hdr_tmp[0], 520)
+    if hdr_len > 0
+      chunk_cap = n_elems + 32
+      fwd_tmp = Heap.alloc_slice[U8](chunk_cap)
+      c_tmp = Heap.alloc_slice[U8](chunk_cap)
+      clen = tans.tans_encode_chunk(exp_buf.ptr, n_elems, &sym_start[0], &nb_hi_arr[0], &split_arr[0], &state_tbl[0], c_tmp.ptr, chunk_cap, fwd_tmp.ptr, chunk_cap)
+      Heap.free_slice(fwd_tmp)
+      if clen > 0
+        tans_total = 16 + hdr_len.to_usize + 4 + clen.to_usize + n_elems
+        if tans_total < packed_size and tans_total < 13 + raw_len
+          out_t = Heap.alloc_slice[U8](tans_total)
+          out_t[0] = hlt_magic0
+          out_t[1] = hlt_magic1
+          out_t[2] = hlt_magic2
+          out_t[3] = hlt_magic3
+          out_t[4] = mode_bf16_tans
+          write_u64_le(out_t.ptr, 5, raw_len.to_u64)
+          out_t[13] = tans.tans_sub_table
+          write_u16_le(out_t.ptr, 14, 1.to_u16)
+          _ = hlt_memcpy(&out_t.ptr[16], &hdr_tmp[0], hdr_len.to_usize)
+          len_off: Usize = 16 + hdr_len.to_usize
+          write_u32_le(out_t.ptr, len_off, clen.to_u32)
+          stream_off = len_off + 4
+          _ = hlt_memcpy(&out_t.ptr[stream_off], c_tmp.ptr, clen.to_usize)
+          sm_off_t = stream_off + clen.to_usize
+          hlt_sm_emit_range(src.ptr, 0, n_elems, &out_t.ptr[sm_off_t])
+          Heap.free_slice(c_tmp)
+          return out_t
+        end
+      end
+      Heap.free_slice(c_tmp)
+    end
+  end
+
+  if packed_size >= 13 + raw_len
+    return pack_raw_slice(src)
+  end
+
+  buf = Heap.alloc_slice[U8](packed_size)
+  buf[0] = hlt_magic0
+  buf[1] = hlt_magic1
+  buf[2] = hlt_magic2
+  buf[3] = hlt_magic3
+  buf[4] = mode_bf16_nib
+  write_u64_le(buf.ptr, 5, raw_len.to_u64)
+
+  k = 0
+  while k < 15
+    buf[13 + k] = lut[k]
+    k += 1
+  end
+  write_u32_le(buf.ptr, 28, esc_count.to_u32)
+
+  nib_off: Usize = 32
+  esc_off: Usize = 32 + nib_bytes
+  sm_off: Usize = esc_off + esc_count
+
+  hlt_nib_sm_emit_range(src.ptr, exp_buf.ptr, 0, n_elems, &sym_to_code[0], buf.ptr, nib_off, esc_off, 0, sm_off, esc_count > 0)
+  buf
+end
+
+# Lossless BF16 container format (HLT1):
+#   [0..3]   "HLT1"
+#   [4]      mode (0 = raw, 1 = bf16_nib, 2 = bf16_zblk)
+#   [5..12]  raw_byte_len (u64 LE)
+# Mode 2 (bf16_zblk) layout:
+#   [13..16] n_blocks (u32 LE, 64 B / 32 BF16 elems per block)
+#   [17..20] nz_blocks (u32 LE)
+#   [21..]   bitmap ((n_blocks + 7) / 8 bytes; bit b == 1 iff block b is non-zero),
+#            followed by nested HLT1 payload for (nz_blocks * 64 + tail_bytes) bytes.
+def bf16_pack_slice(src: Slice[U8]) -> Slice[U8]
+  raw_len = src.len
+  if raw_len >= 256 and (raw_len % 2) == 0
+    n_blocks = raw_len / zblk_bytes
+    nz_blocks: Usize = 0
+    b: Usize = 0
+    while b < n_blocks
+      if !is_zero_64b(src.ptr, b * zblk_bytes)
+        nz_blocks += 1
+      end
+      b += 1
+    end
+
+    # Use zero-block sparse mode when >= 15% of 64-byte blocks are zero
+    if (n_blocks - nz_blocks) * 100 >= n_blocks * 15
+      bm_bytes = (n_blocks + 7) / 8
+      tail_bytes = raw_len - n_blocks * zblk_bytes
+      nz_raw_len = nz_blocks * zblk_bytes + tail_bytes
+
+      nz_slice = Heap.alloc_slice[U8](nz_raw_len)
+      bm_buf = Heap.alloc_slice[U8](bm_bytes)
+      _ = hlt_memset(bm_buf.ptr, 0, bm_bytes)
+
+      dst_off: Usize = 0
+      b = 0
+      while b < n_blocks
+        src_off = b * zblk_bytes
+        if !is_zero_64b(src.ptr, src_off)
+          bm_buf[b >> 3] = bm_buf[b >> 3] | (1 << (b & 7)).to_u8
+          _ = hlt_memcpy(&nz_slice.ptr[dst_off], &src.ptr[src_off], zblk_bytes)
+          dst_off += zblk_bytes
+        end
+        b += 1
+      end
+      if tail_bytes > 0
+        _ = hlt_memcpy(&nz_slice.ptr[dst_off], &src.ptr[n_blocks * zblk_bytes], tail_bytes)
+      end
+
+      inner = pack_bf16_nib_or_raw_slice(nz_slice)
+      Heap.free_slice(nz_slice)
+
+      zblk_total = 21 + bm_bytes + inner.len
+      if zblk_total < 13 + raw_len
+        use_zblk = (n_blocks - nz_blocks) * 4 >= n_blocks
+        if !use_zblk
+          nib_direct = pack_bf16_nib_or_raw_slice(src)
+          if zblk_total < nib_direct.len
+            Heap.free_slice(nib_direct)
+            use_zblk = true
+          else
+            Heap.free_slice(bm_buf)
+            Heap.free_slice(inner)
+            return nib_direct
+          end
+        end
+        if use_zblk
+          out = Heap.alloc_slice[U8](zblk_total)
+          out[0] = hlt_magic0
+          out[1] = hlt_magic1
+          out[2] = hlt_magic2
+          out[3] = hlt_magic3
+          out[4] = mode_bf16_zblk
+          write_u64_le(out.ptr, 5, raw_len.to_u64)
+          write_u32_le(out.ptr, 13, n_blocks.to_u32)
+          write_u32_le(out.ptr, 17, nz_blocks.to_u32)
+          _ = hlt_memcpy(&out.ptr[21], bm_buf.ptr, bm_bytes)
+          _ = hlt_memcpy(&out.ptr[21 + bm_bytes], inner.ptr, inner.len)
+          Heap.free_slice(bm_buf)
+          Heap.free_slice(inner)
+          return out
+        end
+      end
+      Heap.free_slice(bm_buf)
+      Heap.free_slice(inner)
+    end
+  end
+  pack_bf16_nib_or_raw_slice(src)
+end
+
+def bf16_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
+  if src.len < 13
+    return Result[Slice[U8], String].err("truncated HLT1 header")
+  end
+  if src[0] != hlt_magic0 or src[1] != hlt_magic1 or src[2] != hlt_magic2 or src[3] != hlt_magic3
+    return Result[Slice[U8], String].err("invalid HLT1 magic")
+  end
+
+  mode = src[4]
+  raw_len = read_u64_le(src.ptr, 5).to_usize
+
+  if mode == mode_raw
+    if src.len != 13 + raw_len
+      return Result[Slice[U8], String].err("HLT1 raw length mismatch")
+    end
+    dst = Heap.alloc_slice[U8](raw_len)
+    if raw_len > 0
+      _ = hlt_memcpy(dst.ptr, &src.ptr[13], raw_len)
+    end
+    return Result[Slice[U8], String].ok(dst)
+  end
+
+  if mode == mode_bf16_zblk
+    if src.len < 21 or (raw_len % 2) != 0
+      return Result[Slice[U8], String].err("invalid HLT1 zblk header")
+    end
+    n_blocks = read_u32_le(src.ptr, 13).to_usize
+    nz_blocks = read_u32_le(src.ptr, 17).to_usize
+    if n_blocks * zblk_bytes > raw_len or nz_blocks > n_blocks
+      return Result[Slice[U8], String].err("invalid HLT1 zblk block counts")
+    end
+    bm_bytes = (n_blocks + 7) / 8
+    tail_bytes = raw_len - n_blocks * zblk_bytes
+    if src.len < 21 + bm_bytes
+      return Result[Slice[U8], String].err("truncated HLT1 zblk bitmap")
+    end
+    inner_slice = src.slice(21 + bm_bytes, src.len)
+    nz_raw = bf16_unpack_slice(inner_slice)?
+    expected_nz = nz_blocks * zblk_bytes + tail_bytes
+    if nz_raw.len != expected_nz
+      Heap.free_slice(nz_raw)
+      return Result[Slice[U8], String].err("HLT1 zblk inner length mismatch")
+    end
+
+    dst = Heap.alloc_slice[U8](raw_len)
+    _ = hlt_memset(dst.ptr, 0, raw_len)
+    src_off: Usize = 0
+    b: Usize = 0
+    while b < n_blocks
+      if ((src[21 + (b >> 3)].to_u32 >> (b & 7).to_u32) & 1) != 0
+        _ = hlt_memcpy(&dst.ptr[b * zblk_bytes], &nz_raw.ptr[src_off], zblk_bytes)
+        src_off += zblk_bytes
+      end
+      b += 1
+    end
+    if tail_bytes > 0
+      _ = hlt_memcpy(&dst.ptr[n_blocks * zblk_bytes], &nz_raw.ptr[src_off], tail_bytes)
+    end
+    Heap.free_slice(nz_raw)
+    return Result[Slice[U8], String].ok(dst)
+  end
+
+  if mode == mode_bf16_tans
+    if src.len < 15 or (raw_len % 2) != 0
+      return Result[Slice[U8], String].err("invalid HLT1 bf16_tans header")
+    end
+    n_elems = raw_len / 2
+    subm = src[13]
+    if subm == tans.tans_sub_const
+      if src.len != 15 + n_elems
+        return Result[Slice[U8], String].err("HLT1 bf16_tans const length mismatch")
+      end
+      dst = Heap.alloc_slice[U8](raw_len)
+      hlt_const_exp_bf16_range(&src.ptr[15], src[14].to_u32, 0, n_elems, dst.ptr)
+      return Result[Slice[U8], String].ok(dst)
+    end
+    if subm != tans.tans_sub_table or src.len < 16
+      return Result[Slice[U8], String].err("invalid HLT1 bf16_tans table header")
+    end
+    n_chunks = read_u16_le(src.ptr, 14).to_usize
+    if n_chunks == 0 or n_chunks > 64
+      return Result[Slice[U8], String].err("invalid HLT1 bf16_tans chunk count")
+    end
+    norm = StaticArray[U16, 256].zero()
+    hdr_used = tans.read_norm_header(&src.ptr[16], src.len - 16, &norm[0])
+    if hdr_used < 0
+      return Result[Slice[U8], String].err("invalid HLT1 bf16_tans frequency table")
+    end
+    lens_off = 16 + hdr_used.to_usize
+    if lens_off + n_chunks * 4 + n_elems > src.len
+      return Result[Slice[U8], String].err("truncated HLT1 bf16_tans chunk directory")
+    end
+    stream_off = lens_off + n_chunks * 4
+    total_chunks_len: Usize = 0
+    ci: Usize = 0
+    while ci < n_chunks
+      total_chunks_len += read_u32_le(src.ptr, lens_off + ci * 4).to_usize
+      ci += 1
+    end
+    if stream_off + total_chunks_len + n_elems != src.len
+      return Result[Slice[U8], String].err("HLT1 bf16_tans payload length mismatch")
+    end
+    dec_tbl = StaticArray[U32, 2048].zero()
+    sd0: I32 = 0
+    nb0: U8 = 0
+    sp0: U16 = 0
+    st0: U16 = 0
+    tans.build_tans_tables(&norm[0], &dec_tbl[0], &sd0, &nb0, &sp0, &st0, false)
+    dst = Heap.alloc_slice[U8](raw_len)
+    sm_off_t = stream_off + total_chunks_len
+    cur_in = stream_off
+    ci = 0
+    while ci < n_chunks
+      e0 = ((n_elems / 2) * ci / n_chunks) * 2
+      e1 = n_elems
+      if ci + 1 < n_chunks
+        e1 = ((n_elems / 2) * (ci + 1) / n_chunks) * 2
+      end
+      clen = read_u32_le(src.ptr, lens_off + ci * 4).to_usize
+      rc = tans.tans_decode_bf16_chunk(&src.ptr[cur_in], clen, e1 - e0, &dec_tbl[0], &src.ptr[sm_off_t + e0], &dst.ptr[e0 * 2])
+      if rc != 0
+        Heap.free_slice(dst)
+        return Result[Slice[U8], String].err("corrupt HLT1 bf16_tans chunk bitstream")
+      end
+      cur_in += clen
+      ci += 1
+    end
+    return Result[Slice[U8], String].ok(dst)
+  end
+
+  if mode != mode_bf16_nib
+    return Result[Slice[U8], String].err("unknown HLT1 mode")
+  end
+  if src.len < 32 or (raw_len % 2) != 0
+    return Result[Slice[U8], String].err("invalid HLT1 bf16_nib header")
+  end
+
+  n_elems = raw_len / 2
+  esc_count = read_u32_le(src.ptr, 28).to_usize
+  nib_bytes = (n_elems + 1) / 2
+  expected_len = 32 + nib_bytes + esc_count + n_elems
+  if src.len != expected_len
+    return Result[Slice[U8], String].err("HLT1 bf16_nib payload length mismatch")
+  end
+
+  nib_off: Usize = 32
+  esc_off: Usize = 32 + nib_bytes
+  sm_off: Usize = esc_off + esc_count
+
+  lut = StaticArray[U32, 16].zero()
+  k: Usize = 0
+  while k < 15
+    lut[k] = src[13 + k].to_u32
+    k += 1
+  end
+
+  dst = Heap.alloc_slice[U8](raw_len)
+  if esc_count == 0
+    p: Usize = 0
+    i: Usize = 0
+    while i + 1 < n_elems
+      b = src[nib_off + p].to_usize
+      c0 = b & 0x0F
+      c1 = (b >> 4) & 0x0F
+      if c0 == 15 or c1 == 15
+        Heap.free_slice(dst)
+        return Result[Slice[U8], String].err("HLT1 escape stream underrun")
+      end
+      e0 = lut[c0]
+      e1 = lut[c1]
+      sm0 = src[sm_off + i].to_u32
+      sm1 = src[sm_off + i + 1].to_u32
+      v0 = ((sm0 >> 7) << 15) | (e0 << 7) | (sm0 & 0x7F)
+      v1 = ((sm1 >> 7) << 15) | (e1 << 7) | (sm1 & 0x7F)
+      write_u32_le(dst.ptr, i * 2, v0 | (v1 << 16))
+      p += 1
+      i += 2
+    end
+    if i < n_elems
+      c0 = src[nib_off + p].to_usize & 0x0F
+      if c0 == 15
+        Heap.free_slice(dst)
+        return Result[Slice[U8], String].err("HLT1 escape stream underrun")
+      end
+      e0 = lut[c0]
+      sm0 = src[sm_off + i].to_u32
+      v0 = ((sm0 >> 7) << 15) | (e0 << 7) | (sm0 & 0x7F)
+      write_u16_le(dst.ptr, i * 2, v0.to_u16)
+    end
+  else
+    esc_idx: Usize = 0
+    p: Usize = 0
+    i: Usize = 0
+    while i + 1 < n_elems
+      b = src[nib_off + p].to_usize
+      c0 = b & 0x0F
+      c1 = (b >> 4) & 0x0F
+      e0: U32 = 0
+      if c0 == 15
+        if esc_idx >= esc_count
+          Heap.free_slice(dst)
+          return Result[Slice[U8], String].err("HLT1 escape stream underrun")
+        end
+        e0 = src[esc_off + esc_idx].to_u32
+        esc_idx += 1
+      else
+        e0 = lut[c0]
+      end
+      e1: U32 = 0
+      if c1 == 15
+        if esc_idx >= esc_count
+          Heap.free_slice(dst)
+          return Result[Slice[U8], String].err("HLT1 escape stream underrun")
+        end
+        e1 = src[esc_off + esc_idx].to_u32
+        esc_idx += 1
+      else
+        e1 = lut[c1]
+      end
+      sm0 = src[sm_off + i].to_u32
+      sm1 = src[sm_off + i + 1].to_u32
+      v0 = ((sm0 >> 7) << 15) | (e0 << 7) | (sm0 & 0x7F)
+      v1 = ((sm1 >> 7) << 15) | (e1 << 7) | (sm1 & 0x7F)
+      write_u32_le(dst.ptr, i * 2, v0 | (v1 << 16))
+      p += 1
+      i += 2
+    end
+    if i < n_elems
+      c0 = src[nib_off + p].to_usize & 0x0F
+      e0: U32 = 0
+      if c0 == 15
+        if esc_idx >= esc_count
+          Heap.free_slice(dst)
+          return Result[Slice[U8], String].err("HLT1 escape stream underrun")
+        end
+        e0 = src[esc_off + esc_idx].to_u32
+        esc_idx += 1
+      else
+        e0 = lut[c0]
+      end
+      sm0 = src[sm_off + i].to_u32
+      v0 = ((sm0 >> 7) << 15) | (e0 << 7) | (sm0 & 0x7F)
+      write_u16_le(dst.ptr, i * 2, v0.to_u16)
+    end
+    if esc_idx != esc_count
+      Heap.free_slice(dst)
+      return Result[Slice[U8], String].err("HLT1 trailing escape bytes")
+    end
+  end
+
+  Result[Slice[U8], String].ok(dst)
+end
+
+def pack_planes_tans_st(src: Slice[U8], mode: U8, stride: Usize) -> Slice[U8]
+  raw_len = src.len
+  n_elems = raw_len / stride
+  if raw_len < 64 or n_elems < 32
+    return pack_raw_slice(src)
+  end
+
+  planes = Heap.alloc_slice[U8](stride * n_elems)
+  defer Heap.free_slice(planes)
+  if stride == 2
+    fp16_split_forward(src.ptr, n_elems, planes.ptr, &planes.ptr[n_elems])
+  else
+    fp32_split_forward(src.ptr, n_elems * 4, planes.ptr)
+  end
+
+  out_cap = 13 + stride + raw_len
+  out = Heap.alloc_slice[U8](out_cap)
+  out[0] = hlt_magic0
+  out[1] = hlt_magic1
+  out[2] = hlt_magic2
+  out[3] = hlt_magic3
+  out[4] = mode
+  write_u64_le(out.ptr, 5, raw_len.to_u64)
+
+  hist = StaticArray[U32, 256].zero()
+  norm = StaticArray[U16, 256].zero()
+  sym_start = StaticArray[I32, 256].zero()
+  nb_hi_arr = StaticArray[U8, 256].zero()
+  split_arr = StaticArray[U16, 256].zero()
+  state_tbl = StaticArray[U16, 2048].zero()
+  hdr_tmp = StaticArray[U8, 520].zero()
+
+  chunk_cap = n_elems + 64
+  fwd_tmp = Heap.alloc_slice[U8](chunk_cap)
+  c_tmp = Heap.alloc_slice[U8](chunk_cap)
+  defer Heap.free_slice(fwd_tmp)
+  defer Heap.free_slice(c_tmp)
+
+  pos: Usize = 13
+  p: Usize = 0
+  while p < stride
+    plane_ptr = &planes.ptr[p * n_elems]
+    byte_hist_range(plane_ptr, 0, n_elems, &hist[0])
+    distinct = tans.normalize_freqs(&hist[0], n_elems, &norm[0])
+    wrote_tans = false
+    if distinct == 1
+      out[pos] = tans.tans_sub_const
+      out[pos + 1] = plane_ptr[0]
+      pos += 2
+      wrote_tans = true
+    elsif distinct > 1
+      est_bits = tans.estimate_tans_bits(&hist[0], &norm[0])
+      if est_bits * 100 < n_elems * 8 * 98
+        dec_dummy: U32 = 0
+        tans.build_tans_tables(&norm[0], &dec_dummy, &sym_start[0], &nb_hi_arr[0], &split_arr[0], &state_tbl[0], true)
+        hdr_len = tans.write_norm_header(&norm[0], &hdr_tmp[0], 520)
+        if hdr_len > 0
+          clen = tans.tans_encode_chunk(plane_ptr, n_elems, &sym_start[0], &nb_hi_arr[0], &split_arr[0], &state_tbl[0], c_tmp.ptr, chunk_cap, fwd_tmp.ptr, chunk_cap)
+          if clen > 0
+            total_plane = 3 + hdr_len.to_usize + 4 + clen.to_usize
+            if total_plane < 1 + n_elems
+              out[pos] = tans.tans_sub_table
+              write_u16_le(out.ptr, pos + 1, 1.to_u16)
+              pos += 3
+              _ = hlt_memcpy(&out.ptr[pos], &hdr_tmp[0], hdr_len.to_usize)
+              pos += hdr_len.to_usize
+              write_u32_le(out.ptr, pos, clen.to_u32)
+              pos += 4
+              _ = hlt_memcpy(&out.ptr[pos], c_tmp.ptr, clen.to_usize)
+              pos += clen.to_usize
+              wrote_tans = true
+            end
+          end
+        end
+      end
+    end
+    if !wrote_tans
+      out[pos] = tans.tans_sub_raw
+      _ = hlt_memcpy(&out.ptr[pos + 1], plane_ptr, n_elems)
+      pos += 1 + n_elems
+    end
+    p += 1
+  end
+
+  tail = raw_len - n_elems * stride
+  if tail > 0
+    _ = hlt_memcpy(&out.ptr[pos], &src.ptr[n_elems * stride], tail)
+    pos += tail
+  end
+
+  if pos >= 13 + raw_len
+    Heap.free_slice(out)
+    return pack_raw_slice(src)
+  end
+
+  final_out = Heap.alloc_slice[U8](pos)
+  _ = hlt_memcpy(final_out.ptr, out.ptr, pos)
+  Heap.free_slice(out)
+  final_out
+end
+
+def unpack_planes_tans_st(src: Slice[U8], mode: U8, raw_len: Usize) -> Result[Slice[U8], String]
+  stride: Usize = 4
+  if mode == mode_fp16_tans
+    stride = 2
+  end
+  n_elems = raw_len / stride
+  tail = raw_len - n_elems * stride
+  if n_elems == 0
+    return Result[Slice[U8], String].err("invalid HLT1 plane element count")
+  end
+
+  planes = Heap.alloc_slice[U8](stride * n_elems)
+  defer Heap.free_slice(planes)
+  norm = StaticArray[U16, 256].zero()
+  dec_tbl = StaticArray[U32, 2048].zero()
+  sd0: I32 = 0
+  nb0: U8 = 0
+  sp0: U16 = 0
+  st0: U16 = 0
+
+  pos: Usize = 13
+  p: Usize = 0
+  while p < stride
+    if pos >= src.len
+      return Result[Slice[U8], String].err("truncated HLT1 plane header")
+    end
+    subm = src[pos]
+    pos += 1
+    dst_plane = &planes.ptr[p * n_elems]
+    if subm == tans.tans_sub_raw
+      if pos + n_elems > src.len
+        return Result[Slice[U8], String].err("truncated HLT1 raw plane")
+      end
+      _ = hlt_memcpy(dst_plane, &src.ptr[pos], n_elems)
+      pos += n_elems
+    elsif subm == tans.tans_sub_const
+      if pos >= src.len
+        return Result[Slice[U8], String].err("truncated HLT1 const plane")
+      end
+      _ = hlt_memset(dst_plane, src[pos].to_i32, n_elems)
+      pos += 1
+    elsif subm == tans.tans_sub_table
+      if pos + 2 > src.len
+        return Result[Slice[U8], String].err("truncated HLT1 tANS plane chunks")
+      end
+      n_chunks = read_u16_le(src.ptr, pos).to_usize
+      pos += 2
+      if n_chunks == 0 or n_chunks > 64
+        return Result[Slice[U8], String].err("invalid HLT1 tANS plane chunk count")
+      end
+      hdr_used = tans.read_norm_header(&src.ptr[pos], src.len - pos, &norm[0])
+      if hdr_used < 0
+        return Result[Slice[U8], String].err("invalid HLT1 tANS plane table")
+      end
+      pos += hdr_used.to_usize
+      if pos + n_chunks * 4 > src.len
+        return Result[Slice[U8], String].err("truncated HLT1 tANS plane chunk lengths")
+      end
+      lens_off = pos
+      pos += n_chunks * 4
+      tans.build_tans_tables(&norm[0], &dec_tbl[0], &sd0, &nb0, &sp0, &st0, false)
+      ci: Usize = 0
+      while ci < n_chunks
+        clen = read_u32_le(src.ptr, lens_off + ci * 4).to_usize
+        if pos + clen > src.len
+          return Result[Slice[U8], String].err("truncated HLT1 tANS plane chunk bitstream")
+        end
+        e0 = (n_elems * ci) / n_chunks
+        e1 = (n_elems * (ci + 1)) / n_chunks
+        rc = tans.tans_decode_bytes_chunk(&src.ptr[pos], clen, e1 - e0, &dec_tbl[0], &dst_plane[e0])
+        if rc != 0
+          return Result[Slice[U8], String].err("corrupt HLT1 tANS plane bitstream")
+        end
+        pos += clen
+        ci += 1
+      end
+    else
+      return Result[Slice[U8], String].err("unknown HLT1 plane submode")
+    end
+    p += 1
+  end
+
+  if pos + tail != src.len
+    return Result[Slice[U8], String].err("HLT1 plane payload length mismatch")
+  end
+
+  dst = Heap.alloc_slice[U8](raw_len)
+  if stride == 2
+    fp16_split_inverse(planes.ptr, &planes.ptr[n_elems], n_elems, dst.ptr)
+  else
+    fp32_split_inverse(planes.ptr, n_elems * 4, dst.ptr)
+  end
+  if tail > 0
+    _ = hlt_memcpy(&dst.ptr[n_elems * stride], &src.ptr[pos], tail)
+  end
+  Result[Slice[U8], String].ok(dst)
+end
+
+def fp16_pack_slice(src: Slice[U8]) -> Slice[U8]
+  pack_planes_tans_st(src, mode_fp16_tans, 2)
+end
+
+def fp32_pack_slice(src: Slice[U8]) -> Slice[U8]
+  pack_planes_tans_st(src, mode_fp32_tans, 4)
+end
+
+def hlt1_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
+  if src.len < 13
+    return Result[Slice[U8], String].err("truncated HLT1 header")
+  end
+  if src[0] != hlt_magic0 or src[1] != hlt_magic1 or src[2] != hlt_magic2 or src[3] != hlt_magic3
+    return Result[Slice[U8], String].err("invalid HLT1 magic")
+  end
+  mode = src[4]
+  raw_len = read_u64_le(src.ptr, 5).to_usize
+  if mode == mode_fp16_tans or mode == mode_fp32_tans
+    return unpack_planes_tans_st(src, mode, raw_len)
+  end
+  bf16_unpack_slice(src)
+end
+
+def fp16_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
+  if src.len >= 13 and src[4] != mode_raw and src[4] != mode_fp16_tans
+    return Result[Slice[U8], String].err("expected HLT1 fp16 mode")
+  end
+  hlt1_unpack_slice(src)
+end
+
+def fp32_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
+  if src.len >= 13 and src[4] != mode_raw and src[4] != mode_fp32_tans
+    return Result[Slice[U8], String].err("expected HLT1 fp32 mode")
+  end
+  hlt1_unpack_slice(src)
+end
+
+def bf16_pack(src: Slice[U8]) -> Array[U8]
+  packed = bf16_pack_slice(src)
+  defer Heap.free_slice(packed)
+  out: Array[U8] = Array[U8].new()
+  i: Usize = 0
+  while i < packed.len
+    out.push(packed[i])
+    i += 1
+  end
+  out
+end
+
+def bf16_unpack(src: Slice[U8]) -> Result[Array[U8], String]
+  dec = bf16_unpack_slice(src)?
+  defer Heap.free_slice(dec)
+  out: Array[U8] = Array[U8].new()
+  i: Usize = 0
+  while i < dec.len
+    out.push(dec[i])
+    i += 1
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+# Range primitives enabling multi-threaded chunking for HLT1 pack/unpack and sparse zero-blocks.
+@[nogc]
+def hlt_exp_hist_range(src: Ptr[U8], start_elem: Usize, end_elem: Usize, exp_out: Ptr[U8], hist_out: Ptr[U32]) -> Void
+  k: Usize = 0
+  while k < 256
+    hist_out[k] = 0
+    k += 1
+  end
+  i = start_elem
+  while i + 1 < end_elem
+    w = read_u32_le(src, i * 2)
+    e0 = (((w & 0xFFFF) >> 7) & 0xFF).to_usize
+    e1 = (((w >> 16) >> 7) & 0xFF).to_usize
+    exp_out[i] = e0.to_u8
+    exp_out[i + 1] = e1.to_u8
+    hist_out[e0] = hist_out[e0] + 1
+    hist_out[e1] = hist_out[e1] + 1
+    i += 2
+  end
+  if i < end_elem
+    v = read_u16_le(src, i * 2).to_u32
+    e = ((v >> 7) & 0xFF).to_usize
+    exp_out[i] = e.to_u8
+    hist_out[e] = hist_out[e] + 1
+  end
+end
+
+@[nogc]
+def hlt_sm_emit_range(src: Ptr[U8], start_elem: Usize, end_elem: Usize, dst_sm: Ptr[U8]) -> Void
+  i = start_elem
+  while i + 1 < end_elem
+    w = read_u32_le(src, i * 2)
+    v0 = w & 0xFFFF
+    v1 = w >> 16
+    dst_sm[i] = (((v0 >> 15) << 7) | (v0 & 0x7F)).to_u8
+    dst_sm[i + 1] = (((v1 >> 15) << 7) | (v1 & 0x7F)).to_u8
+    i += 2
+  end
+  if i < end_elem
+    v = read_u16_le(src, i * 2).to_u32
+    dst_sm[i] = (((v >> 15) << 7) | (v & 0x7F)).to_u8
+  end
+end
+
+@[nogc]
+def hlt_const_exp_bf16_range(sm_src: Ptr[U8], const_exp: U32, start_elem: Usize, end_elem: Usize, dst_bf16: Ptr[U8]) -> Void
+  i = start_elem
+  exp_shifted = const_exp << 7
+  while i + 1 < end_elem
+    sm0 = sm_src[i].to_u32
+    sm1 = sm_src[i + 1].to_u32
+    v0 = ((sm0 >> 7) << 15) | exp_shifted | (sm0 & 0x7F)
+    v1 = ((sm1 >> 7) << 15) | exp_shifted | (sm1 & 0x7F)
+    write_u32_le(dst_bf16, i * 2, v0 | (v1 << 16))
+    i += 2
+  end
+  if i < end_elem
+    sm = sm_src[i].to_u32
+    v = ((sm >> 7) << 15) | exp_shifted | (sm & 0x7F)
+    write_u16_le(dst_bf16, i * 2, v.to_u16)
+  end
+end
+
+@[nogc]
+def hlt_nib_sm_emit_range(
+  src: Ptr[U8],
+  exp_buf: Ptr[U8],
+  start_elem: Usize,
+  end_elem: Usize,
+  sym_to_code: Ptr[U8],
+  buf: Ptr[U8],
+  nib_off: Usize,
+  esc_off: Usize,
+  esc_start: Usize,
+  sm_off: Usize,
+  has_esc: Bool
+) -> Void
+  p = start_elem / 2
+  j = start_elem
+  if !has_esc
+    while j + 1 < end_elem
+      c0 = sym_to_code[exp_buf[j].to_usize]
+      c1 = sym_to_code[exp_buf[j + 1].to_usize]
+      buf[nib_off + p] = c0 | (c1 << 4)
+      p += 1
+      j += 2
+    end
+    if j < end_elem
+      buf[nib_off + p] = sym_to_code[exp_buf[j].to_usize]
+    end
+  else
+    esc_idx = esc_start
+    while j + 1 < end_elem
+      s0 = exp_buf[j]
+      s1 = exp_buf[j + 1]
+      c0 = sym_to_code[s0.to_usize]
+      c1 = sym_to_code[s1.to_usize]
+      buf[nib_off + p] = c0 | (c1 << 4)
+      if c0 == 15
+        buf[esc_off + esc_idx] = s0
+        esc_idx += 1
+      end
+      if c1 == 15
+        buf[esc_off + esc_idx] = s1
+        esc_idx += 1
+      end
+      p += 1
+      j += 2
+    end
+    if j < end_elem
+      s0 = exp_buf[j]
+      c0 = sym_to_code[s0.to_usize]
+      buf[nib_off + p] = c0
+      if c0 == 15
+        buf[esc_off + esc_idx] = s0
+      end
+    end
+  end
+
+  hlt_sm_emit_range(src, start_elem, end_elem, &buf[sm_off])
+end
+
+@[nogc]
+def hlt_unpack_count_esc_range(src: Ptr[U8], nib_off: Usize, start_elem: Usize, end_elem: Usize) -> Usize
+  cnt: Usize = 0
+  p = start_elem / 2
+  i = start_elem
+  while i + 1 < end_elem
+    b = src[nib_off + p].to_u32
+    if (b & 0x0F) == 15
+      cnt += 1
+    end
+    if ((b >> 4) & 0x0F) == 15
+      cnt += 1
+    end
+    p += 1
+    i += 2
+  end
+  if i < end_elem
+    if (src[nib_off + p].to_u32 & 0x0F) == 15
+      cnt += 1
+    end
+  end
+  cnt
+end
+
+@[nogc]
+def hlt_unpack_nib_range(
+  src: Ptr[U8],
+  nib_off: Usize,
+  esc_off: Usize,
+  esc_count: Usize,
+  sm_off: Usize,
+  dst: Ptr[U8],
+  lut: Ptr[U32],
+  start_elem: Usize,
+  end_elem: Usize,
+  esc_start: Usize,
+  has_esc: Bool
+) -> Bool
+  p = start_elem / 2
+  i = start_elem
+  if !has_esc
+    while i + 1 < end_elem
+      b = src[nib_off + p].to_usize
+      c0 = b & 0x0F
+      c1 = (b >> 4) & 0x0F
+      if c0 == 15 or c1 == 15
+        return false
+      end
+      e0 = lut[c0]
+      e1 = lut[c1]
+      sm0 = src[sm_off + i].to_u32
+      sm1 = src[sm_off + i + 1].to_u32
+      v0 = ((sm0 >> 7) << 15) | (e0 << 7) | (sm0 & 0x7F)
+      v1 = ((sm1 >> 7) << 15) | (e1 << 7) | (sm1 & 0x7F)
+      write_u32_le(dst, i * 2, v0 | (v1 << 16))
+      p += 1
+      i += 2
+    end
+    if i < end_elem
+      c0 = src[nib_off + p].to_usize & 0x0F
+      if c0 == 15
+        return false
+      end
+      e0 = lut[c0]
+      sm0 = src[sm_off + i].to_u32
+      v0 = ((sm0 >> 7) << 15) | (e0 << 7) | (sm0 & 0x7F)
+      write_u16_le(dst, i * 2, v0.to_u16)
+    end
+    return true
+  end
+
+  esc_idx = esc_start
+  while i + 1 < end_elem
+    b = src[nib_off + p].to_usize
+    c0 = b & 0x0F
+    c1 = (b >> 4) & 0x0F
+    e0: U32 = 0
+    if c0 == 15
+      if esc_idx >= esc_count
+        return false
+      end
+      e0 = src[esc_off + esc_idx].to_u32
+      esc_idx += 1
+    else
+      e0 = lut[c0]
+    end
+    e1: U32 = 0
+    if c1 == 15
+      if esc_idx >= esc_count
+        return false
+      end
+      e1 = src[esc_off + esc_idx].to_u32
+      esc_idx += 1
+    else
+      e1 = lut[c1]
+    end
+    sm0 = src[sm_off + i].to_u32
+    sm1 = src[sm_off + i + 1].to_u32
+    v0 = ((sm0 >> 7) << 15) | (e0 << 7) | (sm0 & 0x7F)
+    v1 = ((sm1 >> 7) << 15) | (e1 << 7) | (sm1 & 0x7F)
+    write_u32_le(dst, i * 2, v0 | (v1 << 16))
+    p += 1
+    i += 2
+  end
+  if i < end_elem
+    c0 = src[nib_off + p].to_usize & 0x0F
+    e0: U32 = 0
+    if c0 == 15
+      if esc_idx >= esc_count
+        return false
+      end
+      e0 = src[esc_off + esc_idx].to_u32
+    else
+      e0 = lut[c0]
+    end
+    sm0 = src[sm_off + i].to_u32
+    v0 = ((sm0 >> 7) << 15) | (e0 << 7) | (sm0 & 0x7F)
+    write_u16_le(dst, i * 2, v0.to_u16)
+  end
+  true
+end
+
+@[nogc]
+def zblk_count_nz_range(src: Ptr[U8], b_start: Usize, b_end: Usize) -> Usize
+  nz: Usize = 0
+  b = b_start
+  while b < b_end
+    if !is_zero_64b(src, b * zblk_bytes)
+      nz += 1
+    end
+    b += 1
+  end
+  nz
+end
+
+@[nogc]
+def zblk_gather_range(src: Ptr[U8], b_start: Usize, b_end: Usize, bm: Ptr[U8], nz_out: Ptr[U8], dst_blk_start: Usize) -> Void
+  dst_off = dst_blk_start * zblk_bytes
+  b = b_start
+  while b < b_end
+    src_off = b * zblk_bytes
+    if !is_zero_64b(src, src_off)
+      bm[b >> 3] = bm[b >> 3] | (1 << (b & 7)).to_u8
+      _ = hlt_memcpy(&nz_out[dst_off], &src[src_off], zblk_bytes)
+      dst_off += zblk_bytes
+    end
+    b += 1
+  end
+end
+
+@[nogc]
+def zblk_count_bm_range(bm: Ptr[U8], b_start: Usize, b_end: Usize) -> Usize
+  nz: Usize = 0
+  b = b_start
+  while b < b_end
+    if ((bm[b >> 3].to_u32 >> (b & 7).to_u32) & 1) != 0
+      nz += 1
+    end
+    b += 1
+  end
+  nz
+end
+
+@[nogc]
+def zblk_scatter_range(bm: Ptr[U8], nz_in: Ptr[U8], dst: Ptr[U8], b_start: Usize, b_end: Usize, nz_blk_start: Usize) -> Void
+  src_off = nz_blk_start * zblk_bytes
+  b = b_start
+  while b < b_end
+    if ((bm[b >> 3].to_u32 >> (b & 7).to_u32) & 1) != 0
+      _ = hlt_memcpy(&dst[b * zblk_bytes], &nz_in[src_off], zblk_bytes)
+      src_off += zblk_bytes
+    end
+    b += 1
+  end
+end
+
+def spawn_plane_worker(pool: PlanePool, wid: I32) -> Thread
+  thread.spawn(fn() do
+    pool.worker_loop(wid)
+  end)
+end
+
+# Reusable worker pool accelerating tensor byte-plane separation, reassembly, and HLT1 pack/unpack.
+class PlanePool
+  mtx: Mutex
+  cv_done: CondVar
+  workers: Array[Thread]
+  worker_mtxs: Array[Mutex]
+  worker_cvs: Array[CondVar]
+  worker_gens: StaticArray[I32, 64]
+  worker_stops: StaticArray[Bool, 64]
+  active_workers: I32
+  active_slots: I32
+  auto_cap: Bool
+  job_kind: I32        # 0=bf16_fwd, 1=bf16_inv, 2=fp16_fwd, 3=fp16_inv, 4=fp32_fwd, 5=fp32_inv, 6=hlt_hist, 7=hlt_emit, 8=hlt_cnt_esc, 9=hlt_unpack, 10=zblk_cnt, 11=zblk_gather, 12=zblk_cnt_bm, 13=zblk_scatter, 14=zero_fill, 15=memcpy, 16..19=tANS bf16/const
+  p0: Ptr[U8]?
+  p1: Ptr[U8]?
+  p2: Ptr[U8]?
+  p3: Ptr[U8]?
+  p4: Ptr[U8]?
+  n_elems: Usize
+  byte_len: Usize
+  off0: Usize
+  off1: Usize
+  off2: Usize
+  off3: Usize
+  flag0: Bool
+  slot_starts: StaticArray[Usize, 65]
+  slot_counts: StaticArray[Usize, 64]
+  slot_offsets: StaticArray[Usize, 64]
+  hist_scratch: Slice[U32]
+  exp_scratch: Slice[U8]
+  tans_out_scratch: Slice[U8]
+  tans_fwd_scratch: Slice[U8]
+  tans_sym_start: StaticArray[I32, 256]
+  tans_nb_hi: StaticArray[U8, 256]
+  tans_split: StaticArray[U16, 256]
+  tans_state_tbl: StaticArray[U16, 2048]
+  tans_dec_tbl: StaticArray[U32, 2048]
+  chunk_in_offs: StaticArray[Usize, 64]
+  chunk_in_lens: StaticArray[Usize, 64]
+  chunk_e_starts: StaticArray[Usize, 64]
+  chunk_e_ends: StaticArray[Usize, 64]
+  n_tans_chunks: I32
+  next_tans_chunk: AtomicI32
+  err_flag: AtomicI32
+  closed: Bool
+
+  def initialize(threads: I32)
+    @mtx = Mutex.new()
+    @cv_done = CondVar.new()
+    @workers = Array[Thread].new()
+    @worker_mtxs = Array[Mutex].new()
+    @worker_cvs = Array[CondVar].new()
+    @worker_gens = StaticArray[I32, 64].zero()
+    @worker_stops = StaticArray[Bool, 64].zero()
+    @active_workers = 0
+    @active_slots = 1
+    @auto_cap = true
+    @job_kind = 0
+    @p0 = nil
+    @p1 = nil
+    @p2 = nil
+    @p3 = nil
+    @p4 = nil
+    @n_elems = 0
+    @byte_len = 0
+    @off0 = 0
+    @off1 = 0
+    @off2 = 0
+    @off3 = 0
+    @flag0 = false
+    @slot_starts = StaticArray[Usize, 65].zero()
+    @slot_counts = StaticArray[Usize, 64].zero()
+    @slot_offsets = StaticArray[Usize, 64].zero()
+    @hist_scratch = Heap.alloc_slice[U32](1)
+    @exp_scratch = Heap.alloc_slice[U8](1)
+    @tans_out_scratch = Heap.alloc_slice[U8](1)
+    @tans_fwd_scratch = Heap.alloc_slice[U8](1)
+    @tans_sym_start = StaticArray[I32, 256].zero()
+    @tans_nb_hi = StaticArray[U8, 256].zero()
+    @tans_split = StaticArray[U16, 256].zero()
+    @tans_state_tbl = StaticArray[U16, 2048].zero()
+    @tans_dec_tbl = StaticArray[U32, 2048].zero()
+    @chunk_in_offs = StaticArray[Usize, 64].zero()
+    @chunk_in_lens = StaticArray[Usize, 64].zero()
+    @chunk_e_starts = StaticArray[Usize, 64].zero()
+    @chunk_e_ends = StaticArray[Usize, 64].zero()
+    @n_tans_chunks = 0
+    @next_tans_chunk = AtomicI32.new(0)
+    @err_flag = AtomicI32.new(0)
+    @closed = false
+
+    nw = threads
+    if nw > 64
+      nw = 64
+    end
+    if nw > 1
+      wi: I32 = 0
+      while wi < nw - 1
+        @worker_mtxs.push(Mutex.new())
+        @worker_cvs.push(CondVar.new())
+        @workers.push(spawn_plane_worker(self, wi))
+        wi += 1
+      end
+    end
+  end
+
+  def n_slots() -> I32
+    @workers.len.to_i32 + 1
+  end
+
+  def set_auto_cap(enable: Bool) -> Void
+    @auto_cap = enable
+  end
+
+  def cap_slots_for_bytes(nbytes: Usize) -> I32
+    max_s = self.n_slots()
+    if max_s <= 1 or !@auto_cap
+      return max_s
+    end
+    cap = max_s
+    if nbytes <= 1048576
+      cap = 8
+    elsif nbytes <= 16777216
+      cap = 16
+    end
+    if cap > max_s
+      cap = max_s
+    end
+    cap
+  end
+
+  def ensure_hist(slots: I32) -> Ptr[U32]
+    needed = slots.to_usize * 256
+    if needed > @hist_scratch.len
+      Heap.free_slice(@hist_scratch)
+      @hist_scratch = Heap.alloc_slice[U32](needed)
+    end
+    @hist_scratch.ptr
+  end
+
+  def ensure_exp(needed: Usize) -> Ptr[U8]
+    if needed > @exp_scratch.len
+      Heap.free_slice(@exp_scratch)
+      @exp_scratch = Heap.alloc_slice[U8](needed)
+    end
+    @exp_scratch.ptr
+  end
+
+  def ensure_tans_scratch(needed: Usize) -> Void
+    if needed > @tans_out_scratch.len
+      Heap.free_slice(@tans_out_scratch)
+      @tans_out_scratch = Heap.alloc_slice[U8](needed)
+    end
+    if needed > @tans_fwd_scratch.len
+      Heap.free_slice(@tans_fwd_scratch)
+      @tans_fwd_scratch = Heap.alloc_slice[U8](needed)
+    end
+  end
+
+  def setup_even_slots(total: Usize, align_unit: Usize, max_slots: I32 = 0) -> I32
+    ns = self.n_slots()
+    if max_slots > 0 and max_slots < ns
+      ns = max_slots
+    end
+    @active_slots = ns
+    units = total / align_unit
+    i: I32 = 0
+    while i < ns
+      u0 = (units * i.to_usize) / ns.to_usize
+      @slot_starts[i.to_usize] = u0 * align_unit
+      i += 1
+    end
+    @slot_starts[ns.to_usize] = total
+    ns
+  end
+
+  def run_slot(wid: I32) -> Void
+    widx = wid.to_usize
+    s0 = @slot_starts[widx]
+    s1 = @slot_starts[widx + 1]
+    jk = @job_kind
+    q0 = @p0
+    q1 = @p1
+    q2 = @p2
+    q3 = @p3
+    q4 = @p4
+    if jk == 0
+      if q0 != nil and q1 != nil and q2 != nil
+        bf16_split_forward_range(q0, s0, s1, q1, q2)
+      end
+    elsif jk == 1
+      if q0 != nil and q1 != nil and q2 != nil
+        bf16_split_inverse_range(q0, q1, s0, s1, q2)
+      end
+    elsif jk == 2
+      if q0 != nil and q1 != nil and q2 != nil
+        fp16_split_forward_range(q0, s0, s1, q1, q2)
+      end
+    elsif jk == 3
+      if q0 != nil and q1 != nil and q2 != nil
+        fp16_split_inverse_range(q0, q1, s0, s1, q2)
+      end
+    elsif jk == 4
+      if q0 != nil and q1 != nil
+        fp32_split_forward_range(q0, @byte_len, s0, s1, q1)
+      end
+    elsif jk == 5
+      if q0 != nil and q1 != nil
+        fp32_split_inverse_range(q0, @byte_len, s0, s1, q1)
+      end
+    elsif jk == 6
+      if q0 != nil and q1 != nil
+        hptr = &@hist_scratch.ptr[widx * 256]
+        hlt_exp_hist_range(q0, s0, s1, q1, hptr)
+      end
+    elsif jk == 7
+      if q0 != nil and q1 != nil and q2 != nil and q3 != nil
+        hlt_nib_sm_emit_range(q0, q1, s0, s1, q2, q3, @off0, @off1, @slot_offsets[widx], @off2, @flag0)
+      end
+    elsif jk == 8
+      if q0 != nil
+        @slot_counts[widx] = hlt_unpack_count_esc_range(q0, @off0, s0, s1)
+      end
+    elsif jk == 9
+      if q0 != nil and q1 != nil and q2 != nil
+        lut_u32 = q2.as_ptr[U32]()
+        ok = hlt_unpack_nib_range(q0, @off0, @off1, @off3, @off2, q1, lut_u32, s0, s1, @slot_offsets[widx], @flag0)
+        if !ok
+          @err_flag.store(1)
+        end
+      end
+    elsif jk == 10
+      if q0 != nil
+        @slot_counts[widx] = zblk_count_nz_range(q0, s0, s1)
+      end
+    elsif jk == 11
+      if q0 != nil and q1 != nil and q2 != nil
+        zblk_gather_range(q0, s0, s1, q1, q2, @slot_offsets[widx])
+      end
+    elsif jk == 12
+      if q0 != nil
+        @slot_counts[widx] = zblk_count_bm_range(q0, s0, s1)
+      end
+    elsif jk == 13
+      if q0 != nil and q1 != nil and q2 != nil
+        zblk_scatter_range(q0, q1, q2, s0, s1, @slot_offsets[widx])
+      end
+    elsif jk == 14
+      if q0 != nil and s1 > s0
+        _ = hlt_memset(&q0[s0], @off0.to_i32, s1 - s0)
+      end
+    elsif jk == 15
+      if q0 != nil and q1 != nil and s1 > s0
+        _ = hlt_memcpy(&q1[s0], &q0[s0], s1 - s0)
+      end
+    elsif jk == 16
+      if q0 != nil
+        cap = (s1 - s0) + 64
+        t_off = s0 + widx * 64
+        clen = tans.tans_encode_chunk(&q0[s0], s1 - s0, &@tans_sym_start[0], &@tans_nb_hi[0], &@tans_split[0], &@tans_state_tbl[0], &@tans_out_scratch.ptr[t_off], cap, &@tans_fwd_scratch.ptr[t_off], cap)
+        if clen < 0
+          @err_flag.store(1)
+          @slot_counts[widx] = 0
+        else
+          @slot_counts[widx] = clen.to_usize
+        end
+      end
+    elsif jk == 17
+      if q0 != nil and q1 != nil
+        t_off = s0 + widx * 64
+        clen = @slot_counts[widx]
+        if clen > 0
+          _ = hlt_memcpy(&q1[@off0 + @slot_offsets[widx]], &@tans_out_scratch.ptr[t_off], clen)
+        end
+        hlt_sm_emit_range(q0, s0, s1, &q1[@off1])
+      end
+    elsif jk == 18
+      if q0 != nil and q1 != nil
+        hlt_const_exp_bf16_range(q0, @off0.to_u32, s0, s1, q1)
+      end
+    elsif jk == 19
+      if q0 != nil and q1 != nil
+        tot_c = @n_tans_chunks
+        while true
+          ci = (&@next_tans_chunk).fetch_add(1)
+          if ci >= tot_c
+            break
+          end
+          cidx = ci.to_usize
+          e0 = @chunk_e_starts[cidx]
+          e1 = @chunk_e_ends[cidx]
+          in_off = @chunk_in_offs[cidx]
+          clen = @chunk_in_lens[cidx]
+          rc = tans.tans_decode_bf16_chunk(&q0[in_off], clen, e1 - e0, &@tans_dec_tbl[0], &q0[@off0 + e0], &q1[e0 * 2])
+          if rc != 0
+            @err_flag.store(1)
+          end
+        end
+      end
+    elsif jk == 20
+      if q0 != nil
+        hptr = &@hist_scratch.ptr[widx * 256]
+        byte_hist_range(q0, s0, s1, hptr)
+      end
+    elsif jk == 21
+      if q0 != nil and q1 != nil
+        tot_c = @n_tans_chunks
+        while true
+          ci = (&@next_tans_chunk).fetch_add(1)
+          if ci >= tot_c
+            break
+          end
+          cidx = ci.to_usize
+          e0 = @chunk_e_starts[cidx]
+          e1 = @chunk_e_ends[cidx]
+          in_off = @chunk_in_offs[cidx]
+          clen = @chunk_in_lens[cidx]
+          rc = tans.tans_decode_bytes_chunk(&q0[in_off], clen, e1 - e0, &@tans_dec_tbl[0], &q1[@off1 + e0])
+          if rc != 0
+            @err_flag.store(1)
+          end
+        end
+      end
+    elsif jk == 22
+      if q1 != nil
+        t_off = s0 + widx * 64
+        clen = @slot_counts[widx]
+        if clen > 0
+          _ = hlt_memcpy(&q1[@off0 + @slot_offsets[widx]], &@tans_out_scratch.ptr[t_off], clen)
+        end
+      end
+    end
+  end
+
+  def worker_loop(wid: I32) -> Void
+    widx = wid.to_usize
+    wm = @worker_mtxs[widx]
+    wc = @worker_cvs[widx]
+    local_gen: I32 = 0
+    while true
+      wm.lock()
+      while !@worker_stops[widx] and @worker_gens[widx] == local_gen
+        wc.wait(wm)
+      end
+      if @worker_stops[widx]
+        wm.unlock()
+        break
+      end
+      local_gen = @worker_gens[widx]
+      wm.unlock()
+
+      self.run_slot(wid)
+
+      @mtx.lock()
+      @active_workers -= 1
+      if @active_workers == 0
+        @cv_done.signal()
+      end
+      @mtx.unlock()
+    end
+  end
+
+  def dispatch_slots(jk: I32, use_slots: I32 = 0) -> Void
+    @job_kind = jk
+    nw = @active_slots
+    if use_slots > 0
+      nw = use_slots
+      max_s = self.n_slots()
+      if nw > max_s
+        nw = max_s
+      end
+    end
+    if nw <= 1
+      self.run_slot(0)
+      return
+    end
+    @mtx.lock()
+    @active_workers = nw - 1
+    @mtx.unlock()
+
+    wi: I32 = 0
+    while wi < nw - 1
+      widx = wi.to_usize
+      @worker_mtxs[widx].lock()
+      @worker_gens[widx] += 1
+      @worker_cvs[widx].signal()
+      @worker_mtxs[widx].unlock()
+      wi += 1
+    end
+
+    self.run_slot(nw - 1)
+
+    @mtx.lock()
+    while @active_workers > 0
+      @cv_done.wait(@mtx)
+    end
+    @mtx.unlock()
+  end
+
+  def bf16_split_forward(src: Ptr[U8], n_elems: Usize, exp_out: Ptr[U8], sm_out: Ptr[U8]) -> Void
+    if @workers.len == 0 or n_elems < 32768
+      bf16_split_forward_range(src, 0, n_elems, exp_out, sm_out)
+      return
+    end
+    @p0 = src
+    @p1 = exp_out
+    @p2 = sm_out
+    _ = self.setup_even_slots(n_elems, 2, self.cap_slots_for_bytes(n_elems * 2))
+    self.dispatch_slots(0)
+  end
+
+  def bf16_split_inverse(exp_in: Ptr[U8], sm_in: Ptr[U8], n_elems: Usize, dst: Ptr[U8]) -> Void
+    if @workers.len == 0 or n_elems < 32768
+      bf16_split_inverse_range(exp_in, sm_in, 0, n_elems, dst)
+      return
+    end
+    @p0 = exp_in
+    @p1 = sm_in
+    @p2 = dst
+    _ = self.setup_even_slots(n_elems, 2, self.cap_slots_for_bytes(n_elems * 2))
+    self.dispatch_slots(1)
+  end
+
+  def fp16_split_forward(src: Ptr[U8], n_elems: Usize, hi_out: Ptr[U8], lo_out: Ptr[U8]) -> Void
+    if @workers.len == 0 or n_elems < 32768
+      fp16_split_forward_range(src, 0, n_elems, hi_out, lo_out)
+      return
+    end
+    @p0 = src
+    @p1 = hi_out
+    @p2 = lo_out
+    _ = self.setup_even_slots(n_elems, 2, self.cap_slots_for_bytes(n_elems * 2))
+    self.dispatch_slots(2)
+  end
+
+  def fp16_split_inverse(hi_in: Ptr[U8], lo_in: Ptr[U8], n_elems: Usize, dst: Ptr[U8]) -> Void
+    if @workers.len == 0 or n_elems < 32768
+      fp16_split_inverse_range(hi_in, lo_in, 0, n_elems, dst)
+      return
+    end
+    @p0 = hi_in
+    @p1 = lo_in
+    @p2 = dst
+    _ = self.setup_even_slots(n_elems, 2, self.cap_slots_for_bytes(n_elems * 2))
+    self.dispatch_slots(3)
+  end
+
+  def fp32_split_forward(src: Ptr[U8], byte_len: Usize, dst: Ptr[U8]) -> Void
+    n_elems = byte_len / 4
+    if @workers.len == 0 or n_elems < 16384
+      fp32_split_forward_range(src, byte_len, 0, n_elems, dst)
+      return
+    end
+    @p0 = src
+    @p1 = dst
+    @byte_len = byte_len
+    _ = self.setup_even_slots(n_elems, 1, self.cap_slots_for_bytes(byte_len))
+    self.dispatch_slots(4)
+  end
+
+  def fp32_split_inverse(src: Ptr[U8], byte_len: Usize, dst: Ptr[U8]) -> Void
+    n_elems = byte_len / 4
+    if @workers.len == 0 or n_elems < 16384
+      fp32_split_inverse_range(src, byte_len, 0, n_elems, dst)
+      return
+    end
+    @p0 = src
+    @p1 = dst
+    @byte_len = byte_len
+    _ = self.setup_even_slots(n_elems, 1, self.cap_slots_for_bytes(byte_len))
+    self.dispatch_slots(5)
+  end
+
+  def parallel_zero(dst: Ptr[U8], nbytes: Usize) -> Void
+    if @workers.len == 0 or nbytes < 262144
+      if nbytes > 0
+        _ = hlt_memset(dst, 0, nbytes)
+      end
+      return
+    end
+    @p0 = dst
+    @off0 = 0
+    _ = self.setup_even_slots(nbytes, 64, self.cap_slots_for_bytes(nbytes))
+    self.dispatch_slots(14)
+  end
+
+  def parallel_fill(dst: Ptr[U8], val: U8, nbytes: Usize) -> Void
+    if @workers.len == 0 or nbytes < 262144
+      if nbytes > 0
+        _ = hlt_memset(dst, val.to_i32, nbytes)
+      end
+      return
+    end
+    @p0 = dst
+    @off0 = val.to_usize
+    _ = self.setup_even_slots(nbytes, 64, self.cap_slots_for_bytes(nbytes))
+    self.dispatch_slots(14)
+  end
+
+  def parallel_copy(dst: Ptr[U8], src: Ptr[U8], nbytes: Usize) -> Void
+    if @workers.len == 0 or nbytes < 262144
+      if nbytes > 0
+        _ = hlt_memcpy(dst, src, nbytes)
+      end
+      return
+    end
+    @p0 = src
+    @p1 = dst
+    _ = self.setup_even_slots(nbytes, 64, self.cap_slots_for_bytes(nbytes))
+    self.dispatch_slots(15)
+  end
+
+  def pack_bf16_nib_or_raw(src: Slice[U8]) -> Slice[U8]
+    raw_len = src.len
+    if raw_len < 64 or (raw_len % 2) != 0
+      return pack_raw_slice(src)
+    end
+    n_elems = raw_len / 2
+    if @workers.len == 0 or n_elems < 32768
+      return pack_bf16_nib_or_raw_slice(src)
+    end
+
+    exp_ptr = self.ensure_exp(n_elems)
+    ns = self.setup_even_slots(n_elems, 2, self.cap_slots_for_bytes(raw_len))
+    h_all = self.ensure_hist(ns)
+
+    @p0 = src.ptr
+    @p1 = exp_ptr
+    self.dispatch_slots(6)
+
+    hist = StaticArray[U32, 256].zero()
+    si: I32 = 0
+    while si < ns
+      hs = &h_all[si.to_usize * 256]
+      k: Usize = 0
+      while k < 256
+        hist[k] = hist[k] + hs[k]
+        k += 1
+      end
+      si += 1
+    end
+
+    # Pick smaller of mode_bf16_tans, mode_bf16_nib, or mode_raw
+    norm = StaticArray[U16, 256].zero()
+    distinct = tans.normalize_freqs(&hist[0], n_elems, &norm[0])
+    if distinct == 1 and 15 + n_elems < 13 + raw_len
+      out1 = Heap.alloc_slice[U8](15 + n_elems)
+      out1[0] = hlt_magic0
+      out1[1] = hlt_magic1
+      out1[2] = hlt_magic2
+      out1[3] = hlt_magic3
+      out1[4] = mode_bf16_tans
+      write_u64_le(out1.ptr, 5, raw_len.to_u64)
+      out1[13] = tans.tans_sub_const
+      out1[14] = exp_ptr[0]
+      zci: I32 = 0
+      while zci < ns
+        @slot_counts[zci.to_usize] = 0
+        zci += 1
+      end
+      @p0 = src.ptr
+      @p1 = out1.ptr
+      @off0 = 0
+      @off1 = 15
+      self.dispatch_slots(17)
+      return out1
+    end
+
+    lut = StaticArray[U8, 15].zero()
+    sym_to_code = StaticArray[U8, 256].zero()
+    k = 0
+    while k < 256
+      sym_to_code[k] = 15
+      k += 1
+    end
+
+    top15_sum: Usize = 0
+    picked: Usize = 0
+    while picked < 15
+      best_sym: Usize = 0
+      best_cnt: U32 = 0
+      s: Usize = 0
+      while s < 256
+        if sym_to_code[s] == 15 and hist[s] > best_cnt
+          best_cnt = hist[s]
+          best_sym = s
+        end
+        s += 1
+      end
+      if best_cnt == 0
+        lut[picked] = picked.to_u8
+      else
+        lut[picked] = best_sym.to_u8
+        sym_to_code[best_sym] = picked.to_u8
+        top15_sum += best_cnt.to_usize
+      end
+      picked += 1
+    end
+
+    esc_count = n_elems - top15_sum
+    nib_bytes = (n_elems + 1) / 2
+    packed_size = 32 + nib_bytes + esc_count + n_elems
+
+    if distinct > 1
+      est_bits = tans.estimate_tans_bits(&hist[0], &norm[0])
+      est_tans = 16 + 128 + ns.to_usize * 13 + ((est_bits.to_usize + 7) / 8) + n_elems
+      if est_tans < packed_size and est_tans < 13 + raw_len
+        dec_dummy: U32 = 0
+        tans.build_tans_tables(&norm[0], &dec_dummy, &@tans_sym_start[0], &@tans_nb_hi[0], &@tans_split[0], &@tans_state_tbl[0], true)
+        hdr_tmp = StaticArray[U8, 520].zero()
+        hdr_len = tans.write_norm_header(&norm[0], &hdr_tmp[0], 520)
+        if hdr_len > 0
+          self.ensure_tans_scratch(n_elems + ns.to_usize * 64)
+          @err_flag.store(0)
+          @p0 = exp_ptr
+          self.dispatch_slots(16)
+          if @err_flag.load() == 0
+            tot_chunks: Usize = 0
+            si = 0
+            while si < ns
+              @slot_offsets[si.to_usize] = tot_chunks
+              tot_chunks += @slot_counts[si.to_usize]
+              si += 1
+            end
+            tans_total = 16 + hdr_len.to_usize + ns.to_usize * 4 + tot_chunks + n_elems
+            if tans_total < packed_size and tans_total < 13 + raw_len
+              out_t = Heap.alloc_slice[U8](tans_total)
+              out_t[0] = hlt_magic0
+              out_t[1] = hlt_magic1
+              out_t[2] = hlt_magic2
+              out_t[3] = hlt_magic3
+              out_t[4] = mode_bf16_tans
+              write_u64_le(out_t.ptr, 5, raw_len.to_u64)
+              out_t[13] = tans.tans_sub_table
+              write_u16_le(out_t.ptr, 14, ns.to_u16)
+              _ = hlt_memcpy(&out_t.ptr[16], &hdr_tmp[0], hdr_len.to_usize)
+              lens_off: Usize = 16 + hdr_len.to_usize
+              si = 0
+              while si < ns
+                write_u32_le(out_t.ptr, lens_off + si.to_usize * 4, @slot_counts[si.to_usize].to_u32)
+                si += 1
+              end
+              stream_off_t = lens_off + ns.to_usize * 4
+              sm_off_t = stream_off_t + tot_chunks
+              @p0 = src.ptr
+              @p1 = out_t.ptr
+              @off0 = stream_off_t
+              @off1 = sm_off_t
+              self.dispatch_slots(17)
+              return out_t
+            end
+          end
+        end
+      end
+    end
+
+    if packed_size >= 13 + raw_len
+      out_raw = Heap.alloc_slice[U8](13 + raw_len)
+      write_hlt_raw_header(out_raw.ptr, raw_len)
+      self.parallel_copy(&out_raw.ptr[13], src.ptr, raw_len)
+      return out_raw
+    end
+
+    buf = Heap.alloc_slice[U8](packed_size)
+    buf[0] = hlt_magic0
+    buf[1] = hlt_magic1
+    buf[2] = hlt_magic2
+    buf[3] = hlt_magic3
+    buf[4] = mode_bf16_nib
+    write_u64_le(buf.ptr, 5, raw_len.to_u64)
+    k = 0
+    while k < 15
+      buf[13 + k] = lut[k]
+      k += 1
+    end
+    write_u32_le(buf.ptr, 28, esc_count.to_u32)
+
+    nib_off: Usize = 32
+    esc_off: Usize = 32 + nib_bytes
+    sm_off: Usize = esc_off + esc_count
+
+    if esc_count > 0
+      acc_esc: Usize = 0
+      si = 0
+      while si < ns
+        @slot_offsets[si.to_usize] = acc_esc
+        hs = &h_all[si.to_usize * 256]
+        k = 0
+        while k < 256
+          if sym_to_code[k] == 15
+            acc_esc += hs[k].to_usize
+          end
+          k += 1
+        end
+        si += 1
+      end
+    else
+      si = 0
+      while si < ns
+        @slot_offsets[si.to_usize] = 0
+        si += 1
+      end
+    end
+
+    @p0 = src.ptr
+    @p1 = exp_ptr
+    @p2 = &sym_to_code[0]
+    @p3 = buf.ptr
+    @off0 = nib_off
+    @off1 = esc_off
+    @off2 = sm_off
+    @flag0 = esc_count > 0
+    _ = self.setup_even_slots(n_elems, 2, self.cap_slots_for_bytes(raw_len))
+    self.dispatch_slots(7)
+    buf
+  end
+
+  def bf16_pack_slice(src: Slice[U8]) -> Slice[U8]
+    raw_len = src.len
+    if @workers.len == 0 or raw_len < 65536 or (raw_len % 2) != 0
+      return plane_bf16_pack_st(src)
+    end
+
+    n_blocks = raw_len / zblk_bytes
+    cap_s = self.cap_slots_for_bytes(raw_len)
+    if n_blocks >= 16
+      ns = self.setup_even_slots(n_blocks, 8, cap_s)
+      @p0 = src.ptr
+      self.dispatch_slots(10)
+
+      nz_blocks: Usize = 0
+      si: I32 = 0
+      while si < ns
+        @slot_offsets[si.to_usize] = nz_blocks
+        nz_blocks += @slot_counts[si.to_usize]
+        si += 1
+      end
+
+      if (n_blocks - nz_blocks) * 100 >= n_blocks * 15
+        bm_bytes = (n_blocks + 7) / 8
+        tail_bytes = raw_len - n_blocks * zblk_bytes
+        nz_raw_len = nz_blocks * zblk_bytes + tail_bytes
+
+        nz_slice = Heap.alloc_slice[U8](nz_raw_len)
+        bm_buf = Heap.alloc_slice[U8](bm_bytes)
+        _ = hlt_memset(bm_buf.ptr, 0, bm_bytes)
+
+        @p0 = src.ptr
+        @p1 = bm_buf.ptr
+        @p2 = nz_slice.ptr
+        _ = self.setup_even_slots(n_blocks, 8, cap_s)
+        self.dispatch_slots(11)
+        if tail_bytes > 0
+          _ = hlt_memcpy(&nz_slice.ptr[nz_blocks * zblk_bytes], &src.ptr[n_blocks * zblk_bytes], tail_bytes)
+        end
+
+        inner = self.pack_bf16_nib_or_raw(nz_slice)
+        Heap.free_slice(nz_slice)
+
+        zblk_total = 21 + bm_bytes + inner.len
+        if zblk_total < 13 + raw_len
+          use_zblk = (n_blocks - nz_blocks) * 4 >= n_blocks
+          if !use_zblk
+            nib_direct = self.pack_bf16_nib_or_raw(src)
+            if zblk_total < nib_direct.len
+              Heap.free_slice(nib_direct)
+              use_zblk = true
+            else
+              Heap.free_slice(bm_buf)
+              Heap.free_slice(inner)
+              return nib_direct
+            end
+          end
+          if use_zblk
+            out = Heap.alloc_slice[U8](zblk_total)
+            out[0] = hlt_magic0
+            out[1] = hlt_magic1
+            out[2] = hlt_magic2
+            out[3] = hlt_magic3
+            out[4] = mode_bf16_zblk
+            write_u64_le(out.ptr, 5, raw_len.to_u64)
+            write_u32_le(out.ptr, 13, n_blocks.to_u32)
+            write_u32_le(out.ptr, 17, nz_blocks.to_u32)
+            _ = hlt_memcpy(&out.ptr[21], bm_buf.ptr, bm_bytes)
+            self.parallel_copy(&out.ptr[21 + bm_bytes], inner.ptr, inner.len)
+            Heap.free_slice(bm_buf)
+            Heap.free_slice(inner)
+            return out
+          end
+        end
+        Heap.free_slice(bm_buf)
+        Heap.free_slice(inner)
+      end
+    end
+
+    self.pack_bf16_nib_or_raw(src)
+  end
+
+  def bf16_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
+    if @workers.len == 0
+      return plane_bf16_unpack_st(src)
+    end
+    if src.len < 13
+      return Result[Slice[U8], String].err("truncated HLT1 header")
+    end
+    if src[0] != hlt_magic0 or src[1] != hlt_magic1 or src[2] != hlt_magic2 or src[3] != hlt_magic3
+      return Result[Slice[U8], String].err("invalid HLT1 magic")
+    end
+    mode = src[4]
+    raw_len = read_u64_le(src.ptr, 5).to_usize
+
+    if mode == mode_raw
+      if src.len != 13 + raw_len
+        return Result[Slice[U8], String].err("HLT1 raw length mismatch")
+      end
+      dst = Heap.alloc_slice[U8](raw_len)
+      self.parallel_copy(dst.ptr, &src.ptr[13], raw_len)
+      return Result[Slice[U8], String].ok(dst)
+    end
+
+    if raw_len < 65536
+      return plane_bf16_unpack_st(src)
+    end
+
+    if mode == mode_bf16_zblk
+      if src.len < 21 or (raw_len % 2) != 0
+        return Result[Slice[U8], String].err("invalid HLT1 zblk header")
+      end
+      n_blocks = read_u32_le(src.ptr, 13).to_usize
+      nz_blocks = read_u32_le(src.ptr, 17).to_usize
+      if n_blocks * zblk_bytes > raw_len or nz_blocks > n_blocks
+        return Result[Slice[U8], String].err("invalid HLT1 zblk block counts")
+      end
+      bm_bytes = (n_blocks + 7) / 8
+      tail_bytes = raw_len - n_blocks * zblk_bytes
+      if src.len < 21 + bm_bytes
+        return Result[Slice[U8], String].err("truncated HLT1 zblk bitmap")
+      end
+      inner_slice = src.slice(21 + bm_bytes, src.len)
+      nz_raw = self.bf16_unpack_slice(inner_slice)?
+      expected_nz = nz_blocks * zblk_bytes + tail_bytes
+      if nz_raw.len != expected_nz
+        Heap.free_slice(nz_raw)
+        return Result[Slice[U8], String].err("HLT1 zblk inner length mismatch")
+      end
+
+      dst = Heap.alloc_slice[U8](raw_len)
+      self.parallel_zero(dst.ptr, raw_len)
+
+      if n_blocks >= 16
+        ns = self.setup_even_slots(n_blocks, 8, self.cap_slots_for_bytes(raw_len))
+        @p0 = &src.ptr[21]
+        self.dispatch_slots(12)
+
+        acc_nz: Usize = 0
+        si: I32 = 0
+        while si < ns
+          @slot_offsets[si.to_usize] = acc_nz
+          acc_nz += @slot_counts[si.to_usize]
+          si += 1
+        end
+        if acc_nz != nz_blocks
+          Heap.free_slice(nz_raw)
+          Heap.free_slice(dst)
+          return Result[Slice[U8], String].err("HLT1 zblk bitmap count mismatch")
+        end
+
+        @p0 = &src.ptr[21]
+        @p1 = nz_raw.ptr
+        @p2 = dst.ptr
+        self.dispatch_slots(13)
+        if tail_bytes > 0
+          _ = hlt_memcpy(&dst.ptr[n_blocks * zblk_bytes], &nz_raw.ptr[nz_blocks * zblk_bytes], tail_bytes)
+        end
+      else
+        zblk_scatter_range(&src.ptr[21], nz_raw.ptr, dst.ptr, 0, n_blocks, 0)
+        if tail_bytes > 0
+          _ = hlt_memcpy(&dst.ptr[n_blocks * zblk_bytes], &nz_raw.ptr[nz_blocks * zblk_bytes], tail_bytes)
+        end
+      end
+      Heap.free_slice(nz_raw)
+      return Result[Slice[U8], String].ok(dst)
+    end
+
+    if mode == mode_bf16_tans
+      if src.len < 15 or (raw_len % 2) != 0
+        return Result[Slice[U8], String].err("invalid HLT1 bf16_tans header")
+      end
+      n_elems = raw_len / 2
+      subm = src[13]
+      if subm == tans.tans_sub_const
+        if src.len != 15 + n_elems
+          return Result[Slice[U8], String].err("HLT1 bf16_tans const length mismatch")
+        end
+        dst = Heap.alloc_slice[U8](raw_len)
+        _ = self.setup_even_slots(n_elems, 2, self.cap_slots_for_bytes(raw_len))
+        @p0 = &src.ptr[15]
+        @p1 = dst.ptr
+        @off0 = src[14].to_usize
+        self.dispatch_slots(18)
+        return Result[Slice[U8], String].ok(dst)
+      end
+      if subm != tans.tans_sub_table or src.len < 16
+        return Result[Slice[U8], String].err("invalid HLT1 bf16_tans table header")
+      end
+      n_chunks = read_u16_le(src.ptr, 14).to_usize
+      if n_chunks == 0 or n_chunks > 64
+        return Result[Slice[U8], String].err("invalid HLT1 bf16_tans chunk count")
+      end
+      norm = StaticArray[U16, 256].zero()
+      hdr_used = tans.read_norm_header(&src.ptr[16], src.len - 16, &norm[0])
+      if hdr_used < 0
+        return Result[Slice[U8], String].err("invalid HLT1 bf16_tans frequency table")
+      end
+      lens_off = 16 + hdr_used.to_usize
+      if lens_off + n_chunks * 4 + n_elems > src.len
+        return Result[Slice[U8], String].err("truncated HLT1 bf16_tans chunk directory")
+      end
+      stream_off = lens_off + n_chunks * 4
+      total_chunks_len: Usize = 0
+      ci: Usize = 0
+      cur_in = stream_off
+      while ci < n_chunks
+        clen = read_u32_le(src.ptr, lens_off + ci * 4).to_usize
+        e0 = ((n_elems / 2) * ci / n_chunks) * 2
+        e1 = n_elems
+        if ci + 1 < n_chunks
+          e1 = ((n_elems / 2) * (ci + 1) / n_chunks) * 2
+        end
+        @chunk_in_offs[ci] = cur_in
+        @chunk_in_lens[ci] = clen
+        @chunk_e_starts[ci] = e0
+        @chunk_e_ends[ci] = e1
+        cur_in += clen
+        total_chunks_len += clen
+        ci += 1
+      end
+      if stream_off + total_chunks_len + n_elems != src.len
+        return Result[Slice[U8], String].err("HLT1 bf16_tans payload length mismatch")
+      end
+      sd0: I32 = 0
+      nb0: U8 = 0
+      sp0: U16 = 0
+      st0: U16 = 0
+      tans.build_tans_tables(&norm[0], &@tans_dec_tbl[0], &sd0, &nb0, &sp0, &st0, false)
+      dst = Heap.alloc_slice[U8](raw_len)
+      @err_flag.store(0)
+      @n_tans_chunks = n_chunks.to_i32
+      (&@next_tans_chunk).store(0)
+      @p0 = src.ptr
+      @p1 = dst.ptr
+      @off0 = stream_off + total_chunks_len
+      self.dispatch_slots(19, self.cap_slots_for_bytes(raw_len))
+      if @err_flag.load() != 0
+        Heap.free_slice(dst)
+        return Result[Slice[U8], String].err("corrupt HLT1 bf16_tans chunk bitstream")
+      end
+      return Result[Slice[U8], String].ok(dst)
+    end
+
+  if mode != mode_bf16_nib
+      return Result[Slice[U8], String].err("unknown HLT1 mode")
+    end
+    if src.len < 32 or (raw_len % 2) != 0
+      return Result[Slice[U8], String].err("invalid HLT1 bf16_nib header")
+    end
+
+    n_elems = raw_len / 2
+    esc_count = read_u32_le(src.ptr, 28).to_usize
+    nib_bytes = (n_elems + 1) / 2
+    expected_len = 32 + nib_bytes + esc_count + n_elems
+    if src.len != expected_len
+      return Result[Slice[U8], String].err("HLT1 bf16_nib payload length mismatch")
+    end
+
+    nib_off: Usize = 32
+    esc_off: Usize = 32 + nib_bytes
+    sm_off: Usize = esc_off + esc_count
+
+    lut = StaticArray[U32, 16].zero()
+    k: Usize = 0
+    while k < 15
+      lut[k] = src[13 + k].to_u32
+      k += 1
+    end
+
+    ns = self.setup_even_slots(n_elems, 2, self.cap_slots_for_bytes(raw_len))
+    if esc_count > 0
+      @p0 = src.ptr
+      @off0 = nib_off
+      self.dispatch_slots(8)
+      acc_esc: Usize = 0
+      si: I32 = 0
+      while si < ns
+        @slot_offsets[si.to_usize] = acc_esc
+        acc_esc += @slot_counts[si.to_usize]
+        si += 1
+      end
+      if acc_esc != esc_count
+        return Result[Slice[U8], String].err("HLT1 escape stream count mismatch")
+      end
+    else
+      si: I32 = 0
+      while si < ns
+        @slot_offsets[si.to_usize] = 0
+        si += 1
+      end
+    end
+
+    dst = Heap.alloc_slice[U8](raw_len)
+    @err_flag.store(0)
+    @p0 = src.ptr
+    @p1 = dst.ptr
+    @p2 = (&lut[0]).as_ptr[U8]()
+    @off0 = nib_off
+    @off1 = esc_off
+    @off2 = sm_off
+    @off3 = esc_count
+    @flag0 = esc_count > 0
+    _ = self.setup_even_slots(n_elems, 2, self.cap_slots_for_bytes(raw_len))
+    self.dispatch_slots(9)
+
+    if @err_flag.load() != 0
+      Heap.free_slice(dst)
+      return Result[Slice[U8], String].err("HLT1 escape stream underrun")
+    end
+    Result[Slice[U8], String].ok(dst)
+  end
+
+  def pack_planes_tans(src: Slice[U8], mode: U8, stride: Usize) -> Slice[U8]
+    raw_len = src.len
+    n_elems = raw_len / stride
+    if @workers.len == 0 or raw_len < 65536 or n_elems < 32768
+      return pack_planes_tans_st(src, mode, stride)
+    end
+
+    planes = Heap.alloc_slice[U8](stride * n_elems)
+    defer Heap.free_slice(planes)
+    if stride == 2
+      self.fp16_split_forward(src.ptr, n_elems, planes.ptr, &planes.ptr[n_elems])
+    else
+      self.fp32_split_forward(src.ptr, n_elems * 4, planes.ptr)
+    end
+
+    out_cap = 13 + stride + raw_len
+    out = Heap.alloc_slice[U8](out_cap)
+    out[0] = hlt_magic0
+    out[1] = hlt_magic1
+    out[2] = hlt_magic2
+    out[3] = hlt_magic3
+    out[4] = mode
+    write_u64_le(out.ptr, 5, raw_len.to_u64)
+
+    cap_s = self.cap_slots_for_bytes(raw_len)
+    self.ensure_tans_scratch(n_elems + 64 * 64)
+    hdr_tmp = StaticArray[U8, 520].zero()
+    hist = StaticArray[U32, 256].zero()
+    norm = StaticArray[U16, 256].zero()
+
+    pos: Usize = 13
+    p: Usize = 0
+    while p < stride
+      plane_ptr = &planes.ptr[p * n_elems]
+      ns = self.setup_even_slots(n_elems, 1, cap_s)
+      h_all = self.ensure_hist(ns)
+      @p0 = plane_ptr
+      self.dispatch_slots(20)
+
+      k: Usize = 0
+      while k < 256
+        hist[k] = 0
+        k += 1
+      end
+      si: I32 = 0
+      while si < ns
+        hs = &h_all[si.to_usize * 256]
+        k = 0
+        while k < 256
+          hist[k] = hist[k] + hs[k]
+          k += 1
+        end
+        si += 1
+      end
+
+      distinct = tans.normalize_freqs(&hist[0], n_elems, &norm[0])
+      wrote_tans = false
+      if distinct == 1
+        out[pos] = tans.tans_sub_const
+        out[pos + 1] = plane_ptr[0]
+        pos += 2
+        wrote_tans = true
+      elsif distinct > 1
+        est_bits = tans.estimate_tans_bits(&hist[0], &norm[0])
+        if est_bits * 100 < n_elems * 8 * 98
+          dec_dummy: U32 = 0
+          tans.build_tans_tables(&norm[0], &dec_dummy, &@tans_sym_start[0], &@tans_nb_hi[0], &@tans_split[0], &@tans_state_tbl[0], true)
+          hdr_len = tans.write_norm_header(&norm[0], &hdr_tmp[0], 520)
+          if hdr_len > 0
+            @err_flag.store(0)
+            @p0 = plane_ptr
+            _ = self.setup_even_slots(n_elems, 1, cap_s)
+            self.dispatch_slots(16)
+            if @err_flag.load() == 0
+              tot_chunks: Usize = 0
+              si = 0
+              while si < ns
+                @slot_offsets[si.to_usize] = tot_chunks
+                tot_chunks += @slot_counts[si.to_usize]
+                si += 1
+              end
+              total_plane = 3 + hdr_len.to_usize + ns.to_usize * 4 + tot_chunks
+              if total_plane < 1 + n_elems
+                out[pos] = tans.tans_sub_table
+                write_u16_le(out.ptr, pos + 1, ns.to_u16)
+                pos += 3
+                _ = hlt_memcpy(&out.ptr[pos], &hdr_tmp[0], hdr_len.to_usize)
+                pos += hdr_len.to_usize
+                si = 0
+                while si < ns
+                  write_u32_le(out.ptr, pos + si.to_usize * 4, @slot_counts[si.to_usize].to_u32)
+                  si += 1
+                end
+                pos += ns.to_usize * 4
+                @p0 = plane_ptr
+                @p1 = out.ptr
+                @off0 = pos
+                _ = self.setup_even_slots(n_elems, 1, cap_s)
+                self.dispatch_slots(22)
+                pos += tot_chunks
+                wrote_tans = true
+              end
+            end
+          end
+        end
+      end
+      if !wrote_tans
+        out[pos] = tans.tans_sub_raw
+        self.parallel_copy(&out.ptr[pos + 1], plane_ptr, n_elems)
+        pos += 1 + n_elems
+      end
+      p += 1
+    end
+
+    tail = raw_len - n_elems * stride
+    if tail > 0
+      _ = hlt_memcpy(&out.ptr[pos], &src.ptr[n_elems * stride], tail)
+      pos += tail
+    end
+
+    if pos >= 13 + raw_len
+      Heap.free_slice(out)
+      out_raw = Heap.alloc_slice[U8](13 + raw_len)
+      write_hlt_raw_header(out_raw.ptr, raw_len)
+      self.parallel_copy(&out_raw.ptr[13], src.ptr, raw_len)
+      return out_raw
+    end
+
+    final_out = Heap.alloc_slice[U8](pos)
+    self.parallel_copy(final_out.ptr, out.ptr, pos)
+    Heap.free_slice(out)
+    final_out
+  end
+
+  def unpack_planes_tans(src: Slice[U8], mode: U8, raw_len: Usize) -> Result[Slice[U8], String]
+    if @workers.len == 0 or raw_len < 65536
+      return unpack_planes_tans_st(src, mode, raw_len)
+    end
+    stride: Usize = 4
+    if mode == mode_fp16_tans
+      stride = 2
+    end
+    n_elems = raw_len / stride
+    tail = raw_len - n_elems * stride
+    if n_elems == 0
+      return Result[Slice[U8], String].err("invalid HLT1 plane element count")
+    end
+
+    planes = Heap.alloc_slice[U8](stride * n_elems)
+    defer Heap.free_slice(planes)
+    norm = StaticArray[U16, 256].zero()
+    sd0: I32 = 0
+    nb0: U8 = 0
+    sp0: U16 = 0
+    st0: U16 = 0
+    cap_s = self.cap_slots_for_bytes(raw_len)
+
+    pos: Usize = 13
+    p: Usize = 0
+    while p < stride
+      if pos >= src.len
+        return Result[Slice[U8], String].err("truncated HLT1 plane header")
+      end
+      subm = src[pos]
+      pos += 1
+      plane_off = p * n_elems
+      dst_plane = &planes.ptr[plane_off]
+      if subm == tans.tans_sub_raw
+        if pos + n_elems > src.len
+          return Result[Slice[U8], String].err("truncated HLT1 raw plane")
+        end
+        self.parallel_copy(dst_plane, &src.ptr[pos], n_elems)
+        pos += n_elems
+      elsif subm == tans.tans_sub_const
+        if pos >= src.len
+          return Result[Slice[U8], String].err("truncated HLT1 const plane")
+        end
+        self.parallel_fill(dst_plane, src[pos], n_elems)
+        pos += 1
+      elsif subm == tans.tans_sub_table
+        if pos + 2 > src.len
+          return Result[Slice[U8], String].err("truncated HLT1 tANS plane chunks")
+        end
+        n_chunks = read_u16_le(src.ptr, pos).to_usize
+        pos += 2
+        if n_chunks == 0 or n_chunks > 64
+          return Result[Slice[U8], String].err("invalid HLT1 tANS plane chunk count")
+        end
+        hdr_used = tans.read_norm_header(&src.ptr[pos], src.len - pos, &norm[0])
+        if hdr_used < 0
+          return Result[Slice[U8], String].err("invalid HLT1 tANS plane table")
+        end
+        pos += hdr_used.to_usize
+        if pos + n_chunks * 4 > src.len
+          return Result[Slice[U8], String].err("truncated HLT1 tANS plane chunk lengths")
+        end
+        lens_off = pos
+        pos += n_chunks * 4
+        ci: Usize = 0
+        while ci < n_chunks
+          clen = read_u32_le(src.ptr, lens_off + ci * 4).to_usize
+          if pos + clen > src.len
+            return Result[Slice[U8], String].err("truncated HLT1 tANS plane chunk bitstream")
+          end
+          @chunk_in_offs[ci] = pos
+          @chunk_in_lens[ci] = clen
+          @chunk_e_starts[ci] = (n_elems * ci) / n_chunks
+          @chunk_e_ends[ci] = (n_elems * (ci + 1)) / n_chunks
+          pos += clen
+          ci += 1
+        end
+        tans.build_tans_tables(&norm[0], &@tans_dec_tbl[0], &sd0, &nb0, &sp0, &st0, false)
+        @err_flag.store(0)
+        @n_tans_chunks = n_chunks.to_i32
+        (&@next_tans_chunk).store(0)
+        @p0 = src.ptr
+        @p1 = planes.ptr
+        @off1 = plane_off
+        self.dispatch_slots(21, cap_s)
+        if @err_flag.load() != 0
+          return Result[Slice[U8], String].err("corrupt HLT1 tANS plane bitstream")
+        end
+      else
+        return Result[Slice[U8], String].err("unknown HLT1 plane submode")
+      end
+      p += 1
+    end
+
+    if pos + tail != src.len
+      return Result[Slice[U8], String].err("HLT1 plane payload length mismatch")
+    end
+
+    dst = Heap.alloc_slice[U8](raw_len)
+    if stride == 2
+      self.fp16_split_inverse(planes.ptr, &planes.ptr[n_elems], n_elems, dst.ptr)
+    else
+      self.fp32_split_inverse(planes.ptr, n_elems * 4, dst.ptr)
+    end
+    if tail > 0
+      _ = hlt_memcpy(&dst.ptr[n_elems * stride], &src.ptr[pos], tail)
+    end
+    Result[Slice[U8], String].ok(dst)
+  end
+
+  def fp16_pack_slice(src: Slice[U8]) -> Slice[U8]
+    self.pack_planes_tans(src, mode_fp16_tans, 2)
+  end
+
+  def fp32_pack_slice(src: Slice[U8]) -> Slice[U8]
+    self.pack_planes_tans(src, mode_fp32_tans, 4)
+  end
+
+  def hlt1_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
+    if src.len < 13
+      return Result[Slice[U8], String].err("truncated HLT1 header")
+    end
+    if src[0] != hlt_magic0 or src[1] != hlt_magic1 or src[2] != hlt_magic2 or src[3] != hlt_magic3
+      return Result[Slice[U8], String].err("invalid HLT1 magic")
+    end
+    mode = src[4]
+    raw_len = read_u64_le(src.ptr, 5).to_usize
+    if mode == mode_fp16_tans or mode == mode_fp32_tans
+      return self.unpack_planes_tans(src, mode, raw_len)
+    end
+    self.bf16_unpack_slice(src)
+  end
+
+  def fp16_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
+    if src.len >= 13 and src[4] != mode_raw and src[4] != mode_fp16_tans
+      return Result[Slice[U8], String].err("expected HLT1 fp16 mode")
+    end
+    self.hlt1_unpack_slice(src)
+  end
+
+  def fp32_unpack_slice(src: Slice[U8]) -> Result[Slice[U8], String]
+    if src.len >= 13 and src[4] != mode_raw and src[4] != mode_fp32_tans
+      return Result[Slice[U8], String].err("expected HLT1 fp32 mode")
+    end
+    self.hlt1_unpack_slice(src)
+  end
+
+  def shutdown() -> Void
+    if @closed
+      return
+    end
+    @closed = true
+    if @workers.len > 0
+      wi: Usize = 0
+      while wi < @workers.len
+        @worker_mtxs[wi].lock()
+        @worker_stops[wi] = true
+        @worker_cvs[wi].signal()
+        @worker_mtxs[wi].unlock()
+        wi += 1
+      end
+      hi: Usize = 0
+      while hi < @workers.len
+        _ = @workers[hi].join()
+        @worker_cvs[hi].destroy()
+        @worker_mtxs[hi].destroy()
+        hi += 1
+      end
+    end
+    Heap.free_slice(@hist_scratch)
+    Heap.free_slice(@exp_scratch)
+    Heap.free_slice(@tans_out_scratch)
+    Heap.free_slice(@tans_fwd_scratch)
+    @cv_done.destroy()
+    @mtx.destroy()
+  end
+end
+
+def plane_bf16_pack_st(src: Slice[U8]) -> Slice[U8]
+  bf16_pack_slice(src)
+end
+
+def plane_bf16_unpack_st(src: Slice[U8]) -> Result[Slice[U8], String]
+  bf16_unpack_slice(src)
+end
+
+def bf16_split_forward_mt(src: Ptr[U8], n_elems: Usize, exp_out: Ptr[U8], sm_out: Ptr[U8], threads: I32) -> Void
+  if threads <= 1 or n_elems < 32768
+    bf16_split_forward_range(src, 0, n_elems, exp_out, sm_out)
+    return
+  end
+  pool = PlanePool.new(threads)
+  pool.bf16_split_forward(src, n_elems, exp_out, sm_out)
+  pool.shutdown()
+end
+
+def bf16_split_inverse_mt(exp_in: Ptr[U8], sm_in: Ptr[U8], n_elems: Usize, dst: Ptr[U8], threads: I32) -> Void
+  if threads <= 1 or n_elems < 32768
+    bf16_split_inverse_range(exp_in, sm_in, 0, n_elems, dst)
+    return
+  end
+  pool = PlanePool.new(threads)
+  pool.bf16_split_inverse(exp_in, sm_in, n_elems, dst)
+  pool.shutdown()
+end
+
+def fp16_split_forward_mt(src: Ptr[U8], n_elems: Usize, hi_out: Ptr[U8], lo_out: Ptr[U8], threads: I32) -> Void
+  if threads <= 1 or n_elems < 32768
+    fp16_split_forward_range(src, 0, n_elems, hi_out, lo_out)
+    return
+  end
+  pool = PlanePool.new(threads)
+  pool.fp16_split_forward(src, n_elems, hi_out, lo_out)
+  pool.shutdown()
+end
+
+def fp16_split_inverse_mt(hi_in: Ptr[U8], lo_in: Ptr[U8], n_elems: Usize, dst: Ptr[U8], threads: I32) -> Void
+  if threads <= 1 or n_elems < 32768
+    fp16_split_inverse_range(hi_in, lo_in, 0, n_elems, dst)
+    return
+  end
+  pool = PlanePool.new(threads)
+  pool.fp16_split_inverse(hi_in, lo_in, n_elems, dst)
+  pool.shutdown()
+end
+
+def fp32_split_forward_mt(src: Ptr[U8], byte_len: Usize, dst: Ptr[U8], threads: I32) -> Void
+  if threads <= 1 or (byte_len / 4) < 16384
+    fp32_split_forward_range(src, byte_len, 0, byte_len / 4, dst)
+    return
+  end
+  pool = PlanePool.new(threads)
+  pool.fp32_split_forward(src, byte_len, dst)
+  pool.shutdown()
+end
+
+def fp32_split_inverse_mt(src: Ptr[U8], byte_len: Usize, dst: Ptr[U8], threads: I32) -> Void
+  if threads <= 1 or (byte_len / 4) < 16384
+    fp32_split_inverse_range(src, byte_len, 0, byte_len / 4, dst)
+    return
+  end
+  pool = PlanePool.new(threads)
+  pool.fp32_split_inverse(src, byte_len, dst)
+  pool.shutdown()
+end
+
+def bf16_pack_slice_mt(src: Slice[U8], threads: I32) -> Slice[U8]
+  if threads <= 1 or src.len < 65536
+    return bf16_pack_slice(src)
+  end
+  pool = PlanePool.new(threads)
+  out = pool.bf16_pack_slice(src)
+  pool.shutdown()
+  out
+end
+
+def bf16_unpack_slice_mt(src: Slice[U8], threads: I32) -> Result[Slice[U8], String]
+  if threads <= 1 or src.len < 32
+    return bf16_unpack_slice(src)
+  end
+  pool = PlanePool.new(threads)
+  out = pool.bf16_unpack_slice(src)
+  pool.shutdown()
+  out
+end
+
+def fp16_pack_slice_mt(src: Slice[U8], threads: I32) -> Slice[U8]
+  if threads <= 1 or src.len < 65536
+    return fp16_pack_slice(src)
+  end
+  pool = PlanePool.new(threads)
+  out = pool.fp16_pack_slice(src)
+  pool.shutdown()
+  out
+end
+
+def fp16_unpack_slice_mt(src: Slice[U8], threads: I32) -> Result[Slice[U8], String]
+  if threads <= 1 or src.len < 32
+    return fp16_unpack_slice(src)
+  end
+  pool = PlanePool.new(threads)
+  out = pool.fp16_unpack_slice(src)
+  pool.shutdown()
+  out
+end
+
+def fp32_pack_slice_mt(src: Slice[U8], threads: I32) -> Slice[U8]
+  if threads <= 1 or src.len < 65536
+    return fp32_pack_slice(src)
+  end
+  pool = PlanePool.new(threads)
+  out = pool.fp32_pack_slice(src)
+  pool.shutdown()
+  out
+end
+
+def fp32_unpack_slice_mt(src: Slice[U8], threads: I32) -> Result[Slice[U8], String]
+  if threads <= 1 or src.len < 32
+    return fp32_unpack_slice(src)
+  end
+  pool = PlanePool.new(threads)
+  out = pool.fp32_unpack_slice(src)
+  pool.shutdown()
+  out
+end
+
+def hlt1_unpack_slice_mt(src: Slice[U8], threads: I32) -> Result[Slice[U8], String]
+  if threads <= 1 or src.len < 32
+    return hlt1_unpack_slice(src)
+  end
+  pool = PlanePool.new(threads)
+  out = pool.hlt1_unpack_slice(src)
+  pool.shutdown()
+  out
+end

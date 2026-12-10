@@ -1,0 +1,314 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Core RGBA8 Image buffer, pixel getters/setters, crop, and resampling.
+
+import "std/result"
+
+const max_image_pixels: U64 = 268435456
+
+@[repr(C)]
+struct Rgba
+  r: U8
+  g: U8
+  b: U8
+  a: U8
+
+  @[nogc]
+  def ==(o: Rgba) -> Bool
+    @r == o.r and @g == o.g and @b == o.b and @a == o.a
+  end
+end
+
+@[nogc]
+def rgba(r: U8, g: U8, b: U8, a: U8 = 255) -> Rgba
+  Rgba.new(r, g, b, a)
+end
+
+@[nogc]
+def clamp_u8_f64(v: F64) -> U8
+  r = (v + 0.5).floor()
+  if r <= 0.0
+    return 0
+  end
+  if r >= 255.0
+    return 255
+  end
+  r.to_u8
+end
+
+def check_image_dims(width: U32, height: U32) -> Result[Usize, String]
+  if width == 0 or height == 0
+    return Result[Usize, String].err("image dimensions must be non-zero")
+  end
+  npx = width.to_u64 * height.to_u64
+  if npx > max_image_pixels
+    return Result[Usize, String].err("image dimensions exceed maximum pixel limit")
+  end
+  Result[Usize, String].ok((npx * 4).to_usize)
+end
+
+class Image
+  width: U32
+  height: U32
+  pixels: Array[U8]
+
+  def initialize(@width: U32, @height: U32, @pixels: Array[U8])
+  end
+
+  def is_valid() -> Bool
+    if @width == 0 or @height == 0
+      return false
+    end
+    npx = @width.to_u64 * @height.to_u64
+    if npx > max_image_pixels
+      return false
+    end
+    npx * 4 == @pixels.len.to_u64
+  end
+
+  def pixel_offset(x: U32, y: U32) -> Usize?
+    if x >= @width or y >= @height
+      return nil
+    end
+    off = (y.to_u64 * @width.to_u64 + x.to_u64) * 4
+    if off + 4 > @pixels.len.to_u64
+      return nil
+    end
+    off.to_usize
+  end
+
+  def get_pixel(x: U32, y: U32) -> Rgba?
+    off = self.pixel_offset(x, y)
+    if off == nil
+      return nil
+    end
+    Rgba.new(@pixels[off], @pixels[off + 1], @pixels[off + 2], @pixels[off + 3])
+  end
+
+  def get_pixel_clamped(x: I64, y: I64) -> Rgba
+    if !self.is_valid()
+      return Rgba.new(0, 0, 0, 0)
+    end
+    cx = x
+    if cx < 0
+      cx = 0
+    elsif cx >= @width.to_i64
+      cx = @width.to_i64 - 1
+    end
+    cy = y
+    if cy < 0
+      cy = 0
+    elsif cy >= @height.to_i64
+      cy = @height.to_i64 - 1
+    end
+    off = (cy.to_usize * @width.to_usize + cx.to_usize) * 4
+    Rgba.new(@pixels[off], @pixels[off + 1], @pixels[off + 2], @pixels[off + 3])
+  end
+
+  def set_pixel(x: U32, y: U32, r: U8, g: U8, b: U8, a: U8 = 255) -> Bool
+    off = self.pixel_offset(x, y)
+    if off == nil
+      return false
+    end
+    @pixels[off] = r
+    @pixels[off + 1] = g
+    @pixels[off + 2] = b
+    @pixels[off + 3] = a
+    true
+  end
+
+  def set_rgba(x: U32, y: U32, c: Rgba) -> Bool
+    self.set_pixel(x, y, c.r, c.g, c.b, c.a)
+  end
+
+  def fill(r: U8, g: U8, b: U8, a: U8 = 255) -> Void
+    i: Usize = 0
+    while i + 3 < @pixels.len
+      @pixels[i] = r
+      @pixels[i + 1] = g
+      @pixels[i + 2] = b
+      @pixels[i + 3] = a
+      i += 4
+    end
+  end
+
+  def clone() -> Image
+    out = Array[U8].new()
+    i: Usize = 0
+    while i < @pixels.len
+      out.push(@pixels[i])
+      i += 1
+    end
+    Image.new(@width, @height, out)
+  end
+
+  def crop(x: U32, y: U32, w: U32, h: U32) -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    if w == 0 or h == 0
+      return Result[Image, String].err("crop dimensions must be non-zero")
+    end
+    if x.to_u64 + w.to_u64 > @width.to_u64 or y.to_u64 + h.to_u64 > @height.to_u64
+      return Result[Image, String].err("crop rectangle exceeds image bounds")
+    end
+    out = Array[U8].new()
+    row: U32 = 0
+    while row < h
+      src_y = (y + row).to_usize
+      src_row_off = (src_y * @width.to_usize + x.to_usize) * 4
+      row_bytes = w.to_usize * 4
+      i: Usize = 0
+      while i < row_bytes
+        out.push(@pixels[src_row_off + i])
+        i += 1
+      end
+      row += 1
+    end
+    Result[Image, String].ok(Image.new(w, h, out))
+  end
+
+  def resize_nearest(new_w: U32, new_h: U32) -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    _ = check_image_dims(new_w, new_h)?
+    out = Array[U8].new()
+    sw = @width.to_u64
+    sh = @height.to_u64
+    dw = new_w.to_u64
+    dh = new_h.to_u64
+    dy: U64 = 0
+    while dy < dh
+      sy = ((dy * sh) / dh).to_usize
+      dx: U64 = 0
+      while dx < dw
+        sx = ((dx * sw) / dw).to_usize
+        off = (sy * @width.to_usize + sx) * 4
+        out.push(@pixels[off])
+        out.push(@pixels[off + 1])
+        out.push(@pixels[off + 2])
+        out.push(@pixels[off + 3])
+        dx += 1
+      end
+      dy += 1
+    end
+    Result[Image, String].ok(Image.new(new_w, new_h, out))
+  end
+
+  def resize_bilinear(new_w: U32, new_h: U32) -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    _ = check_image_dims(new_w, new_h)?
+    out = Array[U8].new()
+    sw_f = @width.to_f64
+    sh_f = @height.to_f64
+    dw_f = new_w.to_f64
+    dh_f = new_h.to_f64
+    max_x = (@width - 1).to_i64
+    max_y = (@height - 1).to_i64
+
+    dy: U32 = 0
+    while dy < new_h
+      sy_f = 0.0
+      if new_h > 1
+        sy_f = (dy.to_f64 + 0.5) * (sh_f / dh_f) - 0.5
+        if sy_f < 0.0
+          sy_f = 0.0
+        elsif sy_f > max_y.to_f64
+          sy_f = max_y.to_f64
+        end
+      end
+      y0 = sy_f.floor().to_i64
+      y1 = y0 + 1
+      if y1 > max_y
+        y1 = max_y
+      end
+      fy = sy_f - y0.to_f64
+
+      dx: U32 = 0
+      while dx < new_w
+        sx_f = 0.0
+        if new_w > 1
+          sx_f = (dx.to_f64 + 0.5) * (sw_f / dw_f) - 0.5
+          if sx_f < 0.0
+            sx_f = 0.0
+          elsif sx_f > max_x.to_f64
+            sx_f = max_x.to_f64
+          end
+        end
+        x0 = sx_f.floor().to_i64
+        x1 = x0 + 1
+        if x1 > max_x
+          x1 = max_x
+        end
+        fx = sx_f - x0.to_f64
+
+        c00 = self.get_pixel_clamped(x0, y0)
+        c10 = self.get_pixel_clamped(x1, y0)
+        c01 = self.get_pixel_clamped(x0, y1)
+        c11 = self.get_pixel_clamped(x1, y1)
+
+        w00 = (1.0 - fx) * (1.0 - fy)
+        w10 = fx * (1.0 - fy)
+        w01 = (1.0 - fx) * fy
+        w11 = fx * fy
+
+        rf = c00.r.to_f64 * w00 + c10.r.to_f64 * w10 + c01.r.to_f64 * w01 + c11.r.to_f64 * w11
+        gf = c00.g.to_f64 * w00 + c10.g.to_f64 * w10 + c01.g.to_f64 * w01 + c11.g.to_f64 * w11
+        bf = c00.b.to_f64 * w00 + c10.b.to_f64 * w10 + c01.b.to_f64 * w01 + c11.b.to_f64 * w11
+        af = c00.a.to_f64 * w00 + c10.a.to_f64 * w10 + c01.a.to_f64 * w01 + c11.a.to_f64 * w11
+
+        out.push(clamp_u8_f64(rf))
+        out.push(clamp_u8_f64(gf))
+        out.push(clamp_u8_f64(bf))
+        out.push(clamp_u8_f64(af))
+        dx += 1
+      end
+      dy += 1
+    end
+    Result[Image, String].ok(Image.new(new_w, new_h, out))
+  end
+end
+
+def create_image(width: U32, height: U32) -> Result[Image, String]
+  total = check_image_dims(width, height)?
+  px = Array[U8].new()
+  i: Usize = 0
+  while i < total
+    px.push(0)
+    i += 1
+  end
+  Result[Image, String].ok(Image.new(width, height, px))
+end
+
+def create_filled(width: U32, height: U32, r: U8, g: U8, b: U8, a: U8 = 255) -> Result[Image, String]
+  _ = check_image_dims(width, height)?
+  npx = (width.to_u64 * height.to_u64).to_usize
+  px = Array[U8].new()
+  i: Usize = 0
+  while i < npx
+    px.push(r)
+    px.push(g)
+    px.push(b)
+    px.push(a)
+    i += 1
+  end
+  Result[Image, String].ok(Image.new(width, height, px))
+end
+
+def from_rgba(width: U32, height: U32, data: Slice[U8]) -> Result[Image, String]
+  total = check_image_dims(width, height)?
+  if data.len != total
+    return Result[Image, String].err("RGBA buffer length mismatch")
+  end
+  px = Array[U8].new()
+  i: Usize = 0
+  while i < data.len
+    px.push(data[i])
+    i += 1
+  end
+  Result[Image, String].ok(Image.new(width, height, px))
+end

@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# hl_image public package API: Image creation, pixel access, resize/crop,
+# and PPM/QOI/PNG codecs.
+
+import "std/result"
+import "image"
+import "ppm"
+import "qoi"
+import "png"
+
+def new_image(width: U32, height: U32) -> Result[Image, String]
+  image.create_image(width, height)
+end
+
+def filled_image(width: U32, height: U32, r: U8, g: U8, b: U8, a: U8 = 255) -> Result[Image, String]
+  image.create_filled(width, height, r, g, b, a)
+end
+
+def from_rgba(width: U32, height: U32, data: Slice[U8]) -> Result[Image, String]
+  image.from_rgba(width, height, data)
+end
+
+def get_pixel(img: Image, x: U32, y: U32) -> Rgba?
+  img.get_pixel(x, y)
+end
+
+def set_pixel(img: Image, x: U32, y: U32, r: U8, g: U8, b: U8, a: U8 = 255) -> Bool
+  img.set_pixel(x, y, r, g, b, a)
+end
+
+def crop(img: Image, x: U32, y: U32, w: U32, h: U32) -> Result[Image, String]
+  img.crop(x, y, w, h)
+end
+
+def resize_nearest(img: Image, new_w: U32, new_h: U32) -> Result[Image, String]
+  img.resize_nearest(new_w, new_h)
+end
+
+def resize_bilinear(img: Image, new_w: U32, new_h: U32) -> Result[Image, String]
+  img.resize_bilinear(new_w, new_h)
+end
+
+def decode_ppm(data: Slice[U8]) -> Result[Image, String]
+  ppm.decode(data)
+end
+
+def encode_ppm(img: Image) -> Result[Array[U8], String]
+  ppm.encode(img)
+end
+
+def decode_qoi(data: Slice[U8]) -> Result[Image, String]
+  qoi.decode(data)
+end
+
+def encode_qoi(img: Image) -> Result[Array[U8], String]
+  qoi.encode(img)
+end
+
+def encode_qoi_rgb(img: Image) -> Result[Array[U8], String]
+  qoi.encode_ex(img, 3, 0)
+end
+
+def decode_png(data: Slice[U8]) -> Result[Image, String]
+  png.decode(data)
+end
+
+def encode_png(img: Image) -> Result[Array[U8], String]
+  png.encode(img)
+end
+
+def encode_png_with_filter(img: Image, filter_mode: I32) -> Result[Array[U8], String]
+  png.encode_with_filter(img, filter_mode)
+end

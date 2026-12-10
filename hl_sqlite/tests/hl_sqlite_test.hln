@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Tests for hl_sqlite against an in-memory SQLite3 database.
+
+import "std/test" as t
+import "std/result" as result
+import "lib" as sqlite
+
+def test_sqlite_memory_crud_types_and_blobs() -> Void
+  r_db = sqlite.open(":memory:")
+  t.assert(result.is_ok(r_db), "sqlite.open(:memory:)")
+  match r_db
+  when .ok(db)
+    defer db.close()
+    t.assert(db.is_open(), "db.is_open()")
+
+    cr = db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, score REAL, payload BLOB, note TEXT);")
+    t.assert(result.is_ok(cr), "CREATE TABLE")
+
+    # Syntax error returns Result.err
+    bad_exec = db.exec("SELEC * FORM items;")
+    t.assert(result.is_err(bad_exec), "syntax error exec returns Result.err")
+    bad_prep = db.prepare("INSERT INTO nonexistent_table VALUES (1);")
+    t.assert(result.is_err(bad_prep), "invalid table prepare returns Result.err")
+
+    # Parameterized insert with transient text & binary blob containing NUL and 0xFF
+    ins_r = db.prepare("INSERT INTO items (name, score, payload, note) VALUES (?1, ?2, ?3, ?4);")
+    t.assert(result.is_ok(ins_r), "prepare INSERT")
+    match ins_r
+    when .ok(st)
+      defer st.finalize()
+      blob1: Array[U8] = [0x00, 0x41, 0xFF, 0x89, 0x00, 0x7E]
+      t.assert(result.is_ok(st.bind_text(1, "alpha")), "bind_text 1")
+      t.assert(result.is_ok(st.bind_f64(2, 98.5)), "bind_f64 2")
+      t.assert(result.is_ok(st.bind_blob(3, blob1.as_slice)), "bind_blob 3")
+      t.assert(result.is_ok(st.bind_null(4)), "bind_null 4")
+      s1 = st.step()
+      t.assert(result.is_ok(s1), "step insert 1 ok")
+      match s1
+      when .ok(has_row)
+        t.assert(!has_row, "insert step returns false (SQLITE_DONE)")
+      when .err(_)
+      end
+      t.assert_eq(db.last_insert_rowid(), 1, "last_insert_rowid == 1")
+      t.assert_eq(db.changes().to_i64, 1, "changes == 1")
+
+      # Reuse same prepared statement via reset() + rebind
+      t.assert(result.is_ok(st.reset()), "stmt reset")
+      empty_blob = Array[U8].new()
+      t.assert(result.is_ok(st.bind_text(1, "beta")), "bind_text row 2")
+      t.assert(result.is_ok(st.bind_f64(2, -12.25)), "bind_f64 row 2")
+      t.assert(result.is_ok(st.bind_blob(3, empty_blob.as_slice)), "bind empty blob")
+      t.assert(result.is_ok(st.bind_text(4, "hello")), "bind_text 4 row 2")
+      t.assert(result.is_ok(st.step()), "step insert 2 ok")
+      t.assert_eq(db.last_insert_rowid(), 2, "last_insert_rowid == 2")
+    when .err(e)
+      t.fail("prepare INSERT err: #{e}")
+    end
+
+    # Select rows & verify column types, names, and values
+    sel_r = db.prepare("SELECT id, name, score, payload, note FROM items ORDER BY id ASC;")
+    t.assert(result.is_ok(sel_r), "prepare SELECT")
+    match sel_r
+    when .ok(q)
+      defer q.finalize()
+      t.assert_eq(q.col_count().to_i64, 5, "col_count == 5")
+      t.assert_eq_str(q.col_name(0), "id", "col 0 name")
+      t.assert_eq_str(q.col_name(1), "name", "col 1 name")
+
+      # Row 1
+      r1 = q.step()
+      t.assert(result.is_ok(r1), "select row 1 step")
+      match r1
+      when .ok(has_row)
+        t.assert(has_row, "row 1 present")
+        t.assert_eq(q.col_type(0).to_i64, sqlite.sqlite_integer.to_i64, "row 1 id type")
+        t.assert_eq(q.col_type(1).to_i64, sqlite.sqlite_text.to_i64, "row 1 name type")
+        t.assert_eq(q.col_type(2).to_i64, sqlite.sqlite_float.to_i64, "row 1 score type")
+        t.assert_eq(q.col_type(3).to_i64, sqlite.sqlite_blob.to_i64, "row 1 payload type")
+        t.assert_eq(q.col_type(4).to_i64, sqlite.sqlite_null.to_i64, "row 1 note NULL type")
+        t.assert(q.col_is_null(4), "row 1 note col_is_null")
+
+        t.assert_eq(q.col_i64(0), 1, "row 1 id == 1")
+        t.assert_eq_str(q.col_text(1), "alpha", "row 1 name == alpha")
+        t.assert((q.col_f64(2) - 98.5).fabs() < 0.0001, "row 1 score == 98.5")
+        got_b = q.col_blob(3)
+        t.assert_eq(got_b.len.to_i64, 6, "row 1 blob len == 6")
+        t.assert_eq(got_b[0].to_i64, 0x00, "row 1 blob[0] NUL")
+        t.assert_eq(got_b[2].to_i64, 0xFF, "row 1 blob[2] 0xFF")
+        t.assert_eq(got_b[4].to_i64, 0x00, "row 1 blob[4] NUL")
+      when .err(e)
+        t.fail("row 1 step err: #{e}")
+      end
+
+      # Row 2
+      r2 = q.step()
+      match r2
+      when .ok(has_row)
+        t.assert(has_row, "row 2 present")
+        t.assert_eq(q.col_i64(0), 2, "row 2 id == 2")
+        t.assert_eq_str(q.col_text(1), "beta", "row 2 name == beta")
+        t.assert((q.col_f64(2) + 12.25).fabs() < 0.0001, "row 2 score == -12.25")
+        t.assert_eq(q.col_type(3).to_i64, sqlite.sqlite_blob.to_i64, "row 2 empty blob keeps BLOB type")
+        t.assert_eq(q.col_blob(3).len.to_i64, 0, "row 2 empty blob len == 0")
+        t.assert(!q.col_is_null(4), "row 2 note not null")
+        t.assert_eq_str(q.col_text(4), "hello", "row 2 note == hello")
+      when .err(e)
+        t.fail("row 2 step err: #{e}")
+      end
+
+      # End of rows
+      r3 = q.step()
+      match r3
+      when .ok(has_row)
+        t.assert(!has_row, "no row 3")
+      when .err(e)
+        t.fail("row 3 step err: #{e}")
+      end
+    when .err(e)
+      t.fail("prepare SELECT err: #{e}")
+    end
+  when .err(e)
+    t.fail("sqlite.open err: #{e}")
+  end
+end
+
+def test_sqlite_transactions_rollback_vs_commit() -> Void
+  match sqlite.open(":memory:")
+  when .ok(db)
+    defer db.close()
+    t.assert(result.is_ok(db.exec("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER);")), "create acct")
+    t.assert(result.is_ok(db.exec("INSERT INTO acct (id, bal) VALUES (1, 100);")), "seed acct")
+
+    # Transaction rollback discards changes
+    t.assert(result.is_ok(db.begin()), "begin tx1")
+    t.assert(result.is_ok(db.exec("UPDATE acct SET bal = 500 WHERE id = 1;")), "update inside tx1")
+    t.assert(result.is_ok(db.rollback()), "rollback tx1")
+
+    match db.prepare("SELECT bal FROM acct WHERE id = 1;")
+    when .ok(st)
+      defer st.finalize()
+      match st.step()
+      when .ok(has_row)
+        t.assert(has_row, "row exists after rollback")
+        t.assert_eq(st.col_i64(0), 100, "balance reverted to 100 after rollback")
+      when .err(e)
+        t.fail("select after rollback err: #{e}")
+      end
+    when .err(e)
+      t.fail("prepare after rollback err: #{e}")
+    end
+
+    # Transaction commit persists changes
+    t.assert(result.is_ok(db.begin()), "begin tx2")
+    t.assert(result.is_ok(db.exec("UPDATE acct SET bal = 250 WHERE id = 1;")), "update inside tx2")
+    t.assert(result.is_ok(db.commit()), "commit tx2")
+
+    match db.prepare("SELECT bal FROM acct WHERE id = 1;")
+    when .ok(st2)
+      defer st2.finalize()
+      match st2.step()
+      when .ok(has_row)
+        t.assert(has_row, "row exists after commit")
+        t.assert_eq(st2.col_i64(0), 250, "balance updated to 250 after commit")
+      when .err(e)
+        t.fail("select after commit err: #{e}")
+      end
+    when .err(e)
+      t.fail("prepare after commit err: #{e}")
+    end
+  when .err(e)
+    t.fail("sqlite.open err: #{e}")
+  end
+end
+
+def test_sqlite_i64_clear_bindings_and_closed_guards() -> Void
+  # Missing file opened read-only returns Result.err
+  t.assert(result.is_err(sqlite.open_flags("/nonexistent_dir_xyz/nope.sqlite", sqlite.sqlite_open_readonly)), "open_flags readonly missing file returns err")
+
+  match sqlite.open(":memory:")
+  when .ok(db)
+    t.assert(result.is_ok(db.exec("CREATE TABLE nums (v INTEGER);")), "create nums")
+    match db.prepare("INSERT INTO nums (v) VALUES (?1);")
+    when .ok(ins)
+      big_neg: I64 = -9000000000123
+      big_pos: I64 = 9000000000456
+      t.assert(result.is_ok(ins.bind_i64(1, big_neg)), "bind_i64 negative 64-bit")
+      t.assert(result.is_ok(ins.step()), "step big_neg")
+      t.assert(result.is_ok(ins.reset()), "reset ins")
+      t.assert(result.is_ok(ins.clear_bindings()), "clear_bindings resets ?1 to NULL")
+      t.assert(result.is_ok(ins.step()), "step cleared NULL")
+      t.assert(result.is_ok(ins.reset()), "reset ins 2")
+      t.assert(result.is_ok(ins.bind_i64(1, big_pos)), "bind_i64 positive 64-bit")
+      t.assert(result.is_ok(ins.step()), "step big_pos")
+      ins.finalize()
+      t.assert(result.is_err(ins.step()), "finalized stmt step returns err")
+    when .err(e)
+      t.fail("prepare nums err: #{e}")
+    end
+
+    match db.prepare("SELECT v FROM nums ORDER BY rowid ASC;")
+    when .ok(q)
+      defer q.finalize()
+      _ = q.step()
+      t.assert_eq(q.col_i64(0), -9000000000123, "col_i64 negative 64-bit")
+      _ = q.step()
+      t.assert(q.col_is_null(0), "clear_bindings stored NULL")
+      _ = q.step()
+      t.assert_eq(q.col_i64(0), 9000000000456, "col_i64 positive 64-bit")
+    when .err(e)
+      t.fail("select nums err: #{e}")
+    end
+
+    db.close()
+    t.assert(!db.is_open(), "db closed")
+    t.assert(result.is_err(db.exec("SELECT 1;")), "closed db exec returns err")
+  when .err(e)
+    t.fail("open err: #{e}")
+  end
+end

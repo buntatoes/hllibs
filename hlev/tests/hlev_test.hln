@@ -1,0 +1,396 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit and integration tests for hlev.
+
+import "std/test" as t
+import "std/thread" as thread
+import "types"
+import "os"
+import "core"
+import "h_api"
+
+@[repr(C)]
+struct CloseState
+  fired: I32
+  tag: I32
+end
+
+class TestState
+  rep_hits: I64
+  woke: I64
+  done: Bool
+  sent_req: Bool
+  got_len: I64
+  src_port: U16
+  peer: TcpStream?
+  peer_poll: PollHandle?
+
+  def initialize()
+    @rep_hits = 0
+    @woke = 0
+    @done = false
+    @sent_req = false
+    @got_len = 0
+    @src_port = 0
+    @peer = nil
+    @peer_poll = nil
+  end
+end
+
+@[nogc]
+def close_state_cb(_h: Ptr[Void]?, ud: Ptr[Void]?) -> Void
+  if ud != nil
+    p: Ptr[Void] = ud
+    st = p.as_ptr[CloseState]()
+    st.fired += 1
+  end
+end
+
+@[nogc]
+def close_inside_timer_cb(h: Ptr[Void]?, ud: Ptr[Void]?) -> Void
+  if h != nil
+    p: Ptr[Void] = h
+    tp = p.as_ptr[HlevTimer]()
+    core_timer_close(tp, &close_state_cb)
+  end
+  _ = ud
+end
+
+def test_timers_order_repeat_and_deferred_close() -> Void
+  lp_opt = open_loop()
+  t.assert(lp_opt != nil, "open_loop returns loop")
+  if lp_opt == nil
+    return
+  end
+  lp: EventLoop = lp_opt
+
+  t1_opt = lp.timer()
+  t2_opt = lp.timer()
+  t3_opt = lp.timer()
+  t.assert(t1_opt != nil and t2_opt != nil and t3_opt != nil, "timers created")
+  if t1_opt == nil or t2_opt == nil or t3_opt == nil
+    return
+  end
+  t1: Timer = t1_opt
+  t2: Timer = t2_opt
+  t3: Timer = t3_opt
+
+  order = Array[I64].new()
+  st = TestState.new()
+
+  _ = t1.start(20, 0, fn() -> Void do
+    order.push(2)
+  end)
+  _ = t2.start(5, 0, fn() -> Void do
+    order.push(1)
+  end)
+  _ = t3.start(4, 4, fn() -> Void do
+    st.rep_hits += 1
+    if st.rep_hits >= 3
+      _ = t3.stop()
+    end
+  end)
+
+  rc = lp.run_default()
+  t.assert_eq_i64(rc.to_i64, 0, "run_default drains all timers cleanly")
+  t.assert_eq_i64(order.len.to_i64, 2, "two one-shot timers fired")
+  t.assert_eq_i64(order[0], 1, "5ms timer fired first")
+  t.assert_eq_i64(order[1], 2, "20ms timer fired second")
+  t.assert_eq_i64(st.rep_hits, 3, "repeating timer fired 3 times before stop")
+
+  # Test busy guard before destroying timers, then close via core close queue.
+  cs = CloseState.new(0, 7)
+  raw_t = core_timer_new(lp.raw_ptr())
+  t.assert(raw_t != nil, "raw timer allocated")
+  _ = core_timer_start(raw_t, &close_inside_timer_cb, (&cs).as_ptr[Void](), 1, 0)
+  t.assert_eq_i64(lp.close().to_i64, types.hlev_err_busy.to_i64, "loop close returns busy while active")
+
+  _ = lp.run_default()
+  t.assert_eq_i64(cs.fired.to_i64, 1, "deferred close_cb executed inside tick")
+
+  core_timer_free(raw_t)
+  t1.destroy()
+  t2.destroy()
+  t3.destroy()
+  t.assert_eq_i64(lp.close().to_i64, types.hlev_ok.to_i64, "loop closes cleanly after cleanup")
+end
+
+def test_hooks_run_modes_and_unref() -> Void
+  lp_opt = open_loop()
+  t.assert(lp_opt != nil, "open_loop succeeds")
+  if lp_opt == nil
+    return
+  end
+  lp: EventLoop = lp_opt
+
+  prep_opt = lp.prepare()
+  idle_opt = lp.idle()
+  chk_opt = lp.check()
+  tm_opt = lp.timer()
+  if prep_opt == nil or idle_opt == nil or chk_opt == nil or tm_opt == nil
+    t.assert(false, "handle allocation failed")
+    return
+  end
+  prep: HookHandle = prep_opt
+  idle: HookHandle = idle_opt
+  chk: HookHandle = chk_opt
+  tm: Timer = tm_opt
+
+  seq = Array[I64].new()
+  _ = prep.start(fn() -> Void do
+    seq.push(10)
+  end)
+  _ = idle.start(fn() -> Void do
+    seq.push(20)
+  end)
+  _ = chk.start(fn() -> Void do
+    seq.push(30)
+    if seq.len >= 6
+      lp.stop()
+    end
+  end)
+
+  # run_nowait runs exactly one iteration and stops.
+  alive = lp.run_nowait()
+  t.assert_eq_i64(alive.to_i64, 1, "run_nowait returns 1 while handles active")
+  t.assert_eq_i64(seq.len.to_i64, 3, "idle + prepare + check ran once")
+  t.assert_eq_i64(seq[0], 20, "idle runs first")
+  t.assert_eq_i64(seq[1], 10, "prepare runs second")
+  t.assert_eq_i64(seq[2], 30, "check runs third")
+
+  # run_default stops when lp.stop() is called in check hook.
+  _ = lp.run_default()
+  t.assert_eq_i64(seq.len.to_i64, 6, "second tick triggered lp.stop()")
+
+  _ = prep.stop()
+  _ = idle.stop()
+  _ = chk.stop()
+
+  # Unreferenced long timer does not keep loop alive.
+  _ = tm.start(5000, 0, fn() -> Void do
+  end)
+  tm.unref()
+  t.assert(!lp.is_alive(), "loop not alive when only unref timer exists")
+  t.assert_eq_i64(lp.run_default().to_i64, 0, "run_default exits immediately for unref handle")
+
+  tm.destroy()
+  prep.destroy()
+  idle.destroy()
+  chk.destroy()
+  t.assert_eq_i64(lp.close().to_i64, types.hlev_ok.to_i64, "loop close succeeds")
+end
+
+def test_async_cross_thread_wakeup() -> Void
+  lp_opt = open_loop()
+  t.assert(lp_opt != nil, "open_loop succeeds")
+  if lp_opt == nil
+    return
+  end
+  lp: EventLoop = lp_opt
+
+  st = TestState.new()
+  aw_opt = lp.async_wake(fn() -> Void do
+    st.woke += 1
+    lp.stop()
+  end)
+  t.assert(aw_opt != nil, "async handle created")
+  if aw_opt == nil
+    return
+  end
+  aw: AsyncHandle = aw_opt
+  raw_a = aw.raw_ptr()
+
+  worker = thread.spawn(fn() -> Void do
+    hlev_os_sleep_ms(15)
+    rc = core_async_send(raw_a)
+    _ = rc
+  end)
+
+  _ = lp.run_default()
+  t.assert(worker.join(), "worker thread joined")
+  t.assert_eq_i64(st.woke, 1, "async wakeup callback invoked once")
+
+  aw.destroy()
+  t.assert_eq_i64(lp.close().to_i64, types.hlev_ok.to_i64, "loop closes after async destroy")
+end
+
+def test_tcp_loopback_async_echo() -> Void
+  lp_opt = open_loop()
+  t.assert(lp_opt != nil, "open_loop succeeds")
+  if lp_opt == nil
+    return
+  end
+  lp: EventLoop = lp_opt
+
+  srv_opt = tcp_listen("127.0.0.1", 0, 16)
+  t.assert(srv_opt != nil, "tcp_listen bound ephemeral loopback port")
+  if srv_opt == nil
+    return
+  end
+  srv: TcpListener = srv_opt
+  port = srv.local_port()
+  t.assert(port > 0, "ephemeral TCP port non-zero")
+
+  cli_opt = tcp_connect("127.0.0.1", port)
+  t.assert(cli_opt != nil, "tcp_connect initiated")
+  if cli_opt == nil
+    srv.close()
+    return
+  end
+  cli: TcpStream = cli_opt
+
+  srv_poll_opt = lp.poll(srv.fd())
+  cli_poll_opt = lp.poll(cli.fd())
+  guard_opt = lp.timer()
+  if srv_poll_opt == nil or cli_poll_opt == nil or guard_opt == nil
+    t.assert(false, "poll or timer alloc failed")
+    return
+  end
+  srv_poll: PollHandle = srv_poll_opt
+  cli_poll: PollHandle = cli_poll_opt
+  guard: Timer = guard_opt
+
+  server_got = Array[U8].new()
+  client_got = Array[U8].new()
+  st = TestState.new()
+
+  # Fail-safe timeout guard so a bug never hangs CI.
+  _ = guard.start(2000, 0, fn() -> Void do
+    lp.stop()
+  end)
+
+  _ = srv_poll.start(types.hlev_readable, fn(_st: I32, _ev: I32) -> Void do
+    acc_opt = srv.accept()
+    if acc_opt != nil
+      st.peer = acc_opt
+      peer: TcpStream = acc_opt
+      pp_opt = lp.poll(peer.fd())
+      if pp_opt != nil
+        st.peer_poll = pp_opt
+        pp: PollHandle = pp_opt
+        _ = pp.start(types.hlev_readable, fn(_pst: I32, _pev: I32) -> Void do
+          with_arena(256) do |a|
+            buf = a.alloc_slice[U8](128)
+            nr = peer.read_slice(buf)
+            if nr > 0
+              k: I64 = 0
+              while k < nr
+                server_got.push(buf[k.to_usize])
+                k += 1
+              end
+              _ = peer.write_str("pong")
+              _ = pp.stop()
+              _ = srv_poll.stop()
+            end
+          end
+        end)
+      end
+    end
+  end)
+
+  _ = cli_poll.start(types.hlev_writable | types.hlev_readable, fn(_st: I32, ev: I32) -> Void do
+    if !st.sent_req and (ev & types.hlev_writable) != 0
+      if cli.connect_status() == types.hlev_ok
+        wn = cli.write_str("ping")
+        if wn == 4
+          st.sent_req = true
+          _ = cli_poll.start(types.hlev_readable, fn(_st2: I32, _ev2: I32) -> Void do
+            with_arena(256) do |a|
+              buf = a.alloc_slice[U8](128)
+              nr = cli.read_slice(buf)
+              if nr > 0
+                k: I64 = 0
+                while k < nr
+                  client_got.push(buf[k.to_usize])
+                  k += 1
+                end
+                st.done = true
+                _ = cli_poll.stop()
+                _ = guard.stop()
+              end
+            end
+          end)
+        end
+      end
+    end
+  end)
+
+  _ = lp.run_default()
+  t.assert(st.done, "TCP loopback ping-pong completed")
+  t.assert_eq_i64(server_got.len.to_i64, 4, "server received 4 bytes")
+  t.assert_eq_i64(client_got.len.to_i64, 4, "client received 4 bytes")
+  t.assert_eq_i64(server_got[0].to_i64, 112, "server 'p'")
+  t.assert_eq_i64(client_got[0].to_i64, 112, "client 'p'")
+  t.assert_eq_i64(client_got[1].to_i64, 111, "client 'o'")
+
+  pp_opt2 = st.peer_poll
+  if pp_opt2 != nil
+    pp_clean: PollHandle = pp_opt2
+    pp_clean.destroy()
+  end
+  peer_opt2 = st.peer
+  if peer_opt2 != nil
+    peer_clean: TcpStream = peer_opt2
+    peer_clean.close()
+  end
+  cli_poll.destroy()
+  srv_poll.destroy()
+  guard.destroy()
+  cli.close()
+  srv.close()
+  t.assert_eq_i64(lp.close().to_i64, types.hlev_ok.to_i64, "TCP test loop closed cleanly")
+end
+
+def test_udp_loopback_poll() -> Void
+  lp_opt = open_loop()
+  t.assert(lp_opt != nil, "open_loop succeeds")
+  if lp_opt == nil
+    return
+  end
+  lp: EventLoop = lp_opt
+
+  rx_opt = udp_bind("127.0.0.1", 0)
+  tx_opt = udp_bind("127.0.0.1", 0)
+  if rx_opt == nil or tx_opt == nil
+    t.assert(false, "udp_bind failed")
+    return
+  end
+  rx: UdpSocket = rx_opt
+  tx: UdpSocket = tx_opt
+  rx_port = rx.local_port()
+  t.assert(rx_port > 0, "ephemeral UDP port non-zero")
+
+  rx_poll_opt = lp.poll(rx.fd())
+  if rx_poll_opt == nil
+    t.assert(false, "udp poll alloc failed")
+    return
+  end
+  rx_poll: PollHandle = rx_poll_opt
+
+  st = TestState.new()
+  _ = rx_poll.start(types.hlev_readable, fn(_st: I32, _ev: I32) -> Void do
+    sp: U16 = 0
+    with_arena(128) do |a|
+      buf = a.alloc_slice[U8](64)
+      n = rx.recv_slice(buf, &sp)
+      if n > 0
+        st.got_len = n
+        st.src_port = sp
+        _ = rx_poll.stop()
+      end
+    end
+  end)
+
+  wn = tx.send_str("127.0.0.1", rx_port, "udp-ok")
+  t.assert_eq_i64(wn, 6, "udp sent 6 bytes")
+
+  _ = lp.run_default()
+  t.assert_eq_i64(st.got_len, 6, "udp poll received 6 bytes")
+  t.assert_eq_i64(st.src_port.to_i64, tx.local_port().to_i64, "udp peer port matched")
+
+  rx_poll.destroy()
+  rx.close()
+  tx.close()
+  t.assert_eq_i64(lp.close().to_i64, types.hlev_ok.to_i64, "UDP test loop closed cleanly")
+end

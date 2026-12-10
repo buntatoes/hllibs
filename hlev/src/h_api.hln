@@ -1,0 +1,499 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Ergonomic H wrapper API over hlev's @[nogc] event loop core.
+
+import "types"
+import "os"
+import "core"
+
+extern "C" def hlev_gc_alloc_raw(sz: Usize) -> Ptr[Void] = "hl_gc_alloc"
+
+@[repr(C)]
+struct HlevRawClosure
+  fn_ptr: Ptr[Void]
+  env_ptr: Ptr[Void]?
+end
+
+@[repr(C)]
+struct HlevVoidSlot
+  fn_val: Fn() -> Void
+end
+
+@[repr(C)]
+struct HlevPollSlot
+  fn_val: Fn(I32, I32) -> Void
+end
+
+@[nogc]
+def hlev_void_trampoline(_handle: Ptr[Void]?, ud: Ptr[Void]?) -> Void
+  if ud == nil
+    return
+  end
+  raw: Ptr[Void] = ud
+  pair = raw.as_ptr[HlevRawClosure]()
+  callee = pair.fn_ptr.as_fn[@[nogc] Fn(Ptr[Void]?) -> Void]()
+  callee(pair.env_ptr)
+end
+
+@[nogc]
+def hlev_poll_trampoline(_handle: Ptr[Void]?, status: I32, events: I32, ud: Ptr[Void]?) -> Void
+  if ud == nil
+    return
+  end
+  raw: Ptr[Void] = ud
+  pair = raw.as_ptr[HlevRawClosure]()
+  callee = pair.fn_ptr.as_fn[@[nogc] Fn(Ptr[Void]?, I32, I32) -> Void]()
+  callee(pair.env_ptr, status, events)
+end
+
+def alloc_void_slot(cb: Fn() -> Void) -> Ptr[Void]
+  p = hlev_gc_alloc_raw(16)
+  slot = p.as_ptr[HlevVoidSlot]()
+  slot.fn_val = cb
+  p
+end
+
+def alloc_poll_slot(cb: Fn(I32, I32) -> Void) -> Ptr[Void]
+  p = hlev_gc_alloc_raw(16)
+  slot = p.as_ptr[HlevPollSlot]()
+  slot.fn_val = cb
+  p
+end
+
+class EventLoop
+  raw: Ptr[HlevLoop]?
+  slots: Array[Ptr[Void]]
+
+  def initialize(@raw: Ptr[HlevLoop]?)
+    @slots = Array[Ptr[Void]].new()
+  end
+
+  def raw_ptr() -> Ptr[HlevLoop]?
+    @raw
+  end
+
+  def track_slot(slot: Ptr[Void]) -> Void
+    @slots.push(slot)
+  end
+
+  def untrack_slot(slot: Ptr[Void]?) -> Void
+    if slot == nil
+      return
+    end
+    target: Ptr[Void] = slot
+    i: Usize = 0
+    while i < @slots.len
+      if @slots[i] == target
+        last = @slots.len - 1
+        @slots[i] = @slots[last]
+        _ = @slots.pop()
+        return
+      end
+      i += 1
+    end
+  end
+
+  def run(mode: HlevRunMode) -> I32
+    core_loop_run(@raw, mode.to_i32)
+  end
+
+  def run_default() -> I32
+    core_loop_run(@raw, HlevRunMode.default_mode.to_i32)
+  end
+
+  def run_once() -> I32
+    core_loop_run(@raw, HlevRunMode.once.to_i32)
+  end
+
+  def run_nowait() -> I32
+    core_loop_run(@raw, HlevRunMode.nowait.to_i32)
+  end
+
+  def stop() -> Void
+    core_loop_stop(@raw)
+  end
+
+  def now_ms() -> U64
+    core_loop_now(@raw)
+  end
+
+  def update_time() -> Void
+    core_loop_update_time(@raw)
+  end
+
+  def is_alive() -> Bool
+    core_loop_is_alive(@raw)
+  end
+
+  def timer() -> Timer?
+    t = core_timer_new(@raw)
+    if t == nil
+      return nil
+    end
+    Timer.new(t, self)
+  end
+
+  def async_wake(cb: Fn() -> Void) -> AsyncHandle?
+    slot = alloc_void_slot(cb)
+    a = core_async_new(@raw, &hlev_void_trampoline, slot)
+    if a == nil
+      return nil
+    end
+    self.track_slot(slot)
+    AsyncHandle.new(a, slot, self)
+  end
+
+  def poll(fd: I64) -> PollHandle?
+    p = core_poll_new(@raw, fd)
+    if p == nil
+      return nil
+    end
+    PollHandle.new(p, self)
+  end
+
+  def idle() -> HookHandle?
+    h = core_hook_new(@raw, HlevHandleKind.idle.to_i32)
+    if h == nil
+      return nil
+    end
+    HookHandle.new(h, self)
+  end
+
+  def prepare() -> HookHandle?
+    h = core_hook_new(@raw, HlevHandleKind.prepare.to_i32)
+    if h == nil
+      return nil
+    end
+    HookHandle.new(h, self)
+  end
+
+  def check() -> HookHandle?
+    h = core_hook_new(@raw, HlevHandleKind.check.to_i32)
+    if h == nil
+      return nil
+    end
+    HookHandle.new(h, self)
+  end
+
+  def close() -> I32
+    raw = @raw
+    if raw == nil
+      return types.hlev_ok
+    end
+    lp: Ptr[HlevLoop] = raw
+    rc = core_loop_close(lp)
+    if rc == types.hlev_ok
+      hlev_os_free(lp.as_ptr[Void]())
+      @raw = nil
+      @slots = Array[Ptr[Void]].new()
+    end
+    rc
+  end
+end
+
+class Timer
+  raw: Ptr[HlevTimer]?
+  slot: Ptr[Void]?
+  loop_ref: EventLoop
+
+  def initialize(@raw: Ptr[HlevTimer]?, @loop_ref: EventLoop)
+    @slot = nil
+  end
+
+  def start(timeout_ms: U64, repeat_ms: U64, cb: Fn() -> Void) -> I32
+    if @raw == nil
+      return types.hlev_err_closed
+    end
+    s = alloc_void_slot(cb)
+    @loop_ref.untrack_slot(@slot)
+    @slot = s
+    @loop_ref.track_slot(s)
+    core_timer_start(@raw, &hlev_void_trampoline, s, timeout_ms, repeat_ms)
+  end
+
+  def stop() -> I32
+    core_timer_stop(@raw)
+  end
+
+  def again() -> I32
+    core_timer_again(@raw)
+  end
+
+  def ref() -> Void
+    core_timer_ref(@raw)
+  end
+
+  def unref() -> Void
+    core_timer_unref(@raw)
+  end
+
+  def destroy() -> Void
+    @loop_ref.untrack_slot(@slot)
+    @slot = nil
+    if @raw != nil
+      core_timer_free(@raw)
+      @raw = nil
+    end
+  end
+end
+
+class AsyncHandle
+  raw: Ptr[HlevAsync]?
+  slot: Ptr[Void]?
+  loop_ref: EventLoop
+
+  def initialize(@raw: Ptr[HlevAsync]?, @slot: Ptr[Void]?, @loop_ref: EventLoop)
+  end
+
+  def send() -> I32
+    core_async_send(@raw)
+  end
+
+  def raw_ptr() -> Ptr[HlevAsync]?
+    @raw
+  end
+
+  def ref() -> Void
+    core_async_ref(@raw)
+  end
+
+  def unref() -> Void
+    core_async_unref(@raw)
+  end
+
+  def destroy() -> Void
+    @loop_ref.untrack_slot(@slot)
+    @slot = nil
+    if @raw != nil
+      core_async_free(@raw)
+      @raw = nil
+    end
+  end
+end
+
+class PollHandle
+  raw: Ptr[HlevPoll]?
+  slot: Ptr[Void]?
+  loop_ref: EventLoop
+
+  def initialize(@raw: Ptr[HlevPoll]?, @loop_ref: EventLoop)
+    @slot = nil
+  end
+
+  def start(events: I32, cb: Fn(I32, I32) -> Void) -> I32
+    if @raw == nil
+      return types.hlev_err_closed
+    end
+    s = alloc_poll_slot(cb)
+    @loop_ref.untrack_slot(@slot)
+    @slot = s
+    @loop_ref.track_slot(s)
+    core_poll_start(@raw, events, &hlev_poll_trampoline, s)
+  end
+
+  def stop() -> I32
+    core_poll_stop(@raw)
+  end
+
+  def ref() -> Void
+    core_poll_ref(@raw)
+  end
+
+  def unref() -> Void
+    core_poll_unref(@raw)
+  end
+
+  def destroy() -> Void
+    @loop_ref.untrack_slot(@slot)
+    @slot = nil
+    if @raw != nil
+      core_poll_free(@raw)
+      @raw = nil
+    end
+  end
+end
+
+class HookHandle
+  raw: Ptr[HlevHook]?
+  slot: Ptr[Void]?
+  loop_ref: EventLoop
+
+  def initialize(@raw: Ptr[HlevHook]?, @loop_ref: EventLoop)
+    @slot = nil
+  end
+
+  def start(cb: Fn() -> Void) -> I32
+    if @raw == nil
+      return types.hlev_err_closed
+    end
+    s = alloc_void_slot(cb)
+    @loop_ref.untrack_slot(@slot)
+    @slot = s
+    @loop_ref.track_slot(s)
+    core_hook_start(@raw, &hlev_void_trampoline, s)
+  end
+
+  def stop() -> I32
+    core_hook_stop(@raw)
+  end
+
+  def ref() -> Void
+    core_hook_ref(@raw)
+  end
+
+  def unref() -> Void
+    core_hook_unref(@raw)
+  end
+
+  def destroy() -> Void
+    @loop_ref.untrack_slot(@slot)
+    @slot = nil
+    if @raw != nil
+      core_hook_free(@raw)
+      @raw = nil
+    end
+  end
+end
+
+class TcpStream
+  sock_fd: I64
+
+  def initialize(@sock_fd: I64)
+  end
+
+  def fd() -> I64
+    @sock_fd
+  end
+
+  def connect_status() -> I32
+    hlev_os_tcp_connect_status(@sock_fd)
+  end
+
+  def read_slice(buf: Slice[U8]) -> I64
+    if @sock_fd < 0 or buf.len == 0
+      return types.hlev_err_inval.to_i64
+    end
+    hlev_os_sock_read(@sock_fd, buf.ptr, buf.len)
+  end
+
+  def write_slice(data: Slice[U8]) -> I64
+    if @sock_fd < 0 or data.len == 0
+      return types.hlev_err_inval.to_i64
+    end
+    hlev_os_sock_write(@sock_fd, data.ptr, data.len)
+  end
+
+  def write_str(data: String) -> I64
+    if @sock_fd < 0 or data.len == 0
+      return types.hlev_err_inval.to_i64
+    end
+    hlev_os_sock_write(@sock_fd, data.cstr, data.len)
+  end
+
+  def close() -> Void
+    if @sock_fd >= 0
+      hlev_os_sock_close(@sock_fd)
+      @sock_fd = types.hlev_invalid_fd
+    end
+  end
+end
+
+class TcpListener
+  sock_fd: I64
+
+  def initialize(@sock_fd: I64)
+  end
+
+  def fd() -> I64
+    @sock_fd
+  end
+
+  def local_port() -> U16
+    hlev_os_sock_local_port(@sock_fd)
+  end
+
+  def accept() -> TcpStream?
+    cfd = hlev_os_tcp_accept(@sock_fd)
+    if cfd < 0
+      return nil
+    end
+    TcpStream.new(cfd)
+  end
+
+  def close() -> Void
+    if @sock_fd >= 0
+      hlev_os_sock_close(@sock_fd)
+      @sock_fd = types.hlev_invalid_fd
+    end
+  end
+end
+
+class UdpSocket
+  sock_fd: I64
+
+  def initialize(@sock_fd: I64)
+  end
+
+  def fd() -> I64
+    @sock_fd
+  end
+
+  def local_port() -> U16
+    hlev_os_sock_local_port(@sock_fd)
+  end
+
+  def send_str(ip: String, port: U16, data: String) -> I64
+    if @sock_fd < 0 or data.len == 0
+      return types.hlev_err_inval.to_i64
+    end
+    hlev_os_udp_send(@sock_fd, ip.cstr, port, data.cstr, data.len)
+  end
+
+  def recv_slice(buf: Slice[U8], out_port: Ptr[U16]?) -> I64
+    if @sock_fd < 0 or buf.len == 0
+      return types.hlev_err_inval.to_i64
+    end
+    hlev_os_udp_recv(@sock_fd, buf.ptr, buf.len, out_port)
+  end
+
+  def close() -> Void
+    if @sock_fd >= 0
+      hlev_os_sock_close(@sock_fd)
+      @sock_fd = types.hlev_invalid_fd
+    end
+  end
+end
+
+def open_loop() -> EventLoop?
+  lp = core_loop_new()
+  if lp == nil
+    return nil
+  end
+  EventLoop.new(lp)
+end
+
+def tcp_listen(ip: String, port: U16, backlog: I32) -> TcpListener?
+  fd = hlev_os_tcp_listen(ip.cstr, port, backlog)
+  if fd < 0
+    return nil
+  end
+  TcpListener.new(fd)
+end
+
+def tcp_connect(ip: String, port: U16) -> TcpStream?
+  in_prog: I32 = 0
+  fd = hlev_os_tcp_connect(ip.cstr, port, &in_prog)
+  if fd < 0
+    return nil
+  end
+  TcpStream.new(fd)
+end
+
+def udp_bind(ip: String, port: U16) -> UdpSocket?
+  fd = hlev_os_udp_bind(ip.cstr, port)
+  if fd < 0
+    return nil
+  end
+  UdpSocket.new(fd)
+end

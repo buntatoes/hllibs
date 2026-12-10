@@ -1,0 +1,577 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Low-level @[nogc] Vulkan hardware probe and WSI quirk classification for
+# NVIDIA (proprietary GTX 1000+ Pascal/Turing/Ada/Blackwell & Mesa NVK),
+# Intel (Mesa ANV Gen9.5/Gen11/Gen12 Xe/Arc/Xe2/Xe3), AMD (RADV/AMDVLK),
+# and software CPU fallback.
+
+extern "C" def vk_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[U8]? = "dlopen"
+extern "C" def vk_dlsym(handle: Ptr[U8], symbol: Ptr[U8]) -> Ptr[U8]? = "dlsym"
+extern "C" def vk_dlclose(handle: Ptr[U8]) -> I32 = "dlclose"
+extern "C" def vk_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def vk_free(ptr: Ptr[U8]?) -> Void = "free"
+
+const vk_rtld_lazy: I32 = 1
+
+# PCI vendor IDs
+const pci_vendor_amd: U32 = 0x1002
+const pci_vendor_nvidia: U32 = 0x10DE
+const pci_vendor_intel: U32 = 0x8086
+const pci_vendor_apple: U32 = 0x106B
+
+# VkDriverId constants (vulkan_core.h)
+const vk_driver_amd_open: U32 = 2
+const vk_driver_mesa_radv: U32 = 3
+const vk_driver_nvidia_prop: U32 = 4
+const vk_driver_intel_mesa: U32 = 6
+const vk_driver_mesa_llvmpipe: U32 = 13
+const vk_driver_moltenvk: U32 = 14
+const vk_driver_mesa_nvk: U32 = 24
+const vk_driver_mesa_honeykrisp: U32 = 26
+
+# VkStructureType constants
+const vk_stype_app_info: U32 = 0
+const vk_stype_inst_create: U32 = 1
+const vk_stype_phys_props2: U32 = 1000059001
+const vk_stype_driver_props: U32 = 1000196000
+
+@[repr(U32)]
+enum GpuVendor
+  unknown = 0
+  amd = 1
+  nvidia = 2
+  intel = 3
+  apple = 4
+  software = 5
+end
+
+@[repr(U32)]
+enum GpuDriver
+  unknown = 0
+  radv = 1
+  amdvlk = 2
+  nvidia_proprietary = 3
+  nvidia_nvk = 4
+  intel_anv = 5
+  moltenvk = 6
+  honeykrisp = 7
+  llvmpipe = 8
+  software_shm = 9
+end
+
+@[repr(U32)]
+enum PresentModeHint
+  fifo = 0
+  mailbox = 1
+  immediate = 2
+end
+
+struct GpuWsiQuirks
+  prefer_explicit_sync: Bool
+  recommend_xwayland_without_syncobj: Bool
+  swapchain_image_count: U32
+  preferred_present_mode: PresentModeHint
+  require_full_damage: Bool
+  supports_wayland_wsi: Bool
+  supports_xlib_wsi: Bool
+  requires_portability_subset: Bool
+end
+
+struct GpuInfo
+  vulkan_available: Bool
+  vendor: GpuVendor
+  driver: GpuDriver
+  vendor_id: U32
+  device_id: U32
+  device_type: U32
+  api_major: U32
+  api_minor: U32
+  api_patch: U32
+  device_name: StaticArray[U8, 256]
+  device_name_len: Usize
+  arch_label: StaticArray[U8, 64]
+  arch_label_len: Usize
+  quirks: GpuWsiQuirks
+end
+
+@[nogc]
+def gpu_copy_cstr_256(dst: Ptr[U8], src: Ptr[U8]) -> Usize
+  i: Usize = 0
+  while i < 255 and src[i] != 0
+    dst[i] = src[i]
+    i += 1
+  end
+  dst[i] = 0
+  i
+end
+
+@[nogc]
+def gpu_copy_cstr_64(dst: Ptr[U8], src: Ptr[U8]) -> Usize
+  i: Usize = 0
+  while i < 63 and src[i] != 0
+    dst[i] = src[i]
+    i += 1
+  end
+  dst[i] = 0
+  i
+end
+
+@[nogc]
+def gpu_cstr_eq(a: Ptr[U8], b: Ptr[U8]) -> Bool
+  i: Usize = 0
+  while true
+    ca = a[i]
+    cb = b[i]
+    if ca != cb
+      return false
+    end
+    if ca == 0
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def gpu_put_u32(buf: Ptr[U8], off: Usize, v: U32) -> Void
+  p = bitcast[Ptr[U32]](&buf[off])
+  p.* = v
+end
+
+@[nogc]
+def gpu_put_ptr(buf: Ptr[U8], off: Usize, v: Ptr[U8]?) -> Void
+  p = bitcast[Ptr[Ptr[U8]?]](&buf[off])
+  p.* = v
+end
+
+@[nogc]
+def gpu_get_u32(buf: Ptr[U8], off: Usize) -> U32
+  p = bitcast[Ptr[U32]](&buf[off])
+  p.*
+end
+
+# Deterministic GPU vendor, driver, architecture, and WSI quirk classification.
+@[nogc]
+def gpu_classify_device(
+  vendor_id: U32,
+  device_id: U32,
+  device_type: U32,
+  driver_id: U32,
+  wayland_has_syncobj: Bool
+) -> GpuInfo
+  info = GpuInfo.zero()
+  info.vendor_id = vendor_id
+  info.device_id = device_id
+  info.device_type = device_type
+
+  if device_type == 4 or driver_id == vk_driver_mesa_llvmpipe
+    info.vendor = GpuVendor.software
+    info.driver = GpuDriver.llvmpipe
+    info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "Software CPU (llvmpipe)")
+    info.quirks = GpuWsiQuirks.new(false, false, 2, PresentModeHint.fifo, true, false, false, false)
+    return info
+  end
+
+  if vendor_id == pci_vendor_apple or driver_id == vk_driver_moltenvk or driver_id == vk_driver_mesa_honeykrisp
+    info.vendor = GpuVendor.apple
+    if driver_id == vk_driver_mesa_honeykrisp
+      info.driver = GpuDriver.honeykrisp
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "Apple Silicon (Honeykrisp)")
+      info.quirks = GpuWsiQuirks.new(false, false, 3, PresentModeHint.mailbox, false, false, false, false)
+    else
+      info.driver = GpuDriver.moltenvk
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "Apple Silicon (MoltenVK)")
+      info.quirks = GpuWsiQuirks.new(false, false, 3, PresentModeHint.fifo, false, false, false, true)
+    end
+    return info
+  end
+
+  if vendor_id == pci_vendor_nvidia
+    info.vendor = GpuVendor.nvidia
+    if driver_id == vk_driver_mesa_nvk
+      info.driver = GpuDriver.nvidia_nvk
+    else
+      info.driver = GpuDriver.nvidia_proprietary
+    end
+    # Classify NVIDIA desktop/mobile generations by PCI device ID range
+    if device_id >= 0x2B00
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "NVIDIA Blackwell")
+    elsif device_id >= 0x2600
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "NVIDIA Ada Lovelace")
+    elsif device_id >= 0x2200
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "NVIDIA Ampere")
+    elsif device_id >= 0x1E00
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "NVIDIA Turing")
+    elsif device_id >= 0x1B00
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "NVIDIA Pascal")
+    else
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "NVIDIA GPU")
+    end
+
+    # NVIDIA proprietary Wayland benefits strongly from wp_linux_drm_syncobj_v1
+    # explicit sync and 3-image FIFO swapchains; without syncobj, XWayland is safer.
+    is_prop = info.driver == GpuDriver.nvidia_proprietary
+    rec_xway = is_prop and !wayland_has_syncobj
+    info.quirks = GpuWsiQuirks.new(
+      is_prop,
+      rec_xway,
+      3,
+      PresentModeHint.fifo,
+      !wayland_has_syncobj,
+      false,
+      false,
+      false
+    )
+    return info
+  end
+
+  if vendor_id == pci_vendor_intel
+    info.vendor = GpuVendor.intel
+    info.driver = GpuDriver.intel_anv
+    # Classify Intel integrated & Arc discrete GPUs (ANV)
+    if device_id >= 0xE200
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "Intel Xe2 / Battlemage")
+    elsif device_id >= 0x7D00 and device_id < 0x8000
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "Intel Meteor / Arrow Xe")
+    elsif device_id >= 0x5690 and device_id <= 0x56FF
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "Intel Arc Alchemist")
+    elsif device_id >= 0x4600 and device_id <= 0x4FFF
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "Intel Gen12 Xe")
+    elsif device_id >= 0x8A00 and device_id <= 0x9AFF
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "Intel Gen11 / Tiger Lake")
+    else
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "Intel Gen9.5+ ANV")
+    end
+    legacy_intel = device_id < 0x4600
+    info.quirks = GpuWsiQuirks.new(
+      false,
+      false,
+      3,
+      PresentModeHint.mailbox,
+      legacy_intel,
+      false,
+      false,
+      false
+    )
+    return info
+  end
+
+  if vendor_id == pci_vendor_amd
+    info.vendor = GpuVendor.amd
+    if driver_id == vk_driver_amd_open
+      info.driver = GpuDriver.amdvlk
+    else
+      info.driver = GpuDriver.radv
+    end
+    if device_id >= 0x7400
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "AMD RDNA 3 / 4")
+    elsif device_id >= 0x7300
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "AMD RDNA 1 / 2")
+    else
+      info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "AMD Radeon")
+    end
+    info.quirks = GpuWsiQuirks.new(
+      false,
+      false,
+      3,
+      PresentModeHint.mailbox,
+      false,
+      false,
+      false,
+      false
+    )
+    return info
+  end
+
+  info.vendor = GpuVendor.software
+  info.driver = GpuDriver.software_shm
+  info.arch_label_len = gpu_copy_cstr_64(&info.arch_label[0], "Software SHM")
+  info.quirks = GpuWsiQuirks.new(false, false, 2, PresentModeHint.fifo, true, false, false, false)
+  info
+end
+
+@[nogc]
+def gpu_open_vulkan_lib() -> Ptr[U8]?
+  dl = vk_dlopen("libvulkan.so.1", vk_rtld_lazy)
+  if dl != nil
+    return dl
+  end
+  # macOS / Apple Silicon Vulkan loader & MoltenVK fallbacks
+  dl2 = vk_dlopen("libvulkan.1.dylib", vk_rtld_lazy)
+  if dl2 != nil
+    return dl2
+  end
+  dl3 = vk_dlopen("/opt/homebrew/lib/libvulkan.1.dylib", vk_rtld_lazy)
+  if dl3 != nil
+    return dl3
+  end
+  vk_dlopen("libMoltenVK.dylib", vk_rtld_lazy)
+end
+
+@[nogc]
+def gpu_probe_system(wayland_has_syncobj: Bool) -> GpuInfo
+  fallback = GpuInfo.zero()
+  fallback.vendor = GpuVendor.software
+  fallback.driver = GpuDriver.software_shm
+  fallback.device_name_len = gpu_copy_cstr_256(&fallback.device_name[0], "Software Framebuffer (CPU)")
+  fallback.arch_label_len = gpu_copy_cstr_64(&fallback.arch_label[0], "Software SHM")
+  fallback.quirks = GpuWsiQuirks.new(false, false, 2, PresentModeHint.fifo, true, false, false, false)
+
+  dl_opt = gpu_open_vulkan_lib()
+  if dl_opt == nil
+    return fallback
+  end
+  dl: Ptr[U8] = dl_opt
+
+  gipa_opt = vk_dlsym(dl, "vkGetInstanceProcAddr")
+  if gipa_opt == nil
+    _ = vk_dlclose(dl)
+    return fallback
+  end
+  get_proc = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U8]) -> Ptr[U8]?](gipa_opt)
+
+  # Probe instance extensions (Wayland WSI, Xlib WSI, Apple MoltenVK Portability Enumeration)
+  has_wl_wsi = false
+  has_xlib_wsi = false
+  has_portability_enum = false
+  enum_ext_opt = get_proc(nil, "vkEnumerateInstanceExtensionProperties")
+  if enum_ext_opt != nil
+    enum_ext = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U32], Ptr[U8]?) -> I32](enum_ext_opt)
+    ecount: U32 = 0
+    if enum_ext(nil, &ecount, nil) == 0 and ecount > 0
+      # Each VkExtensionProperties is 260 bytes (256-byte name + 4-byte specVersion)
+      ebuf_opt = vk_calloc(ecount.to_usize, 260)
+      if ebuf_opt != nil
+        ebuf: Ptr[U8] = ebuf_opt
+        if enum_ext(nil, &ecount, ebuf) == 0
+          ei: U32 = 0
+          while ei < ecount
+            ename = &ebuf[ei.to_usize * 260]
+            if gpu_cstr_eq(ename, "VK_KHR_wayland_surface")
+              has_wl_wsi = true
+            elsif gpu_cstr_eq(ename, "VK_KHR_xlib_surface")
+              has_xlib_wsi = true
+            elsif gpu_cstr_eq(ename, "VK_KHR_portability_enumeration")
+              has_portability_enum = true
+            end
+            ei += 1
+          end
+        end
+        vk_free(ebuf_opt)
+      end
+    end
+  end
+
+  create_inst_opt = get_proc(nil, "vkCreateInstance")
+  if create_inst_opt == nil
+    _ = vk_dlclose(dl)
+    return fallback
+  end
+  create_inst = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32](create_inst_opt)
+
+  # VkApplicationInfo (48 bytes): sType=0, pNext=nil, pAppName, appVer, pEngineName, engineVer, apiVersion=1.1
+  app_info = StaticArray[U8, 48].zero()
+  gpu_put_u32(&app_info[0], 0, vk_stype_app_info)
+  gpu_put_ptr(&app_info[0], 16, "hlgraphics")
+  gpu_put_u32(&app_info[0], 24, 1)
+  gpu_put_ptr(&app_info[0], 32, "hlgraphics")
+  gpu_put_u32(&app_info[0], 40, 1)
+  gpu_put_u32(&app_info[0], 44, (1 << 22) | (1 << 12))
+
+  # VkInstanceCreateInfo (64 bytes); enable portability enumeration for MoltenVK on macOS ARM64
+  inst_ci = StaticArray[U8, 64].zero()
+  port_exts = StaticArray[Ptr[U8]?, 1].zero()
+  port_exts[0] = "VK_KHR_portability_enumeration"
+  gpu_put_u32(&inst_ci[0], 0, vk_stype_inst_create)
+  if has_portability_enum
+    gpu_put_u32(&inst_ci[0], 16, 1) # VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+    gpu_put_u32(&inst_ci[0], 48, 1)
+    gpu_put_ptr(&inst_ci[0], 56, bitcast[Ptr[U8]](&port_exts[0]))
+  end
+  gpu_put_ptr(&inst_ci[0], 24, &app_info[0])
+
+  inst_opt: Ptr[U8]? = nil
+  if create_inst(&inst_ci[0], nil, &inst_opt) != 0 or inst_opt == nil
+    _ = vk_dlclose(dl)
+    return fallback
+  end
+  inst: Ptr[U8] = inst_opt
+
+  destroy_inst_opt = get_proc(inst, "vkDestroyInstance")
+  enum_phys_opt = get_proc(inst, "vkEnumeratePhysicalDevices")
+  get_props_opt = get_proc(inst, "vkGetPhysicalDeviceProperties")
+  get_props2_opt = get_proc(inst, "vkGetPhysicalDeviceProperties2")
+
+  result = fallback
+  result.quirks.supports_wayland_wsi = has_wl_wsi
+  result.quirks.supports_xlib_wsi = has_xlib_wsi
+
+  if enum_phys_opt != nil and get_props_opt != nil
+    enum_phys = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U32], Ptr[Ptr[U8]?]?) -> I32](enum_phys_opt)
+    get_props = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> Void](get_props_opt)
+
+    dcount: U32 = 0
+    if enum_phys(inst, &dcount, nil) == 0 and dcount > 0
+      max_devs: U32 = dcount
+      if max_devs > 8
+        max_devs = 8
+      end
+      devs = StaticArray[Ptr[U8]?, 8].zero()
+      if enum_phys(inst, &max_devs, &devs[0]) == 0 and max_devs > 0
+        # Pick best device: discrete (2) > integrated (1) > virtual (3) > cpu (4)
+        best_score: I32 = -1
+        best_idx: U32 = 0
+        props_buf = StaticArray[U8, 840].zero()
+        di: U32 = 0
+        while di < max_devs
+          dp_opt = devs[di.to_usize]
+          if dp_opt != nil
+            dp: Ptr[U8] = dp_opt
+            get_props(dp, &props_buf[0])
+            dtype = gpu_get_u32(&props_buf[0], 16)
+            score: I32 = 1
+            if dtype == 2
+              score = 4
+            elsif dtype == 1
+              score = 3
+            elsif dtype == 3
+              score = 2
+            end
+            if score > best_score
+              best_score = score
+              best_idx = di
+            end
+          end
+          di += 1
+        end
+
+        chosen_opt = devs[best_idx.to_usize]
+        if chosen_opt != nil
+          chosen: Ptr[U8] = chosen_opt
+          driver_id: U32 = 0
+          api_ver: U32 = 0
+          vendor_id: U32 = 0
+          device_id: U32 = 0
+          device_type: U32 = 0
+          name_buf = StaticArray[U8, 256].zero()
+
+          if get_props2_opt != nil
+            get_props2 = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> Void](get_props2_opt)
+            p2 = StaticArray[U8, 840].zero()
+            drv_p = StaticArray[U8, 536].zero()
+            gpu_put_u32(&drv_p[0], 0, vk_stype_driver_props)
+            gpu_put_u32(&p2[0], 0, vk_stype_phys_props2)
+            gpu_put_ptr(&p2[0], 8, &drv_p[0])
+            get_props2(chosen, &p2[0])
+            api_ver = gpu_get_u32(&p2[0], 16)
+            vendor_id = gpu_get_u32(&p2[0], 24)
+            device_id = gpu_get_u32(&p2[0], 28)
+            device_type = gpu_get_u32(&p2[0], 32)
+            driver_id = gpu_get_u32(&drv_p[0], 16)
+            _ = gpu_copy_cstr_256(&name_buf[0], &p2[36])
+          else
+            get_props(chosen, &props_buf[0])
+            api_ver = gpu_get_u32(&props_buf[0], 0)
+            vendor_id = gpu_get_u32(&props_buf[0], 8)
+            device_id = gpu_get_u32(&props_buf[0], 12)
+            device_type = gpu_get_u32(&props_buf[0], 16)
+            _ = gpu_copy_cstr_256(&name_buf[0], &props_buf[20])
+          end
+
+          result = gpu_classify_device(vendor_id, device_id, device_type, driver_id, wayland_has_syncobj)
+          result.vulkan_available = true
+          result.api_major = (api_ver >> 22) & 0x7F
+          result.api_minor = (api_ver >> 12) & 0x3FF
+          result.api_patch = api_ver & 0xFFF
+          result.device_name_len = gpu_copy_cstr_256(&result.device_name[0], &name_buf[0])
+          result.quirks.supports_wayland_wsi = has_wl_wsi
+          result.quirks.supports_xlib_wsi = has_xlib_wsi
+        end
+      end
+    end
+  end
+
+  if destroy_inst_opt != nil
+    destroy_inst = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]?) -> Void](destroy_inst_opt)
+    destroy_inst(inst, nil)
+  end
+  _ = vk_dlclose(dl)
+  result
+end
+
+def gpu_vendor_name(v: GpuVendor) -> String
+  match v
+  when .amd
+    "AMD"
+  when .nvidia
+    "NVIDIA"
+  when .intel
+    "Intel"
+  when .apple
+    "Apple"
+  when .software
+    "Software"
+  else
+    "Unknown"
+  end
+end
+
+def gpu_driver_name(d: GpuDriver) -> String
+  match d
+  when .radv
+    "Mesa RADV"
+  when .amdvlk
+    "AMDVLK"
+  when .nvidia_proprietary
+    "NVIDIA Proprietary"
+  when .nvidia_nvk
+    "Mesa NVK"
+  when .intel_anv
+    "Intel Mesa ANV"
+  when .moltenvk
+    "MoltenVK (Metal)"
+  when .honeykrisp
+    "Mesa Honeykrisp"
+  when .llvmpipe
+    "Mesa llvmpipe"
+  when .software_shm
+    "Software SHM"
+  else
+    "Unknown"
+  end
+end
+
+def gpu_present_mode_name(m: PresentModeHint) -> String
+  match m
+  when .fifo
+    "FIFO (VSync)"
+  when .mailbox
+    "Mailbox (Low-Latency)"
+  when .immediate
+    "Immediate"
+  else
+    "FIFO"
+  end
+end
+
+def gpu_device_name_str(info: Ptr[GpuInfo]) -> String
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < info.device_name_len
+    buf.push(info.device_name[i])
+    i += 1
+  end
+  buf.as_slice.to_string
+end
+
+def gpu_arch_label_str(info: Ptr[GpuInfo]) -> String
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < info.arch_label_len
+    buf.push(info.arch_label[i])
+    i += 1
+  end
+  buf.as_slice.to_string
+end

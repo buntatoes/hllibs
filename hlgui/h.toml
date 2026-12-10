@@ -1,0 +1,10 @@
+[package]
+name = "hlgui"
+version = "0.2.0"
+entry = "examples/demo.hln"
+opt = 2
+
+[dependencies]
+hlwin = "../hlwin"
+hlgraphics = "../hlgraphics"
+hlshaders = "../hlshaders"

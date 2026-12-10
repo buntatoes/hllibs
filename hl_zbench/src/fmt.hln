@@ -1,0 +1,179 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Shared formatting, CPU detection, and PRNG helpers for hl-zbench.
+
+import "std/env" as env
+
+extern "C" def zb_sysconf(name: I32) -> I64 = "sysconf"
+extern "C" def zb_memcmp(a: Ptr[U8], b: Ptr[U8], n: Usize) -> I32 = "memcmp"
+
+def detect_cpus() -> I32
+  if env.os_name() == "windows"
+    return 8
+  end
+  # _SC_NPROCESSORS_ONLN = 84 on Linux
+  n = zb_sysconf(84)
+  if n >= 1 and n <= 64
+    return n.to_i32
+  end
+  4
+end
+
+def parse_int_range(s: String, start: Usize, stop: Usize) -> I32?
+  if stop <= start
+    return nil
+  end
+  v: I64 = 0
+  i: Usize = start
+  while i < stop
+    c = s[i]
+    if c < '0' or c > '9'
+      return nil
+    end
+    v = v * 10 + (c - '0').to_i64
+    if v > 1048576
+      return nil
+    end
+    i += 1
+  end
+  v.to_i32
+end
+
+def parse_int(s: String) -> I32?
+  parse_int_range(s, 0, s.len)
+end
+
+def pad_right(s: String, w: Usize) -> String
+  out = s
+  while out.len < w
+    out = out + " "
+  end
+  out
+end
+
+def pad_left(s: String, w: Usize) -> String
+  out = s
+  while out.len < w
+    out = " " + out
+  end
+  out
+end
+
+def fmt_fixed1(tenths: I64) -> String
+  neg = tenths < 0
+  t = tenths
+  if neg
+    t = 0 - t
+  end
+  whole = t / 10
+  frac = t % 10
+  s = "#{whole}.#{frac}"
+  if neg
+    return "-" + s
+  end
+  s
+end
+
+def fmt_fixed2(v: F64) -> String
+  neg = v < 0.0
+  av = v
+  if neg
+    av = 0.0 - av
+  end
+  scaled = (av * 100.0 + 0.5).to_i64
+  whole = scaled / 100
+  frac = scaled % 100
+  prefix = ""
+  if neg
+    prefix = "-"
+  end
+  if frac < 10
+    return "#{prefix}#{whole}.0#{frac}"
+  end
+  "#{prefix}#{whole}.#{frac}"
+end
+
+def fmt_fixed4(v: F64) -> String
+  neg = v < 0.0
+  av = v
+  if neg
+    av = 0.0 - av
+  end
+  scaled = (av * 10000.0 + 0.5).to_i64
+  whole = scaled / 10000
+  frac = scaled % 10000
+  prefix = ""
+  if neg
+    prefix = "-"
+  end
+  f_str = "#{frac}"
+  if frac < 10
+    f_str = "000#{frac}"
+  elsif frac < 100
+    f_str = "00#{frac}"
+  elsif frac < 1000
+    f_str = "0#{frac}"
+  end
+  "#{prefix}#{whole}.#{f_str}"
+end
+
+def fmt_pct(comp: Usize, raw: Usize) -> String
+  if raw == 0
+    return "0.0%"
+  end
+  t = ((comp.to_i64 * 1000) + (raw.to_i64 / 2)) / raw.to_i64
+  fmt_fixed1(t) + "%"
+end
+
+def fmt_mbs(bytes: Usize, total_ns: I64, iters: I32) -> String
+  if total_ns <= 0 or bytes == 0 or iters <= 0
+    return "0.0 MB/s"
+  end
+  mb = (bytes.to_f64 * iters.to_f64) / 1048576.0
+  sec = total_ns.to_f64 / 1000000000.0
+  mbs = mb / sec
+  tenths = (mbs * 10.0 + 0.5).to_i64
+  fmt_fixed1(tenths) + " MB/s"
+end
+
+def fmt_gbs(bytes: Usize, total_ns: I64, iters: I32) -> String
+  if total_ns <= 0 or bytes == 0 or iters <= 0
+    return "0.00 GB/s"
+  end
+  gb = (bytes.to_f64 * iters.to_f64) / 1073741824.0
+  sec = total_ns.to_f64 / 1000000000.0
+  fmt_fixed2(gb / sec) + " GB/s"
+end
+
+def next_xorshift64(st: Ptr[U64]) -> U64
+  x = st.*
+  x ^= x << 13
+  x ^= x >> 7
+  x ^= x << 17
+  st.* = x
+  x
+end
+
+def ends_with_str(s: String, suf: String) -> Bool
+  if s.len < suf.len
+    return false
+  end
+  s.slice(s.len - suf.len, s.len).to_string == suf
+end
+
+class BenchBuffer
+  name: String
+  data: Slice[U8]
+  owned: Bool
+
+  def initialize(@name: String, @data: Slice[U8], @owned: Bool) -> Void
+  end
+
+  def free_buf() -> Void
+    if @owned and @data.len > 0
+      Heap.free_slice(@data)
+      @owned = false
+    end
+  end
+end

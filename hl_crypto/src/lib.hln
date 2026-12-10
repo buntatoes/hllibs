@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# hl_crypto public library API.
+
+import "std/rand" as rand
+import "std/result" as result
+import "sha512" as sha512
+import "hmac" as hmac
+import "hkdf" as hkdf
+import "blake3" as blake3
+import "chacha20_poly1305" as aead
+
+def random_bytes(n: Usize) -> Result[Array[U8], String]
+  rand.bytes(n)
+end
+
+def random_key32() -> Result[StaticArray[U8, 32], String]
+  out = StaticArray[U8, 32].zero()
+  if !rand.fill_bytes(out.as_slice)
+    return Result[StaticArray[U8, 32], String].err("OS CSPRNG failed")
+  end
+  Result[StaticArray[U8, 32], String].ok(out)
+end
+
+def random_nonce12() -> Result[StaticArray[U8, 12], String]
+  out = StaticArray[U8, 12].zero()
+  if !rand.fill_bytes(out.as_slice)
+    return Result[StaticArray[U8, 12], String].err("OS CSPRNG failed")
+  end
+  Result[StaticArray[U8, 12], String].ok(out)
+end
+
+@[nogc]
+def sha512_hash_bytes(data: Slice[U8]) -> StaticArray[U8, 64]
+  sha512.hash_bytes(data)
+end
+
+def sha512_hash(data: Slice[U8]) -> String
+  sha512.hash(data)
+end
+
+@[nogc]
+def constant_time_eq(a: Slice[U8], b: Slice[U8]) -> Bool
+  hmac.constant_time_eq(a, b)
+end
+
+@[nogc]
+def hmac_sha256(key: Slice[U8], data: Slice[U8]) -> StaticArray[U8, 32]
+  hmac.hmac_sha256(key, data)
+end
+
+@[nogc]
+def hmac_sha512(key: Slice[U8], data: Slice[U8]) -> StaticArray[U8, 64]
+  hmac.hmac_sha512(key, data)
+end
+
+@[nogc]
+def hkdf_sha256_extract(salt: Slice[U8], ikm: Slice[U8]) -> StaticArray[U8, 32]
+  hkdf.hkdf_sha256_extract(salt, ikm)
+end
+
+def hkdf_sha256_expand(prk: Slice[U8], info: Slice[U8], okm_len: Usize) -> Result[Array[U8], String]
+  hkdf.hkdf_sha256_expand(prk, info, okm_len)
+end
+
+def hkdf_sha256(salt: Slice[U8], ikm: Slice[U8], info: Slice[U8], okm_len: Usize) -> Result[Array[U8], String]
+  hkdf.hkdf_sha256(salt, ikm, info, okm_len)
+end
+
+@[nogc]
+def blake3_hash(data: Slice[U8]) -> StaticArray[U8, 32]
+  blake3.hash(data)
+end
+
+def blake3_keyed_hash(key: Slice[U8], data: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  blake3.keyed_hash(key, data)
+end
+
+@[nogc]
+def blake3_derive_key(context: String, key_material: Slice[U8]) -> StaticArray[U8, 32]
+  blake3.derive_key(context, key_material)
+end
+
+def seal(key: Slice[U8], nonce: Slice[U8], plaintext: Slice[U8], aad: Slice[U8]) -> Result[Array[U8], String]
+  aead.seal(key, nonce, plaintext, aad)
+end
+
+def open(key: Slice[U8], nonce: Slice[U8], ciphertext_and_tag: Slice[U8], aad: Slice[U8]) -> Result[Array[U8], String]
+  aead.open(key, nonce, ciphertext_and_tag, aad)
+end

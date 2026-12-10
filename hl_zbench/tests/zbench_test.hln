@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "std/test" as test
+import lib
+
+def test_corpora_and_bench_runner() -> Void
+  sz: Usize = 65536
+  txt = lib.make_text_corpus(sz)
+  defer txt.free_buf()
+  test.assert_eq_i64(txt.data.len.to_i64, sz.to_i64, "text corpus size")
+
+  elf = lib.make_elf_corpus(sz)
+  defer elf.free_buf()
+  test.assert_eq_i64(elf.data.len.to_i64, sz.to_i64, "elf corpus size")
+
+  tel = lib.make_telemetry_corpus(sz)
+  defer tel.free_buf()
+  test.assert_eq_i64(tel.data.len.to_i64, sz.to_i64, "telemetry corpus size")
+
+  rnd = lib.make_random_corpus(sz)
+  defer rnd.free_buf()
+  test.assert_eq_i64(rnd.data.len.to_i64, sz.to_i64, "random corpus size")
+
+  r1 = lib.run_bench(txt.data, 1, 2, -1, 1)
+  match r1
+  when .err(e)
+    test.fail("run_bench text failed: #{e}")
+  when .ok(st)
+    test.assert(st.comp_len > 0 and st.comp_len < sz, "text corpus compressed smaller than raw")
+    test.assert(st.comp_iters >= 1 and st.dec_iters >= 1, "recorded positive iterations")
+  end
+
+  r2 = lib.run_bench(elf.data, 5, 2, 1, 1)
+  match r2
+  when .err(e)
+    test.fail("run_bench elf failed: #{e}")
+  when .ok(st2)
+    test.assert(st2.comp_len < sz, "elf corpus compressed smaller than raw")
+  end
+
+  lv_opt = lib.parse_levels_arg("1,5,9")
+  test.assert(lv_opt != nil, "parse_levels_arg valid")
+  bad_lv = lib.parse_levels_arg("1,12")
+  test.assert(bad_lv == nil, "parse_levels_arg rejects out-of-range")
+end
+
+def test_tensor_corpora_and_quant_suite() -> Void
+  sz: Usize = 65536
+  bfd = lib.make_bf16_dense_corpus(sz)
+  defer bfd.free_buf()
+  test.assert_eq_i64(bfd.data.len.to_i64, sz.to_i64, "bf16-dense corpus size")
+
+  bfs = lib.make_bf16_sparse_corpus(sz)
+  defer bfs.free_buf()
+  test.assert_eq_i64(bfs.data.len.to_i64, sz.to_i64, "bf16-sparse corpus size")
+
+  f16 = lib.make_fp16_corpus(sz)
+  defer f16.free_buf()
+  test.assert_eq_i64(f16.data.len.to_i64, sz.to_i64, "fp16 corpus size")
+
+  f32 = lib.make_fp32_corpus(sz)
+  defer f32.free_buf()
+  test.assert_eq_i64(f32.data.len.to_i64, sz.to_i64, "fp32 corpus size")
+
+  # HLT1 on dense and sparse BF16 (1T and multi-threaded)
+  match lib.run_hlt1_bench(bfd.data, 1, 1)
+  when .err(e)
+    test.fail("run_hlt1_bench dense 1T failed: #{e}")
+  when .ok(st1)
+    test.assert(st1.comp_len < sz, "HLT1 compresses dense BF16")
+  end
+
+  match lib.run_hlt1_bench(bfd.data, 1, 4)
+  when .err(e)
+    test.fail("run_hlt1_bench dense MT failed: #{e}")
+  when .ok(st1m)
+    test.assert(st1m.comp_len < sz, "HLT1 MT compresses dense BF16")
+  end
+
+  match lib.run_hlt1_bench(bfs.data, 1, 4)
+  when .err(e)
+    test.fail("run_hlt1_bench sparse failed: #{e}")
+  when .ok(st2)
+    test.assert(st2.comp_len < (sz * 55) / 100, "HLT1 compresses sparse BF16 < 55%")
+  end
+
+  match lib.run_hlt1_bench(f16.data, 1, 4, 1)
+  when .err(e)
+    test.fail("run_hlt1_bench fp16 failed: #{e}")
+  when .ok(st_f16)
+    test.assert(st_f16.comp_len < sz, "HLT1 compresses FP16 smaller than raw")
+  end
+
+  match lib.run_hlt1_bench(f32.data, 1, 4, 2)
+  when .err(e)
+    test.fail("run_hlt1_bench fp32 failed: #{e}")
+  when .ok(st_f32)
+    test.assert(st_f32.comp_len < sz, "HLT1 compresses FP32 smaller than raw")
+  end
+
+  # Plane split + hlz across BF16, FP16, FP32
+  match lib.run_plane_hlz_bench(bfd.data, 0, 1, 2, 1)
+  when .err(e)
+    test.fail("run_plane_hlz_bench bf16 failed: #{e}")
+  when .ok(p0)
+    test.assert(p0.comp_len < sz, "bf16 split+hlz compresses smaller than raw")
+  end
+
+  match lib.run_plane_hlz_bench(f16.data, 1, 1, 2, 1)
+  when .err(e)
+    test.fail("run_plane_hlz_bench fp16 failed: #{e}")
+  when .ok(p1)
+    test.assert(p1.comp_len < sz, "fp16 split+hlz compresses smaller than raw")
+  end
+
+  match lib.run_plane_hlz_bench(f32.data, 2, 1, 2, 1)
+  when .err(e)
+    test.fail("run_plane_hlz_bench fp32 failed: #{e}")
+  when .ok(p2)
+    test.assert(p2.comp_len < sz, "fp32 split+hlz compresses smaller than raw")
+  end
+
+  # Quantization + GEMV + GEMM matrix benchmark
+  qrows = lib.run_quant_matrix_suite(128, 256, 4, 2, 1)
+  test.assert_eq_i64(qrows.len.to_i64, 7, "7 rows (FP32, Q8_0, Q8_K, Q8_K_REP, Q4_0, Q4_K, Q4_K_REP)")
+  test.assert(qrows[1].w_cos > 0.9999 and qrows[1].y_cos > 0.9999, "Q8_0 accuracy")
+  test.assert(qrows[2].w_cos > 0.9999 and qrows[2].y_cos > 0.9999, "Q8_K accuracy")
+  test.assert(qrows[3].w_cos > 0.9999 and qrows[3].y_cos > 0.9999, "Q8_K_REP accuracy")
+  test.assert(qrows[4].w_cos > 0.99 and qrows[4].y_cos > 0.99, "Q4_0 accuracy")
+  test.assert(qrows[5].w_cos > 0.995 and qrows[5].y_cos > 0.99, "Q4_K accuracy")
+  test.assert(qrows[6].w_cos > 0.995 and qrows[6].y_cos > 0.99, "Q4_K_REP accuracy")
+  test.assert(qrows[6].gemm_mt_ns > 0 and qrows[6].gemv_mt_ns > 0, "positive GEMV and GEMM timings")
+
+  # Cold-DRAM sweep API
+  drows = lib.run_dram_gemv_suite(128, 256, 4, 2, 1)
+  test.assert_eq_i64(drows.len.to_i64, 4, "4 DRAM sweep rows (Q8_K, Q8_K_REP, Q4_K, Q4_K_REP)")
+  test.assert(drows[0].total_bytes > 0 and drows[3].gemv_mt_ns > 0, "positive DRAM sweep totals and timing")
+end

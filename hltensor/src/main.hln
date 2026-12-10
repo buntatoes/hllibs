@@ -1,0 +1,1266 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# hltensor CLI: inspect .safetensors headers, pack/unpack HLTS archives,
+# evaluate quantization accuracy on checkpoints, and run GEMV/quant benchmarks.
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/io" as io
+import "std/path" as path
+import "std/str" as str
+import "std/time" as time
+import "std/result" as result
+import plane
+import quant
+import safetensors
+import model
+import tokenizer
+import weights
+import sample
+
+def print_usage() -> Void
+  puts("hltensor v0.2.0 — Tensor compression, quantization & LLM inference in H")
+  puts("")
+  puts("Usage:")
+  puts("  hltensor generate <model_dir> [prompt] [flags]   Run Transformer generation from HuggingFace .safetensors")
+  puts("  hltensor chat <model_dir> [flags]                Interactive multi-turn chat over stdin/stdout")
+  puts("  hltensor inspect <file.safetensors|file.hlt|dir|index.json>")
+  puts("                                                   Inspect tensor layout without loading weights")
+  puts("  hltensor pack-st <in_path> [out_path] [--quant <q8_0|q4_0|q8_k|q4_k|q8_k_rep|q4_k_rep>] [--no-verify] [-T N]")
+  puts("                                                   Pack .safetensors (file, dir, or .index.json) to HLTS")
+  puts("  hltensor unpack-st <in.hlt> <out.safetensors> [-T N]")
+  puts("                                                   Stream HLTS archive back to .safetensors")
+  puts("  hltensor eval-st <file.safetensors|dir|index.json> [max_tensors] [-T N]")
+  puts("                                                   Evaluate Q8_0/Q8_K/Q4_0/Q4_K RMSE & cosine sim")
+  puts("  hltensor bench [n_elems] [threads]               Benchmark HLT1, Q8/Q4/K-quants, and tiled GEMV")
+  puts("  hltensor bench-model [layers] [dim] [hidden] [threads] [tokens]  Multi-layer LLaMA decode F32 vs Q8_K_REP vs Q4_K_REP")
+  puts("  hltensor -h | --help                             Show help")
+  puts("")
+  puts("Inference Flags (generate / chat):")
+  puts("  -p, --prompt <text>       Prompt text (for generate)")
+  puts("  -s, --system <text>       Optional system prompt")
+  puts("  --raw                     Disable automatic chat template formatting")
+  puts("  --quant <mode>            f32 | q8_0 | q4_0 | q8_k | q4_k | q8_k_rep | q4_k_rep (default: q4_k_rep)")
+  puts("  -n, --max-tokens <N>      Maximum tokens to generate per turn (default: 256)")
+  puts("  --ctx <N>                 Override KV-cache context size limit (default: min(model_max, 4096))")
+  puts("  --temp <F>                Sampling temperature (default: 0.0 for generate, 0.7 for chat)")
+  puts("  --top-k <K>               Top-K sampling cutoff (default: 40)")
+  puts("  --top-p <P>               Nucleus Top-P cutoff (default: 0.9)")
+  puts("  --min-p <P>               Min-P probability floor relative to top token (default: 0.0)")
+  puts("  --repeat-penalty <R>      Repetition penalty >= 1.0 (default: 1.1)")
+  puts("  --seed <S>                RNG seed (0 = random)")
+  puts("  -T, --threads <N>         Worker threads (default: 16)")
+  puts("  --stats                   Print prefill/decode timing summary after generation")
+end
+
+def next_u64(st: Ptr[U64]) -> U64
+  x = st.*
+  x ^= x << 13
+  x ^= x >> 7
+  x ^= x << 17
+  st.* = x
+  x
+end
+
+# Synthetic Gaussian-like F32 tensor (CLT sum of 6 uniforms in ~[-1.2, 1.2])
+# converted into both F32 and BF16 representations for realistic exponent distribution.
+def fill_synthetic_weights(f32_buf: Slice[F32], bf16_buf: Slice[U8], n_elems: Usize, seed: U64) -> Void
+  st: U64 = seed
+  i: Usize = 0
+  while i < n_elems
+    acc: F64 = 0.0
+    k: I32 = 0
+    while k < 6
+      r = next_u64(&st)
+      u = ((r >> 11).to_f64 / 9007199254740992.0) - 0.5
+      acc += u
+      k += 1
+    end
+    w = (acc * 0.4).to_f32
+    f32_buf[i] = w
+    bf = plane.f32_to_bf16(w)
+    plane.write_u16_le(bf16_buf.ptr, i * 2, bf)
+    i += 1
+  end
+end
+
+def fmt_fixed2(v: F64) -> String
+  neg = v < 0.0
+  av = v
+  if neg
+    av = 0.0 - av
+  end
+  scaled = (av * 100.0 + 0.5).to_i64
+  whole = scaled / 100
+  frac = scaled % 100
+  prefix = ""
+  if neg
+    prefix = "-"
+  end
+  if frac < 10
+    return "#{prefix}#{whole}.0#{frac}"
+  end
+  "#{prefix}#{whole}.#{frac}"
+end
+
+def fmt_fixed4(v: F64) -> String
+  neg = v < 0.0
+  av = v
+  if neg
+    av = 0.0 - av
+  end
+  scaled = (av * 10000.0 + 0.5).to_i64
+  whole = scaled / 10000
+  frac = scaled % 10000
+  prefix = ""
+  if neg
+    prefix = "-"
+  end
+  f_str = "#{frac}"
+  if frac < 10
+    f_str = "000#{frac}"
+  elsif frac < 100
+    f_str = "00#{frac}"
+  elsif frac < 1000
+    f_str = "0#{frac}"
+  end
+  "#{prefix}#{whole}.#{f_str}"
+end
+
+def fmt_hex_u32(v: U32) -> String
+  digits = "0123456789abcdef"
+  buf = Heap.alloc_slice[U8](8)
+  defer Heap.free_slice(buf)
+  i: Usize = 0
+  while i < 8
+    shift = ((7 - i) * 4).to_u32
+    nib = ((v >> shift) & 0xF).to_usize
+    buf[i] = digits[nib]
+    i += 1
+  end
+  String.from_bytes(buf.ptr, 8)
+end
+
+def calc_mbs(bytes: Usize, ns: I64) -> F64
+  if ns <= 0
+    return 0.0
+  end
+  (bytes.to_f64 / 1048576.0) / (ns.to_f64 / 1000000000.0)
+end
+
+def calc_gbs(bytes: Usize, ns: I64) -> F64
+  if ns <= 0
+    return 0.0
+  end
+  (bytes.to_f64 / 1073741824.0) / (ns.to_f64 / 1000000000.0)
+end
+
+def run_bench(n_elems: Usize, threads: I32) -> I32
+  cols: Usize = 4096
+  rows = n_elems / cols
+  if rows < 256
+    rows = 256
+  end
+  # Align rows to 4 for register tiling
+  rows = (rows / 4) * 4
+  aligned = rows * cols
+  raw_f32_bytes = aligned * 4
+  raw_bf16_bytes = aligned * 2
+
+  f32_w = Heap.alloc_slice[F32](aligned)
+  x_vec = Heap.alloc_slice[F32](cols)
+  bf16_w = Heap.alloc_slice[U8](raw_bf16_bytes)
+  defer Heap.free_slice(f32_w)
+  defer Heap.free_slice(x_vec)
+  fill_synthetic_weights(f32_w, bf16_w, aligned, 0x243F6A8885A308D3.to_u64)
+
+  st: U64 = 0x13198A2E03707344.to_u64
+  i: Usize = 0
+  while i < cols
+    r = next_u64(&st)
+    x_vec[i] = ((((r >> 11).to_f64 / 9007199254740992.0) - 0.5) * 2.0).to_f32
+    i += 1
+  end
+
+  # Warmup + timed BF16 lossless pack/unpack using reusable PlanePool
+  ppool = PlanePool.new(threads)
+  defer ppool.shutdown()
+  warm_p = ppool.bf16_pack_slice(bf16_w)
+  match ppool.bf16_unpack_slice(warm_p)
+  when .ok(wu)
+    Heap.free_slice(wu)
+  when .err(_)
+  end
+  Heap.free_slice(warm_p)
+
+  t0 = time.monotonic_ns()
+  packed_sl = ppool.bf16_pack_slice(bf16_w)
+  t_pack_ns = time.monotonic_ns() - t0
+  packed_bytes_len = packed_sl.len
+
+  t0 = time.monotonic_ns()
+  unpacked_res = ppool.bf16_unpack_slice(packed_sl)
+  t_unpack_ns = time.monotonic_ns() - t0
+  Heap.free_slice(packed_sl)
+  match unpacked_res
+  when .err(e)
+    Heap.free_slice(bf16_w)
+    puts("ERR: bf16_unpack_slice failed: #{e}")
+    return 1
+  when .ok(unpacked)
+    if unpacked.len != raw_bf16_bytes
+      Heap.free_slice(unpacked)
+      Heap.free_slice(bf16_w)
+      puts("ERR: bf16_unpack length mismatch")
+      return 1
+    end
+    if raw_bf16_bytes > 0 and plane.hlt_memcmp(unpacked.ptr, bf16_w.ptr, raw_bf16_bytes) != 0
+      Heap.free_slice(unpacked)
+      Heap.free_slice(bf16_w)
+      puts("ERR: bf16 lossless mismatch")
+      return 1
+    end
+    Heap.free_slice(unpacked)
+  end
+  Heap.free_slice(bf16_w)
+
+  pool = QuantPool.new(threads)
+  defer pool.shutdown()
+
+  n_blocks = aligned / quant.quant_block_size
+  n_sblocks = aligned / quant.super_block_size
+  q8_buf = Heap.alloc_slice[U8](n_blocks * quant.q8_block_bytes)
+  q8k_buf = Heap.alloc_slice[U8](n_sblocks * quant.q8k_block_bytes)
+  q8kr_buf = Heap.alloc_slice[U8](n_sblocks * quant.rep_q8k_block_bytes)
+  q4_buf = Heap.alloc_slice[U8](n_blocks * quant.q4_block_bytes)
+  q4k_buf = Heap.alloc_slice[U8](n_sblocks * quant.q4k_block_bytes)
+  q4kr_buf = Heap.alloc_slice[U8](n_sblocks * quant.rep_q4k_block_bytes)
+  defer Heap.free_slice(q8_buf)
+  defer Heap.free_slice(q8k_buf)
+  defer Heap.free_slice(q8kr_buf)
+  defer Heap.free_slice(q4_buf)
+  defer Heap.free_slice(q4k_buf)
+  defer Heap.free_slice(q4kr_buf)
+
+  t0 = time.monotonic_ns()
+  q8_bytes = pool.quantize(quant.gemv_mode_q8, f32_w.ptr, aligned, q8_buf.ptr)
+  t_q8_ns = time.monotonic_ns() - t0
+
+  t0 = time.monotonic_ns()
+  q8k_bytes = pool.quantize(quant.gemv_mode_q8k, f32_w.ptr, aligned, q8k_buf.ptr)
+  t_q8k_ns = time.monotonic_ns() - t0
+
+  _ = pool.repack(quant.gemv_mode_q8k_rep, q8k_buf.ptr, aligned, q8kr_buf.ptr)
+  t0 = time.monotonic_ns()
+  q8kr_bytes = pool.repack(quant.gemv_mode_q8k_rep, q8k_buf.ptr, aligned, q8kr_buf.ptr)
+  t_q8kr_ns = time.monotonic_ns() - t0
+
+  t0 = time.monotonic_ns()
+  q4_bytes = pool.quantize(quant.gemv_mode_q4, f32_w.ptr, aligned, q4_buf.ptr)
+  t_q4_ns = time.monotonic_ns() - t0
+
+  t0 = time.monotonic_ns()
+  q4k_bytes = pool.quantize(quant.gemv_mode_q4k, f32_w.ptr, aligned, q4k_buf.ptr)
+  t_q4k_ns = time.monotonic_ns() - t0
+
+  _ = pool.repack(quant.gemv_mode_q4k_rep, q4k_buf.ptr, aligned, q4kr_buf.ptr)
+  t0 = time.monotonic_ns()
+  q4kr_bytes = pool.repack(quant.gemv_mode_q4k_rep, q4k_buf.ptr, aligned, q4kr_buf.ptr)
+  t_q4kr_ns = time.monotonic_ns() - t0
+
+  deq = Heap.alloc_slice[F32](aligned)
+  quant.dequantize_q8(q8_buf.ptr, aligned, deq.ptr)
+  wm8 = quant.compare_f32_tensors(f32_w.ptr, deq.ptr, aligned)
+  quant.dequantize_q8_k(q8k_buf.ptr, aligned, deq.ptr)
+  wm8k = quant.compare_f32_tensors(f32_w.ptr, deq.ptr, aligned)
+  quant.dequantize_q8k_rep(q8kr_buf.ptr, aligned, deq.ptr)
+  wm8kr = quant.compare_f32_tensors(f32_w.ptr, deq.ptr, aligned)
+  quant.dequantize_q4(q4_buf.ptr, aligned, deq.ptr)
+  wm4 = quant.compare_f32_tensors(f32_w.ptr, deq.ptr, aligned)
+  quant.dequantize_q4_k(q4k_buf.ptr, aligned, deq.ptr)
+  wm4k = quant.compare_f32_tensors(f32_w.ptr, deq.ptr, aligned)
+  quant.dequantize_q4k_rep(q4kr_buf.ptr, aligned, deq.ptr)
+  wm4kr = quant.compare_f32_tensors(f32_w.ptr, deq.ptr, aligned)
+  Heap.free_slice(deq)
+
+  y_f32 = Heap.alloc_slice[F32](rows)
+  y_q8 = Heap.alloc_slice[F32](rows)
+  y_q8k = Heap.alloc_slice[F32](rows)
+  y_q8kr = Heap.alloc_slice[F32](rows)
+  y_q4 = Heap.alloc_slice[F32](rows)
+  y_q4k = Heap.alloc_slice[F32](rows)
+  y_q4kr = Heap.alloc_slice[F32](rows)
+  defer Heap.free_slice(y_f32)
+  defer Heap.free_slice(y_q8)
+  defer Heap.free_slice(y_q8k)
+  defer Heap.free_slice(y_q8kr)
+  defer Heap.free_slice(y_q4)
+  defer Heap.free_slice(y_q4k)
+  defer Heap.free_slice(y_q4kr)
+
+  # Single-thread GEMV (warmup + timed)
+  quant.gemv_dispatch(quant.gemv_mode_f32, f32_w.ptr, q8_buf.ptr, x_vec.ptr, y_f32.ptr, rows, cols, 1)
+  t0 = time.monotonic_ns()
+  quant.gemv_dispatch(quant.gemv_mode_f32, f32_w.ptr, q8_buf.ptr, x_vec.ptr, y_f32.ptr, rows, cols, 1)
+  t_g_f32_1 = time.monotonic_ns() - t0
+
+  quant.gemv_dispatch(quant.gemv_mode_q8, f32_w.ptr, q8_buf.ptr, x_vec.ptr, y_q8.ptr, rows, cols, 1)
+  t0 = time.monotonic_ns()
+  quant.gemv_dispatch(quant.gemv_mode_q8, f32_w.ptr, q8_buf.ptr, x_vec.ptr, y_q8.ptr, rows, cols, 1)
+  t_g_q8_1 = time.monotonic_ns() - t0
+
+  quant.gemv_dispatch(quant.gemv_mode_q8k, f32_w.ptr, q8k_buf.ptr, x_vec.ptr, y_q8k.ptr, rows, cols, 1)
+  t0 = time.monotonic_ns()
+  quant.gemv_dispatch(quant.gemv_mode_q8k, f32_w.ptr, q8k_buf.ptr, x_vec.ptr, y_q8k.ptr, rows, cols, 1)
+  t_g_q8k_1 = time.monotonic_ns() - t0
+
+  quant.gemv_dispatch(quant.gemv_mode_q8k_rep, f32_w.ptr, q8kr_buf.ptr, x_vec.ptr, y_q8kr.ptr, rows, cols, 1)
+  t0 = time.monotonic_ns()
+  quant.gemv_dispatch(quant.gemv_mode_q8k_rep, f32_w.ptr, q8kr_buf.ptr, x_vec.ptr, y_q8kr.ptr, rows, cols, 1)
+  t_g_q8kr_1 = time.monotonic_ns() - t0
+
+  quant.gemv_dispatch(quant.gemv_mode_q4, f32_w.ptr, q4_buf.ptr, x_vec.ptr, y_q4.ptr, rows, cols, 1)
+  t0 = time.monotonic_ns()
+  quant.gemv_dispatch(quant.gemv_mode_q4, f32_w.ptr, q4_buf.ptr, x_vec.ptr, y_q4.ptr, rows, cols, 1)
+  t_g_q4_1 = time.monotonic_ns() - t0
+
+  quant.gemv_dispatch(quant.gemv_mode_q4k, f32_w.ptr, q4k_buf.ptr, x_vec.ptr, y_q4k.ptr, rows, cols, 1)
+  t0 = time.monotonic_ns()
+  quant.gemv_dispatch(quant.gemv_mode_q4k, f32_w.ptr, q4k_buf.ptr, x_vec.ptr, y_q4k.ptr, rows, cols, 1)
+  t_g_q4k_1 = time.monotonic_ns() - t0
+
+  quant.gemv_dispatch(quant.gemv_mode_q4k_rep, f32_w.ptr, q4kr_buf.ptr, x_vec.ptr, y_q4kr.ptr, rows, cols, 1)
+  t0 = time.monotonic_ns()
+  quant.gemv_dispatch(quant.gemv_mode_q4k_rep, f32_w.ptr, q4kr_buf.ptr, x_vec.ptr, y_q4kr.ptr, rows, cols, 1)
+  t_g_q4kr_1 = time.monotonic_ns() - t0
+
+  ym8 = quant.compare_f32_tensors(y_f32.ptr, y_q8.ptr, rows)
+  ym8k = quant.compare_f32_tensors(y_f32.ptr, y_q8k.ptr, rows)
+  ym8kr = quant.compare_f32_tensors(y_f32.ptr, y_q8kr.ptr, rows)
+  ym4 = quant.compare_f32_tensors(y_f32.ptr, y_q4.ptr, rows)
+  ym4k = quant.compare_f32_tensors(y_f32.ptr, y_q4k.ptr, rows)
+  ym4kr = quant.compare_f32_tensors(y_f32.ptr, y_q4kr.ptr, rows)
+
+  # Multi-thread GEMV using reusable QuantPool (warmup + timed)
+  pool.gemv(quant.gemv_mode_f32, f32_w.ptr, q8_buf.ptr, x_vec.ptr, y_f32.ptr, rows, cols)
+  t0 = time.monotonic_ns()
+  pool.gemv(quant.gemv_mode_f32, f32_w.ptr, q8_buf.ptr, x_vec.ptr, y_f32.ptr, rows, cols)
+  t_g_f32_mt = time.monotonic_ns() - t0
+
+  pool.gemv(quant.gemv_mode_q8, f32_w.ptr, q8_buf.ptr, x_vec.ptr, y_q8.ptr, rows, cols)
+  t0 = time.monotonic_ns()
+  pool.gemv(quant.gemv_mode_q8, f32_w.ptr, q8_buf.ptr, x_vec.ptr, y_q8.ptr, rows, cols)
+  t_g_q8_mt = time.monotonic_ns() - t0
+
+  pool.gemv(quant.gemv_mode_q8k, f32_w.ptr, q8k_buf.ptr, x_vec.ptr, y_q8k.ptr, rows, cols)
+  t0 = time.monotonic_ns()
+  pool.gemv(quant.gemv_mode_q8k, f32_w.ptr, q8k_buf.ptr, x_vec.ptr, y_q8k.ptr, rows, cols)
+  t_g_q8k_mt = time.monotonic_ns() - t0
+
+  pool.gemv(quant.gemv_mode_q8k_rep, f32_w.ptr, q8kr_buf.ptr, x_vec.ptr, y_q8kr.ptr, rows, cols)
+  t0 = time.monotonic_ns()
+  pool.gemv(quant.gemv_mode_q8k_rep, f32_w.ptr, q8kr_buf.ptr, x_vec.ptr, y_q8kr.ptr, rows, cols)
+  t_g_q8kr_mt = time.monotonic_ns() - t0
+
+  pool.gemv(quant.gemv_mode_q4, f32_w.ptr, q4_buf.ptr, x_vec.ptr, y_q4.ptr, rows, cols)
+  t0 = time.monotonic_ns()
+  pool.gemv(quant.gemv_mode_q4, f32_w.ptr, q4_buf.ptr, x_vec.ptr, y_q4.ptr, rows, cols)
+  t_g_q4_mt = time.monotonic_ns() - t0
+
+  pool.gemv(quant.gemv_mode_q4k, f32_w.ptr, q4k_buf.ptr, x_vec.ptr, y_q4k.ptr, rows, cols)
+  t0 = time.monotonic_ns()
+  pool.gemv(quant.gemv_mode_q4k, f32_w.ptr, q4k_buf.ptr, x_vec.ptr, y_q4k.ptr, rows, cols)
+  t_g_q4k_mt = time.monotonic_ns() - t0
+
+  pool.gemv(quant.gemv_mode_q4k_rep, f32_w.ptr, q4kr_buf.ptr, x_vec.ptr, y_q4kr.ptr, rows, cols)
+  t0 = time.monotonic_ns()
+  pool.gemv(quant.gemv_mode_q4k_rep, f32_w.ptr, q4kr_buf.ptr, x_vec.ptr, y_q4kr.ptr, rows, cols)
+  t_g_q4kr_mt = time.monotonic_ns() - t0
+
+  # Batched GEMM (M=8) comparing packed K vs repacked AVX-512 8-token tile
+  batch: Usize = 8
+  x_mat = Heap.alloc_slice[F32](batch * cols)
+  y_mat = Heap.alloc_slice[F32](batch * rows)
+  defer Heap.free_slice(x_mat)
+  defer Heap.free_slice(y_mat)
+  bi: Usize = 0
+  while bi < batch * cols
+    x_mat[bi] = x_vec[bi % cols]
+    bi += 1
+  end
+
+  pool.gemm(quant.gemv_mode_q8k, f32_w.ptr, q8k_buf.ptr, x_mat.ptr, y_mat.ptr, batch, rows, cols)
+  t0 = time.monotonic_ns()
+  pool.gemm(quant.gemv_mode_q8k, f32_w.ptr, q8k_buf.ptr, x_mat.ptr, y_mat.ptr, batch, rows, cols)
+  t_m_q8k_mt = time.monotonic_ns() - t0
+
+  pool.gemm(quant.gemv_mode_q8k_rep, f32_w.ptr, q8kr_buf.ptr, x_mat.ptr, y_mat.ptr, batch, rows, cols)
+  t0 = time.monotonic_ns()
+  pool.gemm(quant.gemv_mode_q8k_rep, f32_w.ptr, q8kr_buf.ptr, x_mat.ptr, y_mat.ptr, batch, rows, cols)
+  t_m_q8kr_mt = time.monotonic_ns() - t0
+
+  pool.gemm(quant.gemv_mode_q4k, f32_w.ptr, q4k_buf.ptr, x_mat.ptr, y_mat.ptr, batch, rows, cols)
+  t0 = time.monotonic_ns()
+  pool.gemm(quant.gemv_mode_q4k, f32_w.ptr, q4k_buf.ptr, x_mat.ptr, y_mat.ptr, batch, rows, cols)
+  t_m_q4k_mt = time.monotonic_ns() - t0
+
+  pool.gemm(quant.gemv_mode_q4k_rep, f32_w.ptr, q4kr_buf.ptr, x_mat.ptr, y_mat.ptr, batch, rows, cols)
+  t0 = time.monotonic_ns()
+  pool.gemm(quant.gemv_mode_q4k_rep, f32_w.ptr, q4kr_buf.ptr, x_mat.ptr, y_mat.ptr, batch, rows, cols)
+  t_m_q4kr_mt = time.monotonic_ns() - t0
+
+  bf16_ratio = (packed_bytes_len.to_f64 / raw_bf16_bytes.to_f64) * 100.0
+  q8_vs_bf16 = (q8_bytes.to_f64 / raw_bf16_bytes.to_f64) * 100.0
+  q8k_vs_bf16 = (q8k_bytes.to_f64 / raw_bf16_bytes.to_f64) * 100.0
+  q8kr_vs_bf16 = (q8kr_bytes.to_f64 / raw_bf16_bytes.to_f64) * 100.0
+  q4_vs_bf16 = (q4_bytes.to_f64 / raw_bf16_bytes.to_f64) * 100.0
+  q4k_vs_bf16 = (q4k_bytes.to_f64 / raw_bf16_bytes.to_f64) * 100.0
+  q4kr_vs_bf16 = (q4kr_bytes.to_f64 / raw_bf16_bytes.to_f64) * 100.0
+
+  pack_mbs = calc_mbs(raw_bf16_bytes, t_pack_ns)
+  unpack_mbs = calc_mbs(raw_bf16_bytes, t_unpack_ns)
+  f32_gbs_mt = calc_gbs(raw_f32_bytes, t_g_f32_mt)
+  q8_gbs_mt = calc_gbs(q8_bytes, t_g_q8_mt)
+  q8k_gbs_mt = calc_gbs(q8k_bytes, t_g_q8k_mt)
+  q8kr_gbs_mt = calc_gbs(q8kr_bytes, t_g_q8kr_mt)
+  q4_gbs_mt = calc_gbs(q4_bytes, t_g_q4_mt)
+  q4k_gbs_mt = calc_gbs(q4k_bytes, t_g_q4k_mt)
+  q4kr_gbs_mt = calc_gbs(q4kr_bytes, t_g_q4kr_mt)
+
+  gemm_flops = 2.0 * batch.to_f64 * aligned.to_f64
+  m_q8k_gf = (gemm_flops / (t_m_q8k_mt.to_f64 / 1000000000.0)) / 1000000000.0
+  m_q8kr_gf = (gemm_flops / (t_m_q8kr_mt.to_f64 / 1000000000.0)) / 1000000000.0
+  m_q4k_gf = (gemm_flops / (t_m_q4k_mt.to_f64 / 1000000000.0)) / 1000000000.0
+  m_q4kr_gf = (gemm_flops / (t_m_q4kr_mt.to_f64 / 1000000000.0)) / 1000000000.0
+
+  puts("hltensor bench (#{rows}x#{cols} = #{aligned} weights | #{raw_f32_bytes} B FP32 / #{raw_bf16_bytes} B BF16 | -T#{threads})")
+  puts("  BF16 lossless (HLT1) : #{packed_bytes_len} B (#{fmt_fixed2(bf16_ratio)}% of BF16) | pack #{fmt_fixed2(pack_mbs)} MB/s | unpack #{fmt_fixed2(unpack_mbs)} MB/s | exact OK")
+  puts("  Q8_0 packed          : #{q8_bytes} B (#{fmt_fixed2(q8_vs_bf16)}% of BF16) | quant #{t_q8_ns / 1000} us | w_cos=#{fmt_fixed4(wm8.cosine_sim)} w_rmse=#{fmt_fixed4(wm8.rmse)} | y_cos=#{fmt_fixed4(ym8.cosine_sim)}")
+  puts("  Q8_K super-block     : #{q8k_bytes} B (#{fmt_fixed2(q8k_vs_bf16)}% of BF16) | quant #{t_q8k_ns / 1000} us | w_cos=#{fmt_fixed4(wm8k.cosine_sim)} w_rmse=#{fmt_fixed4(wm8k.rmse)} | y_cos=#{fmt_fixed4(ym8k.cosine_sim)}")
+  puts("  Q8_K_REP repacked    : #{q8kr_bytes} B (#{fmt_fixed2(q8kr_vs_bf16)}% of BF16) | repack #{t_q8kr_ns / 1000} us | w_cos=#{fmt_fixed4(wm8kr.cosine_sim)} w_rmse=#{fmt_fixed4(wm8kr.rmse)} | y_cos=#{fmt_fixed4(ym8kr.cosine_sim)}")
+  puts("  Q4_0 packed          : #{q4_bytes} B (#{fmt_fixed2(q4_vs_bf16)}% of BF16) | quant #{t_q4_ns / 1000} us | w_cos=#{fmt_fixed4(wm4.cosine_sim)} w_rmse=#{fmt_fixed4(wm4.rmse)} | y_cos=#{fmt_fixed4(ym4.cosine_sim)}")
+  puts("  Q4_K super-block     : #{q4k_bytes} B (#{fmt_fixed2(q4k_vs_bf16)}% of BF16) | quant #{t_q4k_ns / 1000} us | w_cos=#{fmt_fixed4(wm4k.cosine_sim)} w_rmse=#{fmt_fixed4(wm4k.rmse)} | y_cos=#{fmt_fixed4(ym4k.cosine_sim)}")
+  puts("  Q4_K_REP repacked    : #{q4kr_bytes} B (#{fmt_fixed2(q4kr_vs_bf16)}% of BF16) | repack #{t_q4kr_ns / 1000} us | w_cos=#{fmt_fixed4(wm4kr.cosine_sim)} w_rmse=#{fmt_fixed4(wm4kr.rmse)} | y_cos=#{fmt_fixed4(ym4kr.cosine_sim)}")
+  puts("  GEMV 1T              : FP32 #{fmt_fixed2(t_g_f32_1.to_f64 / 1000000.0)} ms | Q8_0 #{fmt_fixed2(t_g_q8_1.to_f64 / 1000000.0)} ms | Q8_K #{fmt_fixed2(t_g_q8k_1.to_f64 / 1000000.0)} ms (rep #{fmt_fixed2(t_g_q8kr_1.to_f64 / 1000000.0)} ms) | Q4_0 #{fmt_fixed2(t_g_q4_1.to_f64 / 1000000.0)} ms | Q4_K #{fmt_fixed2(t_g_q4k_1.to_f64 / 1000000.0)} ms (rep #{fmt_fixed2(t_g_q4kr_1.to_f64 / 1000000.0)} ms)")
+  puts("  GEMV #{threads}T             : FP32 #{fmt_fixed2(t_g_f32_mt.to_f64 / 1000000.0)} ms (#{fmt_fixed2(f32_gbs_mt)} GB/s) | Q8_0 #{fmt_fixed2(t_g_q8_mt.to_f64 / 1000000.0)} ms (#{fmt_fixed2(q8_gbs_mt)} GB/s) | Q8_K #{fmt_fixed2(t_g_q8k_mt.to_f64 / 1000000.0)} ms (#{fmt_fixed2(q8k_gbs_mt)} GB/s) [rep #{fmt_fixed2(t_g_q8kr_mt.to_f64 / 1000000.0)} ms (#{fmt_fixed2(q8kr_gbs_mt)} GB/s)] | Q4_0 #{fmt_fixed2(t_g_q4_mt.to_f64 / 1000000.0)} ms (#{fmt_fixed2(q4_gbs_mt)} GB/s) | Q4_K #{fmt_fixed2(t_g_q4k_mt.to_f64 / 1000000.0)} ms (#{fmt_fixed2(q4k_gbs_mt)} GB/s) [rep #{fmt_fixed2(t_g_q4kr_mt.to_f64 / 1000000.0)} ms (#{fmt_fixed2(q4kr_gbs_mt)} GB/s)]")
+  puts("  GEMM M=8 (#{threads}T)        : Q8_K #{fmt_fixed2(t_m_q8k_mt.to_f64 / 1000000.0)} ms (#{fmt_fixed2(m_q8k_gf)} GF/s) -> Q8_K_REP #{fmt_fixed2(t_m_q8kr_mt.to_f64 / 1000000.0)} ms (#{fmt_fixed2(m_q8kr_gf)} GF/s) | Q4_K #{fmt_fixed2(t_m_q4k_mt.to_f64 / 1000000.0)} ms (#{fmt_fixed2(m_q4k_gf)} GF/s) -> Q4_K_REP #{fmt_fixed2(t_m_q4kr_mt.to_f64 / 1000000.0)} ms (#{fmt_fixed2(m_q4kr_gf)} GF/s)")
+  0
+end
+
+def parse_quant_flag(s: String) -> I32
+  if s == "q8_0" or s == "q8"
+    return quant.gemv_mode_q8
+  elsif s == "q4_0" or s == "q4"
+    return quant.gemv_mode_q4
+  elsif s == "q8_k" or s == "q8k"
+    return quant.gemv_mode_q8k
+  elsif s == "q4_k" or s == "q4k"
+    return quant.gemv_mode_q4k
+  elsif s == "q8_k_rep" or s == "q8k_rep"
+    return quant.gemv_mode_q8k_rep
+  elsif s == "q4_k_rep" or s == "q4k_rep"
+    return quant.gemv_mode_q4k_rep
+  end
+  -1
+end
+
+def parse_model_quant_flag(s: String) -> I32
+  if s == "f32" or s == "fp32"
+    return quant.gemv_mode_f32
+  end
+  parse_quant_flag(s)
+end
+
+def parse_f64_opt(raw: String) -> F64?
+  s = str.trim(raw)
+  if s.len == 0
+    return nil
+  end
+  i: Usize = 0
+  neg = false
+  if s[0] == '-'
+    neg = true
+    i = 1
+  elsif s[0] == '+'
+    i = 1
+  end
+  if i >= s.len
+    return nil
+  end
+  int_part: F64 = 0.0
+  frac_part: F64 = 0.0
+  frac_div: F64 = 1.0
+  in_frac = false
+  saw_digit = false
+  while i < s.len
+    c = s[i]
+    if c == '.'
+      if in_frac
+        return nil
+      end
+      in_frac = true
+    elsif c >= '0' and c <= '9'
+      saw_digit = true
+      d = (c - '0').to_f64
+      if in_frac
+        frac_div *= 10.0
+        frac_part += d / frac_div
+      else
+        int_part = int_part * 10.0 + d
+      end
+    else
+      return nil
+    end
+    i += 1
+  end
+  if !saw_digit
+    return nil
+  end
+  val = int_part + frac_part
+  if neg
+    val = -val
+  end
+  val
+end
+
+class GenCliOpts
+  model_path: String
+  prompt: String
+  system_prompt: String
+  raw_mode: Bool
+  quant_mode: I32
+  max_tokens: Usize
+  max_ctx: Usize
+  temperature: F64
+  top_k: Usize
+  top_p: F64
+  min_p: F64
+  repeat_penalty: F64
+  seed: U64
+  threads: I32
+  show_stats: Bool
+  has_prompt: Bool
+
+  def initialize(default_temp: F64)
+    @model_path = ""
+    @prompt = ""
+    @system_prompt = ""
+    @raw_mode = false
+    @quant_mode = quant.gemv_mode_q4k_rep
+    @max_tokens = 256
+    @max_ctx = 0
+    @temperature = default_temp
+    @top_k = 40
+    @top_p = 0.9
+    @min_p = 0.0
+    @repeat_penalty = 1.1
+    @seed = 0
+    @threads = 16
+    @show_stats = false
+    @has_prompt = false
+  end
+end
+
+def parse_gen_opts(argv: Array[String], default_temp: F64, allow_pos_prompt: Bool) -> Result[GenCliOpts, String]
+  opts = GenCliOpts.new(default_temp)
+  if argv.len < 3
+    return Result[GenCliOpts, String].err("missing <model_dir>")
+  end
+  opts.model_path = argv[2]
+  i: Usize = 3
+  while i < argv.len
+    arg = argv[i]
+    if arg == "-p" or arg == "--prompt"
+      if i + 1 >= argv.len
+        return Result[GenCliOpts, String].err("#{arg} requires a text argument")
+      end
+      opts.prompt = argv[i + 1]
+      opts.has_prompt = true
+      i += 2
+      next
+    elsif arg == "-s" or arg == "--system"
+      if i + 1 >= argv.len
+        return Result[GenCliOpts, String].err("#{arg} requires a text argument")
+      end
+      opts.system_prompt = argv[i + 1]
+      i += 2
+      next
+    elsif arg == "--raw"
+      opts.raw_mode = true
+      i += 1
+      next
+    elsif arg == "--stats"
+      opts.show_stats = true
+      i += 1
+      next
+    elsif arg == "--quant"
+      if i + 1 >= argv.len
+        return Result[GenCliOpts, String].err("--quant requires a mode name")
+      end
+      qm = parse_model_quant_flag(argv[i + 1])
+      if qm < 0
+        return Result[GenCliOpts, String].err("unknown --quant mode '#{argv[i + 1]}'")
+      end
+      opts.quant_mode = qm
+      i += 2
+      next
+    elsif arg == "-n" or arg == "--max-tokens"
+      if i + 1 >= argv.len
+        return Result[GenCliOpts, String].err("#{arg} requires an integer")
+      end
+      v = str.parse_i64(argv[i + 1])
+      if v == nil or v <= 0
+        return Result[GenCliOpts, String].err("invalid #{arg} value '#{argv[i + 1]}'")
+      end
+      opts.max_tokens = v.to_usize
+      i += 2
+      next
+    elsif arg == "--ctx"
+      if i + 1 >= argv.len
+        return Result[GenCliOpts, String].err("--ctx requires an integer")
+      end
+      v = str.parse_i64(argv[i + 1])
+      if v == nil or v <= 0
+        return Result[GenCliOpts, String].err("invalid --ctx value '#{argv[i + 1]}'")
+      end
+      opts.max_ctx = v.to_usize
+      i += 2
+      next
+    elsif arg == "--temp"
+      if i + 1 >= argv.len
+        return Result[GenCliOpts, String].err("--temp requires a float")
+      end
+      v = parse_f64_opt(argv[i + 1])
+      if v == nil or v < 0.0
+        return Result[GenCliOpts, String].err("invalid --temp value '#{argv[i + 1]}'")
+      end
+      opts.temperature = v
+      i += 2
+      next
+    elsif arg == "--top-k"
+      if i + 1 >= argv.len
+        return Result[GenCliOpts, String].err("--top-k requires an integer")
+      end
+      v = str.parse_i64(argv[i + 1])
+      if v == nil or v < 0
+        return Result[GenCliOpts, String].err("invalid --top-k value '#{argv[i + 1]}'")
+      end
+      opts.top_k = v.to_usize
+      i += 2
+      next
+    elsif arg == "--top-p"
+      if i + 1 >= argv.len
+        return Result[GenCliOpts, String].err("--top-p requires a float")
+      end
+      v = parse_f64_opt(argv[i + 1])
+      if v == nil or v < 0.0 or v > 1.0
+        return Result[GenCliOpts, String].err("invalid --top-p value '#{argv[i + 1]}'")
+      end
+      opts.top_p = v
+      i += 2
+      next
+    elsif arg == "--min-p"
+      if i + 1 >= argv.len
+        return Result[GenCliOpts, String].err("--min-p requires a float")
+      end
+      v = parse_f64_opt(argv[i + 1])
+      if v == nil or v < 0.0 or v > 1.0
+        return Result[GenCliOpts, String].err("invalid --min-p value '#{argv[i + 1]}'")
+      end
+      opts.min_p = v
+      i += 2
+      next
+    elsif arg == "--repeat-penalty"
+      if i + 1 >= argv.len
+        return Result[GenCliOpts, String].err("--repeat-penalty requires a float")
+      end
+      v = parse_f64_opt(argv[i + 1])
+      if v == nil or v < 1.0
+        return Result[GenCliOpts, String].err("invalid --repeat-penalty value '#{argv[i + 1]}'")
+      end
+      opts.repeat_penalty = v
+      i += 2
+      next
+    elsif arg == "--seed"
+      if i + 1 >= argv.len
+        return Result[GenCliOpts, String].err("--seed requires a non-negative integer")
+      end
+      v = str.parse_u64(argv[i + 1])
+      if v == nil
+        return Result[GenCliOpts, String].err("invalid --seed value '#{argv[i + 1]}'")
+      end
+      opts.seed = v
+      i += 2
+      next
+    elsif arg == "-T" or arg == "--threads"
+      if i + 1 >= argv.len
+        return Result[GenCliOpts, String].err("#{arg} requires a thread count")
+      end
+      v = str.parse_i64(argv[i + 1])
+      if v == nil or v <= 0
+        return Result[GenCliOpts, String].err("invalid #{arg} value '#{argv[i + 1]}'")
+      end
+      opts.threads = v.to_i32
+      i += 2
+      next
+    elsif allow_pos_prompt and !opts.has_prompt and !str.starts_with(arg, "-")
+      opts.prompt = arg
+      opts.has_prompt = true
+      i += 1
+      next
+    else
+      return Result[GenCliOpts, String].err("unknown argument '#{arg}'")
+    end
+  end
+  Result[GenCliOpts, String].ok(opts)
+end
+
+def resolve_model_dir(model_path: String) -> String
+  if fs.is_dir(model_path)
+    return model_path
+  end
+  path.dirname(model_path)
+end
+
+def quant_mode_label(mode: I32) -> String
+  if mode == quant.gemv_mode_f32
+    return "F32"
+  elsif mode == quant.gemv_mode_q8
+    return "Q8_0"
+  elsif mode == quant.gemv_mode_q4
+    return "Q4_0"
+  elsif mode == quant.gemv_mode_q8k
+    return "Q8_K"
+  elsif mode == quant.gemv_mode_q4k
+    return "Q4_K"
+  elsif mode == quant.gemv_mode_q8k_rep
+    return "Q8_K_REP"
+  end
+  "Q4_K_REP"
+end
+
+def run_generate_cmd(argv: Array[String]) -> I32
+  opts_res = parse_gen_opts(argv, 0.0, true)
+  match opts_res
+  when .err(e)
+    puts("generate error: #{e}")
+    puts("usage: hltensor generate <model_dir> [prompt] [-n N] [--temp F] [--quant mode] [-T N]")
+    return 1
+  when .ok(opts)
+    if !opts.has_prompt
+      puts("generate error: prompt is required (pass positional prompt or -p <text>)")
+      return 1
+    end
+    model_dir = resolve_model_dir(opts.model_path)
+    tok_path = path.join(model_dir, "tokenizer.json")
+    tok_res = tokenizer.load_tokenizer_json(tok_path)
+    match tok_res
+    when .err(e)
+      puts("generate error: #{e}")
+      return 1
+    when .ok(tok)
+      w_res = weights.load_transformer_weights(opts.model_path, opts.quant_mode, opts.threads, opts.max_ctx)
+      match w_res
+      when .err(e)
+        puts("generate error: #{e}")
+        return 1
+      when .ok(w)
+        defer w.free_mem()
+        sess = TransformerSession.new(w, opts.threads)
+        defer sess.free_mem()
+
+        prompt_text = opts.prompt
+        add_bos = opts.raw_mode
+        if !opts.raw_mode
+          prompt_text = sample.format_chat_prompt(w.meta.arch_name, tok, opts.system_prompt, opts.prompt)
+        end
+        prompt_ids = tok.encode(prompt_text, add_bos)
+        sampler = SamplerConfig.new(opts.temperature, opts.top_k, opts.top_p, opts.min_p, opts.repeat_penalty, 64, opts.seed)
+
+        gres = sample.generate_from_session(sess, tok, prompt_ids, opts.max_tokens, sampler, true)
+        puts("")
+        match gres
+        when .err(e)
+          puts("generate error: #{e}")
+          return 1
+        when .ok(rep)
+          if opts.show_stats
+            puts("[stats] prompt=#{rep.prompt_tokens} tok (#{fmt_fixed2(rep.prefill_ms)} ms) | gen=#{rep.generated_tokens} tok (#{fmt_fixed2(rep.decode_ms)} ms, #{fmt_fixed2(rep.tok_per_sec)} tok/s)")
+          end
+        end
+      end
+    end
+  end
+  0
+end
+
+def run_chat_cmd(argv: Array[String]) -> I32
+  opts_res = parse_gen_opts(argv, 0.7, false)
+  match opts_res
+  when .err(e)
+    puts("chat error: #{e}")
+    puts("usage: hltensor chat <model_dir> [-s system] [--quant mode] [-n N] [--temp F] [-T N]")
+    return 1
+  when .ok(opts)
+    model_dir = resolve_model_dir(opts.model_path)
+    tok_path = path.join(model_dir, "tokenizer.json")
+    tok_res = tokenizer.load_tokenizer_json(tok_path)
+    match tok_res
+    when .err(e)
+      puts("chat error: #{e}")
+      return 1
+    when .ok(tok)
+      w_res = weights.load_transformer_weights(opts.model_path, opts.quant_mode, opts.threads, opts.max_ctx)
+      match w_res
+      when .err(e)
+        puts("chat error: #{e}")
+        return 1
+      when .ok(w)
+        defer w.free_mem()
+        cfg = w.cfg()
+        mb = w.weight_bytes.to_f64 / 1048576.0
+        puts("Loaded #{w.meta.arch_name} (#{cfg.n_layers}L dim=#{cfg.dim} ctx=#{cfg.max_seq} quant=#{quant_mode_label(w.quant_mode)} #{fmt_fixed2(mb)} MiB)")
+        puts("Commands: /reset to clear KV cache, /exit or /quit to exit.")
+
+        sess = TransformerSession.new(w, opts.threads)
+        defer sess.free_mem()
+        sampler = SamplerConfig.new(opts.temperature, opts.top_k, opts.top_p, opts.min_p, opts.repeat_penalty, 64, opts.seed)
+        in_reader = BufReader.new(fs.stdin_file())
+        defer in_reader.close()
+        out_f = fs.stdout_file()
+
+        first_turn = true
+        while true
+          _ = out_f.write_str("\n> ")
+          line_res = in_reader.read_line()
+          match line_res
+          when .err(e)
+            puts("chat read error: #{e}")
+            break
+          when .ok(line_opt)
+            if line_opt == nil
+              puts("")
+              break
+            end
+            user_line = str.trim(line_opt)
+            if user_line.len == 0
+              next
+            end
+            if user_line == "/exit" or user_line == "/quit"
+              break
+            end
+            if user_line == "/reset"
+              sess.reset()
+              first_turn = true
+              puts("[context cleared]")
+              next
+            end
+
+            prompt_text = user_line
+            add_bos = opts.raw_mode and first_turn
+            if !opts.raw_mode
+              if first_turn
+                prompt_text = sample.format_chat_prompt(w.meta.arch_name, tok, opts.system_prompt, user_line)
+              else
+                prompt_text = sample.format_chat_followup(tok, user_line)
+              end
+            elsif !first_turn
+              prompt_text = "\n#{user_line}\n"
+            end
+
+            prompt_ids = tok.encode(prompt_text, add_bos)
+            gres = sample.generate_from_session(sess, tok, prompt_ids, opts.max_tokens, sampler, true)
+            puts("")
+            match gres
+            when .err(e)
+              puts("[error: #{e}]")
+            when .ok(rep)
+              first_turn = false
+              if opts.show_stats
+                puts("[stats] ctx=#{sess.pos}/#{cfg.max_seq} | prefill=#{fmt_fixed2(rep.prefill_ms)} ms | #{fmt_fixed2(rep.tok_per_sec)} tok/s")
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  0
+end
+
+def run_inspect(target_path: String) -> I32
+  shards_res = safetensors.resolve_safetensors_shards(target_path)
+  match shards_res
+  when .err(e)
+    puts("error: #{e}")
+    return 1
+  when .ok(shards)
+    si: Usize = 0
+    grand_tensors: Usize = 0
+    grand_bytes: I64 = 0
+    while si < shards.len
+      sp = shards[si]
+      res = safetensors.inspect_safetensors_file(sp)
+      match res
+      when .err(e)
+        puts("error: #{e}")
+        return 1
+      when .ok(info)
+        grand_tensors += info.tensors.len
+        grand_bytes += info.file_bytes
+        puts("File: #{sp} (#{info.file_bytes} B, header #{info.header_bytes} B, data offset #{info.data_offset})")
+        puts("Tensors: #{info.tensors.len}")
+        if shards.len == 1
+          i: Usize = 0
+          shown = info.tensors.len
+          if shown > 32
+            shown = 32
+          end
+          while i < shown
+            t = info.tensors[i]
+            puts("  #{t.name} | #{t.dtype} | #{t.byte_len()} B [#{t.start_off}..#{t.end_off}]")
+            i += 1
+          end
+          if info.tensors.len > 32
+            puts("  ... (#{info.tensors.len - 32} more)")
+          end
+        end
+      end
+      si += 1
+    end
+    if shards.len > 1
+      puts("Total shards: #{shards.len} | Tensors: #{grand_tensors} | Total size: #{grand_bytes} B")
+    end
+    0
+  end
+end
+
+def run_pack_st(argv: Array[String]) -> I32
+  if argv.len < 3
+    puts("usage: hltensor pack-st <in_path> [out_path] [--quant <fmt>] [--no-verify] [-T N]")
+    return 1
+  end
+  in_path = argv[2]
+  out_path: String? = nil
+  verify = true
+  threads: I32 = 16
+  qmode: I32 = 0
+  qlabel = "HLT1 lossless"
+  i: Usize = 3
+  while i < argv.len
+    arg = argv[i]
+    if arg == "--no-verify"
+      verify = false
+    elsif arg == "--quant"
+      if i + 1 >= argv.len
+        puts("error: --quant requires a format (q8_0, q4_0, q8_k, q4_k, q8_k_rep, q4_k_rep)")
+        return 1
+      end
+      qarg = argv[i + 1]
+      qm = parse_quant_flag(qarg)
+      if qm < 0
+        puts("error: unknown --quant format '#{qarg}'")
+        return 1
+      end
+      qmode = qm
+      qlabel = qarg
+      i += 1
+    elsif arg == "-T" or arg == "--threads"
+      if i + 1 < argv.len
+        parsed = str.parse_i64(argv[i + 1])
+        if parsed != nil and parsed > 0
+          threads = parsed.to_i32
+        end
+        i += 1
+      end
+    elsif out_path == nil
+      out_path = arg
+    end
+    i += 1
+  end
+
+  shards_res = safetensors.resolve_safetensors_shards(in_path)
+  match shards_res
+  when .err(e)
+    puts("error: #{e}")
+    return 1
+  when .ok(shards)
+    if shards.len > 1 and out_path != nil
+      _ = fs.mkdir(out_path)
+    end
+    tot_t: Usize = 0
+    tot_bf16: Usize = 0
+    tot_q: Usize = 0
+    tot_other: Usize = 0
+    tot_raw: I64 = 0
+    tot_packed: I64 = 0
+    tot_other_raw: I64 = 0
+    tot_pns: I64 = 0
+    tot_uns: I64 = 0
+    last_crc: U32 = 0
+
+    si: Usize = 0
+    while si < shards.len
+      sp = shards[si]
+      shard_out: String? = out_path
+      if shards.len > 1 and out_path != nil
+        shard_out = path.join(out_path, "#{path.stem(sp)}.hlt")
+      end
+      res: Result[PackSafetensorsStats, String] = Result[PackSafetensorsStats, String].err("unset")
+      if qmode > 0
+        res = safetensors.pack_safetensors_quant_file(sp, verify, shard_out, qmode, threads)
+      else
+        res = safetensors.pack_safetensors_file(sp, verify, shard_out, threads)
+      end
+      match res
+      when .err(e)
+        puts("error: #{e}")
+        return 1
+      when .ok(st)
+        tot_t += st.total_tensors
+        tot_bf16 += st.bf16_tensors
+        tot_q += st.quant_tensors
+        tot_other += st.other_tensors
+        tot_raw += st.bf16_raw_bytes + st.quant_raw_bytes
+        tot_packed += st.bf16_packed_bytes + st.quant_packed_bytes
+        tot_other_raw += st.other_raw_bytes
+        tot_pns += st.pack_ns
+        tot_uns += st.unpack_ns
+        last_crc = st.data_crc32
+        if shards.len > 1
+          puts("  shard #{path.basename(sp)}: #{st.total_tensors} tensors -> #{st.bf16_packed_bytes + st.quant_packed_bytes} B packed")
+        end
+      end
+      si += 1
+    end
+
+    ratio: F64 = 100.0
+    if tot_raw > 0
+      ratio = (tot_packed.to_f64 / tot_raw.to_f64) * 100.0
+    end
+    pack_mbs = calc_mbs(tot_raw.to_usize, tot_pns)
+    unpack_mbs = calc_mbs(tot_raw.to_usize, tot_uns)
+    puts("pack-st: #{in_path} (#{shards.len} shard(s), mode=#{qlabel}, -T#{threads})")
+    puts("  Tensors       : #{tot_t} total (#{tot_bf16} HLT1, #{tot_q} quant, #{tot_other} raw)")
+    puts("  Packed raw/out: #{tot_raw} B -> #{tot_packed} B (#{fmt_fixed2(ratio)}%)")
+    puts("  Other raw     : #{tot_other_raw} B")
+    puts("  Throughput    : pack #{fmt_fixed2(pack_mbs)} MB/s | unpack/deq #{fmt_fixed2(unpack_mbs)} MB/s")
+    if shards.len == 1
+      puts("  Data CRC32    : 0x#{fmt_hex_u32(last_crc)}")
+    end
+    if verify
+      puts("  Verification  : PASS")
+    else
+      puts("  Verification  : skipped (--no-verify)")
+    end
+    if out_path != nil
+      puts("  Output        : #{out_path}")
+    end
+    0
+  end
+end
+
+def run_unpack_st(argv: Array[String]) -> I32
+  if argv.len < 4
+    puts("usage: hltensor unpack-st <in.hlt> <out.safetensors> [-T N]")
+    return 1
+  end
+  in_path = argv[2]
+  out_path = argv[3]
+  threads: I32 = 16
+  i: Usize = 4
+  while i < argv.len
+    if (argv[i] == "-T" or argv[i] == "--threads") and i + 1 < argv.len
+      parsed = str.parse_i64(argv[i + 1])
+      if parsed != nil and parsed > 0
+        threads = parsed.to_i32
+      end
+      i += 1
+    end
+    i += 1
+  end
+  res = safetensors.unpack_safetensors_file(in_path, out_path, threads)
+  match res
+  when .err(e)
+    puts("error: #{e}")
+    return 1
+  when .ok(st)
+    unpack_mbs = calc_mbs(st.restored_bytes.to_usize, st.unpack_ns)
+    puts("unpack-st: #{in_path} -> #{out_path} (-T#{threads})")
+    puts("  Tensors       : #{st.total_tensors} total (#{st.hlt1_tensors} HLT1, #{st.quant_tensors} quant, #{st.raw_tensors} raw)")
+    puts("  Restored data : #{st.packed_bytes} B packed -> #{st.restored_bytes} B raw")
+    puts("  Decode/Dequant: #{fmt_fixed2(unpack_mbs)} MB/s")
+    puts("  Data CRC32    : 0x#{fmt_hex_u32(st.data_crc32)}")
+    return 0
+  end
+end
+
+def run_eval_st(argv: Array[String]) -> I32
+  if argv.len < 3
+    puts("usage: hltensor eval-st <file.safetensors|dir|index.json> [max_tensors] [-T N]")
+    return 1
+  end
+  in_path = argv[2]
+  max_t: Usize = 16
+  threads: I32 = 16
+  saw_max = false
+  i: Usize = 3
+  while i < argv.len
+    arg = argv[i]
+    if (arg == "-T" or arg == "--threads") and i + 1 < argv.len
+      parsed = str.parse_i64(argv[i + 1])
+      if parsed != nil and parsed > 0
+        threads = parsed.to_i32
+      end
+      i += 1
+    elsif !saw_max
+      parsed = str.parse_i64(arg)
+      if parsed != nil and parsed >= 0
+        max_t = parsed.to_usize
+        saw_max = true
+      end
+    end
+    i += 1
+  end
+  res = safetensors.eval_safetensors_file(in_path, max_t, threads)
+  match res
+  when .err(e)
+    puts("error: #{e}")
+    return 1
+  when .ok(reports)
+    puts("eval-st: #{in_path} (#{reports.len} tensor(s) >= 256 elements)")
+    i: Usize = 0
+    while i < reports.len
+      r = reports[i]
+      puts("  #{r.name} [#{r.dtype}, #{r.n_elems}]")
+      puts("    Q8_0 cos=#{fmt_fixed4(r.q8_cos)} rmse=#{fmt_fixed4(r.q8_rmse)} | Q8_K cos=#{fmt_fixed4(r.q8k_cos)} rmse=#{fmt_fixed4(r.q8k_rmse)}")
+      puts("    Q4_0 cos=#{fmt_fixed4(r.q4_cos)} rmse=#{fmt_fixed4(r.q4_rmse)} | Q4_K cos=#{fmt_fixed4(r.q4k_cos)} rmse=#{fmt_fixed4(r.q4k_rmse)}")
+      i += 1
+    end
+    return 0
+  end
+end
+
+def print_model_row(label: String, r: TransformerBenchReport) -> Void
+  mb = r.weight_bytes.to_f64 / (1024.0 * 1024.0)
+  puts("  #{label}: weights=#{fmt_fixed2(mb)} MiB, ms/tok=#{fmt_fixed2(r.decode_ms_per_tok)}, tok/s=#{fmt_fixed2(r.tok_per_sec)}, h_cos=#{fmt_fixed4(r.hidden_cos_vs_f32)}, logits_cos=#{fmt_fixed4(r.logits_cos_vs_f32)}, logits_rmse=#{fmt_fixed4(r.logits_rmse_vs_f32)}, top1=#{r.top1_token} (match=#{r.top1_match_f32})")
+end
+
+def run_bench_model(argv: Array[String]) -> I32
+  n_layers: Usize = 4
+  dim: Usize = 2048
+  hidden_dim: Usize = 5632
+  threads: I32 = 32
+  bench_toks: Usize = 8
+  prefill_toks: Usize = 4
+  vocab_size: Usize = 4096
+
+  pos_idx: Usize = 0
+  i: Usize = 2
+  while i < argv.len
+    arg = argv[i]
+    if (arg == "-T" or arg == "--threads") and i + 1 < argv.len
+      parsed = str.parse_i64(argv[i + 1])
+      if parsed != nil and parsed > 0
+        threads = parsed.to_i32
+      end
+      i += 2
+      next
+    end
+    parsed = str.parse_i64(arg)
+    if parsed == nil or parsed <= 0
+      puts("bench-model error: invalid integer argument '#{arg}'")
+      return 1
+    end
+    if pos_idx == 0
+      n_layers = parsed.to_usize
+    elsif pos_idx == 1
+      dim = parsed.to_usize
+    elsif pos_idx == 2
+      hidden_dim = parsed.to_usize
+    elsif pos_idx == 3
+      threads = parsed.to_i32
+    elsif pos_idx == 4
+      bench_toks = parsed.to_usize
+    end
+    pos_idx += 1
+    i += 1
+  end
+
+  if dim < 256 or (dim % 256) != 0 or hidden_dim < 256 or (hidden_dim % 256) != 0
+    puts("bench-model error: dim (#{dim}) and hidden (#{hidden_dim}) must be positive multiples of 256")
+    return 1
+  end
+
+  n_heads: Usize = 1
+  if (dim % 128) == 0
+    n_heads = dim / 128
+  elsif (dim % 64) == 0
+    n_heads = dim / 64
+  end
+  n_kv_heads: Usize = 1
+  if n_heads >= 4 and (n_heads % 4) == 0
+    n_kv_heads = 4
+  end
+  max_seq = prefill_toks + bench_toks + 4
+
+  cfg = TransformerConfig.new(dim, hidden_dim, n_layers, n_heads, n_kv_heads, max_seq, vocab_size)
+  suite = model.run_transformer_eval_suite(cfg, prefill_toks, bench_toks, threads)
+
+  puts("Transformer decode benchmark (RMSNorm + RoPE + GQA + SwiGLU):")
+  puts("  layers=#{n_layers}, dim=#{dim}, hidden=#{hidden_dim}, heads=#{n_heads}/#{n_kv_heads}, vocab=#{vocab_size}, prefill=#{prefill_toks}, decode_toks=#{bench_toks}, threads=#{threads}, params=#{suite.total_params}")
+  print_model_row("F32     ", suite.f32_report)
+  print_model_row("Q8_K_REP", suite.q8kr_report)
+  print_model_row("Q4_K_REP", suite.q4kr_report)
+  0
+end
+
+def main() -> I32
+  argv = env.args()
+  if argv.len < 2
+    print_usage()
+    return 0
+  end
+  cmd = argv[1]
+  if cmd == "-h" or cmd == "--help" or cmd == "help"
+    print_usage()
+    return 0
+  elsif cmd == "generate"
+    return run_generate_cmd(argv)
+  elsif cmd == "chat"
+    return run_chat_cmd(argv)
+  elsif cmd == "bench"
+    n: Usize = 16777216
+    threads: I32 = 16
+    if argv.len >= 3
+      parsed = str.parse_i64(argv[2])
+      if parsed != nil and parsed > 0
+        n = parsed.to_usize
+      end
+    end
+    if argv.len >= 4
+      pt = str.parse_i64(argv[3])
+      if pt != nil and pt > 0
+        threads = pt.to_i32
+      end
+    end
+    return run_bench(n, threads)
+  elsif cmd == "inspect"
+    if argv.len < 3
+      puts("usage: hltensor inspect <file.safetensors>")
+      return 1
+    end
+    return run_inspect(argv[2])
+  elsif cmd == "pack-st"
+    return run_pack_st(argv)
+  elsif cmd == "unpack-st"
+    return run_unpack_st(argv)
+  elsif cmd == "eval-st"
+    return run_eval_st(argv)
+  elsif cmd == "bench-model"
+    return run_bench_model(argv)
+  end
+  puts("unknown command: #{cmd}")
+  print_usage()
+  1
+end

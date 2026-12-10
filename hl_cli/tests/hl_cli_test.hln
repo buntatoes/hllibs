@@ -1,0 +1,373 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Tests for hl_cli declarative parser, flags, options, subcommands, env, and errors.
+
+import "std/test" as t
+import "std/env" as env
+import "std/result" as result
+import "std/str" as str
+import "lib" as cli
+
+def make_server_app() -> CliApp
+  app = CliApp.new("srv", "2.4.0", "Example server CLI")
+  app.flag("verbose", "v", "verbose", "Enable verbose output")
+  app.flag("color", "c", "color", "Color output", nil, "true")
+  app.i64_opt("port", "p", "port", "Port number", "8080")
+  app.opt("host", "H", "host", "Bind host", "127.0.0.1")
+  app.add_arg(cli.opt_arg("config", "", "config", "Config path", nil, nil, true))
+  app.positional("entry", "Optional entry file")
+  app
+end
+
+def test_flags_and_options_all_forms() -> Void
+  app = make_server_app()
+  args = ["-v", "--color=false", "--port=9090", "-H", "0.0.0.0", "--config", "app.toml", "main.hln"]
+  match app.parse(args)
+  when .ok(m)
+    t.assert(!m.is_help(), "not help")
+    t.assert(!m.is_version(), "not version")
+    t.assert_eq_bool(m.get_flag("verbose"), true, "-v flag true")
+    t.assert_eq_bool(m.get_flag("color"), false, "--color=false overrides default true")
+    t.assert_eq_i64(m.get_i64("port") ?? -1, 9090, "--port=9090")
+    t.assert_eq_str(m.get_str("host") ?? "", "0.0.0.0", "-H 0.0.0.0")
+    t.assert_eq_str(m.get_str("config") ?? "", "app.toml", "--config app.toml")
+    t.assert_eq_str(m.get_str("entry") ?? "", "main.hln", "named positional entry")
+    t.assert_eq_i64(m.positionals().len.to_i64, 1, "1 positional")
+  when .err(e)
+    t.fail("unexpected parse err: #{e}")
+  end
+
+  # Test space-separated --port, negative integer value, bundled short flags -vc, attached -p7000
+  app2 = CliApp.new("tool", "1.0.0")
+  app2.flag("verbose", "v", "verbose")
+  app2.flag("quiet", "q", "quiet")
+  app2.i64_opt("offset", "n", "offset")
+  app2.i64_opt("port", "p", "port")
+  match app2.parse(["-vq", "-n", "-42", "-p7000"])
+  when .ok(m2)
+    t.assert_eq_bool(m2.get_flag("verbose"), true, "bundled -v")
+    t.assert_eq_bool(m2.get_flag("quiet"), true, "bundled -q")
+    t.assert_eq_i64(m2.get_i64("offset") ?? 0, -42, "negative i64 option -n -42")
+    t.assert_eq_i64(m2.get_i64("port") ?? 0, 7000, "attached short option -p7000")
+  when .err(e)
+    t.fail("unexpected parse2 err: #{e}")
+  end
+
+  # Flag overrides: -v followed by --verbose=false
+  match app2.parse(["-v", "--verbose=false"])
+  when .ok(m3)
+    t.assert_eq_bool(m3.get_flag("verbose"), false, "--verbose=false overrides -v")
+  when .err(e)
+    t.fail("unexpected parse3 err: #{e}")
+  end
+end
+
+def test_end_of_options_double_dash_and_single_dash() -> Void
+  app = CliApp.new("catx", "0.1.0")
+  app.flag("verbose", "v", "verbose")
+  app.opt("mode", "m", "mode", "", "fast")
+
+  match app.parse(["-v", "-", "--", "--verbose=false", "-m", "slow", "--help", "--"])
+  when .ok(m)
+    t.assert_eq_bool(m.get_flag("verbose"), true, "-v before -- active")
+    t.assert(!m.is_help(), "--help after -- does not trigger help")
+    t.assert_eq_str(m.get_str("mode") ?? "", "fast", "-m after -- ignored as option")
+    ps = m.positionals()
+    t.assert_eq_i64(ps.len.to_i64, 6, "single dash + 5 post-'--' positionals")
+    t.assert_eq_str(ps[0], "-", "single '-' is positional")
+    t.assert_eq_str(ps[1], "--verbose=false", "post-'--' keeps --verbose=false")
+    t.assert_eq_str(ps[4], "--help", "post-'--' keeps --help")
+    t.assert_eq_str(ps[5], "--", "post-'--' keeps second --")
+  when .err(e)
+    t.fail("unexpected '--' err: #{e}")
+  end
+end
+
+def test_subcommands_and_parse_from() -> Void
+  app = CliApp.new("pkg", "1.2.3", "Package tool")
+  app.flag("verbose", "v", "verbose", "Verbose logging")
+
+  build_cmd = Subcommand.new("build", "Build project")
+  build_cmd.flag("release", "r", "release", "Release mode")
+  build_cmd.i64_opt("jobs", "j", "jobs", "Parallel jobs", "4")
+  build_cmd.positional("target", "Build target", nil, nil, true)
+
+  test_cmd = Subcommand.new("test", "Run tests")
+  test_cmd.flag("nocapture", "", "nocapture", "Show output")
+
+  app.add_subcommand(build_cmd)
+  app.add_subcommand(test_cmd)
+
+  match app.parse_from(["pkg", "-v", "build", "--release", "-j", "8", "all"], 1)
+  when .ok(m)
+    t.assert_eq_bool(m.get_flag("verbose"), true, "root flag -v")
+    t.assert_eq_str(m.subcommand() ?? "", "build", "subcommand matched build")
+    t.assert_eq_bool(m.get_flag("release"), true, "subcommand flag via root getter")
+    t.assert_eq_i64(m.get_i64("jobs") ?? 0, 8, "subcommand i64 via root getter")
+    sm_opt = m.subcommand_matches()
+    t.assert(sm_opt != nil, "subcommand_matches present")
+    if sm_opt != nil
+      t.assert_eq_str(sm_opt.get_str("target") ?? "", "all", "subcommand required positional")
+      t.assert_eq_i64(sm_opt.positionals().len.to_i64, 1, "subcommand positionals len")
+    end
+  when .err(e)
+    t.fail("subcommand parse failed: #{e}")
+  end
+
+  # Subcommand help
+  match app.parse(["build", "--help"])
+  when .ok(mh)
+    t.assert(mh.is_help(), "subcommand --help sets help_requested")
+    t.assert(str.contains(mh.help_text, "pkg build"), "subcommand help mentions 'pkg build'")
+    t.assert(str.contains(mh.help_text, "--release"), "subcommand help lists --release")
+  when .err(e)
+    t.fail("subcommand help failed: #{e}")
+  end
+
+  # Missing required positional in subcommand
+  t.assert(result.is_err(app.parse(["build", "--release"])), "subcommand missing required positional errors")
+  # Unknown subcommand
+  t.assert(result.is_err(app.parse(["deploy"])), "unknown subcommand errors")
+end
+
+def test_help_version_env_and_errors() -> Void
+  app = make_server_app()
+
+  # Auto --help skips required checks
+  match app.parse(["--help"])
+  when .ok(mh)
+    t.assert(mh.is_help(), "--help detected")
+    t.assert(str.contains(mh.help_text, "Example server CLI"), "help contains description")
+    t.assert(str.contains(mh.help_text, "--config"), "help lists --config")
+    t.assert(str.contains(mh.help_text, "--version"), "help lists --version")
+  when .err(e)
+    t.fail("--help unexpectedly failed: #{e}")
+  end
+
+  match app.parse(["-h"])
+  when .ok(mh2)
+    t.assert(mh2.is_help(), "-h detected")
+  when .err(e)
+    t.fail("-h unexpectedly failed: #{e}")
+  end
+
+  # Auto --version / -V skips required checks
+  match app.parse(["--version"])
+  when .ok(mv)
+    t.assert(mv.is_version(), "--version detected")
+    t.assert_eq_str(mv.version_text, "srv 2.4.0", "version_text formatted")
+  when .err(e)
+    t.fail("--version unexpectedly failed: #{e}")
+  end
+
+  match app.parse(["-V"])
+  when .ok(mv2)
+    t.assert(mv2.is_version(), "-V detected")
+  when .err(e)
+    t.fail("-V unexpectedly failed: #{e}")
+  end
+
+  # Env fallback and CLI override
+  _ = env.unset("HL_CLI_TEST_TOKEN")
+  _ = env.unset("HL_CLI_TEST_PORT")
+  _ = env.unset("HL_CLI_TEST_DEBUG")
+  eapp = CliApp.new("envtool", "0.1.0")
+  eapp.flag("debug", "d", "debug", "Debug mode", "HL_CLI_TEST_DEBUG")
+  eapp.i64_opt("port", "p", "port", "Port", "3000", "HL_CLI_TEST_PORT")
+  eapp.opt("token", "t", "token", "Auth token", nil, "HL_CLI_TEST_TOKEN", true)
+
+  # Missing required when env not set -> error
+  match eapp.parse([])
+  when .ok(_)
+    t.fail("expected missing required --token error")
+  when .err(msg)
+    t.assert(str.contains(msg, "--token"), "error mentions --token")
+  end
+
+  _ = env.set("HL_CLI_TEST_TOKEN", "tok-abc")
+  _ = env.set("HL_CLI_TEST_PORT", "4040")
+  _ = env.set("HL_CLI_TEST_DEBUG", "true")
+
+  match eapp.parse([])
+  when .ok(me)
+    t.assert_eq_str(me.get_str("token") ?? "", "tok-abc", "env fallback token")
+    t.assert_eq_i64(me.get_i64("port") ?? 0, 4040, "env fallback overrides default")
+    t.assert_eq_bool(me.get_flag("debug"), true, "env fallback flag true")
+  when .err(e)
+    t.fail("env fallback failed: #{e}")
+  end
+
+  # CLI overrides env fallback
+  match eapp.parse(["--debug=false", "--port", "5050", "--token=cli-tok"])
+  when .ok(mc)
+    t.assert_eq_bool(mc.get_flag("debug"), false, "CLI --debug=false overrides env")
+    t.assert_eq_i64(mc.get_i64("port") ?? 0, 5050, "CLI --port overrides env")
+    t.assert_eq_str(mc.get_str("token") ?? "", "cli-tok", "CLI --token overrides env")
+  when .err(e)
+    t.fail("CLI override failed: #{e}")
+  end
+
+  _ = env.unset("HL_CLI_TEST_TOKEN")
+  _ = env.unset("HL_CLI_TEST_PORT")
+  _ = env.unset("HL_CLI_TEST_DEBUG")
+
+  # Error cases
+  t.assert(result.is_err(app.parse(["--unknown"])), "unknown long flag rejected")
+  t.assert(result.is_err(app.parse(["-Z"])), "unknown short flag rejected")
+  t.assert(result.is_err(app.parse(["--config", "a.toml", "--port"])), "missing value for --port rejected")
+  t.assert(result.is_err(app.parse(["--config", "a.toml", "-p"])), "missing value for -p rejected")
+  t.assert(result.is_err(app.parse(["--config", "a.toml", "--port=notnum"])), "invalid i64 rejected")
+  t.assert(result.is_err(app.parse(["--config", "a.toml", "--verbose=maybe"])), "invalid bool value rejected")
+  t.assert(result.is_err(app.parse(["--config", "a.toml", "--help=1"])), "--help=1 rejected")
+
+  # Custom -h override (e.g. -h for --host) preserves --help while letting -h act as option
+  happ = CliApp.new("netx", "0.1.0")
+  happ.opt("host", "h", "host", "Target host")
+  match happ.parse(["-h", "localhost"])
+  when .ok(hm)
+    t.assert(!hm.is_help(), "custom -h does not trigger help")
+    t.assert_eq_str(hm.get_str("host") ?? "", "localhost", "custom -h captures host value")
+  when .err(e)
+    t.fail("custom -h failed: #{e}")
+  end
+  match happ.parse(["--help"])
+  when .ok(hm2)
+    t.assert(hm2.is_help(), "--help still works when -h overridden")
+  when .err(e)
+    t.fail("--help with custom -h failed: #{e}")
+  end
+
+  # -h=true and -V=true produce consistent value-rejected diagnostics
+  match app.parse(["--config", "a.toml", "-h=true"])
+  when .ok(_)
+    t.fail("-h=true unexpectedly accepted")
+  when .err(msg)
+    t.assert_eq_str(msg, "option '-h' does not take a value", "-h=true exact error")
+  end
+  match app.parse(["--config", "a.toml", "-V=true"])
+  when .ok(_)
+    t.fail("-V=true unexpectedly accepted")
+  when .err(msg)
+    t.assert_eq_str(msg, "option '-V' does not take a value", "-V=true exact error")
+  end
+  happ2 = CliApp.new("netx2", "0.1.0")
+  happ2.opt("host", "h", "host", "Target host")
+  match happ2.parse(["-h=127.0.0.1"])
+  when .ok(hm3)
+    t.assert_eq_str(hm3.get_str("host") ?? "", "127.0.0.1", "custom -h=val still works")
+  when .err(e)
+    t.fail("custom -h=val failed: #{e}")
+  end
+end
+
+def test_subcommand_help_propagation_and_shared_flags() -> Void
+  app = CliApp.new("ctl", "3.0.0", "Control CLI")
+  app.flag("verbose", "v", "verbose", "Verbose output")
+  app.flag("color", "c", "color", "Color output", nil, "true")
+
+  deploy = Subcommand.new("deploy", "Deploy service")
+  deploy.flag("verbose", "v", "verbose", "Verbose deploy")
+  deploy.flag("color", "c", "color", "Color output", nil, "true")
+  deploy.opt("env", "e", "env", "Target environment", nil, nil, true)
+  deploy.positional("service", "Service name", nil, nil, true)
+
+  remote = Subcommand.new("remote", "Manage remotes")
+  add_cmd = Subcommand.new("add", "Add remote")
+  add_cmd.flag("verbose", "v", "verbose", "Verbose add")
+  add_cmd.opt("url", "u", "url", "Remote URL", nil, nil, true)
+  remote.add_subcommand(add_cmd)
+
+  app.add_subcommand(deploy)
+  app.add_subcommand(remote)
+
+  # --help / -h before subcommand propagates cleanly without failing on child required args
+  match app.parse(["--help", "deploy"])
+  when .ok(mh)
+    t.assert(mh.is_help(), "--help before subcommand sets is_help")
+    t.assert_eq_str(mh.subcommand() ?? "", "deploy", "--help deploy keeps subcommand")
+    t.assert(str.contains(mh.help_text, "ctl deploy"), "--help deploy renders subcommand help")
+    t.assert(str.contains(mh.help_text, "--env"), "--help deploy lists child required option")
+  when .err(e)
+    t.fail("--help before subcommand failed: #{e}")
+  end
+
+  match app.parse(["-h", "deploy"])
+  when .ok(mh_s)
+    t.assert(mh_s.is_help(), "-h before subcommand sets is_help")
+    t.assert(str.contains(mh_s.help_text, "ctl deploy"), "-h deploy renders subcommand help")
+  when .err(e)
+    t.fail("-h before subcommand failed: #{e}")
+  end
+
+  match app.parse(["--version", "deploy"])
+  when .ok(mv)
+    t.assert(mv.is_version(), "--version before subcommand sets is_version")
+    t.assert_eq_str(mv.version_text, "ctl 3.0.0", "--version deploy keeps version text")
+  when .err(e)
+    t.fail("--version before subcommand failed: #{e}")
+  end
+
+  # Shared flag passed AFTER subcommand propagates to root without default shadowing
+  match app.parse(["deploy", "-v", "--color=false", "--env", "staging", "api"])
+  when .ok(m1)
+    t.assert_eq_bool(m1.get_flag("verbose"), true, "root get_flag sees subcommand -v")
+    t.assert_eq_bool(m1.get_flag("color"), false, "root get_flag sees subcommand --color=false")
+    sm1 = m1.subcommand_matches()
+    t.assert(sm1 != nil, "sm1 present")
+    if sm1 != nil
+      t.assert_eq_bool(sm1.get_flag("verbose"), true, "sub get_flag sees -v")
+      t.assert_eq_bool(sm1.get_flag("color"), false, "sub get_flag sees --color=false")
+      t.assert_eq_str(sm1.get_str("env") ?? "", "staging", "sub env")
+      t.assert_eq_str(sm1.get_str("service") ?? "", "api", "sub positional")
+    end
+  when .err(e)
+    t.fail("shared flag after subcommand failed: #{e}")
+  end
+
+  # Shared flag passed BEFORE subcommand propagates to child without child default shadowing
+  match app.parse(["-v", "--color=false", "deploy", "--env", "prod", "web"])
+  when .ok(m2)
+    t.assert_eq_bool(m2.get_flag("verbose"), true, "root get_flag sees root -v")
+    t.assert_eq_bool(m2.get_flag("color"), false, "root get_flag sees root --color=false")
+    sm2 = m2.subcommand_matches()
+    t.assert(sm2 != nil, "sm2 present")
+    if sm2 != nil
+      t.assert_eq_bool(sm2.get_flag("verbose"), true, "sub get_flag inherits root -v")
+      t.assert_eq_bool(sm2.get_flag("color"), false, "sub get_flag inherits root --color=false")
+    end
+  when .err(e)
+    t.fail("shared flag before subcommand failed: #{e}")
+  end
+
+  # Nested 3-level subcommand shared flag propagation (intermediate level does not register -v)
+  match app.parse(["remote", "add", "--url", "https://example.com/repo.git", "-v"])
+  when .ok(m3)
+    t.assert_eq_bool(m3.get_flag("verbose"), true, "root sees 3rd-level -v")
+    sm3 = m3.subcommand_matches()
+    if sm3 != nil
+      pm3 = sm3.subcommand_matches()
+      t.assert(pm3 != nil, "3rd-level match present")
+      if pm3 != nil
+        t.assert_eq_bool(pm3.get_flag("verbose"), true, "3rd-level sees -v")
+        t.assert_eq_str(pm3.get_str("url") ?? "", "https://example.com/repo.git", "3rd-level url")
+      end
+    end
+  when .err(e)
+    t.fail("3-level nested subcommand failed: #{e}")
+  end
+
+  # Default values when neither root nor subcommand sets shared flag
+  match app.parse(["deploy", "--env", "dev", "worker"])
+  when .ok(m4)
+    t.assert_eq_bool(m4.get_flag("verbose"), false, "unset shared verbose defaults false")
+    t.assert_eq_bool(m4.get_flag("color"), true, "unset shared color defaults true")
+    sm4 = m4.subcommand_matches()
+    if sm4 != nil
+      t.assert_eq_bool(sm4.get_flag("verbose"), false, "sub unset verbose defaults false")
+      t.assert_eq_bool(sm4.get_flag("color"), true, "sub unset color defaults true")
+    end
+  when .err(e)
+    t.fail("default shared flag test failed: #{e}")
+  end
+end

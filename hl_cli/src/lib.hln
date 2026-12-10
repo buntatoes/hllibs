@@ -1,0 +1,1088 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Declarative CLI argument parser and help/version formatter for H.
+
+import "std/env" as env
+import "std/map" as map
+import "std/result" as result
+import "std/str" as str
+
+enum ArgKind
+  flag
+  option
+  positional
+end
+
+class ArgDef
+  name: String
+  short_name: String
+  long_name: String
+  kind: ArgKind
+  help: String
+  default_val: String?
+  env_var: String?
+  required: Bool
+  is_i64: Bool
+
+  def initialize(
+    @name: String,
+    @short_name: String,
+    @long_name: String,
+    @kind: ArgKind,
+    @help: String = "",
+    @default_val: String? = nil,
+    @env_var: String? = nil,
+    @required: Bool = false,
+    @is_i64: Bool = false
+  )
+  end
+end
+
+def flag_arg(
+  name: String,
+  short_name: String = "",
+  long_name: String = "",
+  help: String = "",
+  env_var: String? = nil,
+  default_val: String? = nil
+) -> ArgDef
+  ln = long_name
+  if ln.len == 0 and short_name.len == 0
+    ln = name
+  end
+  ArgDef.new(name, short_name, ln, ArgKind.flag, help, default_val, env_var, false, false)
+end
+
+def opt_arg(
+  name: String,
+  short_name: String = "",
+  long_name: String = "",
+  help: String = "",
+  default_val: String? = nil,
+  env_var: String? = nil,
+  required: Bool = false
+) -> ArgDef
+  ln = long_name
+  if ln.len == 0 and short_name.len == 0
+    ln = name
+  end
+  ArgDef.new(name, short_name, ln, ArgKind.option, help, default_val, env_var, required, false)
+end
+
+def i64_arg(
+  name: String,
+  short_name: String = "",
+  long_name: String = "",
+  help: String = "",
+  default_val: String? = nil,
+  env_var: String? = nil,
+  required: Bool = false
+) -> ArgDef
+  ln = long_name
+  if ln.len == 0 and short_name.len == 0
+    ln = name
+  end
+  ArgDef.new(name, short_name, ln, ArgKind.option, help, default_val, env_var, required, true)
+end
+
+def pos_arg(
+  name: String,
+  help: String = "",
+  default_val: String? = nil,
+  env_var: String? = nil,
+  required: Bool = false
+) -> ArgDef
+  ArgDef.new(name, "", "", ArgKind.positional, help, default_val, env_var, required, false)
+end
+
+def parse_bool_str(raw: String) -> Bool?
+  low = str.to_lower(str.trim(raw))
+  if low == "true" or low == "1" or low == "yes" or low == "on"
+    return true
+  end
+  if low == "false" or low == "0" or low == "no" or low == "off"
+    return false
+  end
+  nil
+end
+
+def arg_display_name(d: ArgDef) -> String
+  match d.kind
+  when .positional
+    "<#{d.name}>"
+  else
+    if d.long_name.len > 0
+      return "--#{d.long_name}"
+    end
+    if d.short_name.len > 0
+      return "-#{d.short_name}"
+    end
+    d.name
+  end
+end
+
+def has_long_def(defs: Array[ArgDef], long_name: String) -> Bool
+  i: Usize = 0
+  while i < defs.len
+    if defs[i].long_name == long_name
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def has_short_def(defs: Array[ArgDef], short_name: String) -> Bool
+  i: Usize = 0
+  while i < defs.len
+    if defs[i].short_name == short_name
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def find_by_long(defs: Array[ArgDef], long_name: String) -> ArgDef?
+  if long_name.len == 0
+    return nil
+  end
+  i: Usize = 0
+  while i < defs.len
+    d = defs[i]
+    match d.kind
+    when .positional
+      _ = 0
+    else
+      if d.long_name == long_name
+        return d
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+def find_by_short(defs: Array[ArgDef], short_name: String) -> ArgDef?
+  if short_name.len == 0
+    return nil
+  end
+  i: Usize = 0
+  while i < defs.len
+    d = defs[i]
+    match d.kind
+    when .positional
+      _ = 0
+    else
+      if d.short_name == short_name
+        return d
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+def has_positional_defs(defs: Array[ArgDef]) -> Bool
+  i: Usize = 0
+  while i < defs.len
+    match defs[i].kind
+    when .positional
+      return true
+    else
+      _ = 0
+    end
+    i += 1
+  end
+  false
+end
+
+def render_help(
+  title: String,
+  description: String,
+  defs: Array[ArgDef],
+  subs: Array[Subcommand],
+  include_version: Bool
+) -> String
+  out = title
+  if description.len > 0
+    out = out + "\n" + description
+  end
+  out = out + "\n\nUsage:\n  " + title + " [OPTIONS]"
+  if subs.len > 0
+    out = out + " [COMMAND]"
+  end
+  i: Usize = 0
+  while i < defs.len
+    match defs[i].kind
+    when .positional
+      if defs[i].required
+        out = out + " <#{defs[i].name}>"
+      else
+        out = out + " [#{defs[i].name}]"
+      end
+    else
+      _ = 0
+    end
+    i += 1
+  end
+  out = out + "\n"
+
+  has_pos = has_positional_defs(defs)
+  if has_pos
+    out = out + "\nArguments:\n"
+    i = 0
+    while i < defs.len
+      d = defs[i]
+      match d.kind
+      when .positional
+        line = "  #{d.name}"
+        if d.help.len > 0
+          line = line + "  #{d.help}"
+        end
+        if d.required
+          line = line + " (required)"
+        end
+        out = out + line + "\n"
+      else
+        _ = 0
+      end
+      i += 1
+    end
+  end
+
+  out = out + "\nOptions:\n"
+  i = 0
+  while i < defs.len
+    d = defs[i]
+    match d.kind
+    when .positional
+      _ = 0
+    else
+      label = "  "
+      if d.short_name.len > 0
+        label = label + "-#{d.short_name}"
+        if d.long_name.len > 0
+          label = label + ", --#{d.long_name}"
+        end
+      elsif d.long_name.len > 0
+        label = label + "--#{d.long_name}"
+      end
+      match d.kind
+      when .option
+        label = label + " <#{d.name}>"
+      else
+        _ = 0
+      end
+      if d.help.len > 0
+        label = label + "  #{d.help}"
+      end
+      if d.required
+        label = label + " (required)"
+      end
+      dv = d.default_val
+      if dv != nil
+        label = label + " [default: #{dv}]"
+      end
+      ev = d.env_var
+      if ev != nil
+        label = label + " [env: #{ev}]"
+      end
+      out = out + label + "\n"
+    end
+    i += 1
+  end
+  if !has_long_def(defs, "help")
+    if !has_short_def(defs, "h")
+      out = out + "  -h, --help  Show help information\n"
+    else
+      out = out + "  --help  Show help information\n"
+    end
+  end
+  if include_version and !has_long_def(defs, "version")
+    if !has_short_def(defs, "V")
+      out = out + "  -V, --version  Show version information\n"
+    else
+      out = out + "  --version  Show version information\n"
+    end
+  end
+
+  if subs.len > 0
+    out = out + "\nCommands:\n"
+    si: Usize = 0
+    while si < subs.len
+      sc = subs[si]
+      if sc.help.len > 0
+        out = out + "  #{sc.name}  #{sc.help}\n"
+      else
+        out = out + "  #{sc.name}\n"
+      end
+      si += 1
+    end
+  end
+  out
+end
+
+class CliMatches
+  flags: StrKeyMap[Bool]
+  values: StrMap
+  pos: Array[String]
+  sub_name: String?
+  sub_match: CliMatches?
+  help_requested: Bool
+  version_requested: Bool
+  help_text: String
+  version_text: String
+
+  def initialize(
+    @flags: StrKeyMap[Bool],
+    @values: StrMap,
+    @pos: Array[String],
+    @sub_name: String?,
+    @sub_match: CliMatches?,
+    @help_requested: Bool,
+    @version_requested: Bool,
+    @help_text: String,
+    @version_text: String
+  )
+  end
+
+  def get_flag(name: String) -> Bool
+    v = @flags.get(name)
+    if v != nil
+      return v
+    end
+    sm = @sub_match
+    if sm != nil
+      return sm.get_flag(name)
+    end
+    false
+  end
+
+  def get_str(name: String) -> String?
+    v = @values.get(name)
+    if v != nil
+      return v
+    end
+    sm = @sub_match
+    if sm != nil
+      return sm.get_str(name)
+    end
+    nil
+  end
+
+  def get_str_or(name: String, fallback: String) -> String
+    self.get_str(name) ?? fallback
+  end
+
+  def get_i64(name: String) -> I64?
+    s = self.get_str(name)
+    if s == nil
+      return nil
+    end
+    str.parse_i64(s)
+  end
+
+  def get_i64_or(name: String, fallback: I64) -> I64
+    self.get_i64(name) ?? fallback
+  end
+
+  def positionals() -> Array[String]
+    if @pos.len == 0
+      sm = @sub_match
+      if sm != nil
+        return sm.positionals()
+      end
+    end
+    @pos
+  end
+
+  def subcommand() -> String?
+    @sub_name
+  end
+
+  def sub_matches() -> CliMatches?
+    @sub_match
+  end
+
+  def subcommand_matches() -> CliMatches?
+    @sub_match
+  end
+
+  def is_help() -> Bool
+    @help_requested
+  end
+
+  def is_version() -> Bool
+    @version_requested
+  end
+end
+
+def find_subcommand(subs: Array[Subcommand], name: String) -> Subcommand?
+  i: Usize = 0
+  while i < subs.len
+    if subs[i].name == name
+      return subs[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+def parse_scope_inner(
+  title: String,
+  description: String,
+  version_text: String,
+  allow_version: Bool,
+  defs: Array[ArgDef],
+  subs: Array[Subcommand],
+  args: Array[String],
+  start_idx: Usize,
+  inherited_help: Bool,
+  inherited_ver: Bool,
+  parent_cli_flags: StrKeyMap[Bool],
+  parent_cli_values: StrMap,
+  out_cli_flags: StrKeyMap[Bool],
+  out_cli_values: StrMap
+) -> Result[CliMatches, String]
+  flags = StrKeyMap[Bool].new()
+  values = StrMap.new()
+  cli_flags = StrKeyMap[Bool].new()
+  cli_values = StrMap.new()
+  child_cli_flags = StrKeyMap[Bool].new()
+  child_cli_values = StrMap.new()
+  pos = Array[String].new()
+  sub_name: String? = nil
+  sub_match: CliMatches? = nil
+  help_req = inherited_help
+  ver_req = inherited_ver
+
+  auto_long_help = !has_long_def(defs, "help")
+  auto_short_help = !has_short_def(defs, "h")
+  auto_long_ver = allow_version and !has_long_def(defs, "version")
+  auto_short_ver = allow_version and !has_short_def(defs, "V")
+
+  stop_flags = false
+  i = start_idx
+  while i < args.len
+    arg = args[i]
+    if stop_flags
+      pos.push(arg)
+      i += 1
+      next
+    end
+
+    if arg == "--"
+      stop_flags = true
+      i += 1
+      next
+    end
+
+    if arg.len > 2 and arg[0] == '-' and arg[1] == '-'
+      rest = arg.slice(2, arg.len).to_string
+      eq_idx = str.index_of(rest, "=")
+      if eq_idx != nil
+        k = rest.slice(0, eq_idx).to_string
+        v = rest.slice(eq_idx + 1, rest.len).to_string
+        if auto_long_help and k == "help"
+          return Result[CliMatches, String].err("option '--help' does not take a value")
+        end
+        if auto_long_ver and k == "version"
+          return Result[CliMatches, String].err("option '--version' does not take a value")
+        end
+        d_opt = find_by_long(defs, k)
+        if d_opt == nil
+          return Result[CliMatches, String].err("unknown option '--#{k}'")
+        end
+        d = d_opt
+        match d.kind
+        when .flag
+          bv = parse_bool_str(v)
+          if bv == nil
+            return Result[CliMatches, String].err("invalid boolean value '#{v}' for '--#{k}'")
+          end
+          flags.set(d.name, bv)
+          cli_flags.set(d.name, bv)
+        when .option
+          values.set(d.name, v)
+          cli_values.set(d.name, v)
+        when .positional
+          return Result[CliMatches, String].err("unknown option '--#{k}'")
+        end
+      else
+        if auto_long_help and rest == "help"
+          help_req = true
+          i += 1
+          next
+        end
+        if auto_long_ver and rest == "version"
+          ver_req = true
+          i += 1
+          next
+        end
+        d_opt = find_by_long(defs, rest)
+        if d_opt == nil
+          return Result[CliMatches, String].err("unknown option '--#{rest}'")
+        end
+        d = d_opt
+        match d.kind
+        when .flag
+          flags.set(d.name, true)
+          cli_flags.set(d.name, true)
+        when .option
+          if i + 1 >= args.len
+            return Result[CliMatches, String].err("missing value for option '--#{rest}'")
+          end
+          i += 1
+          values.set(d.name, args[i])
+          cli_values.set(d.name, args[i])
+        when .positional
+          return Result[CliMatches, String].err("unknown option '--#{rest}'")
+        end
+      end
+      i += 1
+      next
+    end
+
+    if arg.len >= 2 and arg[0] == '-'
+      rest = arg.slice(1, arg.len).to_string
+      if rest.len >= 2 and rest[1] == '='
+        sk = rest.slice(0, 1).to_string
+        v = rest.slice(2, rest.len).to_string
+        if auto_short_help and sk == "h"
+          return Result[CliMatches, String].err("option '-h' does not take a value")
+        end
+        if auto_short_ver and sk == "V"
+          return Result[CliMatches, String].err("option '-V' does not take a value")
+        end
+        d_opt = find_by_short(defs, sk)
+        if d_opt == nil
+          return Result[CliMatches, String].err("unknown option '-#{sk}'")
+        end
+        d = d_opt
+        match d.kind
+        when .flag
+          bv = parse_bool_str(v)
+          if bv == nil
+            return Result[CliMatches, String].err("invalid boolean value '#{v}' for '-#{sk}'")
+          end
+          flags.set(d.name, bv)
+          cli_flags.set(d.name, bv)
+        when .option
+          values.set(d.name, v)
+          cli_values.set(d.name, v)
+        when .positional
+          return Result[CliMatches, String].err("unknown option '-#{sk}'")
+        end
+        i += 1
+        next
+      end
+
+      if rest.len == 1
+        if auto_short_help and rest == "h"
+          help_req = true
+          i += 1
+          next
+        end
+        if auto_short_ver and rest == "V"
+          ver_req = true
+          i += 1
+          next
+        end
+        d_opt = find_by_short(defs, rest)
+        if d_opt == nil
+          return Result[CliMatches, String].err("unknown option '-#{rest}'")
+        end
+        d = d_opt
+        match d.kind
+        when .flag
+          flags.set(d.name, true)
+          cli_flags.set(d.name, true)
+        when .option
+          if i + 1 >= args.len
+            return Result[CliMatches, String].err("missing value for option '-#{rest}'")
+          end
+          i += 1
+          values.set(d.name, args[i])
+          cli_values.set(d.name, args[i])
+        when .positional
+          return Result[CliMatches, String].err("unknown option '-#{rest}'")
+        end
+        i += 1
+        next
+      end
+
+      # Multi-character short argument: either attached option (-p8080) or bundled flags (-vh)
+      first_ch = rest.slice(0, 1).to_string
+      first_def = find_by_short(defs, first_ch)
+      if first_def != nil
+        match first_def.kind
+        when .option
+          opt_v = rest.slice(1, rest.len).to_string
+          values.set(first_def.name, opt_v)
+          cli_values.set(first_def.name, opt_v)
+          i += 1
+          next
+        else
+          _ = 0
+        end
+      end
+
+      j: Usize = 0
+      while j < rest.len
+        sc = rest.slice(j, j + 1).to_string
+        if auto_short_help and sc == "h"
+          help_req = true
+          j += 1
+          next
+        end
+        if auto_short_ver and sc == "V"
+          ver_req = true
+          j += 1
+          next
+        end
+        sd_opt = find_by_short(defs, sc)
+        if sd_opt == nil
+          return Result[CliMatches, String].err("unknown option '-#{sc}'")
+        end
+        sd = sd_opt
+        match sd.kind
+        when .flag
+          flags.set(sd.name, true)
+          cli_flags.set(sd.name, true)
+        when .option
+          return Result[CliMatches, String].err("option '-#{sc}' requires a value")
+        when .positional
+          return Result[CliMatches, String].err("unknown option '-#{sc}'")
+        end
+        j += 1
+      end
+      i += 1
+      next
+    end
+
+    # Positional token or subcommand dispatch
+    if subs.len > 0
+      sc_opt = find_subcommand(subs, arg)
+      if sc_opt != nil
+        sc = sc_opt
+        sub_name = sc.name
+        merged_pflags = StrKeyMap[Bool].new()
+        pkf = parent_cli_flags.all_keys()
+        ki: Usize = 0
+        while ki < pkf.len
+          pv = parent_cli_flags.get(pkf[ki])
+          if pv != nil
+            merged_pflags.set(pkf[ki], pv)
+          end
+          ki += 1
+        end
+        ckf = cli_flags.all_keys()
+        ki = 0
+        while ki < ckf.len
+          cv = cli_flags.get(ckf[ki])
+          if cv != nil
+            merged_pflags.set(ckf[ki], cv)
+          end
+          ki += 1
+        end
+
+        merged_pvals = StrMap.new()
+        pkv = parent_cli_values.all_keys()
+        ki = 0
+        while ki < pkv.len
+          pv = parent_cli_values.get(pkv[ki])
+          if pv != nil
+            merged_pvals.set(pkv[ki], pv)
+          end
+          ki += 1
+        end
+        ckv = cli_values.all_keys()
+        ki = 0
+        while ki < ckv.len
+          cv = cli_values.get(ckv[ki])
+          if cv != nil
+            merged_pvals.set(ckv[ki], cv)
+          end
+          ki += 1
+        end
+
+        child = parse_scope_inner(
+          "#{title} #{sc.name}",
+          sc.help,
+          version_text,
+          false,
+          sc.args,
+          sc.subcommands,
+          args,
+          i + 1,
+          help_req,
+          ver_req,
+          merged_pflags,
+          merged_pvals,
+          child_cli_flags,
+          child_cli_values
+        )?
+        sub_match = child
+        if child.help_requested
+          help_req = true
+        end
+        break
+      elsif !has_positional_defs(defs) and !help_req and !ver_req
+        return Result[CliMatches, String].err("unknown subcommand '#{arg}'")
+      end
+    end
+
+    pos.push(arg)
+    i += 1
+  end
+
+  # Export effective CLI-explicit flags/values (child then own, so own explicit CLI wins)
+  ex_fk = child_cli_flags.all_keys()
+  fi: Usize = 0
+  while fi < ex_fk.len
+    fv = child_cli_flags.get(ex_fk[fi])
+    if fv != nil
+      out_cli_flags.set(ex_fk[fi], fv)
+    end
+    fi += 1
+  end
+  own_fk = cli_flags.all_keys()
+  fi = 0
+  while fi < own_fk.len
+    fv = cli_flags.get(own_fk[fi])
+    if fv != nil
+      out_cli_flags.set(own_fk[fi], fv)
+    end
+    fi += 1
+  end
+
+  ex_vk = child_cli_values.all_keys()
+  vi: Usize = 0
+  while vi < ex_vk.len
+    vv = child_cli_values.get(ex_vk[vi])
+    if vv != nil
+      out_cli_values.set(ex_vk[vi], vv)
+    end
+    vi += 1
+  end
+  own_vk = cli_values.all_keys()
+  vi = 0
+  while vi < own_vk.len
+    vv = cli_values.get(own_vk[vi])
+    if vv != nil
+      out_cli_values.set(own_vk[vi], vv)
+    end
+    vi += 1
+  end
+
+  help_text = render_help(title, description, defs, subs, allow_version)
+  sm_cur = sub_match
+  if sm_cur != nil and sm_cur.help_requested
+    help_text = sm_cur.help_text
+  end
+
+  # Apply child/parent explicit CLI inheritance, env fallback, defaults, required checks, and integer validation
+  pos_idx: Usize = 0
+  di: Usize = 0
+  while di < defs.len
+    d = defs[di]
+    match d.kind
+    when .flag
+      if !flags.has(d.name)
+        cfv = child_cli_flags.get(d.name)
+        if cfv != nil
+          flags.set(d.name, cfv)
+        else
+          pfv = parent_cli_flags.get(d.name)
+          if pfv != nil
+            flags.set(d.name, pfv)
+          end
+        end
+      end
+      if !flags.has(d.name)
+        ev = d.env_var
+        if ev != nil
+          ev_val = env.get(ev)
+          if ev_val != nil and ev_val.len > 0
+            bv = parse_bool_str(ev_val)
+            if bv == nil
+              return Result[CliMatches, String].err("invalid boolean '#{ev_val}' in environment variable '#{ev}'")
+            end
+            flags.set(d.name, bv)
+          end
+        end
+        if !flags.has(d.name)
+          dv = d.default_val
+          if dv != nil
+            bv = parse_bool_str(dv)
+            if bv != nil
+              flags.set(d.name, bv)
+            end
+          else
+            flags.set(d.name, false)
+          end
+        end
+      end
+    when .option
+      if !values.has(d.name)
+        cvv = child_cli_values.get(d.name)
+        if cvv != nil
+          values.set(d.name, cvv)
+        else
+          pvv = parent_cli_values.get(d.name)
+          if pvv != nil
+            values.set(d.name, pvv)
+          end
+        end
+      end
+      if !values.has(d.name)
+        ev = d.env_var
+        if ev != nil
+          ev_val = env.get(ev)
+          if ev_val != nil and ev_val.len > 0
+            values.set(d.name, ev_val)
+          end
+        end
+      end
+      if !values.has(d.name)
+        dv = d.default_val
+        if dv != nil
+          values.set(d.name, dv)
+        end
+      end
+      if !help_req and !ver_req and d.required and !values.has(d.name)
+        return Result[CliMatches, String].err("missing required option '#{arg_display_name(d)}'")
+      end
+      if d.is_i64
+        v = values.get(d.name)
+        if v != nil and str.parse_i64(v) == nil
+          return Result[CliMatches, String].err("invalid integer '#{v}' for option '#{arg_display_name(d)}'")
+        end
+      end
+    when .positional
+      if pos_idx < pos.len
+        values.set(d.name, pos[pos_idx])
+        pos_idx += 1
+      else
+        ev = d.env_var
+        if ev != nil
+          ev_val = env.get(ev)
+          if ev_val != nil and ev_val.len > 0
+            values.set(d.name, ev_val)
+          end
+        end
+        if !values.has(d.name)
+          dv = d.default_val
+          if dv != nil
+            values.set(d.name, dv)
+          end
+        end
+      end
+      if !help_req and !ver_req and d.required and !values.has(d.name)
+        return Result[CliMatches, String].err("missing required argument '#{arg_display_name(d)}'")
+      end
+      if d.is_i64
+        v = values.get(d.name)
+        if v != nil and str.parse_i64(v) == nil
+          return Result[CliMatches, String].err("invalid integer '#{v}' for argument '#{arg_display_name(d)}'")
+        end
+      end
+    end
+    di += 1
+  end
+
+  Result[CliMatches, String].ok(
+    CliMatches.new(flags, values, pos, sub_name, sub_match, help_req, ver_req, help_text, version_text)
+  )
+end
+
+def parse_scope(
+  title: String,
+  description: String,
+  version_text: String,
+  allow_version: Bool,
+  defs: Array[ArgDef],
+  subs: Array[Subcommand],
+  args: Array[String],
+  start_idx: Usize
+) -> Result[CliMatches, String]
+  out_f = StrKeyMap[Bool].new()
+  out_v = StrMap.new()
+  parse_scope_inner(
+    title,
+    description,
+    version_text,
+    allow_version,
+    defs,
+    subs,
+    args,
+    start_idx,
+    false,
+    false,
+    StrKeyMap[Bool].new(),
+    StrMap.new(),
+    out_f,
+    out_v
+  )
+end
+
+class Subcommand
+  name: String
+  help: String
+  args: Array[ArgDef]
+  subcommands: Array[Subcommand]
+
+  def initialize(@name: String, @help: String = "")
+    @args = Array[ArgDef].new()
+    @subcommands = Array[Subcommand].new()
+  end
+
+  def add_arg(d: ArgDef) -> Void
+    @args.push(d)
+  end
+
+  def flag(
+    name: String,
+    short_name: String = "",
+    long_name: String = "",
+    help: String = "",
+    env_var: String? = nil,
+    default_val: String? = nil
+  ) -> Void
+    @args.push(flag_arg(name, short_name, long_name, help, env_var, default_val))
+  end
+
+  def opt(
+    name: String,
+    short_name: String = "",
+    long_name: String = "",
+    help: String = "",
+    default_val: String? = nil,
+    env_var: String? = nil,
+    required: Bool = false
+  ) -> Void
+    @args.push(opt_arg(name, short_name, long_name, help, default_val, env_var, required))
+  end
+
+  def i64_opt(
+    name: String,
+    short_name: String = "",
+    long_name: String = "",
+    help: String = "",
+    default_val: String? = nil,
+    env_var: String? = nil,
+    required: Bool = false
+  ) -> Void
+    @args.push(i64_arg(name, short_name, long_name, help, default_val, env_var, required))
+  end
+
+  def positional(
+    name: String,
+    help: String = "",
+    default_val: String? = nil,
+    env_var: String? = nil,
+    required: Bool = false
+  ) -> Void
+    @args.push(pos_arg(name, help, default_val, env_var, required))
+  end
+
+  def add_subcommand(sub: Subcommand) -> Void
+    @subcommands.push(sub)
+  end
+
+  def format_help(parent_path: String = "") -> String
+    full = @name
+    if parent_path.len > 0
+      full = "#{parent_path} #{@name}"
+    end
+    render_help(full, @help, @args, @subcommands, false)
+  end
+end
+
+class CliApp
+  name: String
+  version: String
+  description: String
+  args: Array[ArgDef]
+  subcommands: Array[Subcommand]
+
+  def initialize(@name: String, @version: String = "0.1.0", @description: String = "")
+    @args = Array[ArgDef].new()
+    @subcommands = Array[Subcommand].new()
+  end
+
+  def add_arg(d: ArgDef) -> Void
+    @args.push(d)
+  end
+
+  def flag(
+    name: String,
+    short_name: String = "",
+    long_name: String = "",
+    help: String = "",
+    env_var: String? = nil,
+    default_val: String? = nil
+  ) -> Void
+    @args.push(flag_arg(name, short_name, long_name, help, env_var, default_val))
+  end
+
+  def opt(
+    name: String,
+    short_name: String = "",
+    long_name: String = "",
+    help: String = "",
+    default_val: String? = nil,
+    env_var: String? = nil,
+    required: Bool = false
+  ) -> Void
+    @args.push(opt_arg(name, short_name, long_name, help, default_val, env_var, required))
+  end
+
+  def i64_opt(
+    name: String,
+    short_name: String = "",
+    long_name: String = "",
+    help: String = "",
+    default_val: String? = nil,
+    env_var: String? = nil,
+    required: Bool = false
+  ) -> Void
+    @args.push(i64_arg(name, short_name, long_name, help, default_val, env_var, required))
+  end
+
+  def positional(
+    name: String,
+    help: String = "",
+    default_val: String? = nil,
+    env_var: String? = nil,
+    required: Bool = false
+  ) -> Void
+    @args.push(pos_arg(name, help, default_val, env_var, required))
+  end
+
+  def add_subcommand(sub: Subcommand) -> Void
+    @subcommands.push(sub)
+  end
+
+  def format_help() -> String
+    render_help(@name, @description, @args, @subcommands, true)
+  end
+
+  def format_version() -> String
+    "#{@name} #{@version}"
+  end
+
+  def parse(args: Array[String]) -> Result[CliMatches, String]
+    parse_scope(@name, @description, self.format_version(), true, @args, @subcommands, args, 0)
+  end
+
+  def parse_from(argv: Array[String], start_idx: Usize) -> Result[CliMatches, String]
+    parse_scope(@name, @description, self.format_version(), true, @args, @subcommands, argv, start_idx)
+  end
+
+  def parse_env() -> Result[CliMatches, String]
+    self.parse_from(env.args(), 1)
+  end
+end

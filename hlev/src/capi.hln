@@ -1,0 +1,412 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# C-ABI exports for building libhlev.so, libhlev.a, and hlev.dll (--no-gc).
+
+import "types"
+import "os"
+import "backend_linux"
+import "backend_win"
+import "core"
+
+# --- Version and Clock ---
+
+@[nogc]
+@[export("hlev_version_number")]
+def capi_version_number() -> U32
+  (types.hlev_version_major << 16) | (types.hlev_version_minor << 8) | types.hlev_version_patch
+end
+
+@[nogc]
+@[export("hlev_now_ms")]
+def capi_now_ms() -> U64
+  hlev_os_now_ms()
+end
+
+@[nogc]
+@[export("hlev_sleep_ms")]
+def capi_sleep_ms(ms: U32) -> Void
+  hlev_os_sleep_ms(ms)
+end
+
+# --- Event Loop ---
+
+@[nogc]
+@[export("hlev_loop_new")]
+def capi_loop_new() -> Ptr[HlevLoop]?
+  core_loop_new()
+end
+
+@[nogc]
+@[export("hlev_loop_close")]
+def capi_loop_close(lp: Ptr[HlevLoop]?) -> I32
+  core_loop_close(lp)
+end
+
+@[nogc]
+@[export("hlev_loop_free")]
+def capi_loop_free(lp: Ptr[HlevLoop]?) -> Void
+  core_loop_free(lp)
+end
+
+@[nogc]
+@[export("hlev_loop_run")]
+def capi_loop_run(lp: Ptr[HlevLoop]?, mode: I32) -> I32
+  core_loop_run(lp, mode)
+end
+
+@[nogc]
+@[export("hlev_loop_stop")]
+def capi_loop_stop(lp: Ptr[HlevLoop]?) -> Void
+  if lp != nil
+    p: Ptr[HlevLoop] = lp
+    p.stop_flag = 1
+  end
+end
+
+@[nogc]
+@[export("hlev_loop_now")]
+def capi_loop_now(lp: Ptr[HlevLoop]?) -> U64
+  if lp == nil
+    return 0
+  end
+  p: Ptr[HlevLoop] = lp
+  p.time_ms
+end
+
+@[nogc]
+@[export("hlev_loop_update_time")]
+def capi_loop_update_time(lp: Ptr[HlevLoop]?) -> Void
+  if lp != nil
+    p: Ptr[HlevLoop] = lp
+    p.time_ms = hlev_os_now_ms()
+  end
+end
+
+@[nogc]
+@[export("hlev_loop_alive")]
+def capi_loop_alive(lp: Ptr[HlevLoop]?) -> I32
+  if lp == nil
+    return 0
+  end
+  p: Ptr[HlevLoop] = lp
+  if core_loop_alive(p)
+    return 1
+  end
+  0
+end
+
+# --- Common Handle Operations ---
+
+@[nogc]
+@[export("hlev_ref")]
+def capi_ref(h: Ptr[Void]?) -> Void
+  if h != nil
+    hdr_ref(h.as_ptr[HlevHandleHdr]())
+  end
+end
+
+@[nogc]
+@[export("hlev_unref")]
+def capi_unref(h: Ptr[Void]?) -> Void
+  if h != nil
+    hdr_unref(h.as_ptr[HlevHandleHdr]())
+  end
+end
+
+@[nogc]
+@[export("hlev_is_active")]
+def capi_is_active(h: Ptr[Void]?) -> I32
+  if h != nil and hdr_is_active(h.as_ptr[HlevHandleHdr]())
+    return 1
+  end
+  0
+end
+
+@[nogc]
+@[export("hlev_is_closing")]
+def capi_is_closing(h: Ptr[Void]?) -> I32
+  if h != nil and hdr_is_closing(h.as_ptr[HlevHandleHdr]())
+    return 1
+  end
+  0
+end
+
+@[nogc]
+@[export("hlev_set_data")]
+def capi_set_data(h: Ptr[Void]?, user_data: Ptr[Void]?) -> Void
+  if h != nil
+    hdr = h.as_ptr[HlevHandleHdr]()
+    hdr.user_data = user_data
+  end
+end
+
+@[nogc]
+@[export("hlev_get_data")]
+def capi_get_data(h: Ptr[Void]?) -> Ptr[Void]?
+  if h == nil
+    return nil
+  end
+  hdr = h.as_ptr[HlevHandleHdr]()
+  hdr.user_data
+end
+
+# --- Timers ---
+
+@[nogc]
+@[export("hlev_timer_new")]
+def capi_timer_new(lp: Ptr[HlevLoop]?) -> Ptr[HlevTimer]?
+  core_timer_new(lp)
+end
+
+@[nogc]
+@[export("hlev_timer_start")]
+def capi_timer_start(t: Ptr[HlevTimer]?, cb: @[nogc] Fn(Ptr[Void]?, Ptr[Void]?) -> Void, user_data: Ptr[Void]?, timeout_ms: U64, repeat_ms: U64) -> I32
+  core_timer_start(t, cb, user_data, timeout_ms, repeat_ms)
+end
+
+@[nogc]
+@[export("hlev_timer_stop")]
+def capi_timer_stop(t: Ptr[HlevTimer]?) -> I32
+  core_timer_stop(t)
+end
+
+@[nogc]
+@[export("hlev_timer_again")]
+def capi_timer_again(t: Ptr[HlevTimer]?) -> I32
+  core_timer_again(t)
+end
+
+@[nogc]
+@[export("hlev_timer_set_repeat")]
+def capi_timer_set_repeat(t: Ptr[HlevTimer]?, repeat_ms: U64) -> Void
+  if t != nil
+    tp: Ptr[HlevTimer] = t
+    tp.repeat_ms = repeat_ms
+  end
+end
+
+@[nogc]
+@[export("hlev_timer_get_repeat")]
+def capi_timer_get_repeat(t: Ptr[HlevTimer]?) -> U64
+  if t == nil
+    return 0
+  end
+  tp: Ptr[HlevTimer] = t
+  tp.repeat_ms
+end
+
+@[nogc]
+@[export("hlev_timer_close")]
+def capi_timer_close(t: Ptr[HlevTimer]?, cb: @[nogc] Fn(Ptr[Void]?, Ptr[Void]?) -> Void) -> Void
+  core_timer_close(t, cb)
+end
+
+@[nogc]
+@[export("hlev_timer_free")]
+def capi_timer_free(t: Ptr[HlevTimer]?) -> Void
+  core_timer_free(t)
+end
+
+# --- Async Wakeups ---
+
+@[nogc]
+@[export("hlev_async_new")]
+def capi_async_new(lp: Ptr[HlevLoop]?, cb: @[nogc] Fn(Ptr[Void]?, Ptr[Void]?) -> Void, user_data: Ptr[Void]?) -> Ptr[HlevAsync]?
+  core_async_new(lp, cb, user_data)
+end
+
+@[nogc]
+@[export("hlev_async_send")]
+def capi_async_send(a: Ptr[HlevAsync]?) -> I32
+  core_async_send(a)
+end
+
+@[nogc]
+@[export("hlev_async_close")]
+def capi_async_close(a: Ptr[HlevAsync]?, cb: @[nogc] Fn(Ptr[Void]?, Ptr[Void]?) -> Void) -> Void
+  core_async_close(a, cb)
+end
+
+@[nogc]
+@[export("hlev_async_free")]
+def capi_async_free(a: Ptr[HlevAsync]?) -> Void
+  core_async_free(a)
+end
+
+# --- Poll Watchers ---
+
+@[nogc]
+@[export("hlev_poll_new")]
+def capi_poll_new(lp: Ptr[HlevLoop]?, fd: I64) -> Ptr[HlevPoll]?
+  core_poll_new(lp, fd)
+end
+
+@[nogc]
+@[export("hlev_poll_start")]
+def capi_poll_start(p: Ptr[HlevPoll]?, events: I32, cb: @[nogc] Fn(Ptr[Void]?, I32, I32, Ptr[Void]?) -> Void, user_data: Ptr[Void]?) -> I32
+  core_poll_start(p, events, cb, user_data)
+end
+
+@[nogc]
+@[export("hlev_poll_stop")]
+def capi_poll_stop(p: Ptr[HlevPoll]?) -> I32
+  core_poll_stop(p)
+end
+
+@[nogc]
+@[export("hlev_poll_close")]
+def capi_poll_close(p: Ptr[HlevPoll]?, cb: @[nogc] Fn(Ptr[Void]?, Ptr[Void]?) -> Void) -> Void
+  core_poll_close(p, cb)
+end
+
+@[nogc]
+@[export("hlev_poll_free")]
+def capi_poll_free(p: Ptr[HlevPoll]?) -> Void
+  core_poll_free(p)
+end
+
+# --- Hooks (Idle / Prepare / Check) ---
+
+@[nogc]
+@[export("hlev_hook_new")]
+def capi_hook_new(lp: Ptr[HlevLoop]?, kind: I32) -> Ptr[HlevHook]?
+  core_hook_new(lp, kind)
+end
+
+@[nogc]
+@[export("hlev_idle_new")]
+def capi_idle_new(lp: Ptr[HlevLoop]?) -> Ptr[HlevHook]?
+  core_hook_new(lp, HlevHandleKind.idle.to_i32)
+end
+
+@[nogc]
+@[export("hlev_prepare_new")]
+def capi_prepare_new(lp: Ptr[HlevLoop]?) -> Ptr[HlevHook]?
+  core_hook_new(lp, HlevHandleKind.prepare.to_i32)
+end
+
+@[nogc]
+@[export("hlev_check_new")]
+def capi_check_new(lp: Ptr[HlevLoop]?) -> Ptr[HlevHook]?
+  core_hook_new(lp, HlevHandleKind.check.to_i32)
+end
+
+@[nogc]
+@[export("hlev_hook_start")]
+def capi_hook_start(h: Ptr[HlevHook]?, cb: @[nogc] Fn(Ptr[Void]?, Ptr[Void]?) -> Void, user_data: Ptr[Void]?) -> I32
+  core_hook_start(h, cb, user_data)
+end
+
+@[nogc]
+@[export("hlev_hook_stop")]
+def capi_hook_stop(h: Ptr[HlevHook]?) -> I32
+  core_hook_stop(h)
+end
+
+@[nogc]
+@[export("hlev_hook_close")]
+def capi_hook_close(h: Ptr[HlevHook]?, cb: @[nogc] Fn(Ptr[Void]?, Ptr[Void]?) -> Void) -> Void
+  core_hook_close(h, cb)
+end
+
+@[nogc]
+@[export("hlev_hook_free")]
+def capi_hook_free(h: Ptr[HlevHook]?) -> Void
+  core_hook_free(h)
+end
+
+# --- Non-blocking Socket Helpers ---
+
+@[nogc]
+@[export("hlev_sock_set_nonblock")]
+def capi_sock_set_nonblock(fd: I64) -> I32
+  hlev_os_sock_set_nonblock(fd)
+end
+
+@[nogc]
+@[export("hlev_sock_close")]
+def capi_sock_close(fd: I64) -> Void
+  hlev_os_sock_close(fd)
+end
+
+@[nogc]
+@[export("hlev_sock_local_port")]
+def capi_sock_local_port(fd: I64) -> U16
+  hlev_os_sock_local_port(fd)
+end
+
+@[nogc]
+@[export("hlev_tcp_listen")]
+def capi_tcp_listen(ip_cstr: Ptr[U8]?, port: U16, backlog: I32) -> I64
+  hlev_os_tcp_listen(ip_cstr, port, backlog)
+end
+
+@[nogc]
+@[export("hlev_tcp_accept")]
+def capi_tcp_accept(listen_fd: I64) -> I64
+  hlev_os_tcp_accept(listen_fd)
+end
+
+@[nogc]
+@[export("hlev_tcp_connect")]
+def capi_tcp_connect(ip_cstr: Ptr[U8]?, port: U16, out_in_progress: Ptr[I32]?) -> I64
+  if ip_cstr == nil
+    return types.hlev_err_inval.to_i64
+  end
+  ip: Ptr[U8] = ip_cstr
+  hlev_os_tcp_connect(ip, port, out_in_progress)
+end
+
+@[nogc]
+@[export("hlev_tcp_connect_status")]
+def capi_tcp_connect_status(fd: I64) -> I32
+  hlev_os_tcp_connect_status(fd)
+end
+
+@[nogc]
+@[export("hlev_sock_read")]
+def capi_sock_read(fd: I64, buf: Ptr[U8]?, len: Usize) -> I64
+  if buf == nil or len == 0
+    return types.hlev_err_inval.to_i64
+  end
+  p: Ptr[U8] = buf
+  hlev_os_sock_read(fd, p, len)
+end
+
+@[nogc]
+@[export("hlev_sock_write")]
+def capi_sock_write(fd: I64, buf: Ptr[U8]?, len: Usize) -> I64
+  if buf == nil or len == 0
+    return types.hlev_err_inval.to_i64
+  end
+  p: Ptr[U8] = buf
+  hlev_os_sock_write(fd, p, len)
+end
+
+@[nogc]
+@[export("hlev_udp_bind")]
+def capi_udp_bind(ip_cstr: Ptr[U8]?, port: U16) -> I64
+  hlev_os_udp_bind(ip_cstr, port)
+end
+
+@[nogc]
+@[export("hlev_udp_send")]
+def capi_udp_send(fd: I64, ip_cstr: Ptr[U8]?, port: U16, buf: Ptr[U8]?, len: Usize) -> I64
+  if ip_cstr == nil or buf == nil or len == 0
+    return types.hlev_err_inval.to_i64
+  end
+  ip: Ptr[U8] = ip_cstr
+  p: Ptr[U8] = buf
+  hlev_os_udp_send(fd, ip, port, p, len)
+end
+
+@[nogc]
+@[export("hlev_udp_recv")]
+def capi_udp_recv(fd: I64, buf: Ptr[U8]?, len: Usize, out_port: Ptr[U16]?) -> I64
+  if buf == nil or len == 0
+    return types.hlev_err_inval.to_i64
+  end
+  p: Ptr[U8] = buf
+  hlev_os_udp_recv(fd, p, len, out_port)
+end

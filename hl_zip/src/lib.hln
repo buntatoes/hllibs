@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# hl_zip public library API (HLZ1 lossless compression).
+
+import "std/result" as result
+import codec
+
+def default_config(level: I32 = 5, threads: I32 = 4) -> CompConfig
+  codec.default_config(level, threads)
+end
+
+def compress_bytes(src: Slice[U8], cfg: CompConfig) -> Result[DecodedBuffer, String]
+  codec.compress_bytes(src, cfg)
+end
+
+def decompress_bytes(src: Slice[U8], threads: I32 = 4) -> Result[DecodedBuffer, String]
+  codec.decompress_bytes(src, threads)
+end
+
+def parse_header(src: Slice[U8]) -> Result[HlzMeta, String]
+  codec.parse_header(src)
+end

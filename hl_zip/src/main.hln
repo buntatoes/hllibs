@@ -1,0 +1,436 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# hlz — high-speed hybrid compression utility built in H.
+
+import "std/fs" as fs
+import "std/io" as io
+import "std/env" as env
+import "std/time" as time
+import "std/result" as result
+import codec
+
+const hlz_version: String = "0.1.0"
+
+extern "C" def hlz_sysconf(name: I32) -> I64 = "sysconf"
+
+def eputs(msg: String) -> Void
+  _ = fs.stderr_file().write_str(msg + "\n")
+end
+
+def detect_cpu_threads() -> I32
+  if env.os_name() == "windows"
+    return 8
+  end
+  # _SC_NPROCESSORS_ONLN = 84 on Linux (fallback 4 if unavailable)
+  n = hlz_sysconf(84)
+  if n >= 1 and n <= 64
+    return n.to_i32
+  end
+  4
+end
+
+def print_help() -> Void
+  puts("hlz #{hlz_version} — hybrid parallel LZ + pre-filter + 4-way tANS compressor")
+  puts("")
+  puts("Usage: hlz [options] <file>")
+  puts("")
+  puts("Options:")
+  puts("  -1 .. -9          Compression level (default: 5)")
+  puts("  --ultra           Maximum compression mode (level 9)")
+  puts("  -d, --decompress  Decompress .hlz archive")
+  puts("  -t, --test        Verify archive integrity and CRC-32 checksums")
+  puts("  -l, --list        Display archive metadata and compression ratio")
+  puts("  -T <N>, --threads <N>  Worker thread count (default: auto)")
+  puts("  -o <path>         Output file path")
+  puts("  -c, --stdout      Write output to stdout")
+  puts("  -k, --keep        Keep input file (default: true)")
+  puts("  -f, --force       Overwrite existing output file")
+  puts("  --filter <mode>   Force pre-filter: auto | none | bcj | delta1 | delta4")
+  puts("  --bench           Benchmark compress + decompress on <file> in memory")
+  puts("  -q, --quiet       Suppress summary line")
+  puts("  -V, --version     Print version")
+  puts("  -h, --help        Show this help")
+end
+
+def parse_pos_int(s: String) -> I32?
+  if s.len == 0
+    return nil
+  end
+  v: I64 = 0
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b < '0' or b > '9'
+      return nil
+    end
+    v = v * 10 + (b - '0').to_i64
+    if v > 1000000
+      return nil
+    end
+    i += 1
+  end
+  v.to_i32
+end
+
+def has_hlz_ext(p: String) -> Bool
+  p.len >= 4 and p.slice(p.len - 4, p.len).to_string == ".hlz"
+end
+
+def strip_hlz_ext(p: String) -> String
+  if has_hlz_ext(p) and p.len > 4
+    return p.slice(0, p.len - 4).to_string
+  end
+  p + ".out"
+end
+
+def format_pct(comp: Usize, raw: Usize) -> String
+  if raw == 0
+    return "100.0%"
+  end
+  tenths = (comp.to_u64 * 1000 + (raw.to_u64 / 2)) / raw.to_u64
+  whole = tenths / 10
+  frac = tenths % 10
+  "#{whole}.#{frac}%"
+end
+
+def format_mb_s(bytes: Usize, ns: I64) -> String
+  if ns <= 0
+    return "0.0 MB/s"
+  end
+  # MiB/s * 10 = (bytes * 10^9 * 10) / (ns * 1048576)
+  tenths = (bytes.to_u64 * 10000000000.to_u64) / (ns.to_u64 * 1048576)
+  if tenths > 9999999
+    tenths = 9999999
+  end
+  whole = tenths / 10
+  frac = tenths % 10
+  "#{whole}.#{frac} MB/s"
+end
+
+class RawFileData
+  data: Slice[U8]
+  len: Usize
+  owned: Bool
+
+  def initialize(@data: Slice[U8], @len: Usize, @owned: Bool) -> Void
+  end
+
+  def free_data() -> Void
+    if @owned and @data.len > 0
+      Heap.free_slice(@data)
+      @owned = false
+    end
+  end
+
+  def as_slice() -> Slice[U8]
+    if @len == 0
+      return "".slice(0, 0)
+    end
+    @data.slice(0, @len)
+  end
+end
+
+def read_file_raw(path: String) -> Result[RawFileData, String]
+  f = fs.open_read(path)?
+  defer f.close()
+  sz_i64 = f.size()?
+  if sz_i64 < 0
+    return Result[RawFileData, String].err("cannot determine file size for '#{path}'")
+  end
+  sz = sz_i64.to_usize
+  if sz == 0
+    return Result[RawFileData, String].ok(RawFileData.new("".slice(0, 0), 0, false))
+  end
+  buf = Heap.alloc_slice[U8](sz)
+  got = f.read_full(buf)?
+  if got != sz
+    Heap.free_slice(buf)
+    return Result[RawFileData, String].err("short read on '#{path}' (#{got}/#{sz})")
+  end
+  Result[RawFileData, String].ok(RawFileData.new(buf, sz, true))
+end
+
+def write_file_raw(path: String, data: Slice[U8], to_stdout: Bool, force: Bool) -> Result[Bool, String]
+  if to_stdout
+    out_f = fs.stdout_file()
+    if data.len > 0
+      _ = out_f.write_all(data)?
+    end
+    return Result[Bool, String].ok(true)
+  end
+  if !force and fs.exists(path)
+    return Result[Bool, String].err("output '#{path}' already exists (pass -f to overwrite)")
+  end
+  f = fs.open_create(path)?
+  defer f.close()
+  if data.len > 0
+    _ = f.write_all(data)?
+  end
+  Result[Bool, String].ok(true)
+end
+
+def list_archive(path: String, sl: Slice[U8]) -> I32
+  mres = codec.parse_header(sl)
+  match mres
+  when .err(e)
+    eputs("hlz: #{e}")
+    return 1
+  when .ok(meta)
+    puts("Archive : #{path}")
+    puts("Format  : HLZ v#{meta.version} (block_size=#{meta.block_size}, blocks=#{meta.num_blocks}, crc32=#{(meta.flags & 1) != 0})")
+    puts("Size    : #{sl.len} -> #{meta.orig_size} bytes (#{format_pct(sl.len, meta.orig_size.to_usize)})")
+    ip: Usize = codec.hlz_hdr_size
+    bi: Usize = 0
+    while bi < meta.num_blocks and ip + codec.hlz_blk_hdr <= sl.len
+      rl = codec.cd_get_u32_le(sl.ptr, ip)
+      cl = codec.cd_get_u32_le(sl.ptr, ip + 4)
+      mf = sl[ip + 8]
+      mode = mf & 3
+      flt = (mf >> 2) & 7
+      mname = "store"
+      if mode == 2
+        mname = "lz_tans"
+      elsif mode == 3
+        mname = "tans"
+      end
+      fname = "none"
+      if flt == 1
+        fname = "bcj_x86"
+      elsif flt == 2
+        fname = "delta1"
+      elsif flt == 3
+        fname = "delta4"
+      end
+      if bi < 16
+        puts("  block[#{bi}] : #{rl} -> #{cl} bytes (mode=#{mname}, filter=#{fname})")
+      end
+      ip += codec.hlz_blk_hdr + cl.to_usize
+      bi += 1
+    end
+    if meta.num_blocks > 16
+      puts("  ... (#{meta.num_blocks - 16} more blocks)")
+    end
+  end
+  0
+end
+
+def main() -> I32
+  argv = env.args()
+  if argv.len < 2
+    print_help()
+    return 1
+  end
+
+  mode = "compress"
+  level: I32 = 5
+  threads = detect_cpu_threads()
+  filter_ov: I32 = -1
+  out_path = ""
+  to_stdout = false
+  force = false
+  quiet = false
+  in_path = ""
+
+  i: Usize = 1
+  while i < argv.len
+    a = argv[i]
+    if a == "-h" or a == "--help"
+      print_help()
+      return 0
+    elsif a == "-V" or a == "--version"
+      puts("hlz #{hlz_version}")
+      return 0
+    elsif a == "-d" or a == "--decompress"
+      mode = "decompress"
+    elsif a == "-t" or a == "--test"
+      mode = "test"
+    elsif a == "-l" or a == "--list"
+      mode = "list"
+    elsif a == "--bench"
+      mode = "bench"
+    elsif a == "--ultra"
+      level = 9
+    elsif a == "-c" or a == "--stdout"
+      to_stdout = true
+    elsif a == "-f" or a == "--force"
+      force = true
+    elsif a == "-k" or a == "--keep"
+      _ = 0
+    elsif a == "-q" or a == "--quiet"
+      quiet = true
+    elsif a == "-o"
+      if i + 1 >= argv.len
+        eputs("hlz: missing path after -o")
+        return 1
+      end
+      i += 1
+      out_path = argv[i]
+    elsif a == "-T" or a == "--threads"
+      if i + 1 >= argv.len
+        eputs("hlz: missing count after #{a}")
+        return 1
+      end
+      i += 1
+      tv = parse_pos_int(argv[i])
+      if tv == nil or tv < 1
+        eputs("hlz: invalid thread count '#{argv[i]}'")
+        return 1
+      end
+      threads = tv
+    elsif a.len > 2 and a[0] == '-' and a[1] == 'T'
+      tv = parse_pos_int(a.slice(2, a.len).to_string)
+      if tv == nil or tv < 1
+        eputs("hlz: invalid thread flag '#{a}'")
+        return 1
+      end
+      threads = tv
+    elsif a == "--filter"
+      if i + 1 >= argv.len
+        eputs("hlz: missing filter name after --filter")
+        return 1
+      end
+      i += 1
+      fnm = argv[i]
+      if fnm == "auto"
+        filter_ov = -1
+      elsif fnm == "none"
+        filter_ov = 0
+      elsif fnm == "bcj" or fnm == "bcj_x86"
+        filter_ov = 1
+      elsif fnm == "delta1"
+        filter_ov = 2
+      elsif fnm == "delta4"
+        filter_ov = 3
+      else
+        eputs("hlz: unknown filter '#{fnm}'")
+        return 1
+      end
+    elsif a.len == 2 and a[0] == '-' and a[1] >= '1' and a[1] <= '9'
+      level = (a[1] - '0').to_i32
+    elsif a.len > 0 and a[0] != '-' and in_path.len == 0
+      in_path = a
+    else
+      eputs("hlz: unknown option or extra argument '#{a}'")
+      return 1
+    end
+    i += 1
+  end
+
+  if in_path.len == 0
+    eputs("hlz: missing input file")
+    return 1
+  end
+
+  rres = read_file_raw(in_path)
+  match rres
+  when .err(e)
+    eputs("hlz: #{e}")
+    return 1
+  when .ok(raw_file)
+    defer raw_file.free_data()
+    in_sl = raw_file.as_slice()
+
+    if mode == "list"
+      return list_archive(in_path, in_sl)
+    end
+
+    if mode == "bench"
+      cfg = codec.default_config(level, threads)
+      cfg.filter_override = filter_ov
+      t0 = time.monotonic_ns()
+      cres = codec.compress_bytes(in_sl, cfg)
+      t1 = time.monotonic_ns()
+      match cres
+      when .err(e)
+        eputs("hlz: #{e}")
+        return 1
+      when .ok(cbuf)
+        defer cbuf.free_buf()
+        dt_c = t1 - t0
+        t2 = time.monotonic_ns()
+        dres = codec.decompress_bytes(cbuf.as_slice(), threads)
+        t3 = time.monotonic_ns()
+        match dres
+        when .err(e)
+          eputs("hlz: #{e}")
+          return 1
+        when .ok(dbuf)
+          defer dbuf.free_buf()
+          dt_d = t3 - t2
+          if dbuf.len != in_sl.len
+            eputs("hlz: bench size mismatch #{dbuf.len} != #{in_sl.len}")
+            return 1
+          end
+          puts("hlz -#{level} -T#{threads} : #{in_sl.len} -> #{cbuf.len} bytes (#{format_pct(cbuf.len, in_sl.len)}) | comp=#{format_mb_s(in_sl.len, dt_c)} | dec=#{format_mb_s(in_sl.len, dt_d)}")
+          return 0
+        end
+      end
+    end
+
+    if mode == "compress"
+      target_out = out_path
+      if target_out.len == 0 and !to_stdout
+        target_out = in_path + ".hlz"
+      end
+      cfg = codec.default_config(level, threads)
+      cfg.filter_override = filter_ov
+      t0 = time.monotonic_ns()
+      cres = codec.compress_bytes(in_sl, cfg)
+      t1 = time.monotonic_ns()
+      match cres
+      when .err(e)
+        eputs("hlz: #{e}")
+        return 1
+      when .ok(cbuf)
+        defer cbuf.free_buf()
+        wres = write_file_raw(target_out, cbuf.as_slice(), to_stdout, force)
+        match wres
+        when .err(e)
+          eputs("hlz: #{e}")
+          return 1
+        when .ok(_)
+          if !quiet and !to_stdout
+            puts("#{in_path} : #{in_sl.len} -> #{cbuf.len} bytes (#{format_pct(cbuf.len, in_sl.len)}) in #{format_mb_s(in_sl.len, t1 - t0)}")
+          end
+          return 0
+        end
+      end
+    end
+
+    # decompress or test
+    t0 = time.monotonic_ns()
+    dres = codec.decompress_bytes(in_sl, threads)
+    t1 = time.monotonic_ns()
+    match dres
+    when .err(e)
+      eputs("hlz: #{e}")
+      return 1
+    when .ok(dbuf)
+      defer dbuf.free_buf()
+      if mode == "test"
+        if !quiet
+          puts("#{in_path} : OK (#{dbuf.len} bytes, CRC-32 verified, #{format_mb_s(dbuf.len, t1 - t0)})")
+        end
+        return 0
+      end
+      target_out = out_path
+      if target_out.len == 0 and !to_stdout
+        target_out = strip_hlz_ext(in_path)
+      end
+      wres = write_file_raw(target_out, dbuf.as_slice(), to_stdout, force)
+      match wres
+      when .err(e)
+        eputs("hlz: #{e}")
+        return 1
+      when .ok(_)
+        if !quiet and !to_stdout
+          puts("#{in_path} : #{in_sl.len} -> #{dbuf.len} bytes (#{format_mb_s(dbuf.len, t1 - t0)})")
+        end
+        return 0
+      end
+    end
+  end
+
+  0
+end

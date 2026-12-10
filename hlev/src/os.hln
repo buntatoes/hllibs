@@ -1,0 +1,814 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Low-level @[nogc] OS bindings for Linux and Windows.
+
+import "types" as types
+
+# --- Constants (Linux) ---
+
+@[cfg(os = "linux")]
+const lin_clock_monotonic: I32 = 1
+@[cfg(os = "linux")]
+const lin_af_inet: I32 = 2
+@[cfg(os = "linux")]
+const lin_sock_stream: I32 = 1
+@[cfg(os = "linux")]
+const lin_sock_dgram: I32 = 2
+@[cfg(os = "linux")]
+const lin_sock_nonblock: I32 = 0x800
+@[cfg(os = "linux")]
+const lin_sock_cloexec: I32 = 0x80000
+@[cfg(os = "linux")]
+const lin_sol_socket: I32 = 1
+@[cfg(os = "linux")]
+const lin_so_reuseaddr: I32 = 2
+@[cfg(os = "linux")]
+const lin_so_error: I32 = 4
+@[cfg(os = "linux")]
+const lin_f_getfl: I32 = 3
+@[cfg(os = "linux")]
+const lin_f_setfl: I32 = 4
+@[cfg(os = "linux")]
+const lin_o_nonblock: I32 = 0x800
+@[cfg(os = "linux")]
+const lin_eintr: I32 = 4
+@[cfg(os = "linux")]
+const lin_eagain: I32 = 11
+@[cfg(os = "linux")]
+const lin_einprogress: I32 = 115
+
+# --- Constants (Windows) ---
+
+@[cfg(os = "windows")]
+const win_heap_zero_memory: U32 = 8
+@[cfg(os = "windows")]
+const win_af_inet: I32 = 2
+@[cfg(os = "windows")]
+const win_sock_stream: I32 = 1
+@[cfg(os = "windows")]
+const win_sock_dgram: I32 = 2
+@[cfg(os = "windows")]
+const win_ipproto_tcp: I32 = 6
+@[cfg(os = "windows")]
+const win_ipproto_udp: I32 = 17
+@[cfg(os = "windows")]
+const win_sol_socket: I32 = 0xFFFF
+@[cfg(os = "windows")]
+const win_so_reuseaddr: I32 = 4
+@[cfg(os = "windows")]
+const win_so_error: I32 = 0x1007
+@[cfg(os = "windows")]
+const win_fionbio: U32 = 0x8004667E
+@[cfg(os = "windows")]
+const win_wsaewouldblock: I32 = 10035
+@[cfg(os = "windows")]
+const win_wsaeinprogress: I32 = 10036
+@[cfg(os = "windows")]
+const win_wsaeintr: I32 = 10004
+@[cfg(os = "windows")]
+const win_invalid_socket: U64 = 0xFFFFFFFFFFFFFFFF
+
+# --- Shared C-ABI Structures ---
+
+@[repr(C)]
+struct HlevTimespec
+  tv_sec: I64
+  tv_nsec: I64
+end
+
+@[repr(C)]
+struct HlevSockAddrIn
+  sin_family: U16
+  sin_port: U16
+  sin_addr: U32
+  sin_zero: StaticArray[U8, 8]
+end
+
+static_assert(sizeof[HlevSockAddrIn]() == 16, "HlevSockAddrIn must be 16 bytes")
+
+# --- Linux Externs ---
+
+@[cfg(os = "linux")]
+extern "C" def lin_calloc(nmemb: Usize, size: Usize) -> Ptr[Void]? = "calloc"
+@[cfg(os = "linux")]
+extern "C" def lin_free(ptr: Ptr[Void]?) -> Void = "free"
+@[cfg(os = "linux")]
+extern "C" def lin_errno_loc() -> Ptr[I32] = "__errno_location"
+@[cfg(os = "linux")]
+extern "C" def lin_clock_gettime(clk_id: I32, tp: Ptr[HlevTimespec]) -> I32 = "clock_gettime"
+@[cfg(os = "linux")]
+extern "C" def lin_nanosleep(req: Ptr[HlevTimespec], rem: Ptr[HlevTimespec]?) -> I32 = "nanosleep"
+@[cfg(os = "linux")]
+extern "C" def lin_close(fd: I32) -> I32 = "close"
+@[cfg(os = "linux")]
+extern "C" def lin_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
+@[cfg(os = "linux")]
+extern "C" def lin_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+@[cfg(os = "linux")]
+extern "C" def lin_fcntl(fd: I32, cmd: I32, arg: I32) -> I32 = "fcntl"
+@[cfg(os = "linux")]
+extern "C" def lin_socket(domain: I32, kind: I32, proto: I32) -> I32 = "socket"
+@[cfg(os = "linux")]
+extern "C" def lin_bind(fd: I32, addr: Ptr[HlevSockAddrIn], addrlen: U32) -> I32 = "bind"
+@[cfg(os = "linux")]
+extern "C" def lin_listen(fd: I32, backlog: I32) -> I32 = "listen"
+@[cfg(os = "linux")]
+extern "C" def lin_accept4(fd: I32, addr: Ptr[HlevSockAddrIn]?, addrlen: Ptr[U32]?, flags: I32) -> I32 = "accept4"
+@[cfg(os = "linux")]
+extern "C" def lin_connect(fd: I32, addr: Ptr[HlevSockAddrIn], addrlen: U32) -> I32 = "connect"
+@[cfg(os = "linux")]
+extern "C" def lin_recv(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize = "recv"
+@[cfg(os = "linux")]
+extern "C" def lin_send(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize = "send"
+@[cfg(os = "linux")]
+extern "C" def lin_sendto(fd: I32, buf: Ptr[U8], len: Usize, flags: I32, addr: Ptr[HlevSockAddrIn], addrlen: U32) -> Isize = "sendto"
+@[cfg(os = "linux")]
+extern "C" def lin_recvfrom(fd: I32, buf: Ptr[U8], len: Usize, flags: I32, addr: Ptr[HlevSockAddrIn]?, addrlen: Ptr[U32]?) -> Isize = "recvfrom"
+@[cfg(os = "linux")]
+extern "C" def lin_setsockopt(fd: I32, level: I32, optname: I32, optval: Ptr[I32], optlen: U32) -> I32 = "setsockopt"
+@[cfg(os = "linux")]
+extern "C" def lin_getsockopt(fd: I32, level: I32, optname: I32, optval: Ptr[I32], optlen: Ptr[U32]) -> I32 = "getsockopt"
+@[cfg(os = "linux")]
+extern "C" def lin_getsockname(fd: I32, addr: Ptr[HlevSockAddrIn], addrlen: Ptr[U32]) -> I32 = "getsockname"
+@[cfg(os = "linux")]
+extern "C" def lin_inet_pton(af: I32, src: Ptr[U8], dst: Ptr[U32]) -> I32 = "inet_pton"
+
+# --- Windows Externs ---
+
+@[cfg(os = "windows")]
+extern "winapi" def win_get_process_heap() -> Ptr[Void]? = "GetProcessHeap"
+@[cfg(os = "windows")]
+extern "winapi" def win_heap_alloc(heap: Ptr[Void], flags: U32, bytes: Usize) -> Ptr[Void]? = "HeapAlloc"
+@[cfg(os = "windows")]
+extern "winapi" def win_heap_free(heap: Ptr[Void], flags: U32, mem: Ptr[Void]?) -> I32 = "HeapFree"
+@[cfg(os = "windows")]
+extern "winapi" def win_qpc(count: Ptr[I64]) -> I32 = "QueryPerformanceCounter"
+@[cfg(os = "windows")]
+extern "winapi" def win_qpf(freq: Ptr[I64]) -> I32 = "QueryPerformanceFrequency"
+@[cfg(os = "windows")]
+extern "winapi" def win_sleep(ms: U32) -> Void = "Sleep"
+@[cfg(os = "windows")]
+extern "winapi" def win_wsa_startup(ver: U16, data: Ptr[U8]) -> I32 = "WSAStartup"
+@[cfg(os = "windows")]
+extern "winapi" def win_wsa_last_error() -> I32 = "WSAGetLastError"
+@[cfg(os = "windows")]
+extern "winapi" def win_socket(af: I32, kind: I32, proto: I32) -> U64 = "socket"
+@[cfg(os = "windows")]
+extern "winapi" def win_closesocket(s: U64) -> I32 = "closesocket"
+@[cfg(os = "windows")]
+extern "winapi" def win_bind(s: U64, name: Ptr[HlevSockAddrIn], namelen: I32) -> I32 = "bind"
+@[cfg(os = "windows")]
+extern "winapi" def win_listen(s: U64, backlog: I32) -> I32 = "listen"
+@[cfg(os = "windows")]
+extern "winapi" def win_accept(s: U64, addr: Ptr[HlevSockAddrIn]?, addrlen: Ptr[I32]?) -> U64 = "accept"
+@[cfg(os = "windows")]
+extern "winapi" def win_connect(s: U64, name: Ptr[HlevSockAddrIn], namelen: I32) -> I32 = "connect"
+@[cfg(os = "windows")]
+extern "winapi" def win_recv(s: U64, buf: Ptr[U8], len: I32, flags: I32) -> I32 = "recv"
+@[cfg(os = "windows")]
+extern "winapi" def win_send(s: U64, buf: Ptr[U8], len: I32, flags: I32) -> I32 = "send"
+@[cfg(os = "windows")]
+extern "winapi" def win_sendto(s: U64, buf: Ptr[U8], len: I32, flags: I32, addr: Ptr[HlevSockAddrIn], addrlen: I32) -> I32 = "sendto"
+@[cfg(os = "windows")]
+extern "winapi" def win_recvfrom(s: U64, buf: Ptr[U8], len: I32, flags: I32, addr: Ptr[HlevSockAddrIn]?, addrlen: Ptr[I32]?) -> I32 = "recvfrom"
+@[cfg(os = "windows")]
+extern "winapi" def win_setsockopt(s: U64, level: I32, optname: I32, optval: Ptr[I32], optlen: I32) -> I32 = "setsockopt"
+@[cfg(os = "windows")]
+extern "winapi" def win_getsockopt(s: U64, level: I32, optname: I32, optval: Ptr[I32], optlen: Ptr[I32]) -> I32 = "getsockopt"
+@[cfg(os = "windows")]
+extern "winapi" def win_getsockname(s: U64, addr: Ptr[HlevSockAddrIn], addrlen: Ptr[I32]) -> I32 = "getsockname"
+@[cfg(os = "windows")]
+extern "winapi" def win_ioctlsocket(s: U64, cmd: U32, argp: Ptr[U32]) -> I32 = "ioctlsocket"
+@[cfg(os = "windows")]
+extern "winapi" def win_inet_pton(af: I32, src: Ptr[U8], dst: Ptr[U32]) -> I32 = "inet_pton"
+
+@[cfg(os = "windows")]
+g_wsa_ready: I32 = 0
+
+# --- Cross-Platform Helpers ---
+
+@[nogc]
+def hlev_htons(v: U16) -> U16
+  u = v.to_u32
+  (((u & 0xFF) << 8) | ((u >> 8) & 0xFF)).to_u16
+end
+
+@[nogc]
+def hlev_ntohs(v: U16) -> U16
+  hlev_htons(v)
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_alloc_zero(bytes: Usize) -> Ptr[Void]?
+  if bytes == 0
+    return nil
+  end
+  lin_calloc(1, bytes)
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_alloc_zero(bytes: Usize) -> Ptr[Void]?
+  if bytes == 0
+    return nil
+  end
+  heap_opt = win_get_process_heap()
+  if heap_opt == nil
+    return nil
+  end
+  heap = heap_opt
+  win_heap_alloc(heap, win_heap_zero_memory, bytes)
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_free(ptr: Ptr[Void]?) -> Void
+  if ptr != nil
+    lin_free(ptr)
+  end
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_free(ptr: Ptr[Void]?) -> Void
+  if ptr == nil
+    return
+  end
+  heap_opt = win_get_process_heap()
+  if heap_opt != nil
+    heap = heap_opt
+    _ = win_heap_free(heap, 0, ptr)
+  end
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_now_ms() -> U64
+  ts = HlevTimespec.zero()
+  if lin_clock_gettime(lin_clock_monotonic, &ts) != 0
+    return 0
+  end
+  (ts.tv_sec.to_u64 * 1000) + (ts.tv_nsec.to_u64 / 1000000)
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_now_ms() -> U64
+  cnt: I64 = 0
+  freq: I64 = 0
+  if win_qpf(&freq) == 0 or freq <= 0
+    return 0
+  end
+  if win_qpc(&cnt) == 0
+    return 0
+  end
+  ucnt = cnt.to_u64
+  ufreq = freq.to_u64
+  secs = ucnt / ufreq
+  rem = ucnt % ufreq
+  (secs * 1000) + ((rem * 1000) / ufreq)
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_sleep_ms(ms: U32) -> Void
+  if ms == 0
+    return
+  end
+  ts = HlevTimespec.new((ms / 1000).to_i64, ((ms % 1000).to_i64) * 1000000)
+  _ = lin_nanosleep(&ts, nil)
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_sleep_ms(ms: U32) -> Void
+  if ms > 0
+    win_sleep(ms)
+  end
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_net_init() -> I32
+  types.hlev_ok
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_net_init() -> I32
+  if (&g_wsa_ready).atomic_load(4) == 1
+    return types.hlev_ok
+  end
+  wsa = StaticArray[U8, 416].zero()
+  rc = win_wsa_startup(0x0202, &wsa[0])
+  if rc != 0
+    return types.hlev_err_io
+  end
+  (&g_wsa_ready).atomic_store(1, 4)
+  types.hlev_ok
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_fill_addr4(ip_cstr: Ptr[U8]?, port: U16, out: Ptr[HlevSockAddrIn]) -> I32
+  out.sin_family = lin_af_inet.to_u16
+  out.sin_port = hlev_htons(port)
+  if ip_cstr == nil
+    out.sin_addr = 0
+    return types.hlev_ok
+  end
+  ip = ip_cstr
+  if ip[0] == 0
+    out.sin_addr = 0
+    return types.hlev_ok
+  end
+  addr_v: U32 = 0
+  if lin_inet_pton(lin_af_inet, ip, &addr_v) != 1
+    return types.hlev_err_inval
+  end
+  out.sin_addr = addr_v
+  types.hlev_ok
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_fill_addr4(ip_cstr: Ptr[U8]?, port: U16, out: Ptr[HlevSockAddrIn]) -> I32
+  out.sin_family = win_af_inet.to_u16
+  out.sin_port = hlev_htons(port)
+  if ip_cstr == nil
+    out.sin_addr = 0
+    return types.hlev_ok
+  end
+  ip = ip_cstr
+  if ip[0] == 0
+    out.sin_addr = 0
+    return types.hlev_ok
+  end
+  addr_v: U32 = 0
+  if win_inet_pton(win_af_inet, ip, &addr_v) != 1
+    return types.hlev_err_inval
+  end
+  out.sin_addr = addr_v
+  types.hlev_ok
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_sock_set_nonblock(fd: I64) -> I32
+  if fd < 0
+    return types.hlev_err_inval
+  end
+  flags = lin_fcntl(fd.to_i32, lin_f_getfl, 0)
+  if flags < 0
+    return types.hlev_err_io
+  end
+  if lin_fcntl(fd.to_i32, lin_f_setfl, flags | lin_o_nonblock) < 0
+    return types.hlev_err_io
+  end
+  types.hlev_ok
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_sock_set_nonblock(fd: I64) -> I32
+  if fd < 0
+    return types.hlev_err_inval
+  end
+  mode: U32 = 1
+  if win_ioctlsocket(fd.to_u64, win_fionbio, &mode) != 0
+    return types.hlev_err_io
+  end
+  types.hlev_ok
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_sock_close(fd: I64) -> Void
+  if fd >= 0
+    _ = lin_close(fd.to_i32)
+  end
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_sock_close(fd: I64) -> Void
+  if fd >= 0
+    _ = win_closesocket(fd.to_u64)
+  end
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_tcp_listen(ip_cstr: Ptr[U8]?, port: U16, backlog: I32) -> I64
+  sa = HlevSockAddrIn.zero()
+  if hlev_os_fill_addr4(ip_cstr, port, &sa) != types.hlev_ok
+    return types.hlev_err_inval.to_i64
+  end
+  fd = lin_socket(lin_af_inet, lin_sock_stream | lin_sock_nonblock | lin_sock_cloexec, 0)
+  if fd < 0
+    return types.hlev_err_io.to_i64
+  end
+  one: I32 = 1
+  _ = lin_setsockopt(fd, lin_sol_socket, lin_so_reuseaddr, &one, 4)
+  if lin_bind(fd, &sa, 16) != 0
+    _ = lin_close(fd)
+    return types.hlev_err_io.to_i64
+  end
+  bl: I32 = backlog
+  if bl <= 0
+    bl = 128
+  end
+  if lin_listen(fd, bl) != 0
+    _ = lin_close(fd)
+    return types.hlev_err_io.to_i64
+  end
+  fd.to_i64
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_tcp_listen(ip_cstr: Ptr[U8]?, port: U16, backlog: I32) -> I64
+  if hlev_os_net_init() != types.hlev_ok
+    return types.hlev_err_io.to_i64
+  end
+  sa = HlevSockAddrIn.zero()
+  if hlev_os_fill_addr4(ip_cstr, port, &sa) != types.hlev_ok
+    return types.hlev_err_inval.to_i64
+  end
+  s = win_socket(win_af_inet, win_sock_stream, win_ipproto_tcp)
+  if s == win_invalid_socket
+    return types.hlev_err_io.to_i64
+  end
+  one: I32 = 1
+  _ = win_setsockopt(s, win_sol_socket, win_so_reuseaddr, &one, 4)
+  if win_bind(s, &sa, 16) != 0
+    _ = win_closesocket(s)
+    return types.hlev_err_io.to_i64
+  end
+  bl: I32 = backlog
+  if bl <= 0
+    bl = 128
+  end
+  if win_listen(s, bl) != 0
+    _ = win_closesocket(s)
+    return types.hlev_err_io.to_i64
+  end
+  if hlev_os_sock_set_nonblock(s.to_i64) != types.hlev_ok
+    _ = win_closesocket(s)
+    return types.hlev_err_io.to_i64
+  end
+  s.to_i64
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_tcp_accept(listen_fd: I64) -> I64
+  if listen_fd < 0
+    return types.hlev_err_inval.to_i64
+  end
+  c = lin_accept4(listen_fd.to_i32, nil, nil, lin_sock_nonblock | lin_sock_cloexec)
+  if c >= 0
+    return c.to_i64
+  end
+  err = lin_errno_loc().*
+  if err == lin_eagain or err == lin_eintr
+    return types.hlev_err_again.to_i64
+  end
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_tcp_accept(listen_fd: I64) -> I64
+  if listen_fd < 0
+    return types.hlev_err_inval.to_i64
+  end
+  c = win_accept(listen_fd.to_u64, nil, nil)
+  if c != win_invalid_socket
+    _ = hlev_os_sock_set_nonblock(c.to_i64)
+    return c.to_i64
+  end
+  err = win_wsa_last_error()
+  if err == win_wsaewouldblock or err == win_wsaeintr
+    return types.hlev_err_again.to_i64
+  end
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_tcp_connect(ip_cstr: Ptr[U8], port: U16, out_in_progress: Ptr[I32]?) -> I64
+  sa = HlevSockAddrIn.zero()
+  if hlev_os_fill_addr4(ip_cstr, port, &sa) != types.hlev_ok
+    return types.hlev_err_inval.to_i64
+  end
+  fd = lin_socket(lin_af_inet, lin_sock_stream | lin_sock_nonblock | lin_sock_cloexec, 0)
+  if fd < 0
+    return types.hlev_err_io.to_i64
+  end
+  if out_in_progress != nil
+    p = out_in_progress
+    p.* = 0
+  end
+  if lin_connect(fd, &sa, 16) == 0
+    return fd.to_i64
+  end
+  err = lin_errno_loc().*
+  if err == lin_einprogress or err == lin_eagain
+    if out_in_progress != nil
+      p = out_in_progress
+      p.* = 1
+    end
+    return fd.to_i64
+  end
+  _ = lin_close(fd)
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_tcp_connect(ip_cstr: Ptr[U8], port: U16, out_in_progress: Ptr[I32]?) -> I64
+  if hlev_os_net_init() != types.hlev_ok
+    return types.hlev_err_io.to_i64
+  end
+  sa = HlevSockAddrIn.zero()
+  if hlev_os_fill_addr4(ip_cstr, port, &sa) != types.hlev_ok
+    return types.hlev_err_inval.to_i64
+  end
+  s = win_socket(win_af_inet, win_sock_stream, win_ipproto_tcp)
+  if s == win_invalid_socket
+    return types.hlev_err_io.to_i64
+  end
+  if hlev_os_sock_set_nonblock(s.to_i64) != types.hlev_ok
+    _ = win_closesocket(s)
+    return types.hlev_err_io.to_i64
+  end
+  if out_in_progress != nil
+    p = out_in_progress
+    p.* = 0
+  end
+  if win_connect(s, &sa, 16) == 0
+    return s.to_i64
+  end
+  err = win_wsa_last_error()
+  if err == win_wsaewouldblock or err == win_wsaeinprogress
+    if out_in_progress != nil
+      p = out_in_progress
+      p.* = 1
+    end
+    return s.to_i64
+  end
+  _ = win_closesocket(s)
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_tcp_connect_status(fd: I64) -> I32
+  if fd < 0
+    return types.hlev_err_inval
+  end
+  soerr: I32 = 0
+  solen: U32 = 4
+  if lin_getsockopt(fd.to_i32, lin_sol_socket, lin_so_error, &soerr, &solen) != 0
+    return types.hlev_err_io
+  end
+  if soerr != 0
+    return types.hlev_err_io
+  end
+  types.hlev_ok
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_tcp_connect_status(fd: I64) -> I32
+  if fd < 0
+    return types.hlev_err_inval
+  end
+  soerr: I32 = 0
+  solen: I32 = 4
+  if win_getsockopt(fd.to_u64, win_sol_socket, win_so_error, &soerr, &solen) != 0
+    return types.hlev_err_io
+  end
+  if soerr != 0
+    return types.hlev_err_io
+  end
+  types.hlev_ok
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_sock_read(fd: I64, buf: Ptr[U8], len: Usize) -> I64
+  if fd < 0
+    return types.hlev_err_inval.to_i64
+  end
+  n = lin_recv(fd.to_i32, buf, len, 0)
+  if n >= 0
+    return n.to_i64
+  end
+  err = lin_errno_loc().*
+  if err == lin_eagain or err == lin_eintr
+    return types.hlev_err_again.to_i64
+  end
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_sock_read(fd: I64, buf: Ptr[U8], len: Usize) -> I64
+  if fd < 0
+    return types.hlev_err_inval.to_i64
+  end
+  n = win_recv(fd.to_u64, buf, len.to_i32, 0)
+  if n >= 0
+    return n.to_i64
+  end
+  err = win_wsa_last_error()
+  if err == win_wsaewouldblock or err == win_wsaeintr
+    return types.hlev_err_again.to_i64
+  end
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_sock_write(fd: I64, buf: Ptr[U8], len: Usize) -> I64
+  if fd < 0
+    return types.hlev_err_inval.to_i64
+  end
+  n = lin_send(fd.to_i32, buf, len, 0x4000)
+  if n >= 0
+    return n.to_i64
+  end
+  err = lin_errno_loc().*
+  if err == lin_eagain or err == lin_eintr
+    return types.hlev_err_again.to_i64
+  end
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_sock_write(fd: I64, buf: Ptr[U8], len: Usize) -> I64
+  if fd < 0
+    return types.hlev_err_inval.to_i64
+  end
+  n = win_send(fd.to_u64, buf, len.to_i32, 0)
+  if n >= 0
+    return n.to_i64
+  end
+  err = win_wsa_last_error()
+  if err == win_wsaewouldblock or err == win_wsaeintr
+    return types.hlev_err_again.to_i64
+  end
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_udp_bind(ip_cstr: Ptr[U8]?, port: U16) -> I64
+  sa = HlevSockAddrIn.zero()
+  if hlev_os_fill_addr4(ip_cstr, port, &sa) != types.hlev_ok
+    return types.hlev_err_inval.to_i64
+  end
+  fd = lin_socket(lin_af_inet, lin_sock_dgram | lin_sock_nonblock | lin_sock_cloexec, 0)
+  if fd < 0
+    return types.hlev_err_io.to_i64
+  end
+  if lin_bind(fd, &sa, 16) != 0
+    _ = lin_close(fd)
+    return types.hlev_err_io.to_i64
+  end
+  fd.to_i64
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_udp_bind(ip_cstr: Ptr[U8]?, port: U16) -> I64
+  if hlev_os_net_init() != types.hlev_ok
+    return types.hlev_err_io.to_i64
+  end
+  sa = HlevSockAddrIn.zero()
+  if hlev_os_fill_addr4(ip_cstr, port, &sa) != types.hlev_ok
+    return types.hlev_err_inval.to_i64
+  end
+  s = win_socket(win_af_inet, win_sock_dgram, win_ipproto_udp)
+  if s == win_invalid_socket
+    return types.hlev_err_io.to_i64
+  end
+  if win_bind(s, &sa, 16) != 0
+    _ = win_closesocket(s)
+    return types.hlev_err_io.to_i64
+  end
+  if hlev_os_sock_set_nonblock(s.to_i64) != types.hlev_ok
+    _ = win_closesocket(s)
+    return types.hlev_err_io.to_i64
+  end
+  s.to_i64
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_udp_send(fd: I64, ip_cstr: Ptr[U8], port: U16, buf: Ptr[U8], len: Usize) -> I64
+  sa = HlevSockAddrIn.zero()
+  if hlev_os_fill_addr4(ip_cstr, port, &sa) != types.hlev_ok
+    return types.hlev_err_inval.to_i64
+  end
+  n = lin_sendto(fd.to_i32, buf, len, 0, &sa, 16)
+  if n >= 0
+    return n.to_i64
+  end
+  err = lin_errno_loc().*
+  if err == lin_eagain or err == lin_eintr
+    return types.hlev_err_again.to_i64
+  end
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_udp_send(fd: I64, ip_cstr: Ptr[U8], port: U16, buf: Ptr[U8], len: Usize) -> I64
+  sa = HlevSockAddrIn.zero()
+  if hlev_os_fill_addr4(ip_cstr, port, &sa) != types.hlev_ok
+    return types.hlev_err_inval.to_i64
+  end
+  n = win_sendto(fd.to_u64, buf, len.to_i32, 0, &sa, 16)
+  if n >= 0
+    return n.to_i64
+  end
+  err = win_wsa_last_error()
+  if err == win_wsaewouldblock or err == win_wsaeintr
+    return types.hlev_err_again.to_i64
+  end
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_udp_recv(fd: I64, buf: Ptr[U8], len: Usize, out_port: Ptr[U16]?) -> I64
+  sa = HlevSockAddrIn.zero()
+  salen: U32 = 16
+  n = lin_recvfrom(fd.to_i32, buf, len, 0, &sa, &salen)
+  if n >= 0
+    if out_port != nil
+      pp = out_port
+      pp.* = hlev_ntohs(sa.sin_port)
+    end
+    return n.to_i64
+  end
+  err = lin_errno_loc().*
+  if err == lin_eagain or err == lin_eintr
+    return types.hlev_err_again.to_i64
+  end
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_udp_recv(fd: I64, buf: Ptr[U8], len: Usize, out_port: Ptr[U16]?) -> I64
+  sa = HlevSockAddrIn.zero()
+  salen: I32 = 16
+  n = win_recvfrom(fd.to_u64, buf, len.to_i32, 0, &sa, &salen)
+  if n >= 0
+    if out_port != nil
+      pp = out_port
+      pp.* = hlev_ntohs(sa.sin_port)
+    end
+    return n.to_i64
+  end
+  err = win_wsa_last_error()
+  if err == win_wsaewouldblock or err == win_wsaeintr
+    return types.hlev_err_again.to_i64
+  end
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def hlev_os_sock_local_port(fd: I64) -> U16
+  if fd < 0
+    return 0
+  end
+  sa = HlevSockAddrIn.zero()
+  salen: U32 = 16
+  if lin_getsockname(fd.to_i32, &sa, &salen) != 0
+    return 0
+  end
+  hlev_ntohs(sa.sin_port)
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def hlev_os_sock_local_port(fd: I64) -> U16
+  if fd < 0
+    return 0
+  end
+  sa = HlevSockAddrIn.zero()
+  salen: I32 = 16
+  if win_getsockname(fd.to_u64, &sa, &salen) != 0
+    return 0
+  end
+  hlev_ntohs(sa.sin_port)
+end

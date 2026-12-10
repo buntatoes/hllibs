@@ -1,0 +1,7 @@
+[package]
+name = "hl_linalg"
+version = "0.1.0"
+
+[build]
+entry = "src/lib.hln"
+opt = 2

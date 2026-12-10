@@ -1,0 +1,479 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# RFC 8439 ChaCha20 stream cipher, Poly1305 MAC, and ChaCha20-Poly1305 AEAD.
+
+import "std/binary" as binary
+import "std/result" as result
+import "hmac" as hmac
+
+const chacha20_key_len: Usize = 32
+const chacha20_nonce_len: Usize = 12
+const poly1305_tag_len: Usize = 16
+
+class AeadSealed
+  ciphertext: Array[U8]
+  tag: StaticArray[U8, 16]
+
+  def initialize(@ciphertext: Array[U8], @tag: StaticArray[U8, 16])
+  end
+end
+
+@[nogc]
+def chacha20_qr(st: Ptr[U32], a: Usize, b: Usize, c: Usize, d: Usize) -> Void
+  st[a] += st[b]
+  st[d] = (st[d] ^ st[a]).rotl(16)
+  st[c] += st[d]
+  st[b] = (st[b] ^ st[c]).rotl(12)
+  st[a] += st[b]
+  st[d] = (st[d] ^ st[a]).rotl(8)
+  st[c] += st[d]
+  st[b] = (st[b] ^ st[c]).rotl(7)
+end
+
+@[nogc]
+def chacha20_block_raw(key: Slice[U8], counter: U32, nonce: Slice[U8]) -> StaticArray[U8, 64]
+  state = StaticArray[U32, 16].zero()
+  state[0] = 0x61707865
+  state[1] = 0x3320646e
+  state[2] = 0x79622d32
+  state[3] = 0x6b206574
+  i: Usize = 0
+  while i < 8
+    state[4 + i] = binary.get_u32_le(key, i * 4)
+    i += 1
+  end
+  state[12] = counter
+  state[13] = binary.get_u32_le(nonce, 0)
+  state[14] = binary.get_u32_le(nonce, 4)
+  state[15] = binary.get_u32_le(nonce, 8)
+
+  work = state
+  r: Usize = 0
+  while r < 10
+    chacha20_qr(&work[0], 0, 4, 8, 12)
+    chacha20_qr(&work[0], 1, 5, 9, 13)
+    chacha20_qr(&work[0], 2, 6, 10, 14)
+    chacha20_qr(&work[0], 3, 7, 11, 15)
+    chacha20_qr(&work[0], 0, 5, 10, 15)
+    chacha20_qr(&work[0], 1, 6, 11, 12)
+    chacha20_qr(&work[0], 2, 7, 8, 13)
+    chacha20_qr(&work[0], 3, 4, 9, 14)
+    r += 1
+  end
+
+  out = StaticArray[U8, 64].zero()
+  i = 0
+  while i < 16
+    binary.put_u32_le(out.as_slice, i * 4, work[i] + state[i])
+    i += 1
+  end
+  out
+end
+
+def chacha20_block(key: Slice[U8], counter: U32, nonce: Slice[U8]) -> Result[StaticArray[U8, 64], String]
+  if key.len != chacha20_key_len
+    return Result[StaticArray[U8, 64], String].err("chacha20: expected 32-byte key (got #{key.len})")
+  end
+  if nonce.len != chacha20_nonce_len
+    return Result[StaticArray[U8, 64], String].err("chacha20: expected 12-byte nonce (got #{nonce.len})")
+  end
+  Result[StaticArray[U8, 64], String].ok(chacha20_block_raw(key, counter, nonce))
+end
+
+@[nogc]
+def chacha20_xor_raw(key: Slice[U8], counter: U32, nonce: Slice[U8], input: Slice[U8], out: Slice[U8]) -> Void
+  ctr = counter
+  off: Usize = 0
+  while off < input.len
+    ks = chacha20_block_raw(key, ctr, nonce)
+    take = input.len - off
+    if take > 64
+      take = 64
+    end
+    j: Usize = 0
+    while j < take
+      out[off + j] = input[off + j] ^ ks[j]
+      j += 1
+    end
+    off += take
+    ctr += 1
+  end
+end
+
+def chacha20_encrypt(key: Slice[U8], counter: U32, nonce: Slice[U8], data: Slice[U8]) -> Result[Array[U8], String]
+  if key.len != chacha20_key_len
+    return Result[Array[U8], String].err("chacha20: expected 32-byte key (got #{key.len})")
+  end
+  if nonce.len != chacha20_nonce_len
+    return Result[Array[U8], String].err("chacha20: expected 12-byte nonce (got #{nonce.len})")
+  end
+  if data.len > 0
+    max_blocks: U64 = (0xFFFFFFFF - counter).to_u64 + 1
+    need_blocks: U64 = (data.len.to_u64 + 63) / 64
+    if need_blocks > max_blocks
+      return Result[Array[U8], String].err("chacha20: input exceeds 32-bit block counter space")
+    end
+  end
+  out = Array[U8].new()
+  if data.len == 0
+    return Result[Array[U8], String].ok(out)
+  end
+  tmp = Heap.alloc_slice[U8](data.len)
+  defer Heap.free_slice(tmp)
+  chacha20_xor_raw(key, counter, nonce, data, tmp)
+  i: Usize = 0
+  while i < data.len
+    out.push(tmp[i])
+    i += 1
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+struct Poly1305State
+  r0: U64
+  r1: U64
+  r2: U64
+  r3: U64
+  r4: U64
+  s1: U64
+  s2: U64
+  s3: U64
+  s4: U64
+  h0: U64
+  h1: U64
+  h2: U64
+  h3: U64
+  h4: U64
+  pad0: U64
+  pad1: U64
+  pad2: U64
+  pad3: U64
+  buf: StaticArray[U8, 16]
+  buf_len: Usize
+
+  @[nogc]
+  mut def init_key(key: Slice[U8]) -> Void
+    rb = StaticArray[U8, 16].zero()
+    i: Usize = 0
+    while i < 16
+      rb[i] = key[i]
+      i += 1
+    end
+    rb[3] = rb[3] & 0x0F
+    rb[7] = rb[7] & 0x0F
+    rb[11] = rb[11] & 0x0F
+    rb[15] = rb[15] & 0x0F
+    rb[4] = rb[4] & 0xFC
+    rb[8] = rb[8] & 0xFC
+    rb[12] = rb[12] & 0xFC
+
+    rbs = rb.as_slice
+    @r0 = (binary.get_u32_le(rbs, 0).to_u64) & 0x3FFFFFF
+    @r1 = ((binary.get_u32_le(rbs, 3).to_u64) >> 2) & 0x3FFFFFF
+    @r2 = ((binary.get_u32_le(rbs, 6).to_u64) >> 4) & 0x3FFFFFF
+    @r3 = ((binary.get_u32_le(rbs, 9).to_u64) >> 6) & 0x3FFFFFF
+    @r4 = ((binary.get_u32_le(rbs, 12).to_u64) >> 8) & 0x3FFFFFF
+
+    @s1 = @r1 * 5
+    @s2 = @r2 * 5
+    @s3 = @r3 * 5
+    @s4 = @r4 * 5
+
+    @h0 = 0
+    @h1 = 0
+    @h2 = 0
+    @h3 = 0
+    @h4 = 0
+
+    @pad0 = binary.get_u32_le(key, 16).to_u64
+    @pad1 = binary.get_u32_le(key, 20).to_u64
+    @pad2 = binary.get_u32_le(key, 24).to_u64
+    @pad3 = binary.get_u32_le(key, 28).to_u64
+
+    @buf = StaticArray[U8, 16].zero()
+    @buf_len = 0
+  end
+
+  @[nogc]
+  mut def block(data: Slice[U8], len: Usize) -> Void
+    if len == 0
+      return
+    end
+    blk = StaticArray[U8, 17].zero()
+    i: Usize = 0
+    while i < len
+      blk[i] = data[i]
+      i += 1
+    end
+    blk[len] = 1
+    bs = blk.as_slice
+
+    @h0 += (binary.get_u32_le(bs, 0).to_u64) & 0x3FFFFFF
+    @h1 += ((binary.get_u32_le(bs, 3).to_u64) >> 2) & 0x3FFFFFF
+    @h2 += ((binary.get_u32_le(bs, 6).to_u64) >> 4) & 0x3FFFFFF
+    @h3 += ((binary.get_u32_le(bs, 9).to_u64) >> 6) & 0x3FFFFFF
+    @h4 += ((binary.get_u32_le(bs, 12).to_u64) >> 8) | (blk[16].to_u64 << 24)
+
+    d0 = @h0 * @r0 + @h1 * @s4 + @h2 * @s3 + @h3 * @s2 + @h4 * @s1
+    d1 = @h0 * @r1 + @h1 * @r0 + @h2 * @s4 + @h3 * @s3 + @h4 * @s2
+    d2 = @h0 * @r2 + @h1 * @r1 + @h2 * @r0 + @h3 * @s4 + @h4 * @s3
+    d3 = @h0 * @r3 + @h1 * @r2 + @h2 * @r1 + @h3 * @r0 + @h4 * @s4
+    d4 = @h0 * @r4 + @h1 * @r3 + @h2 * @r2 + @h3 * @r1 + @h4 * @r0
+
+    c = d0 >> 26
+    @h0 = d0 & 0x3FFFFFF
+    d1 += c
+    c = d1 >> 26
+    @h1 = d1 & 0x3FFFFFF
+    d2 += c
+    c = d2 >> 26
+    @h2 = d2 & 0x3FFFFFF
+    d3 += c
+    c = d3 >> 26
+    @h3 = d3 & 0x3FFFFFF
+    d4 += c
+    c = d4 >> 26
+    @h4 = d4 & 0x3FFFFFF
+    @h0 += c * 5
+    c = @h0 >> 26
+    @h0 = @h0 & 0x3FFFFFF
+    @h1 += c
+  end
+
+  @[nogc]
+  mut def update(data: Slice[U8]) -> Void
+    off: Usize = 0
+    if @buf_len > 0
+      need = 16 - @buf_len
+      take = data.len
+      if take > need
+        take = need
+      end
+      j: Usize = 0
+      while j < take
+        @buf[@buf_len + j] = data[j]
+        j += 1
+      end
+      @buf_len += take
+      off += take
+      if @buf_len == 16
+        self.block(@buf.as_slice, 16)
+        @buf_len = 0
+      end
+    end
+    while off + 16 <= data.len
+      self.block(data.slice(off, off + 16), 16)
+      off += 16
+    end
+    while off < data.len
+      @buf[@buf_len] = data[off]
+      @buf_len += 1
+      off += 1
+    end
+  end
+
+  @[nogc]
+  mut def pad16(len: Usize) -> Void
+    rem = len & 15
+    if rem == 0
+      return
+    end
+    zeros = StaticArray[U8, 16].zero()
+    self.update(zeros.as_slice.slice(0, 16 - rem))
+  end
+
+  @[nogc]
+  mut def finish() -> StaticArray[U8, 16]
+    if @buf_len > 0
+      self.block(@buf.as_slice, @buf_len)
+      @buf_len = 0
+    end
+
+    c = @h1 >> 26
+    @h1 = @h1 & 0x3FFFFFF
+    @h2 += c
+    c = @h2 >> 26
+    @h2 = @h2 & 0x3FFFFFF
+    @h3 += c
+    c = @h3 >> 26
+    @h3 = @h3 & 0x3FFFFFF
+    @h4 += c
+    c = @h4 >> 26
+    @h4 = @h4 & 0x3FFFFFF
+    @h0 += c * 5
+    c = @h0 >> 26
+    @h0 = @h0 & 0x3FFFFFF
+    @h1 += c
+
+    g0 = @h0 + 5
+    c = g0 >> 26
+    g0 = g0 & 0x3FFFFFF
+    g1 = @h1 + c
+    c = g1 >> 26
+    g1 = g1 & 0x3FFFFFF
+    g2 = @h2 + c
+    c = g2 >> 26
+    g2 = g2 & 0x3FFFFFF
+    g3 = @h3 + c
+    c = g3 >> 26
+    g3 = g3 & 0x3FFFFFF
+    g4 = (@h4 + c) - (1.to_u64 << 26)
+
+    mask = (g4 >> 63) - 1
+    nmask = ~mask
+    @h0 = (@h0 & nmask) | (g0 & mask)
+    @h1 = (@h1 & nmask) | (g1 & mask)
+    @h2 = (@h2 & nmask) | (g2 & mask)
+    @h3 = (@h3 & nmask) | (g3 & mask)
+    @h4 = (@h4 & nmask) | (g4 & mask)
+
+    w0 = (@h0 | (@h1 << 26)) & 0xFFFFFFFF
+    w1 = ((@h1 >> 6) | (@h2 << 20)) & 0xFFFFFFFF
+    w2 = ((@h2 >> 12) | (@h3 << 14)) & 0xFFFFFFFF
+    w3 = ((@h3 >> 18) | (@h4 << 8)) & 0xFFFFFFFF
+
+    f0 = w0 + @pad0
+    w0 = f0 & 0xFFFFFFFF
+    f1 = w1 + @pad1 + (f0 >> 32)
+    w1 = f1 & 0xFFFFFFFF
+    f2 = w2 + @pad2 + (f1 >> 32)
+    w2 = f2 & 0xFFFFFFFF
+    f3 = w3 + @pad3 + (f2 >> 32)
+    w3 = f3 & 0xFFFFFFFF
+
+    tag = StaticArray[U8, 16].zero()
+    binary.put_u32_le(tag.as_slice, 0, w0.to_u32)
+    binary.put_u32_le(tag.as_slice, 4, w1.to_u32)
+    binary.put_u32_le(tag.as_slice, 8, w2.to_u32)
+    binary.put_u32_le(tag.as_slice, 12, w3.to_u32)
+    tag
+  end
+end
+
+@[nogc]
+def poly1305_init(key: Slice[U8]) -> Poly1305State
+  st = Poly1305State.zero()
+  st.init_key(key)
+  st
+end
+
+def poly1305_mac(key: Slice[U8], data: Slice[U8]) -> Result[StaticArray[U8, 16], String]
+  if key.len != 32
+    return Result[StaticArray[U8, 16], String].err("poly1305: expected 32-byte key (got #{key.len})")
+  end
+  st = poly1305_init(key)
+  st.update(data)
+  Result[StaticArray[U8, 16], String].ok(st.finish())
+end
+
+@[nogc]
+def aead_tag_compute(otk: Slice[U8], aad: Slice[U8], ciphertext: Slice[U8]) -> StaticArray[U8, 16]
+  st = poly1305_init(otk)
+  st.update(aad)
+  st.pad16(aad.len)
+  st.update(ciphertext)
+  st.pad16(ciphertext.len)
+  lens = StaticArray[U8, 16].zero()
+  binary.put_u64_le(lens.as_slice, 0, aad.len.to_u64)
+  binary.put_u64_le(lens.as_slice, 8, ciphertext.len.to_u64)
+  st.update(lens.as_slice)
+  st.finish()
+end
+
+def validate_aead_params(key: Slice[U8], nonce: Slice[U8], data_len: Usize) -> String?
+  if key.len != chacha20_key_len
+    return "chacha20_poly1305: expected 32-byte key (got #{key.len})"
+  end
+  if nonce.len != chacha20_nonce_len
+    return "chacha20_poly1305: expected 12-byte nonce (got #{nonce.len})"
+  end
+  if data_len > 0
+    need_blocks: U64 = (data_len.to_u64 + 63) / 64
+    if need_blocks > 0xFFFFFFFF
+      return "chacha20_poly1305: message exceeds maximum AEAD size"
+    end
+  end
+  nil
+end
+
+def seal_detached(key: Slice[U8], nonce: Slice[U8], plaintext: Slice[U8], aad: Slice[U8]) -> Result[AeadSealed, String]
+  verr = validate_aead_params(key, nonce, plaintext.len)
+  if verr != nil
+    return Result[AeadSealed, String].err(verr)
+  end
+  otk_blk = chacha20_block_raw(key, 0, nonce)
+  otk = otk_blk.as_slice.slice(0, 32)
+
+  ct_arr = Array[U8].new()
+  if plaintext.len > 0
+    ct_buf = Heap.alloc_slice[U8](plaintext.len)
+    defer Heap.free_slice(ct_buf)
+    chacha20_xor_raw(key, 1, nonce, plaintext, ct_buf)
+    i: Usize = 0
+    while i < plaintext.len
+      ct_arr.push(ct_buf[i])
+      i += 1
+    end
+  end
+
+  tag = aead_tag_compute(otk, aad, ct_arr.as_slice)
+  Result[AeadSealed, String].ok(AeadSealed.new(ct_arr, tag))
+end
+
+def open_detached(
+  key: Slice[U8],
+  nonce: Slice[U8],
+  ciphertext: Slice[U8],
+  tag: Slice[U8],
+  aad: Slice[U8]
+) -> Result[Array[U8], String]
+  verr = validate_aead_params(key, nonce, ciphertext.len)
+  if verr != nil
+    return Result[Array[U8], String].err(verr)
+  end
+  if tag.len != poly1305_tag_len
+    return Result[Array[U8], String].err("chacha20_poly1305: expected 16-byte tag (got #{tag.len})")
+  end
+
+  otk_blk = chacha20_block_raw(key, 0, nonce)
+  otk = otk_blk.as_slice.slice(0, 32)
+  expected_tag = aead_tag_compute(otk, aad, ciphertext)
+  if !hmac.constant_time_eq(expected_tag.as_slice, tag)
+    return Result[Array[U8], String].err("chacha20_poly1305: authentication failed")
+  end
+
+  pt = Array[U8].new()
+  if ciphertext.len > 0
+    pt_buf = Heap.alloc_slice[U8](ciphertext.len)
+    defer Heap.free_slice(pt_buf)
+    chacha20_xor_raw(key, 1, nonce, ciphertext, pt_buf)
+    i: Usize = 0
+    while i < ciphertext.len
+      pt.push(pt_buf[i])
+      i += 1
+    end
+  end
+  Result[Array[U8], String].ok(pt)
+end
+
+def seal(key: Slice[U8], nonce: Slice[U8], plaintext: Slice[U8], aad: Slice[U8]) -> Result[Array[U8], String]
+  sealed = seal_detached(key, nonce, plaintext, aad)?
+  out = sealed.ciphertext
+  i: Usize = 0
+  while i < 16
+    out.push(sealed.tag[i])
+    i += 1
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+def open(key: Slice[U8], nonce: Slice[U8], ciphertext_and_tag: Slice[U8], aad: Slice[U8]) -> Result[Array[U8], String]
+  if ciphertext_and_tag.len < poly1305_tag_len
+    return Result[Array[U8], String].err("chacha20_poly1305: input shorter than 16-byte tag")
+  end
+  ct_len = ciphertext_and_tag.len - poly1305_tag_len
+  ct = ciphertext_and_tag.slice(0, ct_len)
+  tag = ciphertext_and_tag.slice(ct_len, ciphertext_and_tag.len)
+  open_detached(key, nonce, ct, tag, aad)
+end

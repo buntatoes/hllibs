@@ -1,0 +1,184 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit tests for hlshaders (.rodata SPIR-V packs, SpvBuilder pure-H shaders,
+# typed push/vertex contracts, PBR/fluid presets, indexed ocean/cloth meshes,
+# and @[nogc] Verlet cloth simulation + sphere/plane collisions).
+
+import "std/test" as t
+import "types"
+import "spv_pack"
+import "spv_builder"
+import "custom_shaders"
+import "materials"
+import "ocean"
+import "cloth"
+
+extern "C" def sh_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def sh_free(ptr: Ptr[U8]?) -> Void = "free"
+
+def check_pack_shader(name: String, sl: Slice[U32], ptr: Ptr[U32], len: Usize) -> Void
+  t.assert_eq_u64(sl.len.to_u64, len.to_u64, "#{name} slice len matches *_len()")
+  info = spv_inspect(sl)
+  t.assert(info.valid and info.major == 1 and info.id_bound > 0 and info.instruction_count > 5, "#{name} valid SPIR-V structure")
+  t.assert_eq(ptr[0], types.spv_magic, "#{name} ptr[0] SPIR-V magic")
+
+  buf = sh_calloc(len, 4)
+  t.assert(buf != nil, "#{name} calloc temp")
+  defer sh_free(buf)
+  w = bitcast[Ptr[U32]](buf)
+  if name == "pbr_vert"
+    hlsh_fill_pbr_vert(w)
+  elsif name == "pbr_frag"
+    hlsh_fill_pbr_frag(w)
+  elsif name == "fullscreen_vert"
+    hlsh_fill_fullscreen_vert(w)
+  elsif name == "fluid_frag"
+    hlsh_fill_fluid_frag(w)
+  elsif name == "ocean_vert"
+    hlsh_fill_ocean_vert(w)
+  else
+    hlsh_fill_ocean_frag(w)
+  end
+  t.assert_eq(w[0], sl[0], "#{name} fill word 0 matches rodata")
+  t.assert_eq(w[len - 1], sl[len - 1], "#{name} fill last word matches rodata")
+end
+
+def test_spirv_shader_pack_and_builder() -> Void
+  check_pack_shader("pbr_vert", hlsh_pbr_vert_slice(), hlsh_pbr_vert_ptr(), hlsh_pbr_vert_len())
+  check_pack_shader("pbr_frag", hlsh_pbr_frag_slice(), hlsh_pbr_frag_ptr(), hlsh_pbr_frag_len())
+  check_pack_shader("fullscreen_vert", hlsh_fullscreen_vert_slice(), hlsh_fullscreen_vert_ptr(), hlsh_fullscreen_vert_len())
+  check_pack_shader("fluid_frag", hlsh_fluid_frag_slice(), hlsh_fluid_frag_ptr(), hlsh_fluid_frag_len())
+  check_pack_shader("ocean_vert", hlsh_ocean_vert_slice(), hlsh_ocean_vert_ptr(), hlsh_ocean_vert_len())
+  check_pack_shader("ocean_frag", hlsh_ocean_frag_slice(), hlsh_ocean_frag_ptr(), hlsh_ocean_frag_len())
+
+  # Structural validator rejects truncated / bogus streams cleanly
+  bad_magic: StaticArray[U32, 6] = [0x12345678, 0x00010000, 0, 10, 0, 0x00010038]
+  t.assert(!spv_validate_structure(bad_magic.as_slice), "reject bogus SPIR-V magic")
+
+  bad_trunc: StaticArray[U32, 6] = [0x07230203, 0x00010000, 0, 10, 0, 0x0004000F]
+  t.assert(!spv_validate_structure(bad_trunc.as_slice), "reject truncated SPIR-V instruction")
+
+  # Pure-H SpvBuilder authored shaders pass structural inspection cleanly
+  u_v = hlsh_build_flat_unlit_vert()
+  u_f = hlsh_build_flat_unlit_frag()
+  s_v = hlsh_build_shadow_depth_vert()
+  s_f = hlsh_build_shadow_depth_frag()
+  sky = hlsh_build_sky_frag()
+  tone = hlsh_build_tonemap_frag()
+  t.assert(spv_validate_structure(u_v.as_slice), "SpvBuilder flat_unlit_vert valid")
+  t.assert(spv_validate_structure(u_f.as_slice), "SpvBuilder flat_unlit_frag valid")
+  t.assert(spv_validate_structure(s_v.as_slice), "SpvBuilder shadow_depth_vert valid")
+  t.assert(spv_validate_structure(s_f.as_slice), "SpvBuilder shadow_depth_frag valid")
+  t.assert(spv_validate_structure(sky.as_slice), "SpvBuilder sky_frag valid")
+  t.assert(spv_validate_structure(tone.as_slice), "SpvBuilder tonemap_frag valid")
+end
+
+def test_materials_contracts_and_push_blocks() -> Void
+  t.assert_eq_u64(sizeof[Vertex3D]().to_u64, 36, "Vertex3D ABI 36 bytes")
+  t.assert_eq_u64(sizeof[PushFrame]().to_u64, 128, "PushFrame ABI 128 bytes")
+  t.assert_eq_u64(sizeof[PushTonemap]().to_u64, 16, "PushTonemap ABI 16 bytes")
+
+  chrome = pbr_chrome()
+  t.assert(chrome.metallic > 0.9.to_f32, "chrome high metallic")
+  t.assert(chrome.roughness < 0.2.to_f32, "chrome low roughness")
+
+  terra = pbr_terracotta()
+  t.assert(terra.metallic < 0.1.to_f32 and terra.roughness > 0.6.to_f32, "terracotta matte preset")
+  t.assert_eq_u64(terra.tex_style.to_u64, TexStyle.terracotta.to_u64, "terracotta style matches enum")
+
+  i: I32 = 0
+  while i < 6
+    mp = pbr_preset_by_index(i)
+    t.assert(mp.roughness > 0.0.to_f32, "preset roughness > 0")
+    i += 1
+  end
+  fi: I32 = 0
+  while fi < 3
+    fp = fluid_preset_by_index(fi)
+    t.assert(fp.viscosity > 0.0.to_f32, "fluid viscosity > 0")
+    fi += 1
+  end
+
+  mvp: StaticArray[F32, 16] = StaticArray[F32, 16].zero()
+  mvp[0] = 1.0.to_f32
+  pf = pbr_to_push_frame(pbr_gold(), mvp, 0.0.to_f32, 1.0.to_f32, 3.0.to_f32, 2.0.to_f32, 5.0.to_f32, 4.0.to_f32)
+  t.assert(pf.mvp[0] == 1.0.to_f32 and pf.p3[0] > 0.9.to_f32 and pf.p4[0] == 1.0.to_f32, "PushFrame packed cleanly")
+  tm = tonemap_default()
+  t.assert(tm.exposure == 1.0.to_f32 and tm.gamma > 2.1.to_f32, "tonemap_default valid")
+end
+
+def test_ocean_grid_and_indexed_generation() -> Void
+  tv = sh_calloc(16000, 36)
+  lv = sh_calloc(16000, 36)
+  t.assert(tv != nil and lv != nil, "alloc mesh buffers")
+  defer sh_free(tv)
+  defer sh_free(lv)
+
+  tc: U32 = 0
+  lc: U32 = 0
+  ocean_build_grid(bitcast[Ptr[F32]](tv), 16000, bitcast[Ptr[F32]](lv), 16000, &tc, &lc)
+  t.assert_eq(tc, 13824.to_u32, "48x48 ocean grid vertex count (4608 tris)")
+  t.assert(lc > 2000, "ocean wireframe lines")
+
+  # Capacity truncation guard
+  tc_small: U32 = 0
+  lc_small: U32 = 0
+  ocean_build_grid_ex(8, 2.0.to_f32, 0.0.to_f32, 0.1.to_f32, 0.2.to_f32, 0.3.to_f32, bitcast[Ptr[F32]](tv), 12, bitcast[Ptr[F32]](lv), 8, &tc_small, &lc_small)
+  t.assert_eq(tc_small, 12.to_u32, "max_tri_verts clamp respected")
+  t.assert_eq(lc_small, 8.to_u32, "max_line_verts clamp respected")
+
+  # Indexed grid: 16x16 -> 17*17 = 289 shared vertices, 16*16*6 = 1536 indices
+  idx_buf = sh_calloc(2048, 4)
+  t.assert(idx_buf != nil, "alloc ocean index buffer")
+  defer sh_free(idx_buf)
+  vc: U32 = 0
+  ic: U32 = 0
+  ocean_build_indexed_grid(16, 4.0.to_f32, -0.2.to_f32, 0.1.to_f32, 0.4.to_f32, 0.6.to_f32, bitcast[Ptr[F32]](tv), 500, bitcast[Ptr[U32]](idx_buf), 2048, &vc, &ic)
+  t.assert_eq(vc, 289.to_u32, "16x16 indexed ocean shared vertex count")
+  t.assert_eq(ic, 1536.to_u32, "16x16 indexed ocean triangle index count")
+end
+
+def test_verlet_cloth_simulation_collisions_and_indexed() -> Void
+  sim = ClothSim.zero()
+  cloth_init(&sim)
+  bottom_mid = cloth_idx(12, 17)
+  z_before = sim.pz[bottom_mid]
+  step: I32 = 0
+  while step < 20
+    cloth_step(&sim, 0.016.to_f32, 3.5.to_f32, 2.8.to_f32)
+    step += 1
+  end
+  t.assert(sim.pinned[0], "top-left corner pinned")
+  t.assert(sim.pz[bottom_mid] > z_before + 0.05.to_f32, "cloth billows forward under wind")
+
+  # Velocity impulse, pin/unpin, sphere & plane collisions
+  cloth_impulse(&sim, 0.0.to_f32, 0.0.to_f32, 0.25.to_f32)
+  cloth_unpin(&sim, 0, 0)
+  t.assert(!sim.pinned[0], "cloth_unpin clears pin")
+  cloth_pin(&sim, 0, 0)
+  t.assert(sim.pinned[0], "cloth_pin sets pin")
+
+  cloth_collide_sphere(&sim, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.5.to_f32)
+  cloth_collide_plane(&sim, -1.0.to_f32)
+  t.assert(sim.py[bottom_mid] >= -1.0001.to_f32, "cloth_collide_plane enforces floor")
+
+  tv = sh_calloc(4000, 36)
+  lv = sh_calloc(4000, 36)
+  ib = sh_calloc(4000, 4)
+  t.assert(tv != nil and lv != nil and ib != nil, "alloc cloth mesh buffers")
+  defer sh_free(tv)
+  defer sh_free(lv)
+  defer sh_free(ib)
+
+  ctc: U32 = 0
+  clc: U32 = 0
+  cloth_write_mesh(&sim, 0.85.to_f32, 0.25.to_f32, 0.45.to_f32, bitcast[Ptr[F32]](tv), 4000, bitcast[Ptr[F32]](lv), 4000, &ctc, &clc)
+  t.assert_eq(ctc, 2550.to_u32, "cloth unindexed triangle vertex count (850 tris)")
+
+  cvc: U32 = 0
+  cic: U32 = 0
+  cloth_write_indexed_mesh(&sim, 0.85.to_f32, 0.25.to_f32, 0.45.to_f32, bitcast[Ptr[F32]](tv), 4000, bitcast[Ptr[U32]](ib), 4000, &cvc, &cic)
+  t.assert_eq(cvc, 468.to_u32, "cloth indexed vertex count (26*18)")
+  t.assert_eq(cic, 2550.to_u32, "cloth indexed triangle index count")
+end

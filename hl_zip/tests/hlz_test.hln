@@ -1,0 +1,375 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "std/test" as test
+import "../src/filter" as flt
+import "../src/tans" as tans
+import "../src/lz" as lz
+import "../src/codec" as codec
+
+def next_rng(state: Ptr[U64]) -> U8
+  x = state.*
+  x ^= x << 13
+  x ^= x >> 7
+  x ^= x << 17
+  state.* = x
+  (x >> 24).to_u8
+end
+
+def fill_prng(buf: Slice[U8], seed: U64) -> Void
+  st: U64 = seed
+  i: Usize = 0
+  while i < buf.len
+    buf[i] = next_rng(&st)
+    i += 1
+  end
+end
+
+def slices_equal(a: Slice[U8], b: Slice[U8]) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    if a[i] != b[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def test_filter_bijectivity() -> Void
+  sizes = [0, 1, 3, 4, 5, 7, 17, 255, 1025, 8193]
+  fids: Array[U8] = [flt.filter_none, flt.filter_bcj_x86, flt.filter_delta1, flt.filter_delta4]
+
+  si: Usize = 0
+  while si < sizes.len
+    sz = sizes[si].to_usize
+    src = "".slice(0, 0)
+    enc = "".slice(0, 0)
+    if sz > 0
+      src = Heap.alloc_slice[U8](sz)
+      enc = Heap.alloc_slice[U8](sz)
+    end
+    if sz > 0
+      fill_prng(src, 0x9E3779B97F4A7C15.to_u64 + si.to_u64)
+      # Inject dense 0xE8/0xE9/0x00/0xFF patterns for BCJ stress
+      k: Usize = 0
+      while k + 5 < sz
+        if (k % 11) == 0
+          src[k] = 0xE8.to_u8
+          src[k + 4] = 0xFF.to_u8
+        elsif (k % 13) == 0
+          src[k] = 0xE9.to_u8
+          src[k + 4] = 0x00.to_u8
+        elsif (k % 17) == 0
+          src[k] = 0xE8.to_u8
+          src[k + 1] = 0xE8.to_u8
+          src[k + 4] = 0x01.to_u8
+        end
+        k += 1
+      end
+    end
+
+    fi: Usize = 0
+    while fi < fids.len
+      fid = fids[fi]
+      if sz > 0
+        flt.apply_filter_forward(fid, src.ptr, sz, enc.ptr)
+        ok = flt.apply_filter_inverse(fid, enc.ptr, sz)
+        test.assert(ok, "filter inverse ok for fid=#{fid} sz=#{sz}")
+        test.assert(slices_equal(src, enc), "filter roundtrip fid=#{fid} sz=#{sz}")
+      end
+      fi += 1
+    end
+
+    if sz > 0
+      Heap.free_slice(src)
+      Heap.free_slice(enc)
+    end
+    si += 1
+  end
+end
+
+def check_tans_case(src: Slice[U8], label: String) -> Void
+  cap = src.len + 4096
+  comp = Heap.alloc_slice[U8](cap)
+  dec = "".slice(0, 0)
+  if src.len > 0
+    dec = Heap.alloc_slice[U8](src.len)
+  end
+  defer Heap.free_slice(comp)
+
+  clen = tans.tans_compress(src.ptr, src.len, comp.ptr, cap)
+  test.assert(clen > 0, "tans_compress succeeded (#{label})")
+  rc = tans.tans_decompress(comp.ptr, clen.to_usize, dec.ptr, src.len)
+  test.assert_eq_i64(rc.to_i64, 0, "tans_decompress ok (#{label})")
+  if src.len > 0
+    test.assert(slices_equal(src, dec), "tans roundtrip exact (#{label})")
+    Heap.free_slice(dec)
+  end
+end
+
+def test_tans_roundtrip() -> Void
+  # 1-byte input
+  one = Heap.alloc_slice[U8](1)
+  one[0] = 0x42.to_u8
+  check_tans_case(one, "1-byte")
+  Heap.free_slice(one)
+
+  # Single-symbol RLE run
+  rle = Heap.alloc_slice[U8](4096)
+  i: Usize = 0
+  while i < 4096
+    rle[i] = 0xAA.to_u8
+    i += 1
+  end
+  check_tans_case(rle, "rle-4096")
+  Heap.free_slice(rle)
+
+  # Extreme 2-symbol skew (minimum frequency normalization edge case)
+  skew = Heap.alloc_slice[U8](4096)
+  i = 0
+  while i < 4095
+    skew[i] = 65.to_u8
+    i += 1
+  end
+  skew[4095] = 66.to_u8
+  check_tans_case(skew, "skew-2sym")
+  Heap.free_slice(skew)
+
+  # All 256 symbols + patterned repetitions
+  rich = Heap.alloc_slice[U8](32768)
+  st: U64 = 0x123456789ABCDEF0.to_u64
+  i = 0
+  while i < rich.len
+    if i < 256
+      rich[i] = i.to_u8
+    elsif (i & 3) != 0
+      rich[i] = (65 + (i % 19)).to_u8
+    else
+      rich[i] = next_rng(&st)
+    end
+    i += 1
+  end
+  check_tans_case(rich, "skewed-256sym")
+  Heap.free_slice(rich)
+
+  # Malformed tANS payload rejection
+  bad = Heap.alloc_slice[U8](16)
+  bad[0] = 0x05.to_u8
+  out = Heap.alloc_slice[U8](64)
+  rc = tans.tans_decompress(bad.ptr, 4, out.ptr, 64)
+  test.assert(rc != 0, "tans rejects invalid mode/truncated header")
+  Heap.free_slice(bad)
+  Heap.free_slice(out)
+end
+
+def test_lz_tans_levels() -> Void
+  n: Usize = 140000
+  src = Heap.alloc_slice[U8](n)
+  dec = Heap.alloc_slice[U8](n)
+  cap = n + 65536
+  comp = Heap.alloc_slice[U8](cap)
+  defer Heap.free_slice(src)
+  defer Heap.free_slice(dec)
+  defer Heap.free_slice(comp)
+
+  # Construct structured text + binary + >64KB long-distance repeats to exercise DP chunking and offsets
+  phrase = "def compress_chunk(idx: Usize, weight: U32) -> Result[Usize, String]\n  return Result.ok(idx + weight.to_usize)\nend\n"
+  ps = phrase.slice(0, phrase.len)
+  st: U64 = 0xCAFEBABEDEADBEEF.to_u64
+  i: Usize = 0
+  while i < n
+    if i >= 80000 and i < 100000
+      # Copy earlier slice (>64KB away) with tiny tweaks
+      src[i] = src[i - 75000]
+      i += 1
+    elsif (i % 256) < 200
+      j: Usize = 0
+      while j < ps.len and i < n
+        src[i] = ps[j]
+        i += 1
+        j += 1
+      end
+    else
+      src[i] = next_rng(&st)
+      i += 1
+    end
+  end
+
+  levels = [1, 3, 5, 9]
+  li: Usize = 0
+  while li < levels.len
+    lv = levels[li].to_i32
+    clen = lz.lz_tans_compress(src.ptr, n, lv, comp.ptr, cap)
+    test.assert(clen > 0, "lz_tans_compress succeeded level=#{lv}")
+    test.assert(clen.to_usize < n / 2, "lz_tans compressed structured data >2x at level=#{lv} (got #{clen}/#{n})")
+
+    rc = lz.lz_tans_decompress(comp.ptr, clen.to_usize, dec.ptr, n)
+    test.assert_eq_i64(rc.to_i64, 0, "lz_tans_decompress ok level=#{lv}")
+    test.assert(slices_equal(src, dec), "lz_tans roundtrip exact level=#{lv}")
+    li += 1
+  end
+
+  # Truncated LZ stream rejection
+  bad_rc = lz.lz_tans_decompress(comp.ptr, 8, dec.ptr, n)
+  test.assert(bad_rc != 0, "lz_tans rejects truncated input")
+end
+
+def test_codec_frames_and_threads() -> Void
+  # Empty input
+  empty_cfg = codec.default_config(5, 2)
+  er = codec.compress_bytes("".slice(0, 0), empty_cfg)
+  match er
+  when .err(e)
+    test.fail("empty compress failed: #{e}")
+  when .ok(ebuf)
+    defer ebuf.free_buf()
+    dr = codec.decompress_bytes(ebuf.as_slice(), 2)
+    match dr
+    when .err(de)
+      test.fail("empty decompress failed: #{de}")
+    when .ok(dbuf)
+      defer dbuf.free_buf()
+      test.assert_eq_i64(dbuf.len.to_i64, 0, "empty roundtrip len == 0")
+    end
+  end
+
+  # Multi-block parallel test with custom small block_size (8192) over 45000 bytes
+  n: Usize = 45000
+  src = Heap.alloc_slice[U8](n)
+  defer Heap.free_slice(src)
+  sample = "hlz parallel block roundtrip test payload with repeated tokens 0123456789ABCDEF; "
+  ss = sample.slice(0, sample.len)
+  i: Usize = 0
+  while i < n
+    j: Usize = 0
+    while j < ss.len and i < n
+      src[i] = ss[j]
+      i += 1
+      j += 1
+    end
+  end
+
+  levels = [1, 5, 9]
+  fmodes = [-1, 0, 1, 2, 3]
+  li: Usize = 0
+  while li < levels.len
+    fi: Usize = 0
+    while fi < fmodes.len
+      cfg = CompConfig.new(levels[li].to_i32, 4, 8192, fmodes[fi].to_i32, true)
+      cres = codec.compress_bytes(src, cfg)
+      match cres
+      when .err(ce)
+        test.fail("codec compress err lv=#{levels[li]} f=#{fmodes[fi]}: #{ce}")
+      when .ok(cbuf)
+        defer cbuf.free_buf()
+        meta_res = codec.parse_header(cbuf.as_slice())
+        match meta_res
+        when .err(me)
+          test.fail("parse_header failed: #{me}")
+        when .ok(meta)
+          test.assert_eq_i64(meta.orig_size.to_i64, n.to_i64, "meta orig_size matches")
+          test.assert_eq_i64(meta.num_blocks.to_i64, 6, "meta num_blocks == 6")
+        end
+
+        dres = codec.decompress_bytes(cbuf.as_slice(), 4)
+        match dres
+        when .err(de)
+          test.fail("codec decompress err lv=#{levels[li]} f=#{fmodes[fi]}: #{de}")
+        when .ok(dbuf)
+          defer dbuf.free_buf()
+          test.assert(slices_equal(src, dbuf.as_slice()), "codec roundtrip lv=#{levels[li]} f=#{fmodes[fi]}")
+        end
+      end
+      fi += 1
+    end
+    li += 1
+  end
+
+  # Incompressible random input must fall back cleanly to store mode with zero data loss
+  rnd = Heap.alloc_slice[U8](20000)
+  defer Heap.free_slice(rnd)
+  fill_prng(rnd, 0xA5A5A5A55A5A5A5A.to_u64)
+  rcfg = codec.default_config(5, 2)
+  rcres = codec.compress_bytes(rnd, rcfg)
+  match rcres
+  when .err(e)
+    test.fail("random compress failed: #{e}")
+  when .ok(rcbuf)
+    defer rcbuf.free_buf()
+    test.assert(rcbuf.len <= rnd.len + 64, "incompressible random data does not bloat (got #{rcbuf.len})")
+    rdres = codec.decompress_bytes(rcbuf.as_slice(), 2)
+    match rdres
+    when .err(de)
+      test.fail("random decompress failed: #{de}")
+    when .ok(rdbuf)
+      defer rdbuf.free_buf()
+      test.assert(slices_equal(rnd, rdbuf.as_slice()), "random roundtrip exact")
+    end
+  end
+end
+
+def test_codec_corruption_detection() -> Void
+  n: Usize = 4096
+  src = Heap.alloc_slice[U8](n)
+  defer Heap.free_slice(src)
+  i: Usize = 0
+  while i < n
+    src[i] = ((i * 7 + 3) & 255).to_u8
+    i += 1
+  end
+
+  cfg = codec.default_config(5, 1)
+  cres = codec.compress_bytes(src, cfg)
+  match cres
+  when .err(e)
+    test.fail("setup compress failed: #{e}")
+  when .ok(cbuf)
+    defer cbuf.free_buf()
+    sl = cbuf.as_slice()
+
+    # Copy buffer for tamper tests
+    tamper = Heap.alloc_slice[U8](sl.len)
+    defer Heap.free_slice(tamper)
+    j: Usize = 0
+    while j < sl.len
+      tamper[j] = sl[j]
+      j += 1
+    end
+
+    # 1) Bad magic
+    tamper[0] = 0x00.to_u8
+    r_magic = codec.decompress_bytes(tamper, 1)
+    match r_magic
+    when .ok(_)
+      test.fail("accepted bad magic")
+    when .err(_)
+      test.assert(true, "rejected bad magic")
+    end
+    tamper[0] = sl[0]
+
+    # 2) Corrupt payload byte -> CRC-32 mismatch
+    last_idx = sl.len - 1
+    tamper[last_idx] = tamper[last_idx] ^ 0xFF.to_u8
+    r_crc = codec.decompress_bytes(tamper, 1)
+    match r_crc
+    when .ok(_)
+      test.fail("accepted corrupted CRC/payload")
+    when .err(_)
+      test.assert(true, "rejected corrupted CRC/payload")
+    end
+    tamper[last_idx] = sl[last_idx]
+
+    # 3) Truncated archive
+    r_trunc = codec.decompress_bytes(sl.slice(0, sl.len - 2), 1)
+    match r_trunc
+    when .ok(_)
+      test.fail("accepted truncated archive")
+    when .err(_)
+      test.assert(true, "rejected truncated archive")
+    end
+  end
+end

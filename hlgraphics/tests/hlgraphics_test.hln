@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Deterministic unit and pixel-readback tests for hlgraphics.
+
+import "std/test" as t
+import "color"
+import "font8x8"
+import "font"
+import "canvas"
+import "gpu"
+import "render3d"
+import "vk"
+
+extern "C" def t_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def t_free(ptr: Ptr[U8]?) -> Void = "free"
+
+def test_color_packing_lerp_and_blending() -> Void
+  c = rgba(0x38, 0xBD, 0xF8, 0xFF)
+  argb = color_to_argb(c)
+  t.assert_eq(argb, 0xFF38BDF8.to_u32, "color_to_argb")
+
+  back = argb_to_color(argb)
+  t.assert_eq(back.r, 0x38.to_u8, "r")
+  t.assert_eq(back.g, 0xBD.to_u8, "g")
+  t.assert_eq(back.b, 0xF8.to_u8, "b")
+
+  mid = color_lerp(rgb(0, 100, 200), rgb(100, 200, 0), 0.5.to_f32)
+  t.assert(mid.r >= 49 and mid.r <= 51, "lerp r")
+  t.assert(mid.g >= 149 and mid.g <= 151, "lerp g")
+  t.assert(mid.b >= 99 and mid.b <= 101, "lerp b")
+
+  dst = color_to_argb(rgb(0, 0, 0))
+  half = blend_argb_over(dst, rgb(200, 100, 50), 128)
+  hc = argb_to_color(half)
+  t.assert(hc.r >= 99 and hc.r <= 101, "half blend r")
+end
+
+def test_canvas_gradients_shadows_sdf_and_fonts() -> Void
+  w: I32 = 240
+  h: I32 = 140
+  raw = t_calloc((w * h).to_usize, 4)
+  t.assert(raw != nil, "alloc fb")
+  defer t_free(raw)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  c = canvas_init(bitcast[Ptr[U32]](raw), w, h)
+  canvas_set_font(&c, &fe)
+  canvas_clear_gradient(&c, rgb(10, 20, 40), rgb(40, 20, 10))
+
+  top_px = argb_to_color(canvas_get_pixel(&c, 5, 0))
+  bot_px = argb_to_color(canvas_get_pixel(&c, 5, h - 1))
+  t.assert(top_px.b > top_px.r, "gradient top blue")
+  t.assert(bot_px.r > bot_px.b, "gradient bottom red")
+
+  # Draw shadow + rounded horizontal gradient card
+  card = Rect.new(20, 20, 120, 50)
+  canvas_fill_shadow(&c, card, 10, 8, 4, rgba(0, 0, 0, 140))
+  canvas_fill_rounded_gradient(
+    &c, card, 10,
+    rgb(20, 180, 250), rgb(130, 120, 250),
+    true, 1, rgb(255, 255, 255), rgba(255, 255, 255, 40)
+  )
+  left_card = argb_to_color(canvas_get_pixel(&c, 35, 45))
+  right_card = argb_to_color(canvas_get_pixel(&c, 125, 45))
+  t.assert(right_card.r > left_card.r, "horizontal card gradient increases red")
+
+  # Anti-aliased checkmark and text draw pixels
+  canvas_draw_checkmark(&c, Rect.new(160, 20, 24, 24), rgb(50, 220, 140))
+  canvas_draw_text_px(&c, 20, 90, "hlgraphics AA!", 16, true, rgb(255, 255, 255))
+  tw = canvas_measure_text_px(&c, "hlgraphics AA!", 16, true)
+  t.assert(tw > 60, "measured text width positive")
+
+  lit: U32 = 0
+  y: I32 = 86
+  while y < 120
+    x: I32 = 20
+    while x < 200
+      p = argb_to_color(canvas_get_pixel(&c, x, y))
+      if p.r > 180 and p.g > 180 and p.b > 180
+        lit += 1
+      end
+      x += 1
+    end
+    y += 1
+  end
+  t.assert(lit > 30, "text rendered visible pixels")
+end
+
+def test_gpu_vendor_and_wsi_quirks_matrix() -> Void
+  # NVIDIA Proprietary Ada Lovelace without Wayland syncobj -> recommends XWayland + explicit sync
+  nv_no_sync = gpu_classify_device(0x10DE, 0x2684, 2, 4, false)
+  t.assert(nv_no_sync.vendor == GpuVendor.nvidia, "nvidia vendor")
+  t.assert(nv_no_sync.driver == GpuDriver.nvidia_proprietary, "nvidia prop driver")
+  t.assert(nv_no_sync.quirks.prefer_explicit_sync, "nvidia prefers explicit sync")
+  t.assert(nv_no_sync.quirks.recommend_xwayland_without_syncobj, "nvidia recommends xwayland without syncobj")
+  t.assert_eq(nv_no_sync.quirks.swapchain_image_count, 3.to_u32, "nvidia 3 images")
+  t.assert(nv_no_sync.quirks.preferred_present_mode == PresentModeHint.fifo, "nvidia fifo")
+  t.assert_eq_str(gpu_arch_label_str(&nv_no_sync), "NVIDIA Ada Lovelace", "nvidia ada label")
+
+  # NVIDIA Proprietary with Wayland syncobj -> native Wayland OK
+  nv_sync = gpu_classify_device(0x10DE, 0x1E04, 2, 4, true)
+  t.assert(!nv_sync.quirks.recommend_xwayland_without_syncobj, "nvidia syncobj native wayland ok")
+  t.assert_eq_str(gpu_arch_label_str(&nv_sync), "NVIDIA Turing", "nvidia turing label")
+
+  # NVIDIA Mesa NVK open-source driver
+  nvk = gpu_classify_device(0x10DE, 0x2206, 2, 24, false)
+  t.assert(nvk.driver == GpuDriver.nvidia_nvk, "nvidia nvk driver")
+  t.assert(!nvk.quirks.recommend_xwayland_without_syncobj, "nvk no xwayland fallback forced")
+
+  # Intel Arc Alchemist & Xe2 Battlemage (Mesa ANV)
+  arc = gpu_classify_device(0x8086, 0x56A0, 2, 6, true)
+  t.assert(arc.vendor == GpuVendor.intel, "intel vendor")
+  t.assert(arc.driver == GpuDriver.intel_anv, "intel anv driver")
+  t.assert(arc.quirks.preferred_present_mode == PresentModeHint.mailbox, "intel mailbox")
+  t.assert(!arc.quirks.require_full_damage, "intel arc partial damage ok")
+  t.assert_eq_str(gpu_arch_label_str(&arc), "Intel Arc Alchemist", "intel arc label")
+
+  intel_legacy = gpu_classify_device(0x8086, 0x3E92, 1, 6, true)
+  t.assert(intel_legacy.quirks.require_full_damage, "intel gen9.5 full damage")
+
+  # AMD RDNA (RADV)
+  amd = gpu_classify_device(0x1002, 0x744C, 2, 3, true)
+  t.assert(amd.vendor == GpuVendor.amd, "amd vendor")
+  t.assert(amd.driver == GpuDriver.radv, "amd radv")
+  t.assert(amd.quirks.preferred_present_mode == PresentModeHint.mailbox, "amd mailbox")
+  t.assert_eq_str(gpu_arch_label_str(&amd), "AMD RDNA 3 / 4", "amd rdna3 label")
+
+  # Apple Silicon (MoltenVK on macOS ARM64 & Mesa Honeykrisp on Asahi Linux)
+  apple_mvk = gpu_classify_device(0x106B, 0x0001, 1, 14, false)
+  t.assert(apple_mvk.vendor == GpuVendor.apple, "apple vendor")
+  t.assert(apple_mvk.driver == GpuDriver.moltenvk, "apple moltenvk")
+  t.assert(apple_mvk.quirks.requires_portability_subset, "moltenvk requires portability subset")
+
+  apple_hk = gpu_classify_device(0x106B, 0x0001, 1, 26, true)
+  t.assert(apple_hk.driver == GpuDriver.honeykrisp, "apple honeykrisp")
+  t.assert(!apple_hk.quirks.requires_portability_subset, "honeykrisp native vulkan")
+
+  # Live system probe always returns a valid GpuInfo (hardware or software fallback)
+  sys_gpu = gpu_probe_system(true)
+  t.assert(sys_gpu.device_name_len > 0, "system probe device name non-empty")
+  t.assert(sys_gpu.quirks.swapchain_image_count >= 2, "system probe swapchain images >= 2")
+end
+
+def test_3d_vulkan_gpu_and_cpu_zbuffer_pixel_readback() -> Void
+  w: I32 = 200
+  h: I32 = 160
+  raw = t_calloc((w * h).to_usize, 4)
+  t.assert(raw != nil, "alloc 3d fb")
+  defer t_free(raw)
+
+  mesh = mesh3d_empty()
+  t.assert(mesh3d_init(&mesh, 8192, 8192), "mesh init")
+  defer mesh3d_destroy(&mesh)
+  mesh3d_build(&mesh, MeshKind.torus)
+  t.assert(mesh.tri_count > 1000, "torus mesh vertices populated")
+
+  pc = build_push_constants_3d(
+    0.5.to_f32, 0.45.to_f32, 0.0.to_f32,
+    3.4.to_f32, w.to_f32 / h.to_f32, 0.8.to_f32,
+    0.22.to_f32, 0.65.to_f32, 0.45.to_f32, 0.0.to_f32
+  )
+
+  # 1. Verify CPU Z-buffer software 3D renderer draws lit shaded pixels
+  c = canvas_init(bitcast[Ptr[U32]](raw), w, h)
+  cpu = cpu3d_empty()
+  defer cpu3d_destroy(&cpu)
+  bg = rgb(12, 18, 28)
+  vp = Rect.new(0, 0, w, h)
+  t.assert(cpu3d_render(&cpu, &mesh, &pc, bg, bg, true, &c, vp), "cpu3d render ok")
+
+  bg_px = color_to_argb(bg)
+  cpu_lit: Usize = 0
+  i: Usize = 0
+  total = (w * h).to_usize
+  while i < total
+    if c.pixels[i] != bg_px
+      cpu_lit += 1
+    end
+    i += 1
+  end
+  t.assert(cpu_lit > 2000, "cpu3d rendered lit torus pixels")
+
+  # 2. Verify real Vulkan GPU 3D backend (renders on hardware Vulkan when ICD is available)
+  canvas_clear(&c, bg)
+  vkc = vk3d_empty()
+  if vk3d_init(&vkc, w, h)
+    defer vk3d_destroy(&vkc)
+    t.assert(vk3d_render(&vkc, &mesh, &pc, bg, true, &c, vp), "vk3d gpu render ok")
+    vk_lit: Usize = 0
+    j: Usize = 0
+    while j < total
+      if c.pixels[j] != bg_px
+        vk_lit += 1
+      end
+      j += 1
+    end
+    t.assert(vk_lit > 2000, "vk3d gpu rendered lit torus pixels")
+  end
+end

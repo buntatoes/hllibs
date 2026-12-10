@@ -1,0 +1,5 @@
+[package]
+name = "hl_zip"
+version = "0.1.0"
+entry = "src/main.hln"
+opt = 3

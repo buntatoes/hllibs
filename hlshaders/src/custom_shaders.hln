@@ -1,0 +1,360 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H authored SPIR-V 1.0 shaders built via SpvBuilder (zero external compiler
+# dependencies). Covers unlit debug/wireframe rendering, shadow-map depth passes,
+# procedural atmospheric sky backdrop, and fullscreen ACES filmic tone mapping.
+
+import "spv_builder" as sb
+
+# Shared helper declaring PushFrame (mat4 mvp + four vec4 slots = 128 bytes)
+def push_frame_var(b: sb.SpvBuilder, vec4_t: U32, mat4_t: U32) -> U32
+  st_t = b.t_struct5(mat4_t, vec4_t, vec4_t, vec4_t, vec4_t)
+  b.decorate(st_t, sb.spv_dec_block)
+  b.member_decorate(st_t, 0, sb.spv_dec_col_major)
+  b.member_decorate_u32(st_t, 0, sb.spv_dec_matrix_stride, 16)
+  b.member_decorate_u32(st_t, 0, sb.spv_dec_offset, 0)
+  b.member_decorate_u32(st_t, 1, sb.spv_dec_offset, 64)
+  b.member_decorate_u32(st_t, 2, sb.spv_dec_offset, 80)
+  b.member_decorate_u32(st_t, 3, sb.spv_dec_offset, 96)
+  b.member_decorate_u32(st_t, 4, sb.spv_dec_offset, 112)
+  b.var_global(b.t_ptr(sb.spv_sc_push_constant, st_t), sb.spv_sc_push_constant)
+end
+
+def out_gl_pos_var(b: sb.SpvBuilder, vec4_t: U32) -> U32
+  st_t = b.t_struct1(vec4_t)
+  b.decorate(st_t, sb.spv_dec_block)
+  b.member_decorate_u32(st_t, 0, sb.spv_dec_builtin, sb.spv_bi_position)
+  b.var_global(b.t_ptr(sb.spv_sc_output, st_t), sb.spv_sc_output)
+end
+
+# Vertex shader for 36-byte Vertex3D (loc 0 pos, loc 1 normal, loc 2 color) + PushFrame.
+# Transforms gl_Position = mvp * vec4(pos, 1.0) and forwards vertex color at loc 0.
+def hlsh_build_flat_unlit_vert() -> Array[U32]
+  b = sb.SpvBuilder.new()
+  b.cap(sb.spv_cap_shader)
+  _ = b.ext_glsl450()
+  b.memory_model_glsl450()
+
+  void_t = b.t_void()
+  fn0_t = b.t_fn0(void_t)
+  f32_t = b.t_f32()
+  i32_t = b.t_i32()
+  vec3_t = b.t_vec(f32_t, 3)
+  vec4_t = b.t_vec(f32_t, 4)
+  mat4_t = b.t_mat4(vec4_t)
+
+  ptr_in_v3 = b.t_ptr(sb.spv_sc_input, vec3_t)
+  ptr_out_v3 = b.t_ptr(sb.spv_sc_output, vec3_t)
+  ptr_out_v4 = b.t_ptr(sb.spv_sc_output, vec4_t)
+  ptr_pc_mat4 = b.t_ptr(sb.spv_sc_push_constant, mat4_t)
+
+  c_zero_i = b.const_i32(i32_t, 0)
+  c_one_f = b.const_f32(f32_t, 1.0.to_f32)
+
+  gl_pos_blk = out_gl_pos_var(b, vec4_t)
+  pc_var = push_frame_var(b, vec4_t, mat4_t)
+
+  in_pos = b.var_global(ptr_in_v3, sb.spv_sc_input)
+  in_nrm = b.var_global(ptr_in_v3, sb.spv_sc_input)
+  in_col = b.var_global(ptr_in_v3, sb.spv_sc_input)
+  out_col = b.var_global(ptr_out_v3, sb.spv_sc_output)
+  b.decorate_u32(in_pos, sb.spv_dec_location, 0)
+  b.decorate_u32(in_nrm, sb.spv_dec_location, 1)
+  b.decorate_u32(in_col, sb.spv_dec_location, 2)
+  b.decorate_u32(out_col, sb.spv_dec_location, 0)
+
+  fn_id = b.fn_begin(void_t, fn0_t)
+  _ = b.label()
+  pos3 = b.load(vec3_t, in_pos)
+  pos4 = b.vec4_of(
+    vec4_t,
+    b.composite_extract(f32_t, pos3, 0),
+    b.composite_extract(f32_t, pos3, 1),
+    b.composite_extract(f32_t, pos3, 2),
+    c_one_f
+  )
+  mvp = b.load(mat4_t, b.access_chain1(ptr_pc_mat4, pc_var, c_zero_i))
+  clip = b.mat_mul_vec(vec4_t, mvp, pos4)
+  b.store(b.access_chain1(ptr_out_v4, gl_pos_blk, c_zero_i), clip)
+  b.store(out_col, b.load(vec3_t, in_col))
+  b.ret()
+  b.fn_end()
+
+  ifaces: StaticArray[U32, 5] = [gl_pos_blk, in_pos, in_nrm, in_col, out_col]
+  b.entry_point(sb.spv_exec_vertex, fn_id, "main", ifaces.as_slice)
+  b.build()
+end
+
+# Fragment shader outputting location 0 color (RGB input -> vec4(rgb, 1.0)).
+def hlsh_build_flat_unlit_frag() -> Array[U32]
+  b = sb.SpvBuilder.new()
+  b.cap(sb.spv_cap_shader)
+  _ = b.ext_glsl450()
+  b.memory_model_glsl450()
+
+  void_t = b.t_void()
+  fn0_t = b.t_fn0(void_t)
+  f32_t = b.t_f32()
+  vec3_t = b.t_vec(f32_t, 3)
+  vec4_t = b.t_vec(f32_t, 4)
+  c_one_f = b.const_f32(f32_t, 1.0.to_f32)
+
+  in_col = b.var_global(b.t_ptr(sb.spv_sc_input, vec3_t), sb.spv_sc_input)
+  out_rgba = b.var_global(b.t_ptr(sb.spv_sc_output, vec4_t), sb.spv_sc_output)
+  b.decorate_u32(in_col, sb.spv_dec_location, 0)
+  b.decorate_u32(out_rgba, sb.spv_dec_location, 0)
+
+  fn_id = b.fn_begin(void_t, fn0_t)
+  _ = b.label()
+  c3 = b.load(vec3_t, in_col)
+  out_v = b.vec4_of(
+    vec4_t,
+    b.composite_extract(f32_t, c3, 0),
+    b.composite_extract(f32_t, c3, 1),
+    b.composite_extract(f32_t, c3, 2),
+    c_one_f
+  )
+  b.store(out_rgba, out_v)
+  b.ret()
+  b.fn_end()
+
+  ifaces: StaticArray[U32, 2] = [in_col, out_rgba]
+  b.entry_point(sb.spv_exec_fragment, fn_id, "main", ifaces.as_slice)
+  b.exec_mode(fn_id, sb.spv_mode_origin_upper_left)
+  b.build()
+end
+
+# Depth-only shadow map vertex pass (Vertex3D loc 0 + PushFrame mvp).
+def hlsh_build_shadow_depth_vert() -> Array[U32]
+  b = sb.SpvBuilder.new()
+  b.cap(sb.spv_cap_shader)
+  _ = b.ext_glsl450()
+  b.memory_model_glsl450()
+
+  void_t = b.t_void()
+  fn0_t = b.t_fn0(void_t)
+  f32_t = b.t_f32()
+  i32_t = b.t_i32()
+  vec3_t = b.t_vec(f32_t, 3)
+  vec4_t = b.t_vec(f32_t, 4)
+  mat4_t = b.t_mat4(vec4_t)
+
+  ptr_out_v4 = b.t_ptr(sb.spv_sc_output, vec4_t)
+  ptr_pc_mat4 = b.t_ptr(sb.spv_sc_push_constant, mat4_t)
+  c_zero_i = b.const_i32(i32_t, 0)
+  c_one_f = b.const_f32(f32_t, 1.0.to_f32)
+
+  gl_pos_blk = out_gl_pos_var(b, vec4_t)
+  pc_var = push_frame_var(b, vec4_t, mat4_t)
+  in_pos = b.var_global(b.t_ptr(sb.spv_sc_input, vec3_t), sb.spv_sc_input)
+  b.decorate_u32(in_pos, sb.spv_dec_location, 0)
+
+  fn_id = b.fn_begin(void_t, fn0_t)
+  _ = b.label()
+  pos3 = b.load(vec3_t, in_pos)
+  pos4 = b.vec4_of(
+    vec4_t,
+    b.composite_extract(f32_t, pos3, 0),
+    b.composite_extract(f32_t, pos3, 1),
+    b.composite_extract(f32_t, pos3, 2),
+    c_one_f
+  )
+  mvp = b.load(mat4_t, b.access_chain1(ptr_pc_mat4, pc_var, c_zero_i))
+  clip = b.mat_mul_vec(vec4_t, mvp, pos4)
+  b.store(b.access_chain1(ptr_out_v4, gl_pos_blk, c_zero_i), clip)
+  b.ret()
+  b.fn_end()
+
+  ifaces: StaticArray[U32, 2] = [gl_pos_blk, in_pos]
+  b.entry_point(sb.spv_exec_vertex, fn_id, "main", ifaces.as_slice)
+  b.build()
+end
+
+# Minimal depth-only fragment shader for shadow maps.
+def hlsh_build_shadow_depth_frag() -> Array[U32]
+  b = sb.SpvBuilder.new()
+  b.cap(sb.spv_cap_shader)
+  b.memory_model_glsl450()
+
+  void_t = b.t_void()
+  fn0_t = b.t_fn0(void_t)
+  fn_id = b.fn_begin(void_t, fn0_t)
+  _ = b.label()
+  b.ret()
+  b.fn_end()
+
+  ifaces = Array[U32].new()
+  b.entry_point(sb.spv_exec_fragment, fn_id, "main", ifaces.as_slice)
+  b.exec_mode(fn_id, sb.spv_mode_origin_upper_left)
+  b.build()
+end
+
+# Fullscreen sky backdrop fragment shader paired with hlsh_fullscreen_vert (loc 0 vec2 uv).
+# Uses PushFrame slots:
+#   p1.rgb = sun glow tint, p2.xy = sun screen UV, p2.z = sun radius,
+#   p3.rgb = horizon color, p4.rgb = zenith color.
+def hlsh_build_sky_frag() -> Array[U32]
+  b = sb.SpvBuilder.new()
+  b.cap(sb.spv_cap_shader)
+  glsl = b.ext_glsl450()
+  b.memory_model_glsl450()
+
+  void_t = b.t_void()
+  fn0_t = b.t_fn0(void_t)
+  f32_t = b.t_f32()
+  i32_t = b.t_i32()
+  vec2_t = b.t_vec(f32_t, 2)
+  vec3_t = b.t_vec(f32_t, 3)
+  vec4_t = b.t_vec(f32_t, 4)
+  mat4_t = b.t_mat4(vec4_t)
+
+  ptr_pc_v4 = b.t_ptr(sb.spv_sc_push_constant, vec4_t)
+  c1 = b.const_i32(i32_t, 1)
+  c2 = b.const_i32(i32_t, 2)
+  c3 = b.const_i32(i32_t, 3)
+  c4 = b.const_i32(i32_t, 4)
+  c_zero = b.const_f32(f32_t, 0.0.to_f32)
+  c_one = b.const_f32(f32_t, 1.0.to_f32)
+  c_pow = b.const_f32(f32_t, 6.0.to_f32)
+  c_min_r = b.const_f32(f32_t, 0.02.to_f32)
+
+  pc_var = push_frame_var(b, vec4_t, mat4_t)
+  in_uv = b.var_global(b.t_ptr(sb.spv_sc_input, vec2_t), sb.spv_sc_input)
+  out_rgba = b.var_global(b.t_ptr(sb.spv_sc_output, vec4_t), sb.spv_sc_output)
+  b.decorate_u32(in_uv, sb.spv_dec_location, 0)
+  b.decorate_u32(out_rgba, sb.spv_dec_location, 0)
+
+  fn_id = b.fn_begin(void_t, fn0_t)
+  _ = b.label()
+  uv = b.load(vec2_t, in_uv)
+  uv_y = b.composite_extract(f32_t, uv, 1)
+  t_grad = b.ext3(f32_t, glsl, sb.glsl_fclamp, uv_y, c_zero, c_one)
+
+  p1 = b.load(vec4_t, b.access_chain1(ptr_pc_v4, pc_var, c1))
+  p2 = b.load(vec4_t, b.access_chain1(ptr_pc_v4, pc_var, c2))
+  p3 = b.load(vec4_t, b.access_chain1(ptr_pc_v4, pc_var, c3))
+  p4 = b.load(vec4_t, b.access_chain1(ptr_pc_v4, pc_var, c4))
+
+  sun_tint = b.vec3_of(vec3_t, b.composite_extract(f32_t, p1, 0), b.composite_extract(f32_t, p1, 1), b.composite_extract(f32_t, p1, 2))
+  horizon = b.vec3_of(vec3_t, b.composite_extract(f32_t, p3, 0), b.composite_extract(f32_t, p3, 1), b.composite_extract(f32_t, p3, 2))
+  zenith = b.vec3_of(vec3_t, b.composite_extract(f32_t, p4, 0), b.composite_extract(f32_t, p4, 1), b.composite_extract(f32_t, p4, 2))
+
+  t_vec = b.vec3_of(vec3_t, t_grad, t_grad, t_grad)
+  sky_rgb = b.ext3(vec3_t, glsl, sb.glsl_fmix, horizon, zenith, t_vec)
+
+  sun_uv = b.vec2_of(vec2_t, b.composite_extract(f32_t, p2, 0), b.composite_extract(f32_t, p2, 1))
+  sun_r = b.ext2(f32_t, glsl, sb.glsl_fmax, b.composite_extract(f32_t, p2, 2), c_min_r)
+  delta = b.fsub(vec2_t, uv, sun_uv)
+  dist = b.ext1(f32_t, glsl, sb.glsl_length, delta)
+  norm_d = b.ext3(f32_t, glsl, sb.glsl_fclamp, b.fsub(f32_t, c_one, b.fdiv(f32_t, dist, sun_r)), c_zero, c_one)
+  halo = b.ext2(f32_t, glsl, sb.glsl_pow, norm_d, c_pow)
+  final_rgb = b.fadd(vec3_t, sky_rgb, b.vec_scale(vec3_t, sun_tint, halo))
+
+  out_v = b.vec4_of(
+    vec4_t,
+    b.composite_extract(f32_t, final_rgb, 0),
+    b.composite_extract(f32_t, final_rgb, 1),
+    b.composite_extract(f32_t, final_rgb, 2),
+    c_one
+  )
+  b.store(out_rgba, out_v)
+  b.ret()
+  b.fn_end()
+
+  ifaces: StaticArray[U32, 2] = [in_uv, out_rgba]
+  b.entry_point(sb.spv_exec_fragment, fn_id, "main", ifaces.as_slice)
+  b.exec_mode(fn_id, sb.spv_mode_origin_upper_left)
+  b.build()
+end
+
+# Fullscreen ACES Filmic tone mapping + gamma fragment shader paired with
+# sampler2D (set=0, binding=0) and 16-byte PushTonemap push constant.
+def hlsh_build_tonemap_frag() -> Array[U32]
+  b = sb.SpvBuilder.new()
+  b.cap(sb.spv_cap_shader)
+  glsl = b.ext_glsl450()
+  b.memory_model_glsl450()
+
+  void_t = b.t_void()
+  fn0_t = b.t_fn0(void_t)
+  f32_t = b.t_f32()
+  u32_t = b.t_u32()
+  i32_t = b.t_i32()
+  vec2_t = b.t_vec(f32_t, 2)
+  vec3_t = b.t_vec(f32_t, 3)
+  vec4_t = b.t_vec(f32_t, 4)
+  img2d_t = b.t_image2d(f32_t)
+  simg_t = b.t_sampled_image(img2d_t)
+
+  st_t = b.t_struct4(f32_t, f32_t, f32_t, u32_t)
+  b.decorate(st_t, sb.spv_dec_block)
+  b.member_decorate_u32(st_t, 0, sb.spv_dec_offset, 0)
+  b.member_decorate_u32(st_t, 1, sb.spv_dec_offset, 4)
+  b.member_decorate_u32(st_t, 2, sb.spv_dec_offset, 8)
+  b.member_decorate_u32(st_t, 3, sb.spv_dec_offset, 12)
+
+  pc_var = b.var_global(b.t_ptr(sb.spv_sc_push_constant, st_t), sb.spv_sc_push_constant)
+  tex_var = b.var_global(b.t_ptr(sb.spv_sc_uniform_const, simg_t), sb.spv_sc_uniform_const)
+  b.decorate_u32(tex_var, sb.spv_dec_descriptor_set, 0)
+  b.decorate_u32(tex_var, sb.spv_dec_binding, 0)
+
+  in_uv = b.var_global(b.t_ptr(sb.spv_sc_input, vec2_t), sb.spv_sc_input)
+  out_rgba = b.var_global(b.t_ptr(sb.spv_sc_output, vec4_t), sb.spv_sc_output)
+  b.decorate_u32(in_uv, sb.spv_dec_location, 0)
+  b.decorate_u32(out_rgba, sb.spv_dec_location, 0)
+
+  ptr_pc_f32 = b.t_ptr(sb.spv_sc_push_constant, f32_t)
+  c0 = b.const_i32(i32_t, 0)
+  c1 = b.const_i32(i32_t, 1)
+  c_zero = b.const_f32(f32_t, 0.0.to_f32)
+  c_one = b.const_f32(f32_t, 1.0.to_f32)
+  c_min_gam = b.const_f32(f32_t, 0.1.to_f32)
+  c_aces_a = b.const_f32(f32_t, 2.51.to_f32)
+  c_aces_b = b.const_f32(f32_t, 0.03.to_f32)
+  c_aces_c = b.const_f32(f32_t, 2.43.to_f32)
+  c_aces_d = b.const_f32(f32_t, 0.59.to_f32)
+  c_aces_e = b.const_f32(f32_t, 0.14.to_f32)
+
+  v_zero = b.const_vec3_splat(vec3_t, c_zero)
+  v_one = b.const_vec3_splat(vec3_t, c_one)
+  v_aces_b = b.const_vec3_splat(vec3_t, c_aces_b)
+  v_aces_d = b.const_vec3_splat(vec3_t, c_aces_d)
+  v_aces_e = b.const_vec3_splat(vec3_t, c_aces_e)
+
+  fn_id = b.fn_begin(void_t, fn0_t)
+  _ = b.label()
+  uv = b.load(vec2_t, in_uv)
+  simg = b.load(simg_t, tex_var)
+  hdr4 = b.image_sample(vec4_t, simg, uv)
+  hdr3 = b.vec3_of(vec3_t, b.composite_extract(f32_t, hdr4, 0), b.composite_extract(f32_t, hdr4, 1), b.composite_extract(f32_t, hdr4, 2))
+
+  exp_v = b.load(f32_t, b.access_chain1(ptr_pc_f32, pc_var, c0))
+  gam_raw = b.load(f32_t, b.access_chain1(ptr_pc_f32, pc_var, c1))
+  gam_safe = b.ext2(f32_t, glsl, sb.glsl_fmax, gam_raw, c_min_gam)
+  inv_gam = b.fdiv(f32_t, c_one, gam_safe)
+  v_inv_gam = b.vec3_of(vec3_t, inv_gam, inv_gam, inv_gam)
+
+  x = b.vec_scale(vec3_t, hdr3, exp_v)
+  # Narkowicz ACES filmic approximation: clamp((x*(2.51*x + 0.03)) / (x*(2.43*x + 0.59) + 0.14), 0, 1)
+  num = b.fmul(vec3_t, x, b.fadd(vec3_t, b.vec_scale(vec3_t, x, c_aces_a), v_aces_b))
+  den = b.fadd(vec3_t, b.fmul(vec3_t, x, b.fadd(vec3_t, b.vec_scale(vec3_t, x, c_aces_c), v_aces_d)), v_aces_e)
+  aces = b.ext3(vec3_t, glsl, sb.glsl_fclamp, b.fdiv(vec3_t, num, den), v_zero, v_one)
+  ldr = b.ext2(vec3_t, glsl, sb.glsl_pow, aces, v_inv_gam)
+
+  out_v = b.vec4_of(
+    vec4_t,
+    b.composite_extract(f32_t, ldr, 0),
+    b.composite_extract(f32_t, ldr, 1),
+    b.composite_extract(f32_t, ldr, 2),
+    b.composite_extract(f32_t, hdr4, 3)
+  )
+  b.store(out_rgba, out_v)
+  b.ret()
+  b.fn_end()
+
+  ifaces: StaticArray[U32, 2] = [in_uv, out_rgba]
+  b.entry_point(sb.spv_exec_fragment, fn_id, "main", ifaces.as_slice)
+  b.exec_mode(fn_id, sb.spv_mode_origin_upper_left)
+  b.build()
+end

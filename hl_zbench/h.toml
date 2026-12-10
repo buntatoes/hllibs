@@ -1,0 +1,9 @@
+[package]
+name = "hl_zbench"
+version = "0.2.0"
+entry = "src/main.hln"
+opt = 3
+
+[dependencies]
+hl_zip = "../hl_zip"
+hltensor = "../hltensor"

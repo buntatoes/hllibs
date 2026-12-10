@@ -1,0 +1,1009 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Low-level @[nogc] 3D math, Three.js-style procedural meshes (Cube, Torus,
+# Crystal Icosahedron, Sphere), interactive particle system, and CPU Z-buffer
+# Blinn-Phong fallback renderer for hlgraphics.
+
+import "color"
+import "canvas"
+
+extern "C" def r3d_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def r3d_free(ptr: Ptr[U8]?) -> Void = "free"
+
+const r3d_pi: F32 = 3.14159265
+const r3d_two_pi: F32 = 6.28318530
+const r3d_half_pi: F32 = 1.57079632
+
+@[nogc]
+def r3d_sin(x_in: F32) -> F32
+  # Range-reduce to [-pi, pi]
+  x = x_in
+  while x > r3d_pi
+    x = x - r3d_two_pi
+  end
+  while x < (0.0.to_f32 - r3d_pi)
+    x = x + r3d_two_pi
+  end
+  # Fold to [-pi/2, pi/2]
+  if x > r3d_half_pi
+    x = r3d_pi - x
+  elsif x < (0.0.to_f32 - r3d_half_pi)
+    x = (0.0.to_f32 - r3d_pi) - x
+  end
+  x2 = x * x
+  # 9th-order Taylor approximation (accurate to < 1e-5 across full range)
+  x * (1.0.to_f32 - x2 * (0.16666667.to_f32 - x2 * (0.00833333.to_f32 - x2 * (0.00019841.to_f32 - x2 * 0.00000276.to_f32))))
+end
+
+@[nogc]
+def r3d_cos(x: F32) -> F32
+  r3d_sin(x + r3d_half_pi)
+end
+
+@[nogc]
+def r3d_clamp01(v: F32) -> F32
+  if v < 0.0.to_f32
+    return 0.0.to_f32
+  elsif v > 1.0.to_f32
+    return 1.0.to_f32
+  end
+  v
+end
+
+struct Vec3
+  x: F32
+  y: F32
+  z: F32
+end
+
+@[nogc]
+def vec3(x: F32, y: F32, z: F32) -> Vec3
+  Vec3.new(x, y, z)
+end
+
+@[nogc]
+def vec3_add(a: Vec3, b: Vec3) -> Vec3
+  Vec3.new(a.x + b.x, a.y + b.y, a.z + b.z)
+end
+
+@[nogc]
+def vec3_sub(a: Vec3, b: Vec3) -> Vec3
+  Vec3.new(a.x - b.x, a.y - b.y, a.z - b.z)
+end
+
+@[nogc]
+def vec3_scale(a: Vec3, s: F32) -> Vec3
+  Vec3.new(a.x * s, a.y * s, a.z * s)
+end
+
+@[nogc]
+def vec3_dot(a: Vec3, b: Vec3) -> F32
+  a.x * b.x + a.y * b.y + a.z * b.z
+end
+
+@[nogc]
+def vec3_cross(a: Vec3, b: Vec3) -> Vec3
+  Vec3.new(
+    a.y * b.z - a.z * b.y,
+    a.z * b.x - a.x * b.z,
+    a.x * b.y - a.y * b.x
+  )
+end
+
+@[nogc]
+def vec3_normalize(v: Vec3) -> Vec3
+  len = fast_sqrt_f32(v.x * v.x + v.y * v.y + v.z * v.z)
+  if len < 0.00001.to_f32
+    return Vec3.new(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+  end
+  inv = 1.0.to_f32 / len
+  Vec3.new(v.x * inv, v.y * inv, v.z * inv)
+end
+
+# Column-major 4x4 matrix (matches GLSL / Vulkan mat4 layout directly).
+struct Mat4
+  m: StaticArray[F32, 16]
+end
+
+@[nogc]
+def mat4_identity() -> Mat4
+  r = Mat4.zero()
+  r.m[0] = 1.0.to_f32
+  r.m[5] = 1.0.to_f32
+  r.m[10] = 1.0.to_f32
+  r.m[15] = 1.0.to_f32
+  r
+end
+
+@[nogc]
+def mat4_mul(a: Mat4, b: Mat4) -> Mat4
+  out = Mat4.zero()
+  col: Usize = 0
+  while col < 4
+    row: Usize = 0
+    while row < 4
+      s = a.m[row] * b.m[col * 4] + \
+          a.m[4 + row] * b.m[col * 4 + 1] + \
+          a.m[8 + row] * b.m[col * 4 + 2] + \
+          a.m[12 + row] * b.m[col * 4 + 3]
+      out.m[col * 4 + row] = s
+      row += 1
+    end
+    col += 1
+  end
+  out
+end
+
+@[nogc]
+def mat4_translate(tx: F32, ty: F32, tz: F32) -> Mat4
+  r = mat4_identity()
+  r.m[12] = tx
+  r.m[13] = ty
+  r.m[14] = tz
+  r
+end
+
+@[nogc]
+def mat4_rot_x(rad: F32) -> Mat4
+  c = r3d_cos(rad)
+  s = r3d_sin(rad)
+  r = mat4_identity()
+  r.m[5] = c
+  r.m[6] = s
+  r.m[9] = 0.0.to_f32 - s
+  r.m[10] = c
+  r
+end
+
+@[nogc]
+def mat4_rot_y(rad: F32) -> Mat4
+  c = r3d_cos(rad)
+  s = r3d_sin(rad)
+  r = mat4_identity()
+  r.m[0] = c
+  r.m[2] = 0.0.to_f32 - s
+  r.m[8] = s
+  r.m[10] = c
+  r
+end
+
+@[nogc]
+def mat4_rot_z(rad: F32) -> Mat4
+  c = r3d_cos(rad)
+  s = r3d_sin(rad)
+  r = mat4_identity()
+  r.m[0] = c
+  r.m[1] = s
+  r.m[4] = 0.0.to_f32 - s
+  r.m[5] = c
+  r
+end
+
+# Vulkan-convention right-handed perspective matrix (Y-down clip space, Z in [0, 1]).
+@[nogc]
+def mat4_perspective_vk(fov_rad: F32, aspect: F32, znear: F32, zfar: F32) -> Mat4
+  half = fov_rad * 0.5.to_f32
+  s = r3d_sin(half)
+  c = r3d_cos(half)
+  f: F32 = 1.732.to_f32
+  if s > 0.001.to_f32
+    f = c / s
+  end
+  r = Mat4.zero()
+  r.m[0] = f / aspect
+  r.m[5] = 0.0.to_f32 - f
+  r.m[10] = zfar / (znear - zfar)
+  r.m[11] = (0.0.to_f32 - 1.0.to_f32)
+  r.m[14] = (zfar * znear) / (znear - zfar)
+  r
+end
+
+# Shared C-ABI 36-byte vertex layout used by both Vulkan GPU and CPU Z-buffer renderers.
+@[repr(C)]
+struct Vertex3D
+  px: F32
+  py: F32
+  pz: F32
+  nx: F32
+  ny: F32
+  nz: F32
+  cr: F32
+  cg: F32
+  cb: F32
+end
+
+# Shared C-ABI 128-byte push constant block matching hl3d.vert / hl3d.frag.
+@[repr(C)]
+struct PushConstants3D
+  mvp: StaticArray[F32, 16]
+  r0: StaticArray[F32, 4]
+  r1: StaticArray[F32, 4]
+  r2: StaticArray[F32, 4]
+  params: StaticArray[F32, 4]
+end
+
+@[nogc]
+def build_push_constants_3d(
+  yaw: F32,
+  pitch: F32,
+  roll: F32,
+  cam_dist: F32,
+  aspect: F32,
+  light_angle: F32,
+  ambient: F32,
+  specular: F32,
+  rim: F32,
+  wire_mode: F32
+) -> PushConstants3D
+  rot = mat4_mul(mat4_rot_y(yaw), mat4_mul(mat4_rot_x(pitch), mat4_rot_z(roll)))
+  view = mat4_translate(0.0.to_f32, 0.0.to_f32, 0.0.to_f32 - cam_dist)
+  proj = mat4_perspective_vk(0.85.to_f32, aspect, 0.1.to_f32, 50.0.to_f32)
+  mvp = mat4_mul(proj, mat4_mul(view, rot))
+
+  lx = r3d_cos(light_angle) * 0.8.to_f32
+  ly = 0.65.to_f32
+  lz = r3d_sin(light_angle) * 0.8.to_f32 + 0.55.to_f32
+  ldir = vec3_normalize(vec3(lx, ly, lz))
+
+  pc = PushConstants3D.zero()
+  i: Usize = 0
+  while i < 16
+    pc.mvp[i] = mvp.m[i]
+    i += 1
+  end
+  # Store rows of the 3x3 rotation matrix so dot(pc.rK.xyz, in_norm) computes rot * normal
+  pc.r0[0] = rot.m[0]
+  pc.r0[1] = rot.m[4]
+  pc.r0[2] = rot.m[8]
+  pc.r0[3] = ldir.x
+
+  pc.r1[0] = rot.m[1]
+  pc.r1[1] = rot.m[5]
+  pc.r1[2] = rot.m[9]
+  pc.r1[3] = ldir.y
+
+  pc.r2[0] = rot.m[2]
+  pc.r2[1] = rot.m[6]
+  pc.r2[2] = rot.m[10]
+  pc.r2[3] = ldir.z
+
+  pc.params[0] = ambient
+  pc.params[1] = specular
+  pc.params[2] = rim
+  pc.params[3] = wire_mode
+  pc
+end
+
+@[repr(U32)]
+enum MeshKind
+  torus = 0
+  crystal = 1
+  cube = 2
+  sphere = 3
+end
+
+struct Mesh3D
+  kind: MeshKind
+  tri_verts: Ptr[Vertex3D]?
+  tri_count: U32
+  tri_cap: U32
+  line_verts: Ptr[Vertex3D]?
+  line_count: U32
+  line_cap: U32
+  revision: U32
+end
+
+@[nogc]
+def mesh3d_empty() -> Mesh3D
+  Mesh3D.zero()
+end
+
+@[nogc]
+def mesh3d_init(m: Ptr[Mesh3D], max_tri_verts: U32, max_line_verts: U32) -> Bool
+  m.* = Mesh3D.zero()
+  t_opt = r3d_calloc(max_tri_verts.to_usize, 36)
+  l_opt = r3d_calloc(max_line_verts.to_usize, 36)
+  if t_opt == nil or l_opt == nil
+    if t_opt != nil
+      r3d_free(t_opt)
+    end
+    if l_opt != nil
+      r3d_free(l_opt)
+    end
+    return false
+  end
+  m.tri_verts = bitcast[Ptr[Vertex3D]](t_opt)
+  m.tri_cap = max_tri_verts
+  m.line_verts = bitcast[Ptr[Vertex3D]](l_opt)
+  m.line_cap = max_line_verts
+  true
+end
+
+@[nogc]
+def mesh3d_destroy(m: Ptr[Mesh3D]) -> Void
+  t_opt = m.tri_verts
+  if t_opt != nil
+    r3d_free(bitcast[Ptr[U8]?](t_opt))
+    m.tri_verts = nil
+  end
+  l_opt = m.line_verts
+  if l_opt != nil
+    r3d_free(bitcast[Ptr[U8]?](l_opt))
+    m.line_verts = nil
+  end
+  m.tri_count = 0
+  m.line_count = 0
+end
+
+@[nogc]
+def mesh3d_push_tri_vert(m: Ptr[Mesh3D], p: Vec3, n: Vec3, c: Vec3) -> Void
+  t_opt = m.tri_verts
+  if t_opt == nil or m.tri_count >= m.tri_cap
+    return
+  end
+  tv: Ptr[Vertex3D] = t_opt
+  tv[m.tri_count.to_usize] = Vertex3D.new(p.x, p.y, p.z, n.x, n.y, n.z, c.x, c.y, c.z)
+  m.tri_count = m.tri_count + 1
+end
+
+@[nogc]
+def mesh3d_push_line(m: Ptr[Mesh3D], a: Vec3, b: Vec3, c: Vec3) -> Void
+  l_opt = m.line_verts
+  if l_opt == nil or m.line_count + 2 > m.line_cap
+    return
+  end
+  lv: Ptr[Vertex3D] = l_opt
+  n = vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+  lv[m.line_count.to_usize] = Vertex3D.new(a.x, a.y, a.z, n.x, n.y, n.z, c.x, c.y, c.z)
+  lv[(m.line_count + 1).to_usize] = Vertex3D.new(b.x, b.y, b.z, n.x, n.y, n.z, c.x, c.y, c.z)
+  m.line_count = m.line_count + 2
+end
+
+@[nogc]
+def mesh3d_push_flat_tri(m: Ptr[Mesh3D], a: Vec3, b: Vec3, c: Vec3, col: Vec3, wire_col: Vec3) -> Void
+  n = vec3_normalize(vec3_cross(vec3_sub(b, a), vec3_sub(c, a)))
+  mesh3d_push_tri_vert(m, a, n, col)
+  mesh3d_push_tri_vert(m, b, n, col)
+  mesh3d_push_tri_vert(m, c, n, col)
+  # Slightly extruded wireframe edge so lines stay crisp on top of filled faces
+  eps = 1.006.to_f32
+  wa = vec3_scale(a, eps)
+  wb = vec3_scale(b, eps)
+  wc = vec3_scale(c, eps)
+  mesh3d_push_line(m, wa, wb, wire_col)
+  mesh3d_push_line(m, wb, wc, wire_col)
+  mesh3d_push_line(m, wc, wa, wire_col)
+end
+
+@[nogc]
+def mesh3d_iridescent(u: F32, v: F32) -> Vec3
+  # Smooth cyan -> indigo -> magenta iridescent surface palette
+  r = 0.34.to_f32 + 0.38.to_f32 * r3d_sin(u * r3d_two_pi + 0.4.to_f32)
+  g = 0.56.to_f32 + 0.30.to_f32 * r3d_cos(v * r3d_two_pi + 1.1.to_f32)
+  b = 0.84.to_f32 + 0.14.to_f32 * r3d_sin((u + v) * r3d_two_pi)
+  vec3(r3d_clamp01(r), r3d_clamp01(g), r3d_clamp01(b))
+end
+
+@[nogc]
+def mesh3d_build_torus(m: Ptr[Mesh3D]) -> Void
+  m.tri_count = 0
+  m.line_count = 0
+  m.kind = MeshKind.torus
+  seg_u: I32 = 28
+  seg_v: I32 = 16
+  r_maj = 0.92.to_f32
+  r_min = 0.36.to_f32
+  wire_col = vec3(0.45.to_f32, 0.88.to_f32, 1.0.to_f32)
+
+  iu: I32 = 0
+  while iu < seg_u
+    u0 = iu.to_f32 / seg_u.to_f32
+    u1 = (iu + 1).to_f32 / seg_u.to_f32
+    au0 = u0 * r3d_two_pi
+    au1 = u1 * r3d_two_pi
+    cu0 = r3d_cos(au0)
+    su0 = r3d_sin(au0)
+    cu1 = r3d_cos(au1)
+    su1 = r3d_sin(au1)
+
+    iv: I32 = 0
+    while iv < seg_v
+      v0 = iv.to_f32 / seg_v.to_f32
+      v1 = (iv + 1).to_f32 / seg_v.to_f32
+      av0 = v0 * r3d_two_pi
+      av1 = v1 * r3d_two_pi
+      cv0 = r3d_cos(av0)
+      sv0 = r3d_sin(av0)
+      cv1 = r3d_cos(av1)
+      sv1 = r3d_sin(av1)
+
+      p00 = vec3((r_maj + r_min * cv0) * cu0, r_min * sv0, (r_maj + r_min * cv0) * su0)
+      p10 = vec3((r_maj + r_min * cv0) * cu1, r_min * sv0, (r_maj + r_min * cv0) * su1)
+      p11 = vec3((r_maj + r_min * cv1) * cu1, r_min * sv1, (r_maj + r_min * cv1) * su1)
+      p01 = vec3((r_maj + r_min * cv1) * cu0, r_min * sv1, (r_maj + r_min * cv1) * su0)
+
+      n00 = vec3(cv0 * cu0, sv0, cv0 * su0)
+      n10 = vec3(cv0 * cu1, sv0, cv0 * su1)
+      n11 = vec3(cv1 * cu1, sv1, cv1 * su1)
+      n01 = vec3(cv1 * cu0, sv1, cv1 * su0)
+
+      c00 = mesh3d_iridescent(u0, v0)
+      c10 = mesh3d_iridescent(u1, v0)
+      c11 = mesh3d_iridescent(u1, v1)
+      c01 = mesh3d_iridescent(u0, v1)
+
+      # Winding order CCW outward
+      mesh3d_push_tri_vert(m, p00, n00, c00)
+      mesh3d_push_tri_vert(m, p01, n01, c01)
+      mesh3d_push_tri_vert(m, p11, n11, c11)
+
+      mesh3d_push_tri_vert(m, p00, n00, c00)
+      mesh3d_push_tri_vert(m, p11, n11, c11)
+      mesh3d_push_tri_vert(m, p10, n10, c10)
+
+      if (iu & 1) == 0 or (iv & 1) == 0
+        e = 1.005.to_f32
+        mesh3d_push_line(m, vec3_scale(p00, e), vec3_scale(p10, e), wire_col)
+        mesh3d_push_line(m, vec3_scale(p00, e), vec3_scale(p01, e), wire_col)
+      end
+      iv += 1
+    end
+    iu += 1
+  end
+  m.revision = m.revision + 1
+end
+
+@[nogc]
+def mesh3d_build_cube(m: Ptr[Mesh3D]) -> Void
+  m.tri_count = 0
+  m.line_count = 0
+  m.kind = MeshKind.cube
+  s = 0.82.to_f32
+  ns = 0.0.to_f32 - s
+  wire_col = vec3(0.75.to_f32, 0.94.to_f32, 1.0.to_f32)
+
+  v0 = vec3(ns, ns, s)
+  v1 = vec3(s, ns, s)
+  v2 = vec3(s, s, s)
+  v3 = vec3(ns, s, s)
+  v4 = vec3(ns, ns, ns)
+  v5 = vec3(s, ns, ns)
+  v6 = vec3(s, s, ns)
+  v7 = vec3(ns, s, ns)
+
+  # Front (+Z) — Sky Cyan
+  c_f = vec3(0.22.to_f32, 0.74.to_f32, 0.97.to_f32)
+  mesh3d_push_flat_tri(m, v0, v1, v2, c_f, wire_col)
+  mesh3d_push_flat_tri(m, v0, v2, v3, c_f, wire_col)
+  # Back (-Z) — Indigo
+  c_b = vec3(0.50.to_f32, 0.55.to_f32, 0.97.to_f32)
+  mesh3d_push_flat_tri(m, v5, v4, v7, c_b, wire_col)
+  mesh3d_push_flat_tri(m, v5, v7, v6, c_b, wire_col)
+  # Right (+X) — Emerald
+  c_r = vec3(0.20.to_f32, 0.83.to_f32, 0.60.to_f32)
+  mesh3d_push_flat_tri(m, v1, v5, v6, c_r, wire_col)
+  mesh3d_push_flat_tri(m, v1, v6, v2, c_r, wire_col)
+  # Left (-X) — Rose
+  c_l = vec3(0.96.to_f32, 0.45.to_f32, 0.71.to_f32)
+  mesh3d_push_flat_tri(m, v4, v0, v3, c_l, wire_col)
+  mesh3d_push_flat_tri(m, v4, v3, v7, c_l, wire_col)
+  # Top (+Y) — Amber
+  c_t = vec3(0.98.to_f32, 0.75.to_f32, 0.14.to_f32)
+  mesh3d_push_flat_tri(m, v3, v2, v6, c_t, wire_col)
+  mesh3d_push_flat_tri(m, v3, v6, v7, c_t, wire_col)
+  # Bottom (-Y) — Violet
+  c_d = vec3(0.65.to_f32, 0.55.to_f32, 0.98.to_f32)
+  mesh3d_push_flat_tri(m, v4, v5, v1, c_d, wire_col)
+  mesh3d_push_flat_tri(m, v4, v1, v0, c_d, wire_col)
+
+  m.revision = m.revision + 1
+end
+
+@[nogc]
+def mesh3d_build_crystal(m: Ptr[Mesh3D]) -> Void
+  m.tri_count = 0
+  m.line_count = 0
+  m.kind = MeshKind.crystal
+  wire_col = vec3(0.65.to_f32, 0.95.to_f32, 1.0.to_f32)
+
+  # Classic regular icosahedron (12 vertices, 20 sharp crystal facets)
+  phi = 1.61803399.to_f32
+  scale = 0.68.to_f32
+  a = scale
+  b = phi * scale
+  na = 0.0.to_f32 - a
+  nb = 0.0.to_f32 - b
+  z = 0.0.to_f32
+
+  pts = StaticArray[Vec3, 12].zero()
+  pts[0] = vec3(na, b, z)
+  pts[1] = vec3(a, b, z)
+  pts[2] = vec3(na, nb, z)
+  pts[3] = vec3(a, nb, z)
+  pts[4] = vec3(z, na, b)
+  pts[5] = vec3(z, a, b)
+  pts[6] = vec3(z, na, nb)
+  pts[7] = vec3(z, a, nb)
+  pts[8] = vec3(b, z, na)
+  pts[9] = vec3(b, z, a)
+  pts[10] = vec3(nb, z, na)
+  pts[11] = vec3(nb, z, a)
+
+  f0 = StaticArray[Usize, 20].zero()
+  f1 = StaticArray[Usize, 20].zero()
+  f2 = StaticArray[Usize, 20].zero()
+
+  f0[0] = 0; f1[0] = 11; f2[0] = 5
+  f0[1] = 0; f1[1] = 5; f2[1] = 1
+  f0[2] = 0; f1[2] = 1; f2[2] = 7
+  f0[3] = 0; f1[3] = 7; f2[3] = 10
+  f0[4] = 0; f1[4] = 10; f2[4] = 11
+  f0[5] = 1; f1[5] = 5; f2[5] = 9
+  f0[6] = 5; f1[6] = 11; f2[6] = 4
+  f0[7] = 11; f1[7] = 10; f2[7] = 2
+  f0[8] = 10; f1[8] = 7; f2[8] = 6
+  f0[9] = 7; f1[9] = 1; f2[9] = 8
+  f0[10] = 3; f1[10] = 9; f2[10] = 4
+  f0[11] = 3; f1[11] = 4; f2[11] = 2
+  f0[12] = 3; f1[12] = 2; f2[12] = 6
+  f0[13] = 3; f1[13] = 6; f2[13] = 8
+  f0[14] = 3; f1[14] = 8; f2[14] = 9
+  f0[15] = 4; f1[15] = 9; f2[15] = 5
+  f0[16] = 2; f1[16] = 4; f2[16] = 11
+  f0[17] = 6; f1[17] = 2; f2[17] = 10
+  f0[18] = 8; f1[18] = 6; f2[18] = 7
+  f0[19] = 9; f1[19] = 8; f2[19] = 1
+
+  fi: Usize = 0
+  while fi < 20
+    u = fi.to_f32 / 20.0.to_f32
+    col = mesh3d_iridescent(u, 0.35.to_f32)
+    mesh3d_push_flat_tri(m, pts[f0[fi]], pts[f1[fi]], pts[f2[fi]], col, wire_col)
+    fi += 1
+  end
+  m.revision = m.revision + 1
+end
+
+@[nogc]
+def mesh3d_build_sphere(m: Ptr[Mesh3D]) -> Void
+  m.tri_count = 0
+  m.line_count = 0
+  m.kind = MeshKind.sphere
+  stacks: I32 = 16
+  slices: I32 = 24
+  rad = 1.12.to_f32
+  wire_col = vec3(0.45.to_f32, 0.85.to_f32, 1.0.to_f32)
+
+  iy: I32 = 0
+  while iy < stacks
+    v0 = iy.to_f32 / stacks.to_f32
+    v1 = (iy + 1).to_f32 / stacks.to_f32
+    p0 = v0 * r3d_pi
+    p1 = v1 * r3d_pi
+    sp0 = r3d_sin(p0)
+    cp0 = r3d_cos(p0)
+    sp1 = r3d_sin(p1)
+    cp1 = r3d_cos(p1)
+
+    ix: I32 = 0
+    while ix < slices
+      u0 = ix.to_f32 / slices.to_f32
+      u1 = (ix + 1).to_f32 / slices.to_f32
+      t0 = u0 * r3d_two_pi
+      t1 = u1 * r3d_two_pi
+
+      n00 = vec3(sp0 * r3d_cos(t0), cp0, sp0 * r3d_sin(t0))
+      n10 = vec3(sp0 * r3d_cos(t1), cp0, sp0 * r3d_sin(t1))
+      n11 = vec3(sp1 * r3d_cos(t1), cp1, sp1 * r3d_sin(t1))
+      n01 = vec3(sp1 * r3d_cos(t0), cp1, sp1 * r3d_sin(t0))
+
+      p00 = vec3_scale(n00, rad)
+      p10 = vec3_scale(n10, rad)
+      p11 = vec3_scale(n11, rad)
+      p01 = vec3_scale(n01, rad)
+
+      c00 = mesh3d_iridescent(u0, v0)
+      c10 = mesh3d_iridescent(u1, v0)
+      c11 = mesh3d_iridescent(u1, v1)
+      c01 = mesh3d_iridescent(u0, v1)
+
+      if iy > 0
+        mesh3d_push_tri_vert(m, p00, n00, c00)
+        mesh3d_push_tri_vert(m, p10, n10, c10)
+        mesh3d_push_tri_vert(m, p11, n11, c11)
+      end
+      if iy + 1 < stacks
+        mesh3d_push_tri_vert(m, p00, n00, c00)
+        mesh3d_push_tri_vert(m, p11, n11, c11)
+        mesh3d_push_tri_vert(m, p01, n01, c01)
+      end
+      if (ix & 1) == 0
+        e = 1.006.to_f32
+        mesh3d_push_line(m, vec3_scale(p00, e), vec3_scale(p01, e), wire_col)
+      end
+      ix += 1
+    end
+    iy += 1
+  end
+  m.revision = m.revision + 1
+end
+
+@[nogc]
+def mesh3d_build(m: Ptr[Mesh3D], kind: MeshKind) -> Void
+  match kind
+  when .torus
+    mesh3d_build_torus(m)
+  when .crystal
+    mesh3d_build_crystal(m)
+  when .cube
+    mesh3d_build_cube(m)
+  else
+    mesh3d_build_sphere(m)
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Interactive Particle Burst System (drawn over the 3D viewport)
+# ---------------------------------------------------------------------------
+
+struct Particle
+  alive: Bool
+  x: F32
+  y: F32
+  vx: F32
+  vy: F32
+  life: F32
+  max_life: F32
+  size: F32
+  col: Color
+end
+
+struct ParticleSystem
+  items: StaticArray[Particle, 96]
+  rng: U32
+end
+
+@[nogc]
+def particles_init() -> ParticleSystem
+  ps = ParticleSystem.zero()
+  ps.rng = 0x13579BDF.to_u32
+  ps
+end
+
+@[nogc]
+def particles_rand_f32(ps: Ptr[ParticleSystem]) -> F32
+  s = ps.rng
+  s = s ^ (s << 13)
+  s = s ^ (s >> 17)
+  s = s ^ (s << 5)
+  ps.rng = s
+  (s & 0xFFFF).to_f32 / 65535.0.to_f32
+end
+
+@[nogc]
+def particles_burst(ps: Ptr[ParticleSystem], cx: F32, cy: F32, count: I32) -> Void
+  spawned: I32 = 0
+  i: Usize = 0
+  while i < 96 and spawned < count
+    if !ps.items[i].alive
+      ang = particles_rand_f32(ps) * r3d_two_pi
+      spd = 1.6.to_f32 + particles_rand_f32(ps) * 4.8.to_f32
+      t = particles_rand_f32(ps)
+      c = color_lerp(color_from_hex(0x38BDF8), color_from_hex(0xF472B6), t)
+      if t > 0.66.to_f32
+        c = color_lerp(color_from_hex(0x818CF8), color_from_hex(0xFBBF24), (t - 0.66.to_f32) * 3.0.to_f32)
+      end
+      ps.items[i] = Particle.new(
+        true, cx, cy,
+        r3d_cos(ang) * spd,
+        r3d_sin(ang) * spd - 1.2.to_f32,
+        1.0.to_f32,
+        1.0.to_f32,
+        2.0.to_f32 + particles_rand_f32(ps) * 3.2.to_f32,
+        c
+      )
+      spawned += 1
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def particles_step_and_draw(ps: Ptr[ParticleSystem], c: Ptr[Canvas], vp: Rect) -> Bool
+  any_alive = false
+  canvas_push_clip(c, vp)
+  i: Usize = 0
+  while i < 96
+    if ps.items[i].alive
+      p = ps.items[i]
+      p.x = p.x + p.vx
+      p.y = p.y + p.vy
+      p.vy = p.vy + 0.11.to_f32
+      p.vx = p.vx * 0.985.to_f32
+      p.life = p.life - 0.024.to_f32
+      if p.life <= 0.0.to_f32
+        p.alive = false
+      else
+        any_alive = true
+        a_glow = (p.life * 85.0.to_f32).to_u8
+        a_core = (p.life * 245.0.to_f32).to_u8
+        rad = p.size.to_i32
+        if rad < 2
+          rad = 2
+        end
+        canvas_fill_circle(c, p.x.to_i32, p.y.to_i32, rad + 2, color_with_alpha(p.col, a_glow))
+        canvas_fill_circle(c, p.x.to_i32, p.y.to_i32, rad, color_with_alpha(p.col, a_core))
+      end
+      ps.items[i] = p
+    end
+    i += 1
+  end
+  canvas_pop_clip(c)
+  any_alive
+end
+
+# ---------------------------------------------------------------------------
+# CPU Z-Buffer Software Fallback 3D Renderer (matches Vulkan Blinn-Phong shader)
+# ---------------------------------------------------------------------------
+
+struct CpuRenderer3D
+  zbuf: Ptr[F32]?
+  cap_pixels: Usize
+end
+
+@[nogc]
+def cpu3d_empty() -> CpuRenderer3D
+  CpuRenderer3D.zero()
+end
+
+@[nogc]
+def cpu3d_destroy(r: Ptr[CpuRenderer3D]) -> Void
+  z_opt = r.zbuf
+  if z_opt != nil
+    r3d_free(bitcast[Ptr[U8]?](z_opt))
+    r.zbuf = nil
+  end
+  r.cap_pixels = 0
+end
+
+@[nogc]
+def cpu3d_ensure_zbuf(r: Ptr[CpuRenderer3D], n: Usize) -> Ptr[F32]?
+  if r.zbuf != nil and r.cap_pixels >= n
+    return r.zbuf
+  end
+  cpu3d_destroy(r)
+  raw_opt = r3d_calloc(n, 4)
+  if raw_opt == nil
+    return nil
+  end
+  z = bitcast[Ptr[F32]](raw_opt)
+  r.zbuf = z
+  r.cap_pixels = n
+  z
+end
+
+@[nogc]
+def cpu3d_xform_mvp(pc: Ptr[PushConstants3D], px: F32, py: F32, pz: F32, out_x: Ptr[F32], out_y: Ptr[F32], out_z: Ptr[F32], out_w: Ptr[F32]) -> Void
+  out_x.* = pc.mvp[0] * px + pc.mvp[4] * py + pc.mvp[8] * pz + pc.mvp[12]
+  out_y.* = pc.mvp[1] * px + pc.mvp[5] * py + pc.mvp[9] * pz + pc.mvp[13]
+  out_z.* = pc.mvp[2] * px + pc.mvp[6] * py + pc.mvp[10] * pz + pc.mvp[14]
+  out_w.* = pc.mvp[3] * px + pc.mvp[7] * py + pc.mvp[11] * pz + pc.mvp[15]
+end
+
+@[nogc]
+def cpu3d_shade_vertex(pc: Ptr[PushConstants3D], v: Vertex3D) -> Color
+  nx = pc.r0[0] * v.nx + pc.r0[1] * v.ny + pc.r0[2] * v.nz
+  ny = pc.r1[0] * v.nx + pc.r1[1] * v.ny + pc.r1[2] * v.nz
+  nz = pc.r2[0] * v.nx + pc.r2[1] * v.ny + pc.r2[2] * v.nz
+  n = vec3_normalize(vec3(nx, ny, nz))
+  l = vec3_normalize(vec3(pc.r0[3], pc.r1[3], pc.r2[3]))
+  vd = vec3_normalize(vec3(0.0.to_f32 - v.px * 0.25.to_f32, 0.0.to_f32 - v.py * 0.25.to_f32, 1.0.to_f32))
+  h = vec3_normalize(vec3_add(l, vd))
+
+  diff = vec3_dot(n, l)
+  if diff < 0.0.to_f32
+    diff = 0.0.to_f32
+  end
+  bf = 0.0.to_f32 - vec3_dot(n, l)
+  if bf < 0.0.to_f32
+    bf = 0.0.to_f32
+  end
+  nh = vec3_dot(n, h)
+  if nh < 0.0.to_f32
+    nh = 0.0.to_f32
+  end
+  # Fast specular power ~16
+  s2 = nh * nh
+  s4 = s2 * s2
+  s8 = s4 * s4
+  spec = s8 * s8 * pc.params[1]
+
+  nv = vec3_dot(n, vd)
+  if nv < 0.0.to_f32
+    nv = 0.0.to_f32
+  end
+  om = 1.0.to_f32 - nv
+  rim = om * om * pc.params[2]
+
+  base = pc.params[0] + diff * 0.82.to_f32 + bf * 0.18.to_f32
+  rr = r3d_clamp01(v.cr * base + 0.85.to_f32 * spec + 0.35.to_f32 * rim)
+  gg = r3d_clamp01(v.cg * base + 0.94.to_f32 * spec + 0.72.to_f32 * rim)
+  bb = r3d_clamp01(v.cb * base + 1.0.to_f32 * spec + 1.0.to_f32 * rim)
+  rgb((rr * 255.0.to_f32).to_u8, (gg * 255.0.to_f32).to_u8, (bb * 255.0.to_f32).to_u8)
+end
+
+@[nogc]
+def cpu3d_render(
+  r: Ptr[CpuRenderer3D],
+  mesh: Ptr[Mesh3D],
+  pc: Ptr[PushConstants3D],
+  bg_top: Color,
+  bg_bot: Color,
+  draw_wireframe: Bool,
+  c: Ptr[Canvas],
+  vp: Rect
+) -> Bool
+  if vp.w <= 0 or vp.h <= 0
+    return false
+  end
+  tv_opt = mesh.tri_verts
+  if tv_opt == nil
+    return false
+  end
+  tv: Ptr[Vertex3D] = tv_opt
+  npix = (vp.w.to_usize) * (vp.h.to_usize)
+  z_opt = cpu3d_ensure_zbuf(r, npix)
+  if z_opt == nil
+    return false
+  end
+  zbuf: Ptr[F32] = z_opt
+
+  # Clear viewport background with smooth gradient + reset depth to 1.0
+  canvas_push_clip(c, vp)
+  canvas_fill_rounded_gradient(c, vp, 10, bg_top, bg_bot, false, 0, bg_top, rgba(0, 0, 0, 0))
+  zi: Usize = 0
+  while zi < npix
+    zbuf[zi] = 1.0.to_f32
+    zi += 1
+  end
+
+  fw = vp.w.to_f32
+  fh = vp.h.to_f32
+  vi: U32 = 0
+  while vi + 2 < mesh.tri_count
+    v0 = tv[vi.to_usize]
+    v1 = tv[(vi + 1).to_usize]
+    v2 = tv[(vi + 2).to_usize]
+
+    x0: F32 = 0.0.to_f32; y0: F32 = 0.0.to_f32; z0: F32 = 0.0.to_f32; w0: F32 = 1.0.to_f32
+    x1: F32 = 0.0.to_f32; y1: F32 = 0.0.to_f32; z1: F32 = 0.0.to_f32; w1: F32 = 1.0.to_f32
+    x2: F32 = 0.0.to_f32; y2: F32 = 0.0.to_f32; z2: F32 = 0.0.to_f32; w2: F32 = 1.0.to_f32
+    cpu3d_xform_mvp(pc, v0.px, v0.py, v0.pz, &x0, &y0, &z0, &w0)
+    cpu3d_xform_mvp(pc, v1.px, v1.py, v1.pz, &x1, &y1, &z1, &w1)
+    cpu3d_xform_mvp(pc, v2.px, v2.py, v2.pz, &x2, &y2, &z2, &w2)
+
+    if w0 > 0.05.to_f32 and w1 > 0.05.to_f32 and w2 > 0.05.to_f32
+      sx0 = (x0 / w0 * 0.5.to_f32 + 0.5.to_f32) * fw
+      sy0 = (y0 / w0 * 0.5.to_f32 + 0.5.to_f32) * fh
+      sz0 = z0 / w0
+      sx1 = (x1 / w1 * 0.5.to_f32 + 0.5.to_f32) * fw
+      sy1 = (y1 / w1 * 0.5.to_f32 + 0.5.to_f32) * fh
+      sz1 = z1 / w1
+      sx2 = (x2 / w2 * 0.5.to_f32 + 0.5.to_f32) * fw
+      sy2 = (y2 / w2 * 0.5.to_f32 + 0.5.to_f32) * fh
+      sz2 = z2 / w2
+
+      area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0)
+      # Back-face cull matching Vulkan CCW with Y-down clip space (negative area = front-facing)
+      if area < (0.0.to_f32 - 0.25.to_f32)
+        c0 = cpu3d_shade_vertex(pc, v0)
+        c1 = cpu3d_shade_vertex(pc, v1)
+        c2 = cpu3d_shade_vertex(pc, v2)
+
+        min_xf = sx0
+        if sx1 < min_xf
+          min_xf = sx1
+        end
+        if sx2 < min_xf
+          min_xf = sx2
+        end
+        max_xf = sx0
+        if sx1 > max_xf
+          max_xf = sx1
+        end
+        if sx2 > max_xf
+          max_xf = sx2
+        end
+        min_yf = sy0
+        if sy1 < min_yf
+          min_yf = sy1
+        end
+        if sy2 < min_yf
+          min_yf = sy2
+        end
+        max_yf = sy0
+        if sy1 > max_yf
+          max_yf = sy1
+        end
+        if sy2 > max_yf
+          max_yf = sy2
+        end
+
+        min_x = min_xf.to_i32
+        max_x = max_xf.to_i32 + 1
+        min_y = min_yf.to_i32
+        max_y = max_yf.to_i32 + 1
+        if min_x < 0
+          min_x = 0
+        end
+        if min_y < 0
+          min_y = 0
+        end
+        if max_x >= vp.w
+          max_x = vp.w - 1
+        end
+        if max_y >= vp.h
+          max_y = vp.h - 1
+        end
+
+        inv_area = 1.0.to_f32 / area
+        py = min_y
+        while py <= max_y
+          pfy = py.to_f32 + 0.5.to_f32
+          z_row = py * vp.w
+          c_row = (vp.y + py) * c.stride
+          px = min_x
+          while px <= max_x
+            pfx = px.to_f32 + 0.5.to_f32
+            b0 = ((sx1 - pfx) * (sy2 - pfy) - (sy1 - pfy) * (sx2 - pfx)) * inv_area
+            b1 = ((sx2 - pfx) * (sy0 - pfy) - (sy2 - pfy) * (sx0 - pfx)) * inv_area
+            b2 = 1.0.to_f32 - b0 - b1
+            if b0 >= 0.0.to_f32 and b1 >= 0.0.to_f32 and b2 >= 0.0.to_f32
+              z = b0 * sz0 + b1 * sz1 + b2 * sz2
+              zidx = (z_row + px).to_usize
+              if z >= 0.0.to_f32 and z < zbuf[zidx]
+                zbuf[zidx] = z
+                rr = (c0.r.to_f32 * b0 + c1.r.to_f32 * b1 + c2.r.to_f32 * b2).to_u8
+                gg = (c0.g.to_f32 * b0 + c1.g.to_f32 * b1 + c2.g.to_f32 * b2).to_u8
+                bb = (c0.b.to_f32 * b0 + c1.b.to_f32 * b1 + c2.b.to_f32 * b2).to_u8
+                c.pixels[(c_row + vp.x + px).to_usize] = color_to_argb(rgb(rr, gg, bb))
+              end
+            end
+            px += 1
+          end
+          py += 1
+        end
+      end
+    end
+    vi += 3
+  end
+
+  if draw_wireframe and mesh.line_verts != nil
+    lv_opt = mesh.line_verts
+    if lv_opt != nil
+      lv: Ptr[Vertex3D] = lv_opt
+      li: U32 = 0
+      while li + 1 < mesh.line_count
+        la = lv[li.to_usize]
+        lb = lv[(li + 1).to_usize]
+        ax: F32 = 0.0.to_f32; ay: F32 = 0.0.to_f32; az: F32 = 0.0.to_f32; aw: F32 = 1.0.to_f32
+        bx: F32 = 0.0.to_f32; by: F32 = 0.0.to_f32; bz: F32 = 0.0.to_f32; bw: F32 = 1.0.to_f32
+        cpu3d_xform_mvp(pc, la.px, la.py, la.pz, &ax, &ay, &az, &aw)
+        cpu3d_xform_mvp(pc, lb.px, lb.py, lb.pz, &bx, &by, &bz, &bw)
+        if aw > 0.05.to_f32 and bw > 0.05.to_f32
+          sx0 = vp.x + ((ax / aw * 0.5.to_f32 + 0.5.to_f32) * fw).to_i32
+          sy0 = vp.y + ((ay / aw * 0.5.to_f32 + 0.5.to_f32) * fh).to_i32
+          sx1 = vp.x + ((bx / bw * 0.5.to_f32 + 0.5.to_f32) * fw).to_i32
+          sy1 = vp.y + ((by / bw * 0.5.to_f32 + 0.5.to_f32) * fh).to_i32
+          wcol = rgba((la.cr * 255.0.to_f32).to_u8, (la.cg * 255.0.to_f32).to_u8, (la.cb * 255.0.to_f32).to_u8, 175)
+          canvas_draw_line_aa(c, sx0, sy0, sx1, sy1, 1.1.to_f32, wcol)
+        end
+        li += 2
+      end
+    end
+  end
+
+  canvas_pop_clip(c)
+  true
+end

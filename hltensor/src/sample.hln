@@ -1,0 +1,543 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+# Sampling (greedy, temperature, top-k, top-p, min-p, repetition penalty),
+# KV-cache inference session, chat prompt templates, and streaming text generation.
+
+import "std/fs" as fs
+import "std/rand" as rand
+import "std/time" as time
+import "std/result" as result
+import quant
+import safetensors
+import model
+import tokenizer
+import weights
+
+class RngState
+  state: U64
+
+  def initialize(seed: U64 = 0)
+    s = seed
+    if s == 0
+      match rand.u64()
+      when .ok(v)
+        s = v
+      when .err(_)
+        s = time.monotonic_ns().to_u64 ^ 0x9E3779B97F4A7C15.to_u64
+      end
+    end
+    if s == 0
+      s = 0x517CC1B727220A95.to_u64
+    end
+    @state = s
+  end
+
+  def next_u64() -> U64
+    x = @state
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    @state = x
+    x * 0x2545F4914F6CDD1D.to_u64
+  end
+
+  def next_f64() -> F64
+    r = self.next_u64()
+    ((r >> 11).to_f64) / 9007199254740992.0
+  end
+end
+
+class SamplerConfig
+  temperature: F64
+  top_k: Usize
+  top_p: F64
+  min_p: F64
+  repeat_penalty: F64
+  repeat_last_n: Usize
+  seed: U64
+
+  def initialize(
+    @temperature: F64 = 0.0,
+    @top_k: Usize = 40,
+    @top_p: F64 = 0.9,
+    @min_p: F64 = 0.0,
+    @repeat_penalty: F64 = 1.0,
+    @repeat_last_n: Usize = 64,
+    @seed: U64 = 0
+  )
+  end
+end
+
+class TokenCand
+  id: Usize
+  prob: F64
+
+  def initialize(@id: Usize, @prob: F64)
+  end
+end
+
+class GenerationResult
+  text: String
+  token_ids: Array[Usize]
+  prompt_tokens: Usize
+  generated_tokens: Usize
+  prefill_ms: F64
+  decode_ms: F64
+  tok_per_sec: F64
+  hit_eos: Bool
+
+  def initialize(
+    @text: String,
+    @token_ids: Array[Usize],
+    @prompt_tokens: Usize,
+    @generated_tokens: Usize,
+    @prefill_ms: F64,
+    @decode_ms: F64,
+    @tok_per_sec: F64,
+    @hit_eos: Bool
+  )
+  end
+end
+
+def apply_repeat_penalty(logits: Ptr[F32], vocab_size: Usize, history: Array[Usize], last_n: Usize, penalty: F64) -> Void
+  if penalty <= 1.0 or history.len == 0 or last_n == 0
+    return
+  end
+  start: Usize = 0
+  if history.len > last_n
+    start = history.len - last_n
+  end
+  pen = penalty.to_f32
+  inv_pen = (1.0 / penalty).to_f32
+  # Deduplicate recent IDs cleanly without allocating a full-vocab array.
+  seen = Array[Usize].new()
+  i = start
+  while i < history.len
+    tid = history[i]
+    if tid < vocab_size
+      dup = false
+      j: Usize = 0
+      while j < seen.len
+        if seen[j] == tid
+          dup = true
+          break
+        end
+        j += 1
+      end
+      if !dup
+        seen.push(tid)
+        v = logits[tid]
+        if v > 0.0.to_f32
+          logits[tid] = v * inv_pen
+        else
+          logits[tid] = v * pen
+        end
+      end
+    end
+    i += 1
+  end
+end
+
+def heap_sift_down(heap: Array[TokenCand], start_idx: Usize) -> Void
+  n = heap.len
+  idx = start_idx
+  while true
+    left = idx * 2 + 1
+    if left >= n
+      break
+    end
+    right = left + 1
+    smallest = left
+    if right < n and heap[right].prob < heap[left].prob
+      smallest = right
+    end
+    if heap[smallest].prob >= heap[idx].prob
+      break
+    end
+    tmp = heap[idx]
+    heap[idx] = heap[smallest]
+    heap[smallest] = tmp
+    idx = smallest
+  end
+end
+
+def heap_sift_up(heap: Array[TokenCand], start_idx: Usize) -> Void
+  idx = start_idx
+  while idx > 0
+    parent = (idx - 1) / 2
+    if heap[idx].prob >= heap[parent].prob
+      break
+    end
+    tmp = heap[idx]
+    heap[idx] = heap[parent]
+    heap[parent] = tmp
+    idx = parent
+  end
+end
+
+def sort_cands_desc(arr: Array[TokenCand]) -> Void
+  i: Usize = 1
+  while i < arr.len
+    key = arr[i]
+    j = i
+    while j > 0 and key.prob > arr[j - 1].prob
+      arr[j] = arr[j - 1]
+      j -= 1
+    end
+    arr[j] = key
+    i += 1
+  end
+end
+
+def sample_next_token(logits: Ptr[F32], vocab_size: Usize, cfg: SamplerConfig, history: Array[Usize], rng: RngState) -> Usize
+  if vocab_size == 0
+    return 0
+  end
+  apply_repeat_penalty(logits, vocab_size, history, cfg.repeat_last_n, cfg.repeat_penalty)
+  if cfg.temperature <= 0.0
+    return model.argmax_f32(logits, vocab_size)
+  end
+
+  inv_t = 1.0 / cfg.temperature
+  max_l = logits[0].to_f64
+  i: Usize = 1
+  while i < vocab_size
+    v = logits[i].to_f64
+    if v > max_l
+      max_l = v
+    end
+    i += 1
+  end
+
+  k_cap = cfg.top_k
+  if k_cap == 0 or k_cap > vocab_size
+    k_cap = vocab_size
+    if k_cap > 512
+      k_cap = 512
+    end
+  end
+
+  # Maintain a min-heap of the top k_cap logits in one pass before exponentiating/normalizing.
+  heap = Array[TokenCand].new()
+  i = 0
+  while i < vocab_size
+    l = logits[i].to_f64
+    if heap.len < k_cap
+      heap.push(TokenCand.new(i, l))
+      heap_sift_up(heap, heap.len - 1)
+    elsif l > heap[0].prob
+      heap[0] = TokenCand.new(i, l)
+      heap_sift_down(heap, 0)
+    end
+    i += 1
+  end
+
+  sort_cands_desc(heap)
+
+  # Convert top-k logits to softmax probabilities.
+  probs = Array[TokenCand].new()
+  sum_p = 0.0
+  max_p = 0.0
+  i = 0
+  while i < heap.len
+    p = model.exp_f64((heap[i].prob - max_l) * inv_t)
+    if i == 0
+      max_p = p
+    end
+    probs.push(TokenCand.new(heap[i].id, p))
+    sum_p += p
+    i += 1
+  end
+
+  if sum_p <= 0.0
+    return heap[0].id
+  end
+
+  min_thresh = 0.0
+  if cfg.min_p > 0.0
+    min_thresh = cfg.min_p * max_p
+  end
+
+  p_cut = 1.0
+  if cfg.top_p > 0.0 and cfg.top_p < 1.0
+    p_cut = cfg.top_p
+  end
+
+  kept = Array[TokenCand].new()
+  cum_p = 0.0
+  i = 0
+  while i < probs.len
+    c = probs[i]
+    if i > 0 and min_thresh > 0.0 and c.prob < min_thresh
+      break
+    end
+    norm_p = c.prob / sum_p
+    kept.push(TokenCand.new(c.id, norm_p))
+    cum_p += norm_p
+    if cum_p >= p_cut
+      break
+    end
+    i += 1
+  end
+
+  if kept.len == 0
+    return probs[0].id
+  end
+
+  r = rng.next_f64() * cum_p
+  acc = 0.0
+  i = 0
+  while i < kept.len
+    acc += kept[i].prob
+    if acc >= r
+      return kept[i].id
+    end
+    i += 1
+  end
+  kept[kept.len - 1].id
+end
+
+def format_chat_prompt(arch_name: String, tok: BpeTokenizer, system_prompt: String, user_prompt: String) -> String
+  if tok.im_start_id >= 0 and tok.im_end_id >= 0
+    out = ""
+    if system_prompt.len > 0
+      out = "<|im_start|>system\n#{system_prompt}<|im_end|>\n"
+    end
+    return "#{out}<|im_start|>user\n#{user_prompt}<|im_end|>\n<|im_start|>assistant\n"
+  end
+
+  if tok.eot_id >= 0 and tok.lookup_id("<|start_header_id|>") >= 0
+    out = "<|begin_of_text|>"
+    if system_prompt.len > 0
+      out = "#{out}<|start_header_id|>system<|end_header_id|>\n\n#{system_prompt}<|eot_id|>"
+    end
+    return "#{out}<|start_header_id|>user<|end_header_id|>\n\n#{user_prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+  end
+
+  if system_prompt.len > 0
+    return "#{system_prompt}\n\n#{user_prompt}"
+  end
+  user_prompt
+end
+
+def format_chat_followup(tok: BpeTokenizer, user_prompt: String) -> String
+  if tok.im_start_id >= 0 and tok.im_end_id >= 0
+    return "<|im_end|>\n<|im_start|>user\n#{user_prompt}<|im_end|>\n<|im_start|>assistant\n"
+  end
+  if tok.eot_id >= 0 and tok.lookup_id("<|start_header_id|>") >= 0
+    return "<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n#{user_prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+  end
+  "\n#{user_prompt}\n"
+end
+
+class TransformerSession
+  weights: TransformerWeights
+  qpool: QuantPool
+  k_cache: Slice[F32]
+  v_cache: Slice[F32]
+  x: Slice[F32]
+  xb: Slice[F32]
+  xb2: Slice[F32]
+  hb: Slice[F32]
+  hb2: Slice[F32]
+  q_buf: Slice[F32]
+  scores: Slice[F32]
+  logits: Slice[F32]
+  pos: Usize
+  history: Array[Usize]
+  freed: Bool
+
+  def initialize(@weights: TransformerWeights, threads: I32 = 16)
+    cfg = @weights.cfg()
+    dim = cfg.dim
+    q_dim = cfg.q_dim()
+    kv_dim = cfg.kv_dim()
+    xb_dim = dim
+    if q_dim > xb_dim
+      xb_dim = q_dim
+    end
+    total_kv = cfg.n_layers * cfg.max_seq * kv_dim
+    nw = safetensors.normalize_threads(threads)
+
+    @qpool = QuantPool.new(nw)
+    @k_cache = Heap.alloc_slice[F32](total_kv)
+    @v_cache = Heap.alloc_slice[F32](total_kv)
+    @x = Heap.alloc_slice[F32](dim)
+    @xb = Heap.alloc_slice[F32](xb_dim)
+    @xb2 = Heap.alloc_slice[F32](dim)
+    @hb = Heap.alloc_slice[F32](cfg.hidden_dim)
+    @hb2 = Heap.alloc_slice[F32](cfg.hidden_dim)
+    @q_buf = Heap.alloc_slice[F32](q_dim)
+    @scores = Heap.alloc_slice[F32](cfg.max_seq)
+    @logits = Heap.alloc_slice[F32](cfg.vocab_size)
+    @pos = 0
+    @history = Array[Usize].new()
+    @freed = false
+  end
+
+  def reset() -> Void
+    @pos = 0
+    @history = Array[Usize].new()
+  end
+
+  def remaining_ctx() -> Usize
+    max_s = @weights.cfg().max_seq
+    if @pos >= max_s
+      return 0
+    end
+    max_s - @pos
+  end
+
+  def step_token(tok_id: Usize) -> Result[Bool, String]
+    cfg = @weights.cfg()
+    if @pos >= cfg.max_seq
+      return Result[Bool, String].err("KV cache context limit reached (#{cfg.max_seq})")
+    end
+    model.embed_token_into(@weights.embed_tokens, tok_id, cfg.dim, @x.ptr)
+    model.forward_token(
+      cfg,
+      @weights.layers,
+      @weights.out_norm,
+      @weights.lm_head,
+      @weights.quant_mode,
+      @qpool,
+      @x.ptr,
+      @pos,
+      @k_cache,
+      @v_cache,
+      @xb,
+      @xb2,
+      @hb,
+      @hb2,
+      @q_buf,
+      @scores,
+      @logits
+    )
+    @pos += 1
+    @history.push(tok_id)
+    Result[Bool, String].ok(true)
+  end
+
+  def prefill(tokens: Array[Usize]) -> Result[Bool, String]
+    i: Usize = 0
+    while i < tokens.len
+      _ = self.step_token(tokens[i])?
+      i += 1
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def is_stop_token(id: Usize, tok: BpeTokenizer) -> Bool
+    meta = @weights.meta
+    i: Usize = 0
+    while i < meta.eos_token_ids.len
+      if meta.eos_token_ids[i] == id
+        return true
+      end
+      i += 1
+    end
+    if tok.eos_id >= 0 and id == tok.eos_id.to_usize
+      return true
+    end
+    if tok.im_end_id >= 0 and id == tok.im_end_id.to_usize
+      return true
+    end
+    if tok.eot_id >= 0 and id == tok.eot_id.to_usize
+      return true
+    end
+    false
+  end
+
+  def sample_next(sampler: SamplerConfig, rng: RngState) -> Usize
+    sample_next_token(@logits.ptr, @weights.cfg().vocab_size, sampler, @history, rng)
+  end
+
+  def free_mem() -> Void
+    if @freed
+      return
+    end
+    @freed = true
+    @qpool.shutdown()
+    Heap.free_slice(@k_cache)
+    Heap.free_slice(@v_cache)
+    Heap.free_slice(@x)
+    Heap.free_slice(@xb)
+    Heap.free_slice(@xb2)
+    Heap.free_slice(@hb)
+    Heap.free_slice(@hb2)
+    Heap.free_slice(@q_buf)
+    Heap.free_slice(@scores)
+    Heap.free_slice(@logits)
+  end
+end
+
+def generate_from_session(
+  sess: TransformerSession,
+  tok: BpeTokenizer,
+  prompt_ids: Array[Usize],
+  max_new_tokens: Usize,
+  sampler: SamplerConfig,
+  stream_stdout: Bool = false
+) -> Result[GenerationResult, String]
+  if prompt_ids.len == 0
+    return Result[GenerationResult, String].err("prompt encoded to 0 tokens")
+  end
+  if prompt_ids.len > sess.remaining_ctx()
+    return Result[GenerationResult, String].err("prompt length (#{prompt_ids.len}) exceeds remaining KV cache (#{sess.remaining_ctx()})")
+  end
+
+  rng = RngState.new(sampler.seed)
+  t_pre0 = time.monotonic_ns()
+  _ = sess.prefill(prompt_ids)?
+  t_pre_ns = time.monotonic_ns() - t_pre0
+  prefill_ms = t_pre_ns.to_f64 / 1000000.0
+
+  gen_ids = Array[Usize].new()
+  sdec = StreamingDecoder.new(tok, true)
+  out_f = fs.stdout_file()
+  hit_eos = false
+
+  t_dec0 = time.monotonic_ns()
+  step: Usize = 0
+  while step < max_new_tokens
+    nxt_id = sess.sample_next(sampler, rng)
+    if sess.is_stop_token(nxt_id, tok)
+      hit_eos = true
+      break
+    end
+    gen_ids.push(nxt_id)
+    piece = sdec.push_token(nxt_id)
+    if stream_stdout and piece.len > 0
+      _ = out_f.write_str(piece)
+    end
+    if sess.remaining_ctx() == 0
+      break
+    end
+    _ = sess.step_token(nxt_id)?
+    step += 1
+  end
+  tail = sdec.flush()
+  if stream_stdout and tail.len > 0
+    _ = out_f.write_str(tail)
+  end
+  t_dec_ns = time.monotonic_ns() - t_dec0
+  decode_ms = t_dec_ns.to_f64 / 1000000.0
+  tok_s = 0.0
+  if t_dec_ns > 0 and gen_ids.len > 0
+    tok_s = (gen_ids.len.to_f64) / (t_dec_ns.to_f64 / 1000000000.0)
+  end
+
+  full_text = tok.decode(gen_ids, true)
+  Result[GenerationResult, String].ok(
+    GenerationResult.new(
+      full_text,
+      gen_ids,
+      prompt_ids.len,
+      gen_ids.len,
+      prefill_ms,
+      decode_ms,
+      tok_s,
+      hit_eos
+    )
+  )
+end

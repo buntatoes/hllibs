@@ -1,0 +1,13 @@
+build/
+*.o
+*.obj
+*.a
+*.so
+*.dll
+*.lib
+*.exe
+*.exp
+*.pdb
+*.tmp
+*.ppm
+.DS_Store

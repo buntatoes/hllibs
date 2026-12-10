@@ -1,0 +1,649 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit and round-trip tests for hl_image (Image, PPM, QOI, PNG).
+
+import "std/test" as t
+import "std/result" as result
+import "std/binary" as binary
+import "std/hash/crc32" as crc32
+import "std/hash/adler32" as adler32
+import "std/compress/flate" as flate
+import "image"
+import "ppm"
+import "qoi"
+import "png"
+import "lib"
+
+def images_equal(a: Image, b: Image) -> Bool
+  if a.width != b.width or a.height != b.height or a.pixels.len != b.pixels.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.pixels.len
+    if a.pixels[i] != b.pixels[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def build_raw_png(w: U32, h: U32, color_type: U8, plte: Slice[U8], trns: Slice[U8], scanlines: Slice[U8]) -> Array[U8]
+  out = Array[U8].new()
+  out.push(137)
+  out.push(80)
+  out.push(78)
+  out.push(71)
+  out.push(13)
+  out.push(10)
+  out.push(26)
+  out.push(10)
+
+  ihdr = StaticArray[U8, 13].zero()
+  binary.put_u32_be(ihdr.as_slice, 0, w)
+  binary.put_u32_be(ihdr.as_slice, 4, h)
+  ihdr[8] = 8
+  ihdr[9] = color_type
+  png.append_png_chunk(out, 'I', 'H', 'D', 'R', ihdr.as_slice)
+
+  if plte.len > 0
+    png.append_png_chunk(out, 'P', 'L', 'T', 'E', plte)
+  end
+  if trns.len > 0
+    png.append_png_chunk(out, 't', 'R', 'N', 'S', trns)
+  end
+
+  zbytes = png.zlib_compress(scanlines)
+  png.append_png_chunk(out, 'I', 'D', 'A', 'T', zbytes.as_slice)
+
+  empty = ihdr.as_slice.slice(0, 0)
+  png.append_png_chunk(out, 'I', 'E', 'N', 'D', empty)
+  out
+end
+
+def test_image_ops_crop_and_resize() -> Void
+  r_img = lib.new_image(4, 4)
+  t.assert(result.is_ok(r_img), "new_image 4x4")
+  match r_img
+  when .ok(img)
+    t.assert(img.is_valid(), "image valid")
+    t.assert(lib.set_pixel(img, 0, 0, 255, 0, 0, 255), "set (0,0)")
+    t.assert(lib.set_pixel(img, 3, 0, 0, 255, 0, 255), "set (3,0)")
+    t.assert(lib.set_pixel(img, 0, 3, 0, 0, 255, 128), "set (0,3)")
+    t.assert(lib.set_pixel(img, 3, 3, 255, 255, 255, 200), "set (3,3)")
+    t.assert(!lib.set_pixel(img, 4, 0, 1, 2, 3, 4), "out of bounds set rejected")
+    t.assert(lib.get_pixel(img, 4, 0) == nil, "out of bounds get returns nil")
+
+    p0 = lib.get_pixel(img, 0, 3)
+    t.assert(p0 != nil, "get (0,3) present")
+    if p0 != nil
+      t.assert(p0 == image.rgba(0, 0, 255, 128), "pixel (0,3) matches")
+    end
+
+    rc = lib.crop(img, 2, 2, 2, 2)
+    t.assert(result.is_ok(rc), "crop 2x2")
+    match rc
+    when .ok(sub)
+      t.assert_eq(sub.width.to_i64, 2, "cropped width")
+      t.assert_eq(sub.height.to_i64, 2, "cropped height")
+      c11 = sub.get_pixel(1, 1)
+      t.assert(c11 != nil, "cropped corner exists")
+      if c11 != nil
+        t.assert(c11 == image.rgba(255, 255, 255, 200), "cropped corner matches (3,3)")
+      end
+    when .err(e)
+      t.fail("crop err: #{e}")
+    end
+    t.assert(result.is_err(lib.crop(img, 3, 3, 2, 2)), "oob crop rejected")
+
+    # Nearest resize 2x2 -> 4x4
+    small = image.create_image(2, 2)
+    match small
+    when .ok(s)
+      _ = s.set_pixel(0, 0, 10, 20, 30, 255)
+      _ = s.set_pixel(1, 0, 110, 120, 130, 255)
+      _ = s.set_pixel(0, 1, 210, 220, 230, 255)
+      _ = s.set_pixel(1, 1, 50, 60, 70, 128)
+
+      rn = s.resize_nearest(4, 4)
+      match rn
+      when .ok(big)
+        t.assert_eq(big.width.to_i64, 4, "nearest width")
+        p_tl = big.get_pixel(1, 1)
+        p_br = big.get_pixel(3, 3)
+        t.assert(p_tl != nil and p_tl == image.rgba(10, 20, 30, 255), "nearest top-left quad")
+        t.assert(p_br != nil and p_br == image.rgba(50, 60, 70, 128), "nearest bottom-right quad")
+      when .err(e)
+        t.fail("resize_nearest err: #{e}")
+      end
+
+      # Bilinear 1x1 -> 3x3 preserves solid color; gradient 2x1 -> 3x1 interpolates midpoint
+      grad = image.create_image(2, 1)
+      match grad
+      when .ok(gimg)
+        _ = gimg.set_pixel(0, 0, 0, 100, 200, 255)
+        _ = gimg.set_pixel(1, 0, 200, 200, 0, 255)
+        rb = gimg.resize_bilinear(3, 1)
+        match rb
+        when .ok(bimg)
+          mid = bimg.get_pixel(1, 0)
+          t.assert(mid != nil, "bilinear mid exists")
+          if mid != nil
+            t.assert_eq(mid.r.to_i64, 100, "bilinear mid r=100")
+            t.assert_eq(mid.g.to_i64, 150, "bilinear mid g=150")
+            t.assert_eq(mid.b.to_i64, 100, "bilinear mid b=100")
+          end
+        when .err(e)
+          t.fail("resize_bilinear err: #{e}")
+        end
+      when .err(e)
+        t.fail("grad create err: #{e}")
+      end
+    when .err(e)
+      t.fail("small create err: #{e}")
+    end
+  when .err(e)
+    t.fail("new_image err: #{e}")
+  end
+end
+
+def test_ppm_p6_roundtrip_and_comments() -> Void
+  r_src = lib.new_image(5, 3)
+  t.assert(result.is_ok(r_src), "ppm src image")
+  match r_src
+  when .ok(src)
+    y: U32 = 0
+    while y < 3
+      x: U32 = 0
+      while x < 5
+        _ = src.set_pixel(x, y, ((x * 50 + 10) & 255).to_u8, ((y * 80 + 20) & 255).to_u8, ((x + y) * 30).to_u8, 255)
+        x += 1
+      end
+      y += 1
+    end
+
+    enc_r = lib.encode_ppm(src)
+    t.assert(result.is_ok(enc_r), "encode_ppm ok")
+    match enc_r
+    when .ok(bytes)
+      dec_r = lib.decode_ppm(bytes.as_slice)
+      t.assert(result.is_ok(dec_r), "decode_ppm ok")
+      match dec_r
+      when .ok(dec)
+        t.assert(images_equal(src, dec), "ppm round-trip exact")
+      when .err(e)
+        t.fail("decode_ppm err: #{e}")
+      end
+    when .err(e)
+      t.fail("encode_ppm err: #{e}")
+    end
+  when .err(e)
+    t.fail("new_image ppm err: #{e}")
+  end
+
+  # PPM P6 with header comments AND first pixel starting with '#' (0x23) and ' ' (0x20)
+  raw_ppm = Array[U8].new()
+  hdr = "P6\n# header comment\n2 # width\n1\n255\n"
+  hi: Usize = 0
+  while hi < hdr.len
+    raw_ppm.push(hdr[hi])
+    hi += 1
+  end
+  raw_ppm.push('#')
+  raw_ppm.push(' ')
+  raw_ppm.push(200)
+  raw_ppm.push(10)
+  raw_ppm.push(20)
+  raw_ppm.push(30)
+
+  r_cmt = lib.decode_ppm(raw_ppm.as_slice)
+  t.assert(result.is_ok(r_cmt), "decode_ppm with comments and # pixel")
+  match r_cmt
+  when .ok(pimg)
+    p0 = pimg.get_pixel(0, 0)
+    t.assert(p0 != nil and p0 == image.rgba(35, 32, 200, 255), "ppm #/space first pixel intact")
+  when .err(e)
+    t.fail("ppm comment decode err: #{e}")
+  end
+
+  bad_p3 = "P3\n1 1\n255\n1 2 3"
+  t.assert(result.is_err(lib.decode_ppm(bad_p3.slice(0, bad_p3.len))), "reject non-P6 PPM")
+
+  # 16-bit PPM P6 decode
+  ppm16 = Array[U8].new()
+  h16 = "P6\n1 1\n65535\n"
+  j16: Usize = 0
+  while j16 < h16.len
+    ppm16.push(h16[j16])
+    j16 += 1
+  end
+  ppm16.push(0xFF)
+  ppm16.push(0xFF)
+  ppm16.push(0x80)
+  ppm16.push(0x00)
+  ppm16.push(0x00)
+  ppm16.push(0x00)
+  match lib.decode_ppm(ppm16.as_slice)
+  when .ok(img16)
+    p16 = img16.get_pixel(0, 0)
+    t.assert(p16 != nil and p16.r == 255 and p16.g >= 127 and p16.g <= 128 and p16.b == 0, "16-bit PPM scaled to RGBA8")
+  when .err(e)
+    t.fail("16-bit PPM err: #{e}")
+  end
+
+  # 8-bit PPM with maxval < 255: valid sample scales cleanly, out-of-range sample rejected
+  ppm_m15_ok = Array[U8].new()
+  hm15 = "P6\n1 1\n15\n"
+  k15: Usize = 0
+  while k15 < hm15.len
+    ppm_m15_ok.push(hm15[k15])
+    k15 += 1
+  end
+  ppm_m15_ok.push(15)
+  ppm_m15_ok.push(0)
+  ppm_m15_ok.push(5)
+  match lib.decode_ppm(ppm_m15_ok.as_slice)
+  when .ok(img15)
+    p15 = img15.get_pixel(0, 0)
+    t.assert(p15 != nil and p15 == image.rgba(255, 0, 85, 255), "8-bit maxval=15 scaled accurately")
+  when .err(e)
+    t.fail("8-bit maxval=15 valid err: #{e}")
+  end
+
+  ppm_m15_bad = Array[U8].new()
+  k15 = 0
+  while k15 < hm15.len
+    ppm_m15_bad.push(hm15[k15])
+    k15 += 1
+  end
+  ppm_m15_bad.push(16)
+  ppm_m15_bad.push(0)
+  ppm_m15_bad.push(0)
+  match lib.decode_ppm(ppm_m15_bad.as_slice)
+  when .ok(_)
+    t.fail("8-bit PPM sample > maxval must fail")
+  when .err(e)
+    t.assert_eq_str(e, "ppm sample exceeds maxval", "8-bit PPM sample > maxval error")
+  end
+
+  # 16-bit PPM with maxval = 1000: valid sample scales, > 1000 rejected
+  ppm16_ok = Array[U8].new()
+  h1000 = "P6\n1 1\n1000\n"
+  k16: Usize = 0
+  while k16 < h1000.len
+    ppm16_ok.push(h1000[k16])
+    k16 += 1
+  end
+  ppm16_ok.push(0x03)
+  ppm16_ok.push(0xE8)
+  ppm16_ok.push(0x01)
+  ppm16_ok.push(0xF4)
+  ppm16_ok.push(0x00)
+  ppm16_ok.push(0x00)
+  match lib.decode_ppm(ppm16_ok.as_slice)
+  when .ok(img1000)
+    p1000 = img1000.get_pixel(0, 0)
+    t.assert(p1000 != nil and p1000.r == 255 and p1000.g == 127 and p1000.b == 0, "16-bit maxval=1000 scaled accurately")
+  when .err(e)
+    t.fail("16-bit maxval=1000 valid err: #{e}")
+  end
+
+  ppm16_bad = Array[U8].new()
+  k16 = 0
+  while k16 < h1000.len
+    ppm16_bad.push(h1000[k16])
+    k16 += 1
+  end
+  ppm16_bad.push(0x00)
+  ppm16_bad.push(0x00)
+  ppm16_bad.push(0x03)
+  ppm16_bad.push(0xE9)
+  ppm16_bad.push(0x00)
+  ppm16_bad.push(0x00)
+  match lib.decode_ppm(ppm16_bad.as_slice)
+  when .ok(_)
+    t.fail("16-bit PPM sample > maxval must fail")
+  when .err(e)
+    t.assert_eq_str(e, "ppm sample exceeds maxval", "16-bit PPM sample > maxval error")
+  end
+end
+
+def test_qoi_roundtrip_all_ops_and_end_marker() -> Void
+  # Craft pixel sequence triggering:
+  # - OP_RUN (repeated identical pixels)
+  # - OP_DIFF (small delta dr=-1, dg=1, db=-2)
+  # - OP_LUMA (medium green delta +10, dr-dg=+3, db-dg=-4)
+  # - OP_RGB (large jump with alpha=255)
+  # - OP_RGBA (alpha change)
+  # - OP_INDEX (re-use previously seen color after intermediate pixels)
+  px = Array[U8].new()
+  # 0: (0,0,0,255) -> matches initial prev -> OP_RUN
+  # 1: (0,0,0,255) -> OP_RUN count 2
+  px.push(0)
+  px.push(0)
+  px.push(0)
+  px.push(255)
+  px.push(0)
+  px.push(0)
+  px.push(0)
+  px.push(255)
+  # 2: (255,1,254,255) -> dr=-1, dg=+1, db=-2 -> OP_DIFF
+  px.push(255)
+  px.push(1)
+  px.push(254)
+  px.push(255)
+  # 3: (12,11,4,255) -> dg=+10, dr=+13 (vr-vg=+3), db=+6 (vb-vg=-4) -> OP_LUMA
+  px.push(12)
+  px.push(11)
+  px.push(4)
+  px.push(255)
+  # 4: (200,150,90,255) -> OP_RGB
+  px.push(200)
+  px.push(150)
+  px.push(90)
+  px.push(255)
+  # 5: (200,150,90,120) -> OP_RGBA (alpha changed)
+  px.push(200)
+  px.push(150)
+  px.push(90)
+  px.push(120)
+  # 6: (10,20,30,120) -> OP_RGB
+  px.push(10)
+  px.push(20)
+  px.push(30)
+  px.push(120)
+  # 7: (255,1,254,255) -> seen at index #2 -> OP_INDEX
+  px.push(255)
+  px.push(1)
+  px.push(254)
+  px.push(255)
+  # 8..11: 4 more identical (255,1,254,255) -> OP_RUN
+  ri: I32 = 0
+  while ri < 4
+    px.push(255)
+    px.push(1)
+    px.push(254)
+    px.push(255)
+    ri += 1
+  end
+
+  r_src = lib.from_rgba(4, 3, px.as_slice)
+  t.assert(result.is_ok(r_src), "from_rgba 4x3 QOI test")
+  match r_src
+  when .ok(src)
+    enc_r = lib.encode_qoi(src)
+    t.assert(result.is_ok(enc_r), "encode_qoi ok")
+    match enc_r
+    when .ok(qbytes)
+      t.assert(qbytes.len >= 22, "qoi encoded length >= 22")
+      # Verify 8-byte end marker at tail
+      n = qbytes.len
+      t.assert(qbytes[n - 8] == 0 and qbytes[n - 2] == 0 and qbytes[n - 1] == 1, "qoi 8-byte end marker present")
+
+      # Verify each QOI op tag category appeared in stream
+      saw_run = false
+      saw_diff = false
+      saw_luma = false
+      saw_rgb = false
+      saw_rgba = false
+      saw_index = false
+      pi: Usize = 14
+      limit = n - 8
+      while pi < limit
+        b = qbytes[pi]
+        if b == 0xFE
+          saw_rgb = true
+          pi += 4
+        elsif b == 0xFF
+          saw_rgba = true
+          pi += 5
+        elsif (b & 0xC0) == 0x00
+          saw_index = true
+          pi += 1
+        elsif (b & 0xC0) == 0x40
+          saw_diff = true
+          pi += 1
+        elsif (b & 0xC0) == 0x80
+          saw_luma = true
+          pi += 2
+        else
+          saw_run = true
+          pi += 1
+        end
+      end
+      t.assert(saw_run, "QOI exercised OP_RUN")
+      t.assert(saw_diff, "QOI exercised OP_DIFF")
+      t.assert(saw_luma, "QOI exercised OP_LUMA")
+      t.assert(saw_rgb, "QOI exercised OP_RGB")
+      t.assert(saw_rgba, "QOI exercised OP_RGBA")
+      t.assert(saw_index, "QOI exercised OP_INDEX")
+
+      dec_r = lib.decode_qoi(qbytes.as_slice)
+      t.assert(result.is_ok(dec_r), "decode_qoi ok")
+      match dec_r
+      when .ok(dec)
+        t.assert(images_equal(src, dec), "QOI RGBA round-trip exact")
+      when .err(e)
+        t.fail("decode_qoi err: #{e}")
+      end
+
+      # Tamper end marker -> must reject
+      bad_q = Array[U8].new()
+      qi: Usize = 0
+      while qi < qbytes.len
+        bad_q.push(qbytes[qi])
+        qi += 1
+      end
+      bad_q[bad_q.len - 1] = 2
+      t.assert(result.is_err(lib.decode_qoi(bad_q.as_slice)), "reject tampered QOI end marker")
+
+      # 3-channel RGB QOI encode/decode round-trip
+      match lib.encode_qoi_rgb(src)
+      when .ok(qrgb)
+        match lib.decode_qoi(qrgb.as_slice)
+        when .ok(dec_rgb)
+          t.assert_eq(dec_rgb.width.to_i64, 4, "qoi rgb width")
+          t.assert_eq(dec_rgb.height.to_i64, 3, "qoi rgb height")
+          px5 = dec_rgb.get_pixel(1, 1)
+          t.assert(px5 != nil and px5 == image.rgba(200, 150, 90, 255), "qoi rgb sets alpha=255")
+        when .err(e)
+          t.fail("decode qoi rgb err: #{e}")
+        end
+      when .err(e)
+        t.fail("encode_qoi_rgb err: #{e}")
+      end
+    when .err(e)
+      t.fail("encode_qoi err: #{e}")
+    end
+  when .err(e)
+    t.fail("from_rgba err: #{e}")
+  end
+end
+
+def test_png_all_filters_color_types_and_crc_tamper() -> Void
+  # Build 7x5 RGBA test image with gradients + varying alpha channel
+  r_src = lib.new_image(7, 5)
+  t.assert(result.is_ok(r_src), "png src image")
+  match r_src
+  when .ok(src)
+    y: U32 = 0
+    while y < 5
+      x: U32 = 0
+      while x < 7
+        r = ((x * 37 + y * 13) & 255).to_u8
+        g = ((x * 19 + y * 47 + 50) & 255).to_u8
+        b = ((x * 73 + y * 29 + 111) & 255).to_u8
+        a = ((x * 31 + y * 41 + 20) & 255).to_u8
+        _ = src.set_pixel(x, y, r, g, b, a)
+        x += 1
+      end
+      y += 1
+    end
+
+    # Test adaptive + all 5 individual PNG scanline filter modes (0..4)
+    modes: StaticArray[I32, 6] = [-1, 0, 1, 2, 3, 4]
+    mi: Usize = 0
+    while mi < 6
+      fm = modes[mi]
+      enc_r = lib.encode_png_with_filter(src, fm)
+      t.assert(result.is_ok(enc_r), "encode_png filter #{fm}")
+      match enc_r
+      when .ok(pbytes)
+        dec_r = lib.decode_png(pbytes.as_slice)
+        t.assert(result.is_ok(dec_r), "decode_png filter #{fm}")
+        match dec_r
+        when .ok(dec)
+          t.assert(images_equal(src, dec), "PNG roundtrip filter #{fm} pixel-identical")
+        when .err(e)
+          t.fail("decode_png filter #{fm} err: #{e}")
+        end
+
+        if fm == 4
+          # Tamper byte inside IDAT chunk data -> CRC mismatch must fail
+          tampered_idat = Array[U8].new()
+          ti: Usize = 0
+          while ti < pbytes.len
+            tampered_idat.push(pbytes[ti])
+            ti += 1
+          end
+          tampered_idat[42] = tampered_idat[42] ^ 0x01
+          t.assert(result.is_err(lib.decode_png(tampered_idat.as_slice)), "reject tampered IDAT CRC")
+
+          # Tamper IHDR CRC byte
+          tampered_ihdr = Array[U8].new()
+          ti = 0
+          while ti < pbytes.len
+            tampered_ihdr.push(pbytes[ti])
+            ti += 1
+          end
+          tampered_ihdr[30] = tampered_ihdr[30] ^ 0x80
+          t.assert(result.is_err(lib.decode_png(tampered_ihdr.as_slice)), "reject tampered IHDR CRC")
+
+          # Tamper IEND CRC byte
+          tampered_iend = Array[U8].new()
+          ti = 0
+          while ti < pbytes.len
+            tampered_iend.push(pbytes[ti])
+            ti += 1
+          end
+          tampered_iend[tampered_iend.len - 1] = tampered_iend[tampered_iend.len - 1] ^ 0x01
+          t.assert(result.is_err(lib.decode_png(tampered_iend.as_slice)), "reject tampered IEND CRC")
+        end
+      when .err(e)
+        t.fail("encode_png filter #{fm} err: #{e}")
+      end
+      mi += 1
+    end
+  when .err(e)
+    t.fail("png new_image err: #{e}")
+  end
+
+  # Color type 0 (Grayscale) 2x1
+  empty_sl = "".slice(0, 0)
+  sl0: Array[U8] = [0, 42, 200]
+  png0 = build_raw_png(2, 1, 0, empty_sl, empty_sl, sl0.as_slice)
+  match lib.decode_png(png0.as_slice)
+  when .ok(img0)
+    p0 = img0.get_pixel(0, 0)
+    p1 = img0.get_pixel(1, 0)
+    t.assert(p0 != nil and p0 == image.rgba(42, 42, 42, 255), "PNG color type 0 px0")
+    t.assert(p1 != nil and p1 == image.rgba(200, 200, 200, 255), "PNG color type 0 px1")
+  when .err(e)
+    t.fail("PNG color type 0 err: #{e}")
+  end
+
+  # Color type 2 (RGB) 2x1
+  sl2: Array[U8] = [0, 10, 20, 30, 40, 50, 60]
+  png2 = build_raw_png(2, 1, 2, empty_sl, empty_sl, sl2.as_slice)
+  match lib.decode_png(png2.as_slice)
+  when .ok(img2)
+    p0 = img2.get_pixel(0, 0)
+    p1 = img2.get_pixel(1, 0)
+    t.assert(p0 != nil and p0 == image.rgba(10, 20, 30, 255), "PNG color type 2 px0")
+    t.assert(p1 != nil and p1 == image.rgba(40, 50, 60, 255), "PNG color type 2 px1")
+  when .err(e)
+    t.fail("PNG color type 2 err: #{e}")
+  end
+
+  # Color type 3 (Indexed PLTE + tRNS) 2x1
+  plte: Array[U8] = [255, 0, 0, 0, 128, 255]
+  trns: Array[U8] = [100, 220]
+  sl3: Array[U8] = [0, 0, 1]
+  png3 = build_raw_png(2, 1, 3, plte.as_slice, trns.as_slice, sl3.as_slice)
+  match lib.decode_png(png3.as_slice)
+  when .ok(img3)
+    p0 = img3.get_pixel(0, 0)
+    p1 = img3.get_pixel(1, 0)
+    t.assert(p0 != nil and p0 == image.rgba(255, 0, 0, 100), "PNG color type 3 px0")
+    t.assert(p1 != nil and p1 == image.rgba(0, 128, 255, 220), "PNG color type 3 px1")
+  when .err(e)
+    t.fail("PNG color type 3 err: #{e}")
+  end
+
+  # Color type 4 (Grayscale + Alpha) 2x1
+  sl4: Array[U8] = [0, 77, 11, 222, 99]
+  png4 = build_raw_png(2, 1, 4, empty_sl, empty_sl, sl4.as_slice)
+  match lib.decode_png(png4.as_slice)
+  when .ok(img4)
+    p0 = img4.get_pixel(0, 0)
+    p1 = img4.get_pixel(1, 0)
+    t.assert(p0 != nil and p0 == image.rgba(77, 77, 77, 11), "PNG color type 4 px0")
+    t.assert(p1 != nil and p1 == image.rgba(222, 222, 222, 99), "PNG color type 4 px1")
+  when .err(e)
+    t.fail("PNG color type 4 err: #{e}")
+  end
+
+  # Multi-IDAT split PNG & zlib Adler-32 mismatch rejection
+  zsplit = png.zlib_compress(sl2.as_slice)
+  mid_z = zsplit.len / 2
+  mpng = Array[U8].new()
+  mpng.push(137)
+  mpng.push(80)
+  mpng.push(78)
+  mpng.push(71)
+  mpng.push(13)
+  mpng.push(10)
+  mpng.push(26)
+  mpng.push(10)
+  mihdr = StaticArray[U8, 13].zero()
+  binary.put_u32_be(mihdr.as_slice, 0, 2)
+  binary.put_u32_be(mihdr.as_slice, 4, 1)
+  mihdr[8] = 8
+  mihdr[9] = 2
+  png.append_png_chunk(mpng, 'I', 'H', 'D', 'R', mihdr.as_slice)
+  png.append_png_chunk(mpng, 'I', 'D', 'A', 'T', zsplit.as_slice.slice(0, mid_z))
+  png.append_png_chunk(mpng, 'I', 'D', 'A', 'T', zsplit.as_slice.slice(mid_z, zsplit.len))
+  png.append_png_chunk(mpng, 'I', 'E', 'N', 'D', empty_sl)
+  match lib.decode_png(mpng.as_slice)
+  when .ok(mimg)
+    mp0 = mimg.get_pixel(0, 0)
+    mp1 = mimg.get_pixel(1, 0)
+    t.assert(mp0 != nil and mp0 == image.rgba(10, 20, 30, 255), "multi-IDAT px0")
+    t.assert(mp1 != nil and mp1 == image.rgba(40, 50, 60, 255), "multi-IDAT px1")
+  when .err(e)
+    t.fail("multi-IDAT err: #{e}")
+  end
+
+  # Corrupt Adler-32 inside valid PNG chunk CRC
+  bad_z = Array[U8].new()
+  zi2: Usize = 0
+  while zi2 < zsplit.len
+    bad_z.push(zsplit[zi2])
+    zi2 += 1
+  end
+  bad_z[bad_z.len - 1] = bad_z[bad_z.len - 1] ^ 0xFF
+  bad_adler_png = Array[U8].new()
+  bad_adler_png.push(137)
+  bad_adler_png.push(80)
+  bad_adler_png.push(78)
+  bad_adler_png.push(71)
+  bad_adler_png.push(13)
+  bad_adler_png.push(10)
+  bad_adler_png.push(26)
+  bad_adler_png.push(10)
+  png.append_png_chunk(bad_adler_png, 'I', 'H', 'D', 'R', mihdr.as_slice)
+  png.append_png_chunk(bad_adler_png, 'I', 'D', 'A', 'T', bad_z.as_slice)
+  png.append_png_chunk(bad_adler_png, 'I', 'E', 'N', 'D', empty_sl)
+  t.assert(result.is_err(lib.decode_png(bad_adler_png.as_slice)), "reject PNG Adler-32 checksum mismatch")
+end

@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Tests for hl_datetime calendar math, leap centuries, Unix ms, offsets, RFC 3339, and HTTP-date.
+
+import "std/test" as t
+import "std/result" as result
+import "lib" as dt
+
+@[nogc]
+def nogc_datetime_check() -> Bool
+  epoch = dt.from_unix_ms(0, 0)
+  if epoch.year != 1970 or epoch.month != 1 or epoch.day != 1
+    return false
+  end
+  if dt.to_unix_ms(epoch) != 0
+    return false
+  end
+  shifted = dt.add_days(dt.add_seconds(epoch, 3661), 2)
+  d = dt.diff(shifted, epoch)
+  d.as_seconds() == 2 * 86400 + 3661
+end
+
+def test_epoch_and_negative_dates() -> Void
+  t.assert(nogc_datetime_check(), "@[nogc] datetime arithmetic")
+
+  epoch = dt.from_unix_ms(0, 0)
+  t.assert_eq_i64(epoch.year.to_i64, 1970, "epoch year")
+  t.assert_eq_i64(epoch.month.to_i64, 1, "epoch month")
+  t.assert_eq_i64(epoch.day.to_i64, 1, "epoch day")
+  t.assert_eq_i64(epoch.hour.to_i64, 0, "epoch hour")
+  t.assert_eq_i64(epoch.minute.to_i64, 0, "epoch minute")
+  t.assert_eq_i64(epoch.second.to_i64, 0, "epoch second")
+  t.assert_eq_i64(epoch.ms.to_i64, 0, "epoch ms")
+  t.assert_eq_i64(dt.weekday(epoch.date()).to_i32.to_i64, 4, "1970-01-01 is Thursday (4)")
+  t.assert_eq_i64(dt.to_unix_ms(epoch), 0, "epoch to_unix_ms == 0")
+
+  # -1 ms -> 1969-12-31T23:59:59.999Z
+  neg1 = dt.from_unix_ms(-1, 0)
+  t.assert_eq_i64(neg1.year.to_i64, 1969, "-1ms year 1969")
+  t.assert_eq_i64(neg1.month.to_i64, 12, "-1ms month 12")
+  t.assert_eq_i64(neg1.day.to_i64, 31, "-1ms day 31")
+  t.assert_eq_i64(neg1.hour.to_i64, 23, "-1ms hour 23")
+  t.assert_eq_i64(neg1.minute.to_i64, 59, "-1ms min 59")
+  t.assert_eq_i64(neg1.second.to_i64, 59, "-1ms sec 59")
+  t.assert_eq_i64(neg1.ms.to_i64, 999, "-1ms ms 999")
+  t.assert_eq_i64(dt.to_unix_ms(neg1), -1, "-1ms roundtrip")
+  t.assert_eq_i64(dt.weekday(neg1.date()).to_i32.to_i64, 3, "1969-12-31 is Wednesday (3)")
+
+  # 1900-02-28 -> +1 day is 1900-03-01 (1900 was not leap year)
+  match dt.make_datetime(1900, 2, 28, 12, 0, 0)
+  when .ok(d1900)
+    next_d = dt.add_days(d1900, 1)
+    t.assert_eq_i64(next_d.year.to_i64, 1900, "1900-02-28 + 1d year")
+    t.assert_eq_i64(next_d.month.to_i64, 3, "1900-02-28 + 1d month 3")
+    t.assert_eq_i64(next_d.day.to_i64, 1, "1900-02-28 + 1d day 1")
+    t.assert_eq_i64(dt.to_unix_ms(dt.from_unix_ms(dt.to_unix_ms(d1900), 0)), dt.to_unix_ms(d1900), "1900 unix ms roundtrip")
+    t.assert_eq_str(dt.format_rfc3339(d1900), "1900-02-28T12:00:00Z", "1900-02-28 format")
+  when .err(e)
+    t.fail("1900-02-28 failed: #{e}")
+  end
+end
+
+def test_leap_centuries_and_calendar_helpers() -> Void
+  t.assert(!dt.is_leap_year(1900), "1900 not leap")
+  t.assert(dt.is_leap_year(2000), "2000 leap")
+  t.assert(!dt.is_leap_year(2100), "2100 not leap")
+  t.assert(dt.is_leap_year(2024), "2024 leap")
+  t.assert(!dt.is_leap_year(2025), "2025 not leap")
+
+  t.assert_eq_i64(dt.days_in_month(2000, 2).to_i64, 29, "2000-02 has 29 days")
+  t.assert_eq_i64(dt.days_in_month(1900, 2).to_i64, 28, "1900-02 has 28 days")
+  t.assert_eq_i64(dt.days_in_month(2100, 2).to_i64, 28, "2100-02 has 28 days")
+  t.assert_eq_i64(dt.days_in_month(2025, 4).to_i64, 30, "Apr has 30 days")
+  t.assert_eq_i64(dt.days_in_month(2025, 13).to_i64, 0, "month 13 invalid")
+
+  t.assert(result.is_ok(dt.make_date(2000, 2, 29)), "2000-02-29 valid")
+  t.assert(result.is_err(dt.make_date(1900, 2, 29)), "1900-02-29 rejected")
+  t.assert(result.is_err(dt.make_date(2100, 2, 29)), "2100-02-29 rejected")
+  t.assert(result.is_err(dt.make_date(2025, 2, 29)), "2025-02-29 rejected")
+  t.assert(result.is_err(dt.make_date(2025, 4, 31)), "2025-04-31 rejected")
+
+  # day_of_year & iso_week
+  t.assert_eq_i64(dt.day_of_year(Date.new(2020, 12, 31)).to_i64, 366, "2020-12-31 doy 366")
+  t.assert_eq_i64(dt.day_of_year(Date.new(2021, 12, 31)).to_i64, 365, "2021-12-31 doy 365")
+
+  iw1 = dt.iso_week(Date.new(2020, 12, 31))
+  t.assert(iw1 == IsoWeek.new(2020, 53), "2020-12-31 is 2020-W53")
+  iw2 = dt.iso_week(Date.new(2021, 1, 1))
+  t.assert(iw2 == IsoWeek.new(2020, 53), "2021-01-01 is 2020-W53")
+  iw3 = dt.iso_week(Date.new(2019, 12, 30))
+  t.assert(iw3 == IsoWeek.new(2020, 1), "2019-12-30 is 2020-W01")
+  iw4 = dt.iso_week(Date.new(2024, 1, 1))
+  t.assert(iw4 == IsoWeek.new(2024, 1), "2024-01-01 is 2024-W01")
+  t.assert_eq_i64(dt.weekday(Date.new(1994, 11, 6)).to_i32.to_i64, 0, "1994-11-06 is Sunday (0)")
+end
+
+def test_offsets_dst_agnostic_roundtrips_and_rfc3339() -> Void
+  # +05:30 = +19800s, -06:00 = -21600s
+  s_ist = "2026-03-15T14:30:45.125+05:30"
+  match dt.parse_rfc3339(s_ist)
+  when .ok(t_ist)
+    t.assert_eq_i64(t_ist.offset_sec.to_i64, 19800, "+05:30 offset_sec")
+    t.assert_eq_i64(t_ist.ms.to_i64, 125, ".125 ms")
+    t.assert_eq_str(dt.format_rfc3339(t_ist), s_ist, "format_rfc3339 +05:30 roundtrip")
+
+    utc = dt.to_utc(t_ist)
+    t.assert_eq_i64(utc.hour.to_i64, 9, "14:30+05:30 -> 09:00Z hour")
+    t.assert_eq_i64(utc.minute.to_i64, 0, "14:30+05:30 -> 09:00Z min")
+    t.assert_eq_i64(utc.offset_sec.to_i64, 0, "utc offset_sec 0")
+    t.assert_eq_i64(dt.to_unix_ms(utc), dt.to_unix_ms(t_ist), "UTC and +05:30 share unix ms")
+
+    cst = dt.with_offset(utc, -21600)
+    t.assert_eq_str(dt.format_rfc3339(cst), "2026-03-15T03:00:45.125-06:00", "with_offset -06:00")
+    t.assert_eq_i64(dt.to_unix_ms(cst), dt.to_unix_ms(t_ist), "-06:00 shares unix ms")
+
+    # DST-agnostic day addition across spring-forward date keeps wall clock & offset
+    next_day = dt.add_days(cst, 1)
+    t.assert_eq_str(dt.format_rfc3339(next_day), "2026-03-16T03:00:45.125-06:00", "add_days preserves fixed offset")
+    t.assert_eq_i64(dt.diff(next_day, cst).as_ms(), 86400000, "diff is exact 86400s")
+  when .err(e)
+    t.fail("parse +05:30 failed: #{e}")
+  end
+
+  # Epoch +05:30 and -06:00 unix_ms roundtrips
+  t_epoch_ist = dt.from_unix_ms(0, 19800)
+  t.assert_eq_str(dt.format_rfc3339(t_epoch_ist), "1970-01-01T05:30:00+05:30", "epoch at +05:30")
+  t.assert_eq_i64(dt.to_unix_ms(t_epoch_ist), 0, "epoch +05:30 to_unix_ms")
+
+  t_epoch_cst = dt.from_unix_ms(0, -21600)
+  t.assert_eq_str(dt.format_rfc3339(t_epoch_cst), "1969-12-31T18:00:00-06:00", "epoch at -06:00")
+  t.assert_eq_i64(dt.to_unix_ms(t_epoch_cst), 0, "epoch -06:00 to_unix_ms")
+
+  # Fractional seconds variants & lowercase t/z
+  match dt.parse_rfc3339("2024-02-29t23:59:59.5z")
+  when .ok(f1)
+    t.assert_eq_i64(f1.ms.to_i64, 500, ".5 -> 500 ms")
+    t.assert_eq_str(dt.format_rfc3339(f1), "2024-02-29T23:59:59.500Z", "format .500Z")
+  when .err(e)
+    t.fail("parse .5z failed: #{e}")
+  end
+
+  match dt.parse_rfc3339("2025-07-04T01:02:03.123456789-00:00")
+  when .ok(f2)
+    t.assert_eq_i64(f2.ms.to_i64, 123, "sub-ms truncated to 123ms")
+    t.assert_eq_i64(f2.offset_sec.to_i64, 0, "-00:00 offset_sec == 0")
+  when .err(e)
+    t.fail("parse .123456789-00:00 failed: #{e}")
+  end
+
+  # Extreme boundary dates roundtrip
+  match dt.parse_rfc3339("0001-01-01T00:00:00Z")
+  when .ok(min_d)
+    t.assert_eq_str(dt.format_rfc3339(min_d), "0001-01-01T00:00:00Z", "0001-01-01 format")
+    t.assert_eq_i64(dt.to_unix_ms(dt.from_unix_ms(dt.to_unix_ms(min_d), 0)), dt.to_unix_ms(min_d), "0001-01-01 unix ms roundtrip")
+  when .err(e)
+    t.fail("0001-01-01 failed: #{e}")
+  end
+  t.assert(result.is_ok(dt.parse_rfc3339("2400-02-29T12:00:00Z")), "2400-02-29 leap century accepted")
+
+  # Reject invalid RFC 3339 inputs
+  t.assert(result.is_err(dt.parse_rfc3339("2000-02-29T00:00:00Z")) == false, "2000-02-29 accepted")
+  t.assert(result.is_err(dt.parse_rfc3339("1900-02-29T00:00:00Z")), "1900-02-29 RFC3339 rejected")
+  t.assert(result.is_err(dt.parse_rfc3339("2100-02-29T00:00:00Z")), "2100-02-29 RFC3339 rejected")
+  t.assert(result.is_err(dt.parse_rfc3339("2025-01-01T00:00:00.Z")), "empty fraction rejected")
+  t.assert(result.is_err(dt.parse_rfc3339("2025-01-01T00:00:00")), "missing TZ rejected")
+  t.assert(result.is_err(dt.parse_rfc3339("2025-01-01T24:00:00Z")), "hour 24 rejected")
+  t.assert(result.is_err(dt.parse_rfc3339("2025-01-01T00:00:00+24:00")), "offset +24:00 rejected")
+  t.assert(result.is_err(dt.parse_rfc3339("2025-01-01T00:00:00Zextra")), "trailing chars rejected")
+end
+
+def test_http_date_formatting() -> Void
+  match dt.parse_rfc3339("1994-11-06T08:49:37Z")
+  when .ok(d1)
+    t.assert_eq_str(dt.format_http_date(d1), "Sun, 06 Nov 1994 08:49:37 GMT", "RFC 9110 HTTP-date")
+  when .err(e)
+    t.fail("parse 1994-11-06 failed: #{e}")
+  end
+
+  match dt.parse_rfc3339("1994-11-06T14:19:37+05:30")
+  when .ok(d2)
+    t.assert_eq_str(dt.format_http_date(d2), "Sun, 06 Nov 1994 08:49:37 GMT", "HTTP-date converts offset to GMT")
+  when .err(e)
+    t.fail("parse offset HTTP-date failed: #{e}")
+  end
+
+  t.assert_eq_str(dt.format_http_date(dt.from_unix_ms(0, 0)), "Thu, 01 Jan 1970 00:00:00 GMT", "epoch HTTP-date")
+  t.assert(dt.to_unix_ms(dt.now_utc()) > 1700000000000, "now_utc returns valid modern unix ms")
+end
