@@ -26,10 +26,12 @@ const x11_ev_key_release: I32 = 3
 const x11_ev_button_press: I32 = 4
 const x11_ev_button_release: I32 = 5
 const x11_ev_motion_notify: I32 = 6
+const x11_ev_enter_notify: I32 = 7
+const x11_ev_leave_notify: I32 = 8
 const x11_ev_expose: I32 = 12
 const x11_ev_configure_notify: I32 = 22
 const x11_ev_client_message: I32 = 33
-const x11_event_mask: I64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x20000
+const x11_event_mask: I64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x8000 | 0x20000
 
 @[repr(C)]
 struct X11Pollfd
@@ -41,6 +43,7 @@ end
 struct X11Window
   connected: Bool
   closed: Bool
+  fullscreen: Bool
   needs_redraw: Bool
   dl_handle: Ptr[U8]?
   display: Ptr[U8]?
@@ -48,8 +51,11 @@ struct X11Window
   gc: Ptr[U8]?
   ximage: Ptr[U8]?
   pixels: Ptr[U8]?
+  root_id: U64
   win_id: U64
   wm_delete_atom: U64
+  net_wm_state_atom: U64
+  net_wm_state_fs_atom: U64
   depth: I32
   conn_fd: I32
   width: I32
@@ -84,6 +90,8 @@ struct X11Window
   fn_define_cursor: Ptr[U8]?
   fn_free_cursor: Ptr[U8]?
   fn_xfree: Ptr[U8]?
+  fn_change_property: Ptr[U8]?
+  fn_send_event: Ptr[U8]?
 
   input: WinInput
 end
@@ -111,6 +119,18 @@ end
 def x11_read_u64(buf: Ptr[U8], off: Usize) -> U64
   p = bitcast[Ptr[U64]](&buf[off])
   p.*
+end
+
+@[nogc]
+def x11_write_u64(buf: Ptr[U8], off: Usize, val: U64) -> Void
+  p = bitcast[Ptr[U64]](&buf[off])
+  p.* = val
+end
+
+@[nogc]
+def x11_write_i32(buf: Ptr[U8], off: Usize, val: I32) -> Void
+  p = bitcast[Ptr[I32]](&buf[off])
+  p.* = val
 end
 
 @[nogc]
@@ -204,7 +224,44 @@ def x11_set_cursor(w: Ptr[X11Window], shape: CursorShape) -> Void
 end
 
 @[nogc]
-def x11_window_open(w: Ptr[X11Window], title: Ptr[U8], width: I32, height: I32) -> Bool
+def x11_window_set_fullscreen(w: Ptr[X11Window], enable: Bool) -> Void
+  if !w.connected or w.display == nil or w.win_id == 0 or w.root_id == 0 or \
+     w.net_wm_state_atom == 0 or w.net_wm_state_fs_atom == 0 or w.fn_send_event == nil
+    return
+  end
+  dpy_opt = w.display
+  se_opt = w.fn_send_event
+  fl_opt = w.fn_flush
+  if dpy_opt == nil or se_opt == nil or fl_opt == nil
+    return
+  end
+  dpy: Ptr[U8] = dpy_opt
+  send_ev = bitcast[@[nogc] Fn(Ptr[U8], U64, I32, I64, Ptr[U8]) -> I32](se_opt)
+  flush = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](fl_opt)
+  ev = StaticArray[U8, 192].zero()
+  # XClientMessageEvent on Linux x86_64: type=0, send_event=16, display=24, window=32, message_type=40, format=48, data.l=56
+  x11_write_i32(&ev[0], 0, x11_ev_client_message)
+  x11_write_i32(&ev[0], 16, 1)
+  x11_write_u64(&ev[0], 24, bitcast[U64](dpy))
+  x11_write_u64(&ev[0], 32, w.win_id)
+  x11_write_u64(&ev[0], 40, w.net_wm_state_atom)
+  x11_write_i32(&ev[0], 48, 32)
+  action: U64 = 0
+  if enable
+    action = 1
+  end
+  x11_write_u64(&ev[0], 56, action)
+  x11_write_u64(&ev[0], 64, w.net_wm_state_fs_atom)
+  x11_write_u64(&ev[0], 72, 0)
+  x11_write_u64(&ev[0], 80, 1)
+  _ = send_ev(dpy, w.root_id, 0, 0x180000, &ev[0])
+  _ = flush(dpy)
+  w.fullscreen = enable
+  w.needs_redraw = true
+end
+
+@[nogc]
+def x11_window_open_mode(w: Ptr[X11Window], title: Ptr[U8], width: I32, height: I32, fullscreen: Bool) -> Bool
   w.* = x11_window_empty()
   disp_env = x11_getenv("DISPLAY")
   if disp_env == nil
@@ -249,6 +306,8 @@ def x11_window_open(w: Ptr[X11Window], title: Ptr[U8], width: I32, height: I32) 
   w.fn_define_cursor = x11_dlsym(dl, "XDefineCursor")
   w.fn_free_cursor = x11_dlsym(dl, "XFreeCursor")
   w.fn_xfree = x11_dlsym(dl, "XFree")
+  w.fn_change_property = x11_dlsym(dl, "XChangeProperty")
+  w.fn_send_event = x11_dlsym(dl, "XSendEvent")
 
   if w.fn_open_display == nil or w.fn_close_display == nil or w.fn_default_screen == nil or \
      w.fn_root_window == nil or w.fn_default_visual == nil or w.fn_default_depth == nil or \
@@ -282,6 +341,7 @@ def x11_window_open(w: Ptr[X11Window], title: Ptr[U8], width: I32, height: I32) 
 
   scr = def_scr(dpy)
   root = root_win(dpy, scr)
+  w.root_id = root
   w.visual = def_vis(dpy, scr)
   w.depth = def_dep(dpy, scr)
   if w.visual == nil or w.depth < 24
@@ -310,6 +370,17 @@ def x11_window_open(w: Ptr[X11Window], title: Ptr[U8], width: I32, height: I32) 
     atom = intern(dpy, "WM_DELETE_WINDOW", 0)
     w.wm_delete_atom = atom
     _ = set_proto(dpy, wid, &atom, 1)
+    w.net_wm_state_atom = intern(dpy, "_NET_WM_STATE", 0)
+    w.net_wm_state_fs_atom = intern(dpy, "_NET_WM_STATE_FULLSCREEN", 0)
+    if fullscreen and w.net_wm_state_atom != 0 and w.net_wm_state_fs_atom != 0 and w.fn_change_property != nil
+      cp_opt = w.fn_change_property
+      if cp_opt != nil
+        chg_prop = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, I32, I32, Ptr[U8], I32) -> I32](cp_opt)
+        fs_atom = w.net_wm_state_fs_atom
+        _ = chg_prop(dpy, wid, w.net_wm_state_atom, 4, 32, 0, bitcast[Ptr[U8]](&fs_atom), 1)
+        w.fullscreen = true
+      end
+    end
   end
 
   _ = sel_inp(dpy, wid, x11_event_mask)
@@ -334,8 +405,16 @@ def x11_window_open(w: Ptr[X11Window], title: Ptr[U8], width: I32, height: I32) 
   _ = map_win(dpy, wid)
   _ = flush(dpy)
   w.connected = true
+  if fullscreen
+    x11_window_set_fullscreen(w, true)
+  end
   w.needs_redraw = true
   true
+end
+
+@[nogc]
+def x11_window_open(w: Ptr[X11Window], title: Ptr[U8], width: I32, height: I32) -> Bool
+  x11_window_open_mode(w, title, width, height, false)
 end
 
 @[nogc]
@@ -377,6 +456,13 @@ def x11_begin_frame_input(w: Ptr[X11Window]) -> Void
 end
 
 @[nogc]
+def x11_update_mods(inp: Ptr[WinInput], state: U32) -> Void
+  inp.shift_down = (state & 1) != 0
+  inp.ctrl_down = (state & 4) != 0
+  inp.alt_down = (state & 8) != 0
+end
+
+@[nogc]
 def x11_pump_events(w: Ptr[X11Window], timeout_ms: I32) -> Bool
   if !w.connected
     return false
@@ -400,33 +486,40 @@ def x11_pump_events(w: Ptr[X11Window], timeout_ms: I32) -> Bool
   while pending(dpy) > 0
     _ = next_ev(dpy, &ev[0])
     etype = x11_read_i32(&ev[0], 0)
-    if etype == x11_ev_motion_notify
-      w.input.mouse_x = x11_read_i32(&ev[0], 64)
-      w.input.mouse_y = x11_read_i32(&ev[0], 68)
+    if etype == x11_ev_enter_notify
+      win_input_enter(&w.input, x11_read_i32(&ev[0], 64), x11_read_i32(&ev[0], 68))
+      x11_update_mods(&w.input, x11_read_u32(&ev[0], 96))
       w.needs_redraw = true
-    elsif etype == x11_ev_button_press
-      w.input.mouse_x = x11_read_i32(&ev[0], 64)
-      w.input.mouse_y = x11_read_i32(&ev[0], 68)
+    elsif etype == x11_ev_leave_notify
+      win_input_leave(&w.input)
+      w.needs_redraw = true
+    elsif etype == x11_ev_motion_notify
+      win_input_set_pos(&w.input, x11_read_i32(&ev[0], 64), x11_read_i32(&ev[0], 68))
+      x11_update_mods(&w.input, x11_read_u32(&ev[0], 80))
+      w.needs_redraw = true
+    elsif etype == x11_ev_button_press or etype == x11_ev_button_release
+      down = etype == x11_ev_button_press
+      win_input_set_pos(&w.input, x11_read_i32(&ev[0], 64), x11_read_i32(&ev[0], 68))
+      x11_update_mods(&w.input, x11_read_u32(&ev[0], 80))
       btn = x11_read_u32(&ev[0], 84)
       if btn == 1
-        w.input.mouse_down = true
-        w.input.mouse_pressed = true
-      elsif btn == 4
+        win_input_set_button(&w.input, MouseButton.left, down)
+      elsif btn == 2
+        win_input_set_button(&w.input, MouseButton.middle, down)
+      elsif btn == 3
+        win_input_set_button(&w.input, MouseButton.right, down)
+      elsif down and btn == 4
         w.input.scroll_y = w.input.scroll_y - 1
-      elsif btn == 5
+      elsif down and btn == 5
         w.input.scroll_y = w.input.scroll_y + 1
-      end
-      w.needs_redraw = true
-    elsif etype == x11_ev_button_release
-      w.input.mouse_x = x11_read_i32(&ev[0], 64)
-      w.input.mouse_y = x11_read_i32(&ev[0], 68)
-      btn = x11_read_u32(&ev[0], 84)
-      if btn == 1
-        w.input.mouse_down = false
-        w.input.mouse_released = true
+      elsif down and btn == 6
+        w.input.scroll_x = w.input.scroll_x - 1
+      elsif down and btn == 7
+        w.input.scroll_x = w.input.scroll_x + 1
       end
       w.needs_redraw = true
     elsif etype == x11_ev_key_press
+      x11_update_mods(&w.input, x11_read_u32(&ev[0], 80))
       ls_opt = w.fn_lookup_string
       if ls_opt != nil
         lookup = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I32, Ptr[U64]?, Ptr[U8]?) -> I32](ls_opt)
@@ -441,6 +534,8 @@ def x11_pump_events(w: Ptr[X11Window], timeout_ms: I32) -> Bool
           w.input.tab_pressed = true
         elsif ksym == 0xFF0D
           w.input.enter_pressed = true
+        elsif ksym == 0xFFC8
+          w.input.f11_pressed = true
         elsif kn > 0
           ki: I32 = 0
           while ki < kn
@@ -450,6 +545,8 @@ def x11_pump_events(w: Ptr[X11Window], timeout_ms: I32) -> Bool
         end
         w.needs_redraw = true
       end
+    elsif etype == x11_ev_key_release
+      x11_update_mods(&w.input, x11_read_u32(&ev[0], 80))
     elsif etype == x11_ev_expose
       w.needs_redraw = true
     elsif etype == x11_ev_configure_notify

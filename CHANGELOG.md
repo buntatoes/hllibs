@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+### Libraries Updated
+- `hlwin`: Added `MouseButton` (left, right, middle) down/pressed/released tracking, `mouse_dx`/`mouse_dy` motion deltas, horizontal `scroll_x`, pointer focus (`mouse_inside`), `ctrl_down`/`alt_down` modifiers, `f11_pressed`, `wl_display.error` decoding, sequential `wp_fractional_scale_manager_v1` ID allocation, and cross-compositor fullscreen APIs (`window_open_mode`, `window_set_fullscreen`, `window_is_fullscreen` for Wayland and X11 `_NET_WM_STATE_FULLSCREEN`) (`src/events.hln`, `src/wayland.hln`, `src/x11.hln`, `src/window.hln`, `tests/hlwin_test.hln`, `man/man3/hlwin.3`).
+
 ## 0.2.0
 
 ### New Packages

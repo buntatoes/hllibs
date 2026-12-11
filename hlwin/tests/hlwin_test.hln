@@ -306,3 +306,153 @@ def test_wayland_error_paths_no_fd_or_shm_leak() -> Void
     t.assert_eq(next_unused_fd(), fd_before_open, "zero fd leak after oversized title refusal")
   end
 end
+
+def test_mouse_buttons_motion_scroll_and_wayland_dispatch() -> Void
+  inp = win_input_empty()
+  win_input_enter(&inp, 100, 200)
+  t.assert(inp.mouse_inside, "enter sets mouse_inside")
+  t.assert_eq(inp.mouse_x, 100, "enter mouse_x")
+  t.assert_eq(inp.mouse_y, 200, "enter mouse_y")
+  t.assert_eq(inp.mouse_dx, 0, "enter does not spike mouse_dx")
+
+  win_input_set_pos(&inp, 112, 195)
+  t.assert_eq(inp.mouse_dx, 12, "motion delta x")
+  t.assert_eq(inp.mouse_dy, -5, "motion delta y")
+
+  win_input_set_button(&inp, MouseButton.right, true)
+  t.assert(inp.right_down and inp.right_pressed, "right press state")
+  t.assert(win_input_button_down(&inp, MouseButton.right), "button_down right")
+  t.assert(win_input_button_pressed(&inp, MouseButton.right), "button_pressed right")
+
+  win_input_set_button(&inp, MouseButton.middle, true)
+  t.assert(inp.middle_down and inp.middle_pressed, "middle press state")
+
+  win_input_clear_edges(&inp)
+  t.assert(inp.right_down and !inp.right_pressed, "right held without stale edge")
+  t.assert(inp.middle_down and !inp.middle_pressed, "middle held without stale edge")
+  t.assert_eq(inp.mouse_dx, 0, "cleared mouse_dx")
+  t.assert_eq(inp.mouse_dy, 0, "cleared mouse_dy")
+
+  win_input_set_button(&inp, MouseButton.right, false)
+  t.assert(!inp.right_down and win_input_button_released(&inp, MouseButton.right), "right release state")
+
+  # Wire-protocol Wayland pointer + keyboard modifier dispatch
+  w = wl_window_empty()
+  w.pointer_id = 11
+  w.keyboard_id = 12
+  pl = StaticArray[U8, 16].zero()
+
+  # wl_pointer.enter (opcode 0): serial=1, surf=2, x=40<<8, y=55<<8
+  wl_put_u32(&pl[0], 0, 1)
+  wl_put_u32(&pl[0], 4, 2)
+  wl_put_u32(&pl[0], 8, 40 << 8)
+  wl_put_u32(&pl[0], 12, 55 << 8)
+  wl_handle_event(&w, 11, 0, &pl[0], 16)
+  t.assert(w.input.mouse_inside and w.input.mouse_x == 40 and w.input.mouse_y == 55, "wl enter pos")
+
+  # wl_pointer.button (opcode 3): BTN_RIGHT (0x111) pressed
+  wl_put_u32(&pl[0], 8, 0x111)
+  wl_put_u32(&pl[0], 12, 1)
+  wl_handle_event(&w, 11, 3, &pl[0], 16)
+  t.assert(w.input.right_down and w.input.right_pressed, "wl right click")
+
+  # wl_pointer.button (opcode 3): BTN_MIDDLE (0x112) pressed
+  wl_put_u32(&pl[0], 8, 0x112)
+  wl_put_u32(&pl[0], 12, 1)
+  wl_handle_event(&w, 11, 3, &pl[0], 16)
+  t.assert(w.input.middle_down and w.input.middle_pressed, "wl middle click")
+
+  # wl_pointer.axis (opcode 4): horizontal axis=1
+  wl_put_u32(&pl[0], 4, 1)
+  wl_put_u32(&pl[0], 8, bitcast[U32]((-512).to_i32))
+  wl_handle_event(&w, 11, 4, &pl[0], 12)
+  t.assert_eq(w.input.scroll_x, -1, "wl horizontal scroll")
+
+  # wl_keyboard.modifiers (opcode 4): Shift (1) + Ctrl (4) + Alt (8) = 13
+  wl_put_u32(&pl[0], 4, 13)
+  wl_handle_event(&w, 12, 4, &pl[0], 16)
+  t.assert(w.input.shift_down and w.input.ctrl_down and w.input.alt_down, "wl mods")
+
+  # wl_pointer.leave (opcode 1)
+  wl_handle_event(&w, 11, 1, &pl[0], 8)
+  t.assert(!w.input.mouse_inside, "wl leave clears mouse_inside")
+
+  # KEY_F11 (evdev 87) press triggers f11_pressed edge
+  fpl = StaticArray[U8, 16].zero()
+  wl_put_u32(&fpl[0], 8, 87)
+  wl_put_u32(&fpl[0], 12, 1)
+  wl_handle_event(&w, 12, 3, &fpl[0], 16)
+  t.assert(w.input.f11_pressed, "wl KEY_F11 sets f11_pressed")
+  win_input_clear_edges(&w.input)
+  t.assert(!w.input.f11_pressed, "clear_edges resets f11_pressed")
+end
+
+extern "C" def t_recv(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize = "recv"
+
+def test_fullscreen_xdg_toplevel_and_state() -> Void
+  w = wl_window_empty()
+  w.xdg_toplevel_id = 15
+  # xdg_toplevel.configure(1920, 1080, states=[2 (fullscreen), 4 (activated)])
+  pl = StaticArray[U8, 24].zero()
+  wl_put_u32(&pl[0], 0, 1920)
+  wl_put_u32(&pl[0], 4, 1080)
+  wl_put_u32(&pl[0], 8, 8)
+  wl_put_u32(&pl[0], 12, 2)
+  wl_put_u32(&pl[0], 16, 4)
+  wl_handle_event(&w, 15, 0, &pl[0], 20)
+  t.assert_eq(w.pending_width, 1920, "toplevel configure width")
+  t.assert_eq(w.pending_height, 1080, "toplevel configure height")
+  t.assert(w.fullscreen, "toplevel configure state=2 marks fullscreen")
+
+  # Subsequent configure without state=2 clears fullscreen
+  wl_put_u32(&pl[0], 8, 4)
+  wl_put_u32(&pl[0], 12, 4)
+  wl_handle_event(&w, 15, 0, &pl[0], 16)
+  t.assert(!w.fullscreen, "toplevel configure without state=2 clears fullscreen")
+
+  # Verify wl_window_set_fullscreen wire opcodes 11 (set_fullscreen) and 12 (unset_fullscreen)
+  sv = StaticArray[I32, 2].zero()
+  t.assert_eq(t_socketpair(1, 1, 0, &sv[0]), 0, "socketpair for fullscreen wire")
+  w.fd = sv[0]
+  w.connected = true
+  wl_window_set_fullscreen(&w, true)
+  t.assert(w.fullscreen, "wl_window_set_fullscreen(true) sets flag")
+  wl_window_set_fullscreen(&w, false)
+  t.assert(!w.fullscreen, "wl_window_set_fullscreen(false) clears flag")
+
+  wire = StaticArray[U8, 64].zero()
+  got = t_recv(sv[1], &wire[0], 64, 0x40)
+  t.assert_eq(got, 20.to_isize, "expected 12B set_fullscreen + 8B unset_fullscreen wire frames")
+  t.assert_eq(wl_get_u32(&wire[0], 0), 15.to_u32, "set_fullscreen target xdg_toplevel")
+  t.assert_eq((wl_get_u32(&wire[0], 4) & 0xFFFF).to_i32, 11, "opcode 11 = set_fullscreen")
+  t.assert_eq(wl_get_u32(&wire[0], 8), 0.to_u32, "set_fullscreen output=NULL")
+  t.assert_eq(wl_get_u32(&wire[0], 12), 15.to_u32, "unset_fullscreen target xdg_toplevel")
+  t.assert_eq((wl_get_u32(&wire[0], 16) & 0xFFFF).to_i32, 12, "opcode 12 = unset_fullscreen")
+
+  # Verify post-map fullscreen retry in wl_window_present for compositors ignoring pre-map requests
+  w.surface_id = 13
+  w.width = 64
+  w.height = 64
+  w.buf_ids[0] = 20
+  w.buf_ids[1] = 21
+  w.buf_busy[0] = false
+  w.buf_busy[1] = false
+  w.want_fullscreen = true
+  w.fullscreen = false
+  w.mapped_once = false
+  w.fs_retries = 0
+  t.assert(wl_window_present(&w), "wl_window_present sends map commit")
+  t.assert(w.mapped_once and w.fs_retries == 1, "wl_window_present triggers post-map set_fullscreen retry")
+  wire2 = StaticArray[U8, 128].zero()
+  got2 = t_recv(sv[1], &wire2[0], 128, 0x40)
+  t.assert(got2 >= 68.to_isize, "expected attach+damage+frame+commit plus 12B set_fullscreen + 8B commit wire")
+  fs_off = (got2 - 20).to_usize
+  t.assert_eq(wl_get_u32(&wire2[0], fs_off), 15.to_u32, "post-map set_fullscreen targets xdg_toplevel")
+  t.assert_eq((wl_get_u32(&wire2[0], fs_off + 4) & 0xFFFF).to_i32, 11, "post-map retry opcode 11 = set_fullscreen")
+  t.assert_eq(wl_get_u32(&wire2[0], fs_off + 12), 13.to_u32, "post-map fullscreen commit targets surface")
+  t.assert_eq((wl_get_u32(&wire2[0], fs_off + 16) & 0xFFFF).to_i32, 6, "post-map fullscreen commit opcode 6")
+
+  _ = wl_close(sv[1])
+  w.recv_buf = nil
+  wl_window_close(&w)
+end

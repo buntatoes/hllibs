@@ -17,16 +17,18 @@ provides a lightweight Linux windowing and input library written in H (Apache-2.
 Package root re-exporting all submodules (\fIsrc/lib.hln\fR).
 .TP
 .B hlwin/events
-Shared input events (\fBWinInput\fR), cursor shapes (\fBCursorShape\fR), backend enum (\fBDisplayBackend\fR), and framebuffer handles (\fBWinPixelBuffer\fR).
+Shared input events (\fBWinInput\fR), mouse buttons (\fBMouseButton\fR: \fBleft\fR, \fBright\fR, \fBmiddle\fR), cursor shapes (\fBCursorShape\fR), backend enum (\fBDisplayBackend\fR), and framebuffer handles (\fBWinPixelBuffer\fR).
+.B WinInput
+tracks left/right/middle down, pressed, and released states, pointer coordinates (\fBmouse_x\fR, \fBmouse_y\fR), per-pump deltas (\fBmouse_dx\fR, \fBmouse_dy\fR), horizontal/vertical scroll (\fBscroll_x\fR, \fBscroll_y\fR), pointer focus (\fBmouse_inside\fR), modifiers (\fBshift_down\fR, \fBctrl_down\fR, \fBalt_down\fR), and keyboard text/control keys including \fBf11_pressed\fR, alongside \fB@[nogc]\fR helpers (\fBwin_input_enter\fR, \fBwin_input_leave\fR, \fBwin_input_set_pos\fR, \fBwin_input_set_button\fR, \fBwin_input_button_down\fR, \fBwin_input_button_pressed\fR, \fBwin_input_button_released\fR).
 .TP
 .B hlwin/wayland
-Pure-H AF_UNIX Wayland wire client (\fBWlWindow\fR, \fBwl_window_open\fR, \fBwl_pump_events\fR, \fBwl_window_present\fR, \fBwl_window_close\fR) with double-buffered SHM surfaces and frame pacing.
+Pure-H AF_UNIX Wayland wire client (\fBWlWindow\fR, \fBwl_window_open\fR, \fBwl_window_open_mode\fR, \fBwl_window_set_fullscreen\fR, \fBwl_pump_events\fR, \fBwl_window_present\fR, \fBwl_window_close\fR) with double-buffered SHM surfaces and frame pacing.
 .TP
 .B hlwin/x11
-Dynamic \fIlibX11.so.6\fR X11 / XWayland window backend (\fBX11Window\fR, \fBx11_window_open\fR, \fBx11_pump_events\fR, \fBx11_window_present\fR, \fBx11_window_close\fR).
+Dynamic \fIlibX11.so.6\fR X11 / XWayland window backend (\fBX11Window\fR, \fBx11_window_open\fR, \fBx11_window_open_mode\fR, \fBx11_window_set_fullscreen\fR, \fBx11_pump_events\fR, \fBx11_window_present\fR, \fBx11_window_close\fR).
 .TP
 .B hlwin/window
-Unified \fBWindow\fR interface (\fBwindow_open\fR, \fBwindow_pump_events\fR, \fBwindow_present\fR, \fBwindow_pixel_buffer\fR, \fBwindow_input\fR, \fBwindow_set_cursor\fR, \fBwindow_close\fR) selecting Wayland or XWayland at runtime.
+Unified \fBWindow\fR interface (\fBwindow_open\fR, \fBwindow_open_mode\fR, \fBwindow_set_fullscreen\fR, \fBwindow_is_fullscreen\fR, \fBwindow_pump_events\fR, \fBwindow_present\fR, \fBwindow_pixel_buffer\fR, \fBwindow_input\fR, \fBwindow_set_cursor\fR, \fBwindow_close\fR) selecting Wayland or XWayland at runtime.
 .SH INSTALL
 In a project initialized with \fBhlpkg seed\fR:
 .PP
