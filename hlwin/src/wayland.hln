@@ -240,6 +240,10 @@ struct WlWindow
   connected: Bool
   closed: Bool
   configured: Bool
+  fullscreen: Bool
+  want_fullscreen: Bool
+  mapped_once: Bool
+  fs_retries: U8
   needs_redraw: Bool
   next_id: U32
 
@@ -281,6 +285,9 @@ struct WlWindow
 
   recv_buf: Ptr[U8]?
   recv_len: Usize
+  err_obj: U32
+  err_code: U32
+  err_msg: StaticArray[U8, 128]
   input: WinInput
 end
 
@@ -762,6 +769,23 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
     return
   end
 
+  # wl_display.error (opcode 0)
+  if obj_id == wl_display_id and opcode == 0 and plen >= 12
+    w.err_obj = wl_get_u32(payload, 0)
+    w.err_code = wl_get_u32(payload, 4)
+    eslen = wl_get_u32(payload, 8).to_usize
+    if eslen > 0 and 12 + eslen <= plen
+      ei: Usize = 0
+      while ei < eslen and ei < 127
+        w.err_msg[ei] = payload[12 + ei]
+        ei += 1
+      end
+      w.err_msg[ei] = 0
+    end
+    w.closed = true
+    return
+  end
+
   # wl_buffer.release (opcode 0)
   if opcode == 0
     if w.buf_ids[0] != 0 and obj_id == w.buf_ids[0]
@@ -806,6 +830,21 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
       if nw > 0 and nh > 0
         w.pending_width = nw
         w.pending_height = nh
+      end
+      if plen >= 12
+        slen = wl_get_u32(payload, 8).to_usize
+        if 12 + slen <= plen
+          has_fs = false
+          si: Usize = 0
+          while si + 4 <= slen
+            st = wl_get_u32(payload, 12 + si)
+            if st == 2
+              has_fs = true
+            end
+            si += 4
+          end
+          w.fullscreen = has_fs
+        end
       end
     elsif opcode == 1
       w.closed = true
@@ -862,40 +901,48 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
       w.pointer_enter_serial = wl_get_u32(payload, 0)
       sx = bitcast[I32](wl_get_u32(payload, 8)) / 256
       sy = bitcast[I32](wl_get_u32(payload, 12)) / 256
-      w.input.mouse_x = sx
-      w.input.mouse_y = sy
+      win_input_enter(&w.input, sx, sy)
       wl_apply_cursor_shape(w, w.current_cursor)
+      w.needs_redraw = true
+    elsif opcode == 1
+      win_input_leave(&w.input)
       w.needs_redraw = true
     elsif opcode == 2 and plen >= 12
       sx = bitcast[I32](wl_get_u32(payload, 4)) / 256
       sy = bitcast[I32](wl_get_u32(payload, 8)) / 256
-      w.input.mouse_x = sx
-      w.input.mouse_y = sy
+      win_input_set_pos(&w.input, sx, sy)
       w.needs_redraw = true
     elsif opcode == 3 and plen >= 16
       btn = wl_get_u32(payload, 8)
-      st = wl_get_u32(payload, 12)
+      down = wl_get_u32(payload, 12) == 1
       if btn == 0x110
-        if st == 1
-          w.input.mouse_down = true
-          w.input.mouse_pressed = true
-        else
-          w.input.mouse_down = false
-          w.input.mouse_released = true
-        end
+        win_input_set_button(&w.input, MouseButton.left, down)
+        w.needs_redraw = true
+      elsif btn == 0x111
+        win_input_set_button(&w.input, MouseButton.right, down)
+        w.needs_redraw = true
+      elsif btn == 0x112
+        win_input_set_button(&w.input, MouseButton.middle, down)
         w.needs_redraw = true
       end
     elsif opcode == 4 and plen >= 12
-      # wl_pointer.axis(time, axis, value): axis 0 = vertical scroll
+      # wl_pointer.axis(time, axis, value): axis 0 = vertical scroll, axis 1 = horizontal scroll
       axis = wl_get_u32(payload, 4)
-      if axis == 0
-        raw_v = bitcast[I32](wl_get_u32(payload, 8)) / 256
-        if raw_v > 0
-          w.input.scroll_y = w.input.scroll_y + 1
-        elsif raw_v < 0
-          w.input.scroll_y = w.input.scroll_y - 1
+      raw_v = bitcast[I32](wl_get_u32(payload, 8)) / 256
+      step: I32 = 0
+      if raw_v > 0
+        step = 1
+      elsif raw_v < 0
+        step = -1
+      end
+      if step != 0
+        if axis == 0
+          w.input.scroll_y = w.input.scroll_y + step
+          w.needs_redraw = true
+        elsif axis == 1
+          w.input.scroll_x = w.input.scroll_x + step
+          w.needs_redraw = true
         end
-        w.needs_redraw = true
       end
     end
     return
@@ -907,6 +954,10 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
       st = wl_get_u32(payload, 12)
       if code == 42 or code == 54
         w.input.shift_down = (st != 0)
+      elsif code == 29 or code == 97
+        w.input.ctrl_down = (st != 0)
+      elsif code == 56 or code == 100
+        w.input.alt_down = (st != 0)
       elsif st == 1
         if code == 1
           w.input.escape_pressed = true
@@ -916,6 +967,8 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
           w.input.tab_pressed = true
         elsif code == 28
           w.input.enter_pressed = true
+        elsif code == 87
+          w.input.f11_pressed = true
         else
           ch = wl_evdev_to_ascii(code, w.input.shift_down)
           win_input_push_char(&w.input, ch)
@@ -925,6 +978,8 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
     elsif opcode == 4 and plen >= 16
       depressed = wl_get_u32(payload, 4)
       w.input.shift_down = (depressed & 1) != 0
+      w.input.ctrl_down = (depressed & 4) != 0
+      w.input.alt_down = (depressed & 8) != 0
     end
     return
   end
@@ -995,7 +1050,40 @@ def wl_pump_events(w: Ptr[WlWindow], timeout_ms: I32) -> Bool
 end
 
 @[nogc]
-def wl_window_open(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I32) -> Bool
+def wl_send_fullscreen_req(w: Ptr[WlWindow], enable: Bool) -> Void
+  if !w.connected or w.fd < 0 or w.xdg_toplevel_id == 0
+    return
+  end
+  m = wl_msg_init()
+  if enable
+    # xdg_toplevel.set_fullscreen(output=NULL) -> opcode 11
+    s = wl_msg_begin(&m, w.xdg_toplevel_id, 11)
+    wl_msg_u32(&m, 0)
+    wl_msg_end(&m, s, 11)
+  else
+    # xdg_toplevel.unset_fullscreen() -> opcode 12
+    s = wl_msg_begin(&m, w.xdg_toplevel_id, 12)
+    wl_msg_end(&m, s, 12)
+  end
+  # Double-buffered across KDE KWin, GNOME Mutter, and Hyprland: commit when a surface exists.
+  if w.surface_id != 0
+    sc = wl_msg_begin(&m, w.surface_id, 6)
+    wl_msg_end(&m, sc, 6)
+  end
+  _ = wl_send_msg(w.fd, &m, -1)
+end
+
+@[nogc]
+def wl_window_set_fullscreen(w: Ptr[WlWindow], enable: Bool) -> Void
+  w.want_fullscreen = enable
+  w.fs_retries = 0
+  w.fullscreen = enable
+  wl_send_fullscreen_req(w, enable)
+  w.needs_redraw = true
+end
+
+@[nogc]
+def wl_window_open_mode(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I32, fullscreen: Bool) -> Bool
   w.* = wl_window_empty()
   xdg_opt = wl_getenv("XDG_RUNTIME_DIR")
   if xdg_opt == nil
@@ -1069,10 +1157,8 @@ def wl_window_open(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I32) ->
     return false
   end
 
+  # Allocate and emit Wayland new_ids in strict sequential wire order.
   w.surface_id = wl_alloc_id(w)
-  w.xdg_surface_id = wl_alloc_id(w)
-  w.xdg_toplevel_id = wl_alloc_id(w)
-
   mc = wl_msg_init()
   c0 = wl_msg_begin(&mc, w.compositor_id, 0)
   wl_msg_u32(&mc, w.surface_id)
@@ -1086,11 +1172,13 @@ def wl_window_open(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I32) ->
     wl_msg_end(&mc, cf, 1)
   end
 
+  w.xdg_surface_id = wl_alloc_id(w)
   c1 = wl_msg_begin(&mc, w.xdg_wm_base_id, 2)
   wl_msg_u32(&mc, w.xdg_surface_id)
   wl_msg_u32(&mc, w.surface_id)
   wl_msg_end(&mc, c1, 2)
 
+  w.xdg_toplevel_id = wl_alloc_id(w)
   c2 = wl_msg_begin(&mc, w.xdg_surface_id, 1)
   wl_msg_u32(&mc, w.xdg_toplevel_id)
   wl_msg_end(&mc, c2, 1)
@@ -1102,6 +1190,16 @@ def wl_window_open(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I32) ->
   c4 = wl_msg_begin(&mc, w.xdg_toplevel_id, 3)
   wl_msg_str(&mc, "hlgui")
   wl_msg_end(&mc, c4, 3)
+
+  w.want_fullscreen = fullscreen
+  w.fullscreen = false
+  w.mapped_once = false
+  w.fs_retries = 0
+  if fullscreen
+    cfs = wl_msg_begin(&mc, w.xdg_toplevel_id, 11)
+    wl_msg_u32(&mc, 0)
+    wl_msg_end(&mc, cfs, 11)
+  end
 
   c5 = wl_msg_begin(&mc, w.surface_id, 6)
   wl_msg_end(&mc, c5, 6)
@@ -1127,6 +1225,11 @@ def wl_window_open(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I32) ->
   end
   w.needs_redraw = true
   true
+end
+
+@[nogc]
+def wl_window_open(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I32) -> Bool
+  wl_window_open_mode(w, title, width, height, false)
 end
 
 @[nogc]
@@ -1187,7 +1290,15 @@ def wl_window_present(w: Ptr[WlWindow]) -> Bool
     w.back_idx = other
   end
   w.needs_redraw = false
-  wl_send_msg(w.fd, &m, -1)
+  sent = wl_send_msg(w.fd, &m, -1)
+  if sent and !w.mapped_once
+    w.mapped_once = true
+  end
+  if sent and w.mapped_once and w.want_fullscreen and !w.fullscreen and w.fs_retries < 4
+    w.fs_retries = w.fs_retries + 1
+    wl_send_fullscreen_req(w, true)
+  end
+  sent
 end
 
 @[nogc]

@@ -56,37 +56,61 @@ def window_empty() -> Window
 end
 
 @[nogc]
-def window_open(w: Ptr[Window], title: Ptr[U8], width: I32, height: I32, requested: DisplayBackend) -> Bool
+def window_open_mode(w: Ptr[Window], title: Ptr[U8], width: I32, height: I32, requested: DisplayBackend, fullscreen: Bool) -> Bool
   w.* = window_empty()
   has_wl = win_env_nonempty("WAYLAND_DISPLAY") and win_env_nonempty("XDG_RUNTIME_DIR")
   has_x11 = win_env_nonempty("DISPLAY")
   first = choose_display_backend(requested, has_wl, has_x11)
 
   if first == DisplayBackend.wayland
-    if wl_window_open(&w.wl, title, width, height)
+    if wl_window_open_mode(&w.wl, title, width, height, fullscreen)
       w.active_backend = DisplayBackend.wayland
       return true
     end
     # In auto mode, seamlessly fall back to XWayland / X11 if Wayland connect fails
     if requested == DisplayBackend.auto and has_x11
-      if x11_window_open(&w.x11, title, width, height)
+      if x11_window_open_mode(&w.x11, title, width, height, fullscreen)
         w.active_backend = DisplayBackend.x11
         return true
       end
     end
     return false
   elsif first == DisplayBackend.x11
-    if x11_window_open(&w.x11, title, width, height)
+    if x11_window_open_mode(&w.x11, title, width, height, fullscreen)
       w.active_backend = DisplayBackend.x11
       return true
     end
     if requested == DisplayBackend.auto and has_wl
-      if wl_window_open(&w.wl, title, width, height)
+      if wl_window_open_mode(&w.wl, title, width, height, fullscreen)
         w.active_backend = DisplayBackend.wayland
         return true
       end
     end
     return false
+  end
+  false
+end
+
+@[nogc]
+def window_open(w: Ptr[Window], title: Ptr[U8], width: I32, height: I32, requested: DisplayBackend) -> Bool
+  window_open_mode(w, title, width, height, requested, false)
+end
+
+@[nogc]
+def window_set_fullscreen(w: Ptr[Window], enable: Bool) -> Void
+  if w.active_backend == DisplayBackend.wayland
+    wl_window_set_fullscreen(&w.wl, enable)
+  elsif w.active_backend == DisplayBackend.x11
+    x11_window_set_fullscreen(&w.x11, enable)
+  end
+end
+
+@[nogc]
+def window_is_fullscreen(w: Ptr[Window]) -> Bool
+  if w.active_backend == DisplayBackend.wayland
+    return w.wl.fullscreen
+  elsif w.active_backend == DisplayBackend.x11
+    return w.x11.fullscreen
   end
   false
 end

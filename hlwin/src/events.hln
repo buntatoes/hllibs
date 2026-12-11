@@ -18,6 +18,13 @@ enum CursorShape
   text = 2
 end
 
+@[repr(U32)]
+enum MouseButton
+  left = 0
+  right = 1
+  middle = 2
+end
+
 struct WinPixelBuffer
   pixels: Ptr[U32]?
   width: I32
@@ -31,14 +38,27 @@ struct WinInput
   mouse_down: Bool
   mouse_pressed: Bool
   mouse_released: Bool
+  right_down: Bool
+  right_pressed: Bool
+  right_released: Bool
+  middle_down: Bool
+  middle_pressed: Bool
+  middle_released: Bool
+  mouse_dx: I32
+  mouse_dy: I32
+  scroll_x: I32
   scroll_y: I32
+  mouse_inside: Bool
   shift_down: Bool
+  ctrl_down: Bool
+  alt_down: Bool
   key_chars: StaticArray[U8, 32]
   key_char_count: Usize
   backspace_count: U32
   enter_pressed: Bool
   escape_pressed: Bool
   tab_pressed: Bool
+  f11_pressed: Bool
 end
 
 @[nogc]
@@ -50,12 +70,103 @@ end
 def win_input_clear_edges(inp: Ptr[WinInput]) -> Void
   inp.mouse_pressed = false
   inp.mouse_released = false
+  inp.right_pressed = false
+  inp.right_released = false
+  inp.middle_pressed = false
+  inp.middle_released = false
+  inp.mouse_dx = 0
+  inp.mouse_dy = 0
+  inp.scroll_x = 0
   inp.scroll_y = 0
   inp.key_char_count = 0
   inp.backspace_count = 0
   inp.enter_pressed = false
   inp.escape_pressed = false
   inp.tab_pressed = false
+  inp.f11_pressed = false
+end
+
+@[nogc]
+def win_input_enter(inp: Ptr[WinInput], nx: I32, ny: I32) -> Void
+  inp.mouse_inside = true
+  inp.mouse_x = nx
+  inp.mouse_y = ny
+end
+
+@[nogc]
+def win_input_leave(inp: Ptr[WinInput]) -> Void
+  inp.mouse_inside = false
+end
+
+@[nogc]
+def win_input_set_pos(inp: Ptr[WinInput], nx: I32, ny: I32) -> Void
+  inp.mouse_dx = inp.mouse_dx + (nx - inp.mouse_x)
+  inp.mouse_dy = inp.mouse_dy + (ny - inp.mouse_y)
+  inp.mouse_x = nx
+  inp.mouse_y = ny
+end
+
+@[nogc]
+def win_input_set_button(inp: Ptr[WinInput], btn: MouseButton, down: Bool) -> Void
+  match btn
+  when .left
+    inp.mouse_down = down
+    if down
+      inp.mouse_pressed = true
+    else
+      inp.mouse_released = true
+    end
+  when .right
+    inp.right_down = down
+    if down
+      inp.right_pressed = true
+    else
+      inp.right_released = true
+    end
+  when .middle
+    inp.middle_down = down
+    if down
+      inp.middle_pressed = true
+    else
+      inp.middle_released = true
+    end
+  end
+end
+
+@[nogc]
+def win_input_button_down(inp: Ptr[WinInput], btn: MouseButton) -> Bool
+  match btn
+  when .left
+    inp.mouse_down
+  when .right
+    inp.right_down
+  when .middle
+    inp.middle_down
+  end
+end
+
+@[nogc]
+def win_input_button_pressed(inp: Ptr[WinInput], btn: MouseButton) -> Bool
+  match btn
+  when .left
+    inp.mouse_pressed
+  when .right
+    inp.right_pressed
+  when .middle
+    inp.middle_pressed
+  end
+end
+
+@[nogc]
+def win_input_button_released(inp: Ptr[WinInput], btn: MouseButton) -> Bool
+  match btn
+  when .left
+    inp.mouse_released
+  when .right
+    inp.right_released
+  when .middle
+    inp.middle_released
+  end
 end
 
 @[nogc]
