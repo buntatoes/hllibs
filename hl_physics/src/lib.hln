@@ -4,11 +4,35 @@
 # @[nogc] collision shapes, ray queries, flat index-based BVH, and
 # sequential-impulse 2D/3D rigid-body simulation built on hl_linalg.
 
+import "std/math" as math
 import "hl_linalg" as la
 
 const phys_eps: F32 = 0.000001.to_f32
 const phys_big: F32 = 1000000000000000000000000000000.0.to_f32
 const phys_bvh_stack_cap: Usize = 64
+const phys_layer_default: U32 = 1
+const phys_mask_all: U32 = 0xFFFFFFFF
+
+@[nogc]
+def layers_match(a_layer: U32, a_mask: U32, b_layer: U32, b_mask: U32) -> Bool
+  (a_layer & b_mask) != 0 and (b_layer & a_mask) != 0
+end
+
+@[nogc]
+def cross2d(a: Vec2, b: Vec2) -> F32
+  a.x * b.y - a.y * b.x
+end
+
+@[repr(C)]
+struct SensorOverlap
+  body_a: Usize
+  body_b: Usize
+
+  @[nogc]
+  def ==(o: SensorOverlap) -> Bool
+    @body_a == o.body_a and @body_b == o.body_b
+  end
+end
 
 @[nogc]
 def f32_clamp(x: F32, lo: F32, hi: F32) -> F32
@@ -148,6 +172,58 @@ end
 @[nogc]
 def rect2d_from_xywh(x: F32, y: F32, w: F32, h: F32) -> Rect2D
   Rect2D.new(Vec2.new(x, y), Vec2.new(x + w, y + h))
+end
+
+@[repr(C)]
+struct Obb2D
+  center: Vec2
+  half_extents: Vec2
+  angle: F32
+
+  @[nogc]
+  def ==(o: Obb2D) -> Bool
+    @center == o.center and @half_extents == o.half_extents and @angle == o.angle
+  end
+
+  @[nogc]
+  def axes() -> StaticArray[Vec2, 2]
+    c = math.cos_f64(@angle.to_f64).to_f32
+    s = math.sin_f64(@angle.to_f64).to_f32
+    out = StaticArray[Vec2, 2].zero()
+    out[0] = Vec2.new(c, s)
+    out[1] = Vec2.new(0.0.to_f32 - s, c)
+    out
+  end
+
+  @[nogc]
+  def to_rect() -> Rect2D
+    ax = self.axes()
+    ex = ax[0].x.fabs() * @half_extents.x + ax[1].x.fabs() * @half_extents.y
+    ey = ax[0].y.fabs() * @half_extents.x + ax[1].y.fabs() * @half_extents.y
+    e = Vec2.new(ex, ey)
+    Rect2D.new(@center - e, @center + e)
+  end
+
+  @[nogc]
+  def closest_point(p: Vec2) -> Vec2
+    ax = self.axes()
+    d = p - @center
+    cx = f32_clamp(d.dot(ax[0]), 0.0.to_f32 - @half_extents.x, @half_extents.x)
+    cy = f32_clamp(d.dot(ax[1]), 0.0.to_f32 - @half_extents.y, @half_extents.y)
+    @center + ax[0] * cx + ax[1] * cy
+  end
+
+  @[nogc]
+  def contains(p: Vec2) -> Bool
+    ax = self.axes()
+    d = p - @center
+    d.dot(ax[0]).fabs() <= @half_extents.x and d.dot(ax[1]).fabs() <= @half_extents.y
+  end
+end
+
+@[nogc]
+def obb2d(center: Vec2, half_extents: Vec2, angle: F32) -> Obb2D
+  Obb2D.new(center, half_extents, angle)
 end
 
 @[repr(C)]
@@ -535,6 +611,253 @@ def rect_rect(a: Rect2D, b: Rect2D) -> ContactManifold
     ny = 1.0.to_f32
   end
   ContactManifold.new(true, Vec3.new(0.0.to_f32, ny, 0.0.to_f32), oy, pt)
+end
+
+@[nogc]
+def circle_obb2d(c: Circle2D, b: Obb2D) -> ContactManifold
+  ax = b.axes()
+  d = c.center - b.center
+  local_center = Vec2.new(d.dot(ax[0]), d.dot(ax[1]))
+  local_rect = Rect2D.new(b.half_extents.neg(), b.half_extents)
+  lm = circle_rect(Circle2D.new(local_center, c.radius), local_rect)
+  if !lm.hit
+    return contact_miss()
+  end
+  wn2 = ax[0] * lm.normal.x + ax[1] * lm.normal.y
+  wp2 = b.center + ax[0] * lm.point.x + ax[1] * lm.point.y
+  wn_unit = vec2_safe_normalize(wn2, Vec2.new(1.0.to_f32, 0.0.to_f32))
+  ContactManifold.new(true, Vec3.new(wn_unit.x, wn_unit.y, 0.0.to_f32), lm.depth, Vec3.new(wp2.x, wp2.y, 0.0.to_f32))
+end
+
+@[repr(C)]
+struct Obb2DManifold2
+  hit: Bool
+  normal: Vec2
+  count: Usize
+  points: StaticArray[Vec2, 2]
+  depths: StaticArray[F32, 2]
+  max_depth: F32
+  avg_point: Vec2
+end
+
+@[nogc]
+def clip_segment_2d_plane(
+    p0: Vec2,
+    p1: Vec2,
+    plane_origin: Vec2,
+    plane_normal: Vec2,
+    out_pts: Ptr[Vec2]
+  ) -> Usize
+  d0 = (p0 - plane_origin).dot(plane_normal)
+  d1 = (p1 - plane_origin).dot(plane_normal)
+  cnt: Usize = 0
+  if d0 <= 0.00001.to_f32
+    out_pts[cnt] = p0
+    cnt += 1
+  end
+  if d1 <= 0.00001.to_f32
+    out_pts[cnt] = p1
+    cnt += 1
+  end
+  if (d0 <= 0.00001.to_f32 and d1 > 0.00001.to_f32) or (d1 <= 0.00001.to_f32 and d0 > 0.00001.to_f32)
+    denom = d0 - d1
+    if denom.fabs() > phys_eps
+      t = d0 / denom
+      if cnt < 2
+        out_pts[cnt] = p0 + (p1 - p0) * t
+        cnt += 1
+      end
+    end
+  end
+  cnt
+end
+
+@[nogc]
+def obb2d_face_clip(
+    ref_obb: Obb2D,
+    inc_obb: Obb2D,
+    ref_idx: Usize,
+    ref_out_normal: Vec2,
+    flip_output_normal: Bool,
+    best_pen: F32
+  ) -> Obb2DManifold2
+  out = Obb2DManifold2.zero()
+  out.hit = true
+  out.normal = ref_out_normal
+  if flip_output_normal
+    out.normal = ref_out_normal.neg()
+  end
+  out.max_depth = best_pen
+
+  ref_ax = ref_obb.axes()
+  inc_ax = inc_obb.axes()
+  ref_ext = StaticArray[F32, 2].zero()
+  ref_ext[0] = ref_obb.half_extents.x
+  ref_ext[1] = ref_obb.half_extents.y
+  inc_ext = StaticArray[F32, 2].zero()
+  inc_ext[0] = inc_obb.half_extents.x
+  inc_ext[1] = inc_obb.half_extents.y
+
+  ref_center = ref_obb.center + ref_out_normal * ref_ext[ref_idx]
+  side_idx: Usize = 1 - ref_idx
+  side_axis = ref_ax[side_idx]
+  side_ext = ref_ext[side_idx]
+
+  # Pick incident face most anti-aligned with ref_out_normal.
+  d0 = inc_ax[0].dot(ref_out_normal)
+  d1 = inc_ax[1].dot(ref_out_normal)
+  inc_idx: Usize = 0
+  inc_sign = 1.0.to_f32
+  if d0.fabs() >= d1.fabs()
+    inc_idx = 0
+    if d0 > 0.0.to_f32
+      inc_sign = -1.0.to_f32
+    end
+  else
+    inc_idx = 1
+    if d1 > 0.0.to_f32
+      inc_sign = -1.0.to_f32
+    end
+  end
+
+  inc_side: Usize = 1 - inc_idx
+  inc_center = inc_obb.center + inc_ax[inc_idx] * (inc_sign * inc_ext[inc_idx])
+  inc_du = inc_ax[inc_side] * inc_ext[inc_side]
+  seg0 = inc_center - inc_du
+  seg1 = inc_center + inc_du
+
+  buf_a = StaticArray[Vec2, 2].zero()
+  buf_b = StaticArray[Vec2, 2].zero()
+  cnt = clip_segment_2d_plane(seg0, seg1, ref_center + side_axis * side_ext, side_axis, &buf_a[0])
+  if cnt < 2
+    if cnt == 1
+      buf_a[1] = buf_a[0]
+    else
+      pt = (ref_center + inc_center) * 0.5.to_f32
+      out.count = 1
+      out.points[0] = pt
+      out.depths[0] = best_pen
+      out.avg_point = pt
+      return out
+    end
+  end
+  cnt = clip_segment_2d_plane(buf_a[0], buf_a[1], ref_center - side_axis * side_ext, side_axis.neg(), &buf_b[0])
+
+  kept: Usize = 0
+  sum = Vec2.zero()
+  i: Usize = 0
+  while i < cnt
+    pen = (ref_center - buf_b[i]).dot(ref_out_normal)
+    if pen >= -0.002.to_f32
+      d_clamped = pen.max(0.0.to_f32)
+      pt = buf_b[i] + ref_out_normal * (d_clamped * 0.5.to_f32)
+      # Avoid duplicate point if collapsed
+      dup = false
+      if kept == 1 and (pt - out.points[0]).length_sq() <= 0.000001.to_f32
+        dup = true
+      end
+      if !dup and kept < 2
+        out.points[kept] = pt
+        out.depths[kept] = d_clamped
+        sum = sum + pt
+        kept += 1
+      end
+    end
+    i += 1
+  end
+
+  if kept == 0
+    pt = (ref_center + inc_center) * 0.5.to_f32
+    out.count = 1
+    out.points[0] = pt
+    out.depths[0] = best_pen
+    out.avg_point = pt
+    return out
+  end
+
+  out.count = kept
+  out.avg_point = sum * (1.0.to_f32 / kept.to_f32)
+  out
+end
+
+@[nogc]
+def obb2d_obb2d_manifold2(a: Obb2D, b: Obb2D) -> Obb2DManifold2
+  au = a.axes()
+  bu = b.axes()
+  ae = StaticArray[F32, 2].zero()
+  ae[0] = a.half_extents.x
+  ae[1] = a.half_extents.y
+  be = StaticArray[F32, 2].zero()
+  be[0] = b.half_extents.x
+  be[1] = b.half_extents.y
+
+  t_vec = b.center - a.center
+  abs_r = StaticArray[F32, 4].zero()
+  abs_r[0] = au[0].dot(bu[0]).fabs()
+  abs_r[1] = au[0].dot(bu[1]).fabs()
+  abs_r[2] = au[1].dot(bu[0]).fabs()
+  abs_r[3] = au[1].dot(bu[1]).fabs()
+
+  best_pen = phys_big
+  best_axis = Vec2.new(0.0.to_f32, 1.0.to_f32)
+  best_kind: I32 = 0
+  best_idx: Usize = 0
+
+  # 2 face axes of A
+  i: Usize = 0
+  while i < 2
+    ra = ae[i]
+    rb = be[0] * abs_r[i * 2] + be[1] * abs_r[i * 2 + 1]
+    dist = t_vec.dot(au[i]).fabs()
+    pen = ra + rb - dist
+    if pen < 0.0.to_f32
+      return Obb2DManifold2.zero()
+    end
+    if pen < best_pen
+      best_pen = pen
+      best_axis = au[i]
+      best_kind = 0
+      best_idx = i
+    end
+    i += 1
+  end
+
+  # 2 face axes of B
+  j: Usize = 0
+  while j < 2
+    ra = ae[0] * abs_r[j] + ae[1] * abs_r[2 + j]
+    rb = be[j]
+    dist = t_vec.dot(bu[j]).fabs()
+    pen = ra + rb - dist
+    if pen < 0.0.to_f32
+      return Obb2DManifold2.zero()
+    end
+    if pen < best_pen
+      best_pen = pen
+      best_axis = bu[j]
+      best_kind = 1
+      best_idx = j
+    end
+    j += 1
+  end
+
+  if best_axis.dot(t_vec) < 0.0.to_f32
+    best_axis = best_axis.neg()
+  end
+
+  if best_kind == 0
+    return obb2d_face_clip(a, b, best_idx, best_axis, false, best_pen)
+  end
+  obb2d_face_clip(b, a, best_idx, best_axis.neg(), true, best_pen)
+end
+
+@[nogc]
+def obb2d_obb2d(a: Obb2D, b: Obb2D) -> ContactManifold
+  m = obb2d_obb2d_manifold2(a, b)
+  if !m.hit
+    return contact_miss()
+  end
+  ContactManifold.new(true, Vec3.new(m.normal.x, m.normal.y, 0.0.to_f32), m.max_depth, Vec3.new(m.avg_point.x, m.avg_point.y, 0.0.to_f32))
 end
 
 @[nogc]
@@ -1321,6 +1644,526 @@ def ray_triangle(r: Ray, tri: Triangle) -> RayHit
   RayHit.new(true, t, r.at(t), n)
 end
 
+@[nogc]
+def ray_capsule(r: Ray, cap: Capsule3D) -> RayHit
+  rad = cap.radius.max(0.0.to_f32)
+  ab = cap.b - cap.a
+  len_sq = ab.length_sq()
+  if len_sq <= 0.000000000001.to_f32
+    return ray_sphere(r, Sphere.new(cap.a, rad))
+  end
+
+  # Check if ray origin starts inside the capsule.
+  closest0 = cap.closest_point_on_segment(r.origin)
+  d0 = r.origin - closest0
+  if d0.length_sq() <= rad * rad
+    n0 = vec3_safe_normalize(d0, vec3_safe_normalize(r.dir.neg(), Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)))
+    return RayHit.new(true, 0.0.to_f32, r.origin, n0)
+  end
+
+  best = ray_hit_miss()
+  h_len = len_sq.sqrt()
+  axis = ab * (1.0.to_f32 / h_len)
+  ao = r.origin - cap.a
+  d_perp = r.dir - axis * r.dir.dot(axis)
+  ao_perp = ao - axis * ao.dot(axis)
+  qa = d_perp.dot(d_perp)
+  qb = ao_perp.dot(d_perp)
+  qc = ao_perp.dot(ao_perp) - rad * rad
+  if qa > 0.000000000001.to_f32
+    disc = qb * qb - qa * qc
+    if disc >= 0.0.to_f32
+      t_cyl = (0.0.to_f32 - qb - disc.sqrt()) / qa
+      if t_cyl >= 0.0.to_f32
+        p_cyl = r.at(t_cyl)
+        proj = (p_cyl - cap.a).dot(axis)
+        if proj >= 0.0.to_f32 and proj <= h_len
+          n_cyl = vec3_safe_normalize(p_cyl - (cap.a + axis * proj), Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+          best = RayHit.new(true, t_cyl, p_cyl, n_cyl)
+        end
+      end
+    end
+  end
+
+  ha = ray_sphere(r, Sphere.new(cap.a, rad))
+  if ha.hit and (!best.hit or ha.t < best.t)
+    best = ha
+  end
+  hb = ray_sphere(r, Sphere.new(cap.b, rad))
+  if hb.hit and (!best.hit or hb.t < best.t)
+    best = hb
+  end
+  best
+end
+
+# ---------------------------------------------------------------------------
+# Shape Casts / Exact Sweeps (@[nogc])
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def sweep_sphere_sphere(s: Sphere, dir: Vec3, max_dist: F32, target: Sphere) -> RayHit
+  if max_dist < 0.0.to_f32
+    return ray_hit_miss()
+  end
+  ra = s.radius.max(0.0.to_f32)
+  rb = target.radius.max(0.0.to_f32)
+  m0 = sphere_sphere(s, target)
+  if m0.hit
+    return RayHit.new(true, 0.0.to_f32, m0.point, m0.normal.neg())
+  end
+  if dir.length_sq() <= 0.000000000001.to_f32
+    return ray_hit_miss()
+  end
+  d = dir.normalize()
+  h = ray_sphere(Ray.new(s.center, d), Sphere.new(target.center, ra + rb))
+  if !h.hit or h.t > max_dist
+    return ray_hit_miss()
+  end
+  contact_pt = target.center + h.normal * rb
+  RayHit.new(true, h.t, contact_pt, h.normal)
+end
+
+@[nogc]
+def sweep_sphere_capsule(s: Sphere, dir: Vec3, max_dist: F32, cap: Capsule3D) -> RayHit
+  if max_dist < 0.0.to_f32
+    return ray_hit_miss()
+  end
+  ra = s.radius.max(0.0.to_f32)
+  rb = cap.radius.max(0.0.to_f32)
+  m0 = capsule_sphere(cap, s)
+  if m0.hit
+    return RayHit.new(true, 0.0.to_f32, m0.point, m0.normal)
+  end
+  if dir.length_sq() <= 0.000000000001.to_f32
+    return ray_hit_miss()
+  end
+  d = dir.normalize()
+  h = ray_capsule(Ray.new(s.center, d), Capsule3D.new(cap.a, cap.b, ra + rb))
+  if !h.hit or h.t > max_dist
+    return ray_hit_miss()
+  end
+  hit_center = s.center + d * h.t
+  contact_pt = hit_center - h.normal * ra
+  RayHit.new(true, h.t, contact_pt, h.normal)
+end
+
+@[nogc]
+def sweep_sphere_aabb(s: Sphere, dir: Vec3, max_dist: F32, box: Aabb) -> RayHit
+  if max_dist < 0.0.to_f32
+    return ray_hit_miss()
+  end
+  rad = s.radius.max(0.0.to_f32)
+  m0 = sphere_aabb(s, box)
+  if m0.hit
+    return RayHit.new(true, 0.0.to_f32, m0.point, m0.normal.neg())
+  end
+  if dir.length_sq() <= 0.000000000001.to_f32
+    return ray_hit_miss()
+  end
+  d = dir.normalize()
+  r = Ray.new(s.center, d)
+
+  ext = Vec3.new(rad, rad, rad)
+  exp_box = Aabb.new(box.min - ext, box.max + ext)
+  rh = ray_aabb(r, exp_box)
+  if !rh.hit or rh.t > max_dist
+    return ray_hit_miss()
+  end
+
+  p = r.at(rh.t)
+  out_cnt: Usize = 0
+  if p.x < box.min.x or p.x > box.max.x
+    out_cnt += 1
+  end
+  if p.y < box.min.y or p.y > box.max.y
+    out_cnt += 1
+  end
+  if p.z < box.min.z or p.z > box.max.z
+    out_cnt += 1
+  end
+  if out_cnt <= 1 and rh.t > 0.0.to_f32
+    pt = p.clamp(box.min, box.max)
+    return RayHit.new(true, rh.t, pt, rh.normal)
+  end
+
+  # Ray entered an edge/corner Voronoi region or started inside expanded AABB:
+  # test the 6 shifted face rectangles and all 12 edge capsules (which cover corners).
+  best_hit = false
+  best_t = max_dist
+  best_n = Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+
+  # 6 shifted faces
+  ax: Usize = 0
+  while ax < 3
+    da = vec3_at(d, ax)
+    if da.fabs() > 0.0000001.to_f32
+      u_ax = (ax + 1) % 3
+      v_ax = (ax + 2) % 3
+      # Min face: plane at box.min[ax] - rad, normal = -e_ax
+      t_lo = (vec3_at(box.min, ax) - rad - vec3_at(s.center, ax)) / da
+      if t_lo >= 0.0.to_f32 and t_lo <= best_t and da > 0.0.to_f32
+        fp = r.at(t_lo)
+        pu = vec3_at(fp, u_ax)
+        pv = vec3_at(fp, v_ax)
+        if pu >= vec3_at(box.min, u_ax) and pu <= vec3_at(box.max, u_ax) and \
+           pv >= vec3_at(box.min, v_ax) and pv <= vec3_at(box.max, v_ax)
+          if !best_hit or t_lo < best_t
+            best_hit = true
+            best_t = t_lo
+            best_n = vec3_with(Vec3.zero(), ax, -1.0.to_f32)
+          end
+        end
+      end
+      # Max face: plane at box.max[ax] + rad, normal = +e_ax
+      t_hi = (vec3_at(box.max, ax) + rad - vec3_at(s.center, ax)) / da
+      if t_hi >= 0.0.to_f32 and t_hi <= best_t and da < 0.0.to_f32
+        fp = r.at(t_hi)
+        pu = vec3_at(fp, u_ax)
+        pv = vec3_at(fp, v_ax)
+        if pu >= vec3_at(box.min, u_ax) and pu <= vec3_at(box.max, u_ax) and \
+           pv >= vec3_at(box.min, v_ax) and pv <= vec3_at(box.max, v_ax)
+          if !best_hit or t_hi < best_t
+            best_hit = true
+            best_t = t_hi
+            best_n = vec3_with(Vec3.zero(), ax, 1.0.to_f32)
+          end
+        end
+      end
+    end
+    ax += 1
+  end
+
+  # 12 edge capsules (union covers all 12 edges and 8 corners)
+  v000 = Vec3.new(box.min.x, box.min.y, box.min.z)
+  v100 = Vec3.new(box.max.x, box.min.y, box.min.z)
+  v010 = Vec3.new(box.min.x, box.max.y, box.min.z)
+  v110 = Vec3.new(box.max.x, box.max.y, box.min.z)
+  v001 = Vec3.new(box.min.x, box.min.y, box.max.z)
+  v101 = Vec3.new(box.max.x, box.min.y, box.max.z)
+  v011 = Vec3.new(box.min.x, box.max.y, box.max.z)
+  v111 = Vec3.new(box.max.x, box.max.y, box.max.z)
+
+  e_a = StaticArray[Vec3, 12].zero()
+  e_b = StaticArray[Vec3, 12].zero()
+  e_a[0] = v000
+  e_b[0] = v100
+  e_a[1] = v010
+  e_b[1] = v110
+  e_a[2] = v001
+  e_b[2] = v101
+  e_a[3] = v011
+  e_b[3] = v111
+  e_a[4] = v000
+  e_b[4] = v010
+  e_a[5] = v100
+  e_b[5] = v110
+  e_a[6] = v001
+  e_b[6] = v011
+  e_a[7] = v101
+  e_b[7] = v111
+  e_a[8] = v000
+  e_b[8] = v001
+  e_a[9] = v100
+  e_b[9] = v101
+  e_a[10] = v010
+  e_b[10] = v011
+  e_a[11] = v110
+  e_b[11] = v111
+
+  ei: Usize = 0
+  while ei < 12
+    ch = ray_capsule(r, Capsule3D.new(e_a[ei], e_b[ei], rad))
+    if ch.hit and ch.t <= best_t
+      if !best_hit or ch.t < best_t
+        best_hit = true
+        best_t = ch.t
+        best_n = ch.normal
+      end
+    end
+    ei += 1
+  end
+
+  if !best_hit
+    return ray_hit_miss()
+  end
+  hit_center = r.at(best_t)
+  contact_pt = hit_center - best_n * rad
+  RayHit.new(true, best_t, contact_pt, best_n)
+end
+
+@[nogc]
+def sweep_sphere_obb(s: Sphere, dir: Vec3, max_dist: F32, b: Obb3D) -> RayHit
+  ax = b.axes()
+  rel = s.center - b.center
+  lc = Vec3.new(rel.dot(ax[0]), rel.dot(ax[1]), rel.dot(ax[2]))
+  ld = Vec3.new(dir.dot(ax[0]), dir.dot(ax[1]), dir.dot(ax[2]))
+  lh = sweep_sphere_aabb(Sphere.new(lc, s.radius), ld, max_dist, Aabb.new(b.half_extents.neg(), b.half_extents))
+  if !lh.hit
+    return ray_hit_miss()
+  end
+  wp = b.center + ax[0] * lh.point.x + ax[1] * lh.point.y + ax[2] * lh.point.z
+  wn = vec3_safe_normalize(ax[0] * lh.normal.x + ax[1] * lh.normal.y + ax[2] * lh.normal.z, Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  RayHit.new(true, lh.t, wp, wn)
+end
+
+@[nogc]
+def dist_segment_aabb_sq(p0: Vec3, p1: Vec3, box: Aabb) -> F32
+  lo: F32 = 0.0.to_f32
+  hi: F32 = 1.0.to_f32
+  dp = p1 - p0
+  it: Usize = 0
+  while it < 14
+    t1 = lo + (hi - lo) * (1.0 / 3.0).to_f32
+    t2 = hi - (hi - lo) * (1.0 / 3.0).to_f32
+    q1 = p0 + dp * t1
+    q2 = p0 + dp * t2
+    d1 = (q1.clamp(box.min, box.max) - q1).length_sq()
+    d2 = (q2.clamp(box.min, box.max) - q2).length_sq()
+    if d1 < d2
+      hi = t2
+    else
+      lo = t1
+    end
+    it += 1
+  end
+  mid = p0 + dp * ((lo + hi) * 0.5.to_f32)
+  (mid.clamp(box.min, box.max) - mid).length_sq()
+end
+
+@[nogc]
+def sweep_capsule_aabb(cap: Capsule3D, dir: Vec3, max_dist: F32, box: Aabb) -> RayHit
+  if max_dist < 0.0.to_f32
+    return ray_hit_miss()
+  end
+  rad = cap.radius.max(0.0.to_f32)
+  m0 = capsule_obb(cap, obb3d_from_aabb(box))
+  if m0.hit
+    return RayHit.new(true, 0.0.to_f32, m0.point, m0.normal.neg())
+  end
+  if dir.length_sq() <= 0.000000000001.to_f32
+    return ray_hit_miss()
+  end
+  d = dir.normalize()
+
+  # Broadphase swept AABB reject.
+  end_cap = Capsule3D.new(cap.a + d * max_dist, cap.b + d * max_dist, rad)
+  swept_box = cap.to_aabb().merge(end_cap.to_aabb())
+  if !swept_box.intersects(box)
+    return ray_hit_miss()
+  end
+
+  ab = cap.b - cap.a
+  if ab.length_sq() <= 0.000000000001.to_f32
+    return sweep_sphere_aabb(Sphere.new(cap.a, rad), d, max_dist, box)
+  end
+
+  # Because the Minkowski sum of AABB + Ball(r) is convex, the sweep TOI f(u)
+  # along the capsule segment is convex on its hit domain, and outside the hit
+  # domain the segment-to-box distance is convex. Ternary search finds the exact
+  # global minimum TOI across the segment.
+  lo: F32 = 0.0.to_f32
+  hi: F32 = 1.0.to_f32
+  it: Usize = 0
+  while it < 22
+    u1 = lo + (hi - lo) * (1.0 / 3.0).to_f32
+    u2 = hi - (hi - lo) * (1.0 / 3.0).to_f32
+    p1 = cap.a + ab * u1
+    p2 = cap.a + ab * u2
+    h1 = sweep_sphere_aabb(Sphere.new(p1, rad), d, max_dist, box)
+    h2 = sweep_sphere_aabb(Sphere.new(p2, rad), d, max_dist, box)
+    s1 = max_dist + 1.0.to_f32
+    if h1.hit
+      s1 = h1.t
+    else
+      s1 = max_dist + 1.0.to_f32 + dist_segment_aabb_sq(p1, p1 + d * max_dist, box).sqrt()
+    end
+    s2 = max_dist + 1.0.to_f32
+    if h2.hit
+      s2 = h2.t
+    else
+      s2 = max_dist + 1.0.to_f32 + dist_segment_aabb_sq(p2, p2 + d * max_dist, box).sqrt()
+    end
+    if s1 < s2
+      hi = u2
+    else
+      lo = u1
+    end
+    it += 1
+  end
+
+  best = sweep_sphere_aabb(Sphere.new(cap.a + ab * ((lo + hi) * 0.5.to_f32), rad), d, max_dist, box)
+  h_a = sweep_sphere_aabb(Sphere.new(cap.a, rad), d, max_dist, box)
+  if h_a.hit and (!best.hit or h_a.t < best.t)
+    best = h_a
+  end
+  h_b = sweep_sphere_aabb(Sphere.new(cap.b, rad), d, max_dist, box)
+  if h_b.hit and (!best.hit or h_b.t < best.t)
+    best = h_b
+  end
+  best
+end
+
+@[nogc]
+def sweep_capsule_obb(cap: Capsule3D, dir: Vec3, max_dist: F32, b: Obb3D) -> RayHit
+  ax = b.axes()
+  ra = cap.a - b.center
+  rb = cap.b - b.center
+  la = Vec3.new(ra.dot(ax[0]), ra.dot(ax[1]), ra.dot(ax[2]))
+  lb = Vec3.new(rb.dot(ax[0]), rb.dot(ax[1]), rb.dot(ax[2]))
+  ld = Vec3.new(dir.dot(ax[0]), dir.dot(ax[1]), dir.dot(ax[2]))
+  lh = sweep_capsule_aabb(Capsule3D.new(la, lb, cap.radius), ld, max_dist, Aabb.new(b.half_extents.neg(), b.half_extents))
+  if !lh.hit
+    return ray_hit_miss()
+  end
+  wp = b.center + ax[0] * lh.point.x + ax[1] * lh.point.y + ax[2] * lh.point.z
+  wn = vec3_safe_normalize(ax[0] * lh.normal.x + ax[1] * lh.normal.y + ax[2] * lh.normal.z, Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  RayHit.new(true, lh.t, wp, wn)
+end
+
+@[nogc]
+def sweep_capsule_sphere(cap: Capsule3D, dir: Vec3, max_dist: F32, target: Sphere) -> RayHit
+  if max_dist < 0.0.to_f32
+    return ray_hit_miss()
+  end
+  m0 = capsule_sphere(cap, target)
+  if m0.hit
+    return RayHit.new(true, 0.0.to_f32, m0.point, m0.normal.neg())
+  end
+  if dir.length_sq() <= 0.000000000001.to_f32
+    return ray_hit_miss()
+  end
+  d = dir.normalize()
+  # Sweeping capsule along +d against target sphere == sweeping target sphere along -d against capsule.
+  h = ray_capsule(Ray.new(target.center, d.neg()), Capsule3D.new(cap.a, cap.b, cap.radius.max(0.0.to_f32) + target.radius.max(0.0.to_f32)))
+  if !h.hit or h.t > max_dist
+    return ray_hit_miss()
+  end
+  n = h.normal.neg()
+  contact_pt = target.center + n * target.radius.max(0.0.to_f32)
+  RayHit.new(true, h.t, contact_pt, n)
+end
+
+@[nogc]
+priv def segment_segment_dist_sq(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> F32
+  d1 = q1 - p1
+  d2 = q2 - p2
+  r = p1 - p2
+  a = d1.dot(d1)
+  e = d2.dot(d2)
+  f = d2.dot(r)
+  s: F32 = 0.0.to_f32
+  t: F32 = 0.0.to_f32
+  if a <= 0.000000000001.to_f32 and e <= 0.000000000001.to_f32
+    return (p1 - p2).length_sq()
+  end
+  if a <= 0.000000000001.to_f32
+    t = f32_clamp(f / e, 0.0.to_f32, 1.0.to_f32)
+  else
+    c = d1.dot(r)
+    if e <= 0.000000000001.to_f32
+      s = f32_clamp((0.0.to_f32 - c) / a, 0.0.to_f32, 1.0.to_f32)
+    else
+      b = d1.dot(d2)
+      denom = a * e - b * b
+      if denom != 0.0.to_f32
+        s = f32_clamp((b * f - c * e) / denom, 0.0.to_f32, 1.0.to_f32)
+      end
+      t = (b * s + f) / e
+      if t < 0.0.to_f32
+        t = 0.0.to_f32
+        s = f32_clamp((0.0.to_f32 - c) / a, 0.0.to_f32, 1.0.to_f32)
+      elsif t > 1.0.to_f32
+        t = 1.0.to_f32
+        s = f32_clamp((b - c) / a, 0.0.to_f32, 1.0.to_f32)
+      end
+    end
+  end
+  c1 = p1 + d1 * s
+  c2 = p2 + d2 * t
+  (c1 - c2).length_sq()
+end
+
+@[nogc]
+def sweep_capsule_capsule(cap: Capsule3D, dir: Vec3, max_dist: F32, target: Capsule3D) -> RayHit
+  if max_dist < 0.0.to_f32
+    return ray_hit_miss()
+  end
+  ra = cap.radius.max(0.0.to_f32)
+  rb = target.radius.max(0.0.to_f32)
+  rsum = ra + rb
+
+  # Initial overlap check at t = 0.
+  mid = closest_points_segments(cap.a, cap.b, target.a, target.b)
+  pa0 = cap.closest_point_on_segment(mid)
+  pb0 = target.closest_point_on_segment(pa0)
+  pa0 = cap.closest_point_on_segment(pb0)
+  m0 = sphere_sphere(Sphere.new(pa0, ra), Sphere.new(pb0, rb))
+  if m0.hit
+    return RayHit.new(true, 0.0.to_f32, m0.point, m0.normal.neg())
+  end
+
+  if dir.length_sq() <= 0.000000000001.to_f32
+    return ray_hit_miss()
+  end
+  d = dir.normalize()
+
+  # Broadphase swept AABB reject.
+  end_cap = Capsule3D.new(cap.a + d * max_dist, cap.b + d * max_dist, ra)
+  swept_box = cap.to_aabb().merge(end_cap.to_aabb())
+  if !swept_box.intersects(target.to_aabb())
+    return ray_hit_miss()
+  end
+
+  ab = cap.b - cap.a
+  if ab.length_sq() <= 0.000000000001.to_f32
+    return sweep_sphere_capsule(Sphere.new(cap.a, ra), d, max_dist, target)
+  end
+
+  # Because the Minkowski sum of target capsule + Ball(ra) is convex, the sweep
+  # TOI along cap's segment is convex on its hit domain, and the segment-to-segment
+  # distance is convex outside it. Ternary search locates the exact global minimum TOI.
+  lo: F32 = 0.0.to_f32
+  hi: F32 = 1.0.to_f32
+  it: Usize = 0
+  while it < 24
+    u1 = lo + (hi - lo) * (1.0 / 3.0).to_f32
+    u2 = hi - (hi - lo) * (1.0 / 3.0).to_f32
+    p1 = cap.a + ab * u1
+    p2 = cap.a + ab * u2
+    h1 = sweep_sphere_capsule(Sphere.new(p1, ra), d, max_dist, target)
+    h2 = sweep_sphere_capsule(Sphere.new(p2, ra), d, max_dist, target)
+    s1 = max_dist + 1.0.to_f32
+    if h1.hit
+      s1 = h1.t
+    else
+      s1 = max_dist + 1.0.to_f32 + segment_segment_dist_sq(p1, p1 + d * max_dist, target.a, target.b).sqrt()
+    end
+    s2 = max_dist + 1.0.to_f32
+    if h2.hit
+      s2 = h2.t
+    else
+      s2 = max_dist + 1.0.to_f32 + segment_segment_dist_sq(p2, p2 + d * max_dist, target.a, target.b).sqrt()
+    end
+    if s1 < s2
+      hi = u2
+    else
+      lo = u1
+    end
+    it += 1
+  end
+
+  best = sweep_sphere_capsule(Sphere.new(cap.a + ab * ((lo + hi) * 0.5.to_f32), ra), d, max_dist, target)
+  h_a = sweep_sphere_capsule(Sphere.new(cap.a, ra), d, max_dist, target)
+  if h_a.hit and (!best.hit or h_a.t < best.t)
+    best = h_a
+  end
+  h_b = sweep_sphere_capsule(Sphere.new(cap.b, ra), d, max_dist, target)
+  if h_b.hit and (!best.hit or h_b.t < best.t)
+    best = h_b
+  end
+  best
+end
+
 # ---------------------------------------------------------------------------
 # Flat Index-Based BVH over AABBs (Zero-Leak Manual Lifetime)
 # ---------------------------------------------------------------------------
@@ -1771,14 +2614,30 @@ struct RigidBody2D
   pos: Vec2
   vel: Vec2
   force: Vec2
+  angle: F32
+  angular_vel: F32
+  torque: F32
   half_extents: Vec2
   radius: F32
   mass: F32
   inv_mass: F32
+  inv_inertia: F32
   restitution: F32
   friction: F32
   shape: Shape2DKind
+  layer: U32
+  mask: U32
+  sleep_timer: F32
   is_static: Bool
+  lock_rotation: Bool
+  is_sensor: Bool
+  is_sleeping: Bool
+  can_sleep: Bool
+
+  @[nogc]
+  def world_obb() -> Obb2D
+    Obb2D.new(@pos, @half_extents, @angle)
+  end
 
   @[nogc]
   def bounds() -> Rect2D
@@ -1788,7 +2647,31 @@ struct RigidBody2D
       ext = Vec2.new(r, r)
       return Rect2D.new(@pos - ext, @pos + ext)
     when .rect
+      if @angle.fabs() > phys_eps
+        return self.world_obb().to_rect()
+      end
       return Rect2D.new(@pos - @half_extents, @pos + @half_extents)
+    end
+  end
+
+  @[nogc]
+  mut def wake() -> Void
+    @is_sleeping = false
+    @sleep_timer = 0.0.to_f32
+  end
+
+  @[nogc]
+  mut def set_sleeping(sleeping: Bool) -> Void
+    if !sleeping
+      self.wake()
+      return
+    end
+    if !@is_static and @can_sleep
+      @is_sleeping = true
+      @vel = Vec2.zero()
+      @angular_vel = 0.0.to_f32
+      @force = Vec2.zero()
+      @torque = 0.0.to_f32
     end
   end
 end
@@ -1800,26 +2683,47 @@ def rigid_body_2d_circle(
     mass: F32,
     is_static: Bool = false,
     restitution: F32 = 0.2.to_f32,
-    friction: F32 = 0.5.to_f32
+    friction: F32 = 0.5.to_f32,
+    layer: U32 = phys_layer_default,
+    mask: U32 = phys_mask_all,
+    is_sensor: Bool = false
   ) -> RigidBody2D
   inv_m = 0.0.to_f32
   m = 0.0.to_f32
+  inv_i = 0.0.to_f32
   if !is_static and mass > 0.0.to_f32
     inv_m = 1.0.to_f32 / mass
     m = mass
+    if radius > phys_eps
+      inertia = 0.5.to_f32 * m * radius * radius
+      if inertia > phys_eps
+        inv_i = 1.0.to_f32 / inertia
+      end
+    end
   end
   RigidBody2D.new(
     pos,
     Vec2.zero(),
     Vec2.zero(),
+    0.0.to_f32,
+    0.0.to_f32,
+    0.0.to_f32,
     Vec2.zero(),
     radius,
     m,
     inv_m,
+    inv_i,
     restitution,
     friction,
     Shape2DKind.circle,
-    is_static
+    layer,
+    mask,
+    0.0.to_f32,
+    is_static,
+    false,
+    is_sensor,
+    false,
+    true
   )
 end
 
@@ -1830,77 +2734,145 @@ def rigid_body_2d_rect(
     mass: F32,
     is_static: Bool = false,
     restitution: F32 = 0.1.to_f32,
-    friction: F32 = 0.6.to_f32
+    friction: F32 = 0.6.to_f32,
+    angle: F32 = 0.0.to_f32,
+    layer: U32 = phys_layer_default,
+    mask: U32 = phys_mask_all,
+    is_sensor: Bool = false
   ) -> RigidBody2D
   inv_m = 0.0.to_f32
   m = 0.0.to_f32
+  inv_i = 0.0.to_f32
   if !is_static and mass > 0.0.to_f32
     inv_m = 1.0.to_f32 / mass
     m = mass
+    w = half_extents.x * 2.0.to_f32
+    h = half_extents.y * 2.0.to_f32
+    inertia = (m / 12.0.to_f32) * (w * w + h * h)
+    if inertia > phys_eps
+      inv_i = 1.0.to_f32 / inertia
+    end
   end
   RigidBody2D.new(
     pos,
     Vec2.zero(),
     Vec2.zero(),
+    angle,
+    0.0.to_f32,
+    0.0.to_f32,
     half_extents,
     0.0.to_f32,
     m,
     inv_m,
+    inv_i,
     restitution,
     friction,
     Shape2DKind.rect,
-    is_static
+    layer,
+    mask,
+    0.0.to_f32,
+    is_static,
+    false,
+    is_sensor,
+    false,
+    true
   )
 end
 
 @[nogc]
-def collide_bodies_2d(a: RigidBody2D, b: RigidBody2D) -> ContactManifold
+def manifold2d_from_contact(m: ContactManifold) -> Obb2DManifold2
+  out = Obb2DManifold2.zero()
+  if m.hit
+    out.hit = true
+    out.normal = Vec2.new(m.normal.x, m.normal.y)
+    out.count = 1
+    out.points[0] = Vec2.new(m.point.x, m.point.y)
+    out.depths[0] = m.depth
+    out.max_depth = m.depth
+    out.avg_point = Vec2.new(m.point.x, m.point.y)
+  end
+  out
+end
+
+@[nogc]
+def collide_bodies_2d_manifold2(a: RigidBody2D, b: RigidBody2D) -> Obb2DManifold2
   match a.shape
   when .circle
     ca = Circle2D.new(a.pos, a.radius)
     match b.shape
     when .circle
-      return circle_circle(ca, Circle2D.new(b.pos, b.radius))
+      return manifold2d_from_contact(circle_circle(ca, Circle2D.new(b.pos, b.radius)))
     when .rect
-      return circle_rect(ca, rect2d_from_center_half_extents(b.pos, b.half_extents))
+      if b.angle.fabs() > phys_eps
+        return manifold2d_from_contact(circle_obb2d(ca, b.world_obb()))
+      end
+      return manifold2d_from_contact(circle_rect(ca, rect2d_from_center_half_extents(b.pos, b.half_extents)))
     end
   when .rect
-    ra = rect2d_from_center_half_extents(a.pos, a.half_extents)
     match b.shape
     when .circle
-      return circle_rect(Circle2D.new(b.pos, b.radius), ra).flipped()
+      cb = Circle2D.new(b.pos, b.radius)
+      if a.angle.fabs() > phys_eps
+        return manifold2d_from_contact(circle_obb2d(cb, a.world_obb()).flipped())
+      end
+      return manifold2d_from_contact(circle_rect(cb, rect2d_from_center_half_extents(a.pos, a.half_extents)).flipped())
     when .rect
-      return rect_rect(ra, rect2d_from_center_half_extents(b.pos, b.half_extents))
+      return obb2d_obb2d_manifold2(a.world_obb(), b.world_obb())
     end
   end
+end
+
+@[nogc]
+def collide_bodies_2d(a: RigidBody2D, b: RigidBody2D) -> ContactManifold
+  m2 = collide_bodies_2d_manifold2(a, b)
+  if !m2.hit
+    return contact_miss()
+  end
+  ContactManifold.new(
+    true,
+    Vec3.new(m2.normal.x, m2.normal.y, 0.0.to_f32),
+    m2.max_depth,
+    Vec3.new(m2.avg_point.x, m2.avg_point.y, 0.0.to_f32)
+  )
 end
 
 struct ContactPair2D
   a: Usize
   b: Usize
   manifold: ContactManifold
-  jn_acc: F32
-  jt_acc: F32
-  v_bias: F32
+  m2: Obb2DManifold2
+  jn_acc: StaticArray[F32, 2]
+  jt_acc: StaticArray[F32, 2]
+  v_bias: StaticArray[F32, 2]
 end
 
 class PhysicsWorld2D
   bodies: Array[RigidBody2D]
+  overlaps: Array[SensorOverlap]
   gravity: Vec2
   velocity_iterations: Usize
   position_iterations: Usize
   baumgarte_beta: F32
   slop: F32
   restitution_threshold: F32
+  angular_damping: F32
+  sleep_linear_threshold: F32
+  sleep_angular_threshold: F32
+  sleep_time_threshold: F32
 
   def initialize(gravity: Vec2 = Vec2.new(0.0.to_f32, -9.81.to_f32))
     @bodies = Array[RigidBody2D].new()
+    @overlaps = Array[SensorOverlap].new()
     @gravity = gravity
     @velocity_iterations = 12
     @position_iterations = 3
     @baumgarte_beta = 0.25.to_f32
     @slop = 0.002.to_f32
     @restitution_threshold = 0.5.to_f32
+    @angular_damping = 0.02.to_f32
+    @sleep_linear_threshold = 0.05.to_f32
+    @sleep_angular_threshold = 0.05.to_f32
+    @sleep_time_threshold = 0.5.to_f32
   end
 
   def add_body(body: RigidBody2D) -> Usize
@@ -1921,10 +2893,40 @@ class PhysicsWorld2D
     @bodies[id] = body
   end
 
+  def sensor_overlaps() -> Array[SensorOverlap]
+    @overlaps
+  end
+
+  def wake_body(id: Usize) -> Void
+    b = @bodies[id]
+    b.wake()
+    @bodies[id] = b
+  end
+
+  def set_body_sleeping(id: Usize, sleeping: Bool) -> Void
+    b = @bodies[id]
+    b.set_sleeping(sleeping)
+    @bodies[id] = b
+  end
+
   def apply_force(id: Usize, f: Vec2) -> Void
     b = @bodies[id]
     if !b.is_static and b.inv_mass > 0.0.to_f32
+      if f.length_sq() > 0.0.to_f32
+        b.wake()
+      end
       b.force = b.force + f
+      @bodies[id] = b
+    end
+  end
+
+  def apply_torque(id: Usize, torque: F32) -> Void
+    b = @bodies[id]
+    if !b.is_static and !b.lock_rotation and b.inv_inertia > 0.0.to_f32
+      if torque.fabs() > 0.0.to_f32
+        b.wake()
+      end
+      b.torque = b.torque + torque
       @bodies[id] = b
     end
   end
@@ -1932,13 +2934,34 @@ class PhysicsWorld2D
   def apply_impulse(id: Usize, j: Vec2) -> Void
     b = @bodies[id]
     if !b.is_static and b.inv_mass > 0.0.to_f32
+      if j.length_sq() > 0.0.to_f32
+        b.wake()
+      end
       b.vel = b.vel + j * b.inv_mass
       @bodies[id] = b
     end
   end
 
-  def detect_pairs() -> Array[ContactPair2D]
+  def apply_impulse_at_point(id: Usize, j: Vec2, world_point: Vec2) -> Void
+    b = @bodies[id]
+    if !b.is_static and b.inv_mass > 0.0.to_f32
+      if j.length_sq() > 0.0.to_f32
+        b.wake()
+      end
+      b.vel = b.vel + j * b.inv_mass
+      if !b.lock_rotation and b.inv_inertia > 0.0.to_f32
+        r = world_point - b.pos
+        b.angular_vel = b.angular_vel + cross2d(r, j) * b.inv_inertia
+      end
+      @bodies[id] = b
+    end
+  end
+
+  def detect_pairs_internal(skip_sleeping: Bool, record_sensors: Bool) -> Array[ContactPair2D]
     pairs = Array[ContactPair2D].new()
+    if record_sensors
+      @overlaps = Array[SensorOverlap].new()
+    end
     n = @bodies.len
     i: Usize = 0
     while i < n
@@ -1947,10 +2970,43 @@ class PhysicsWorld2D
       j = i + 1
       while j < n
         bb = @bodies[j]
-        if (!ba.is_static or !bb.is_static) and ra.intersects(bb.bounds())
-          m = collide_bodies_2d(ba, bb)
-          if m.hit
-            pairs.push(ContactPair2D.new(i, j, m, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+        if (!ba.is_static or !bb.is_static) and layers_match(ba.layer, ba.mask, bb.layer, bb.mask)
+          is_sens = ba.is_sensor or bb.is_sensor
+          both_inactive = (ba.is_static or ba.is_sleeping) and (bb.is_static or bb.is_sleeping)
+          if (!skip_sleeping or is_sens or !both_inactive) and ra.intersects(bb.bounds())
+            m2 = collide_bodies_2d_manifold2(ba, bb)
+            if m2.hit
+              if is_sens
+                if record_sensors
+                  @overlaps.push(SensorOverlap.new(i, j))
+                end
+              else
+                if skip_sleeping
+                  if !ba.is_static and ba.is_sleeping and !bb.is_static and !bb.is_sleeping
+                    ba.wake()
+                    @bodies[i] = ba
+                  elsif !bb.is_static and bb.is_sleeping and !ba.is_static and !ba.is_sleeping
+                    bb.wake()
+                    @bodies[j] = bb
+                  end
+                end
+                m = ContactManifold.new(
+                  true,
+                  Vec3.new(m2.normal.x, m2.normal.y, 0.0.to_f32),
+                  m2.max_depth,
+                  Vec3.new(m2.avg_point.x, m2.avg_point.y, 0.0.to_f32)
+                )
+                pairs.push(ContactPair2D.new(
+                  i,
+                  j,
+                  m,
+                  m2,
+                  StaticArray[F32, 2].zero(),
+                  StaticArray[F32, 2].zero(),
+                  StaticArray[F32, 2].zero()
+                ))
+              end
+            end
           end
         end
         j += 1
@@ -1960,36 +3016,55 @@ class PhysicsWorld2D
     pairs
   end
 
+  def detect_pairs() -> Array[ContactPair2D]
+    self.detect_pairs_internal(false, false)
+  end
+
   def step(dt: F32) -> Void
     if dt <= 0.0.to_f32
       return
     end
     n = @bodies.len
 
-    # 1. Integrate forces -> velocities (semi-implicit Euler).
+    # 1. Integrate forces & torques -> velocities (semi-implicit Euler).
+    ang_damp = (1.0.to_f32 - @angular_damping * dt).max(0.0.to_f32)
     i: Usize = 0
     while i < n
       b = @bodies[i]
-      if !b.is_static and b.inv_mass > 0.0.to_f32
+      if !b.is_static and !b.is_sleeping and b.inv_mass > 0.0.to_f32
         accel = @gravity + b.force * b.inv_mass
         b.vel = b.vel + accel * dt
+        if !b.lock_rotation and b.inv_inertia > 0.0.to_f32
+          b.angular_vel = (b.angular_vel + b.torque * b.inv_inertia * dt) * ang_damp
+        end
       end
       b.force = Vec2.zero()
+      b.torque = 0.0.to_f32
       @bodies[i] = b
       i += 1
     end
 
-    # 2. Pair detection and precompute restitution velocity bias.
-    pairs = self.detect_pairs()
+    # 2. Pair detection, sensor recording, wake propagation, and restitution bias.
+    pairs = self.detect_pairs_internal(true, true)
     bi: Usize = 0
     while bi < pairs.len
       p = pairs[bi]
       ba = @bodies[p.a]
       bb = @bodies[p.b]
-      n2 = Vec2.new(p.manifold.normal.x, p.manifold.normal.y)
-      vn0 = (bb.vel - ba.vel).dot(n2)
-      if (0.0.to_f32 - vn0) > @restitution_threshold
-        p.v_bias = ba.restitution.max(bb.restitution) * vn0
+      n2 = p.m2.normal
+      e_max = ba.restitution.max(bb.restitution)
+      ci: Usize = 0
+      while ci < p.m2.count
+        cpt = p.m2.points[ci]
+        ra = cpt - ba.pos
+        rb = cpt - bb.pos
+        va = ba.vel + Vec2.new(0.0.to_f32 - ba.angular_vel * ra.y, ba.angular_vel * ra.x)
+        vb = bb.vel + Vec2.new(0.0.to_f32 - bb.angular_vel * rb.y, bb.angular_vel * rb.x)
+        vn0 = (vb - va).dot(n2)
+        if (0.0.to_f32 - vn0) > @restitution_threshold
+          p.v_bias[ci] = e_max * vn0
+        end
+        ci += 1
       end
       pairs[bi] = p
       bi += 1
@@ -2003,57 +3078,92 @@ class PhysicsWorld2D
         p = pairs[pi]
         ba = @bodies[p.a]
         bb = @bodies[p.b]
-        inv_sum = ba.inv_mass + bb.inv_mass
-        if inv_sum > 0.0.to_f32
-          n2 = Vec2.new(p.manifold.normal.x, p.manifold.normal.y)
-          rv = bb.vel - ba.vel
-          vn = rv.dot(n2)
-          djn = (0.0.to_f32 - (vn + p.v_bias)) / inv_sum
-          old_jn = p.jn_acc
-          p.jn_acc = (old_jn + djn).max(0.0.to_f32)
-          apply_jn = p.jn_acc - old_jn
-          j_vec = n2 * apply_jn
-          ba.vel = ba.vel - j_vec * ba.inv_mass
-          bb.vel = bb.vel + j_vec * bb.inv_mass
+        n2 = p.m2.normal
+        t2 = Vec2.new(0.0.to_f32 - n2.y, n2.x)
+        mu = (ba.friction * bb.friction).sqrt()
+        inv_ia = 0.0.to_f32
+        if !ba.is_static and !ba.lock_rotation
+          inv_ia = ba.inv_inertia
+        end
+        inv_ib = 0.0.to_f32
+        if !bb.is_static and !bb.lock_rotation
+          inv_ib = bb.inv_inertia
+        end
 
-          # Friction along contact tangent.
-          rv2 = bb.vel - ba.vel
-          t_raw = rv2 - n2 * rv2.dot(n2)
-          if t_raw.length_sq() > 0.0000000001.to_f32
-            t2 = t_raw.normalize()
+        ci: Usize = 0
+        while ci < p.m2.count
+          cpt = p.m2.points[ci]
+          ra = cpt - ba.pos
+          rb = cpt - bb.pos
+
+          va = ba.vel + Vec2.new(0.0.to_f32 - ba.angular_vel * ra.y, ba.angular_vel * ra.x)
+          vb = bb.vel + Vec2.new(0.0.to_f32 - bb.angular_vel * rb.y, bb.angular_vel * rb.x)
+          rv = vb - va
+          vn = rv.dot(n2)
+
+          ra_x_n = cross2d(ra, n2)
+          rb_x_n = cross2d(rb, n2)
+          k_norm = ba.inv_mass + bb.inv_mass + ra_x_n * ra_x_n * inv_ia + rb_x_n * rb_x_n * inv_ib
+
+          if k_norm > phys_eps
+            djn = (0.0.to_f32 - (vn + p.v_bias[ci])) / k_norm
+            old_jn = p.jn_acc[ci]
+            p.jn_acc[ci] = (old_jn + djn).max(0.0.to_f32)
+            apply_jn = p.jn_acc[ci] - old_jn
+            j_vec = n2 * apply_jn
+            ba.vel = ba.vel - j_vec * ba.inv_mass
+            bb.vel = bb.vel + j_vec * bb.inv_mass
+            ba.angular_vel = ba.angular_vel - ra_x_n * apply_jn * inv_ia
+            bb.angular_vel = bb.angular_vel + rb_x_n * apply_jn * inv_ib
+
+            # Friction along contact tangent.
+            va2 = ba.vel + Vec2.new(0.0.to_f32 - ba.angular_vel * ra.y, ba.angular_vel * ra.x)
+            vb2 = bb.vel + Vec2.new(0.0.to_f32 - bb.angular_vel * rb.y, bb.angular_vel * rb.x)
+            rv2 = vb2 - va2
             vt = rv2.dot(t2)
-            djt = (0.0.to_f32 - vt) / inv_sum
-            mu = (ba.friction * bb.friction).sqrt()
-            max_jt = mu * p.jn_acc
-            old_jt = p.jt_acc
-            p.jt_acc = f32_clamp(old_jt + djt, 0.0.to_f32 - max_jt, max_jt)
-            apply_jt = p.jt_acc - old_jt
-            jt_vec = t2 * apply_jt
-            ba.vel = ba.vel - jt_vec * ba.inv_mass
-            bb.vel = bb.vel + jt_vec * bb.inv_mass
+            ra_x_t = cross2d(ra, t2)
+            rb_x_t = cross2d(rb, t2)
+            k_tan = ba.inv_mass + bb.inv_mass + ra_x_t * ra_x_t * inv_ia + rb_x_t * rb_x_t * inv_ib
+            if k_tan > phys_eps
+              djt = (0.0.to_f32 - vt) / k_tan
+              max_jt = mu * p.jn_acc[ci]
+              old_jt = p.jt_acc[ci]
+              p.jt_acc[ci] = f32_clamp(old_jt + djt, 0.0.to_f32 - max_jt, max_jt)
+              apply_jt = p.jt_acc[ci] - old_jt
+              jt_vec = t2 * apply_jt
+              ba.vel = ba.vel - jt_vec * ba.inv_mass
+              bb.vel = bb.vel + jt_vec * bb.inv_mass
+              ba.angular_vel = ba.angular_vel - ra_x_t * apply_jt * inv_ia
+              bb.angular_vel = bb.angular_vel + rb_x_t * apply_jt * inv_ib
+            end
           end
 
-          @bodies[p.a] = ba
-          @bodies[p.b] = bb
-          pairs[pi] = p
+          ci += 1
         end
+
+        @bodies[p.a] = ba
+        @bodies[p.b] = bb
+        pairs[pi] = p
         pi += 1
       end
       iter += 1
     end
 
-    # 4. Integrate positions.
+    # 4. Integrate positions & angles.
     i = 0
     while i < n
       b = @bodies[i]
-      if !b.is_static and b.inv_mass > 0.0.to_f32
+      if !b.is_static and !b.is_sleeping and b.inv_mass > 0.0.to_f32
         b.pos = b.pos + b.vel * dt
+        if !b.lock_rotation and b.inv_inertia > 0.0.to_f32
+          b.angle = b.angle + b.angular_vel * dt
+        end
         @bodies[i] = b
       end
       i += 1
     end
 
-    # 5. Positional Baumgarte stabilization (split directly onto positions).
+    # 5. Positional Baumgarte stabilization.
     pos_it: Usize = 0
     while pos_it < @position_iterations
       pi: Usize = 0
@@ -2063,15 +3173,15 @@ class PhysicsWorld2D
         bb = @bodies[p.b]
         inv_sum = ba.inv_mass + bb.inv_mass
         if inv_sum > 0.0.to_f32
-          cur_m = collide_bodies_2d(ba, bb)
+          cur_m = collide_bodies_2d_manifold2(ba, bb)
           if cur_m.hit
-            pen = (cur_m.depth - @slop).max(0.0.to_f32)
+            pen = (cur_m.max_depth - @slop).max(0.0.to_f32)
             if pen > 0.0.to_f32
-              corr = Vec2.new(cur_m.normal.x, cur_m.normal.y) * (pen * @baumgarte_beta / inv_sum)
-              if !ba.is_static
+              corr = cur_m.normal * (pen * @baumgarte_beta / inv_sum)
+              if !ba.is_static and !ba.is_sleeping
                 ba.pos = ba.pos - corr * ba.inv_mass
               end
-              if !bb.is_static
+              if !bb.is_static and !bb.is_sleeping
                 bb.pos = bb.pos + corr * bb.inv_mass
               end
               @bodies[p.a] = ba
@@ -2082,6 +3192,26 @@ class PhysicsWorld2D
         pi += 1
       end
       pos_it += 1
+    end
+
+    # 6. Sleep timer update & automatic deactivation.
+    i = 0
+    while i < n
+      b = @bodies[i]
+      if !b.is_static and !b.is_sleeping and b.can_sleep and b.inv_mass > 0.0.to_f32
+        if b.vel.length() < @sleep_linear_threshold and b.angular_vel.fabs() < @sleep_angular_threshold
+          b.sleep_timer = b.sleep_timer + dt
+          if b.sleep_timer >= @sleep_time_threshold
+            b.is_sleeping = true
+            b.vel = Vec2.zero()
+            b.angular_vel = 0.0.to_f32
+          end
+        else
+          b.sleep_timer = 0.0.to_f32
+        end
+        @bodies[i] = b
+      end
+      i += 1
     end
   end
 end
@@ -2114,8 +3244,14 @@ struct RigidBody3D
   restitution: F32
   friction: F32
   shape: Shape3DKind
+  layer: U32
+  mask: U32
+  sleep_timer: F32
   is_static: Bool
   lock_rotation: Bool
+  is_sensor: Bool
+  is_sleeping: Bool
+  can_sleep: Bool
 
   @[nogc]
   def world_obb() -> Obb3D
@@ -2141,6 +3277,27 @@ struct RigidBody3D
       return self.world_capsule().to_aabb()
     end
   end
+
+  @[nogc]
+  mut def wake() -> Void
+    @is_sleeping = false
+    @sleep_timer = 0.0.to_f32
+  end
+
+  @[nogc]
+  mut def set_sleeping(sleeping: Bool) -> Void
+    if !sleeping
+      self.wake()
+      return
+    end
+    if !@is_static and @can_sleep
+      @is_sleeping = true
+      @vel = Vec3.zero()
+      @angular_vel = Vec3.zero()
+      @force = Vec3.zero()
+      @torque = Vec3.zero()
+    end
+  end
 end
 
 @[nogc]
@@ -2150,7 +3307,10 @@ def rigid_body_3d_sphere(
     mass: F32,
     is_static: Bool = false,
     restitution: F32 = 0.2.to_f32,
-    friction: F32 = 0.5.to_f32
+    friction: F32 = 0.5.to_f32,
+    layer: U32 = phys_layer_default,
+    mask: U32 = phys_mask_all,
+    is_sensor: Bool = false
   ) -> RigidBody3D
   inv_m = 0.0.to_f32
   m = 0.0.to_f32
@@ -2160,8 +3320,10 @@ def rigid_body_3d_sphere(
     m = mass
     if radius > 0.0.to_f32
       i_val = 0.4.to_f32 * m * radius * radius
-      inv = 1.0.to_f32 / i_val
-      inv_i = Vec3.new(inv, inv, inv)
+      if i_val > phys_eps
+        inv = 1.0.to_f32 / i_val
+        inv_i = Vec3.new(inv, inv, inv)
+      end
     end
   end
   RigidBody3D.new(
@@ -2180,8 +3342,14 @@ def rigid_body_3d_sphere(
     restitution,
     friction,
     Shape3DKind.sphere,
+    layer,
+    mask,
+    0.0.to_f32,
     is_static,
-    false
+    false,
+    is_sensor,
+    false,
+    true
   )
 end
 
@@ -2193,7 +3361,10 @@ def rigid_body_3d_box(
     is_static: Bool = false,
     restitution: F32 = 0.1.to_f32,
     friction: F32 = 0.6.to_f32,
-    orientation: Quat = Quat.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+    orientation: Quat = Quat.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32),
+    layer: U32 = phys_layer_default,
+    mask: U32 = phys_mask_all,
+    is_sensor: Bool = false
   ) -> RigidBody3D
   inv_m = 0.0.to_f32
   m = 0.0.to_f32
@@ -2238,8 +3409,14 @@ def rigid_body_3d_box(
     restitution,
     friction,
     Shape3DKind.box,
+    layer,
+    mask,
+    0.0.to_f32,
     is_static,
-    false
+    false,
+    is_sensor,
+    false,
+    true
   )
 end
 
@@ -2251,7 +3428,10 @@ def rigid_body_3d_capsule(
     mass: F32,
     is_static: Bool = false,
     restitution: F32 = 0.2.to_f32,
-    friction: F32 = 0.5.to_f32
+    friction: F32 = 0.5.to_f32,
+    layer: U32 = phys_layer_default,
+    mask: U32 = phys_mask_all,
+    is_sensor: Bool = false
   ) -> RigidBody3D
   inv_m = 0.0.to_f32
   m = 0.0.to_f32
@@ -2288,8 +3468,14 @@ def rigid_body_3d_capsule(
     restitution,
     friction,
     Shape3DKind.capsule,
+    layer,
+    mask,
+    0.0.to_f32,
     is_static,
-    false
+    false,
+    is_sensor,
+    false,
+    true
   )
 end
 
@@ -2385,8 +3571,116 @@ struct WorldRayHit3D
   normal: Vec3
 end
 
+# ---------------------------------------------------------------------------
+# 3D Constraints / Joints (@[repr(C)])
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct DistanceJoint3D
+  body_a: Usize
+  body_b: Usize
+  local_anchor_a: Vec3
+  local_anchor_b: Vec3
+  min_dist: F32
+  max_dist: F32
+  compliance: F32
+  damping: F32
+end
+
+@[nogc]
+def distance_joint_3d(
+    body_a: Usize,
+    body_b: Usize,
+    local_anchor_a: Vec3,
+    local_anchor_b: Vec3,
+    dist: F32,
+    compliance: F32 = 0.0.to_f32,
+    damping: F32 = 0.0.to_f32
+  ) -> DistanceJoint3D
+  d = dist.max(0.0.to_f32)
+  DistanceJoint3D.new(body_a, body_b, local_anchor_a, local_anchor_b, d, d, compliance.max(0.0.to_f32), damping.max(0.0.to_f32))
+end
+
+@[nogc]
+def distance_joint_3d_range(
+    body_a: Usize,
+    body_b: Usize,
+    local_anchor_a: Vec3,
+    local_anchor_b: Vec3,
+    min_dist: F32,
+    max_dist: F32,
+    compliance: F32 = 0.0.to_f32,
+    damping: F32 = 0.0.to_f32
+  ) -> DistanceJoint3D
+  lo = min_dist.max(0.0.to_f32)
+  hi = max_dist.max(lo)
+  DistanceJoint3D.new(body_a, body_b, local_anchor_a, local_anchor_b, lo, hi, compliance.max(0.0.to_f32), damping.max(0.0.to_f32))
+end
+
+@[repr(C)]
+struct SpringJoint3D
+  body_a: Usize
+  body_b: Usize
+  local_anchor_a: Vec3
+  local_anchor_b: Vec3
+  rest_length: F32
+  stiffness: F32
+  damping: F32
+end
+
+@[nogc]
+def spring_joint_3d(
+    body_a: Usize,
+    body_b: Usize,
+    local_anchor_a: Vec3,
+    local_anchor_b: Vec3,
+    rest_length: F32,
+    stiffness: F32,
+    damping: F32 = 0.0.to_f32
+  ) -> SpringJoint3D
+  SpringJoint3D.new(
+    body_a,
+    body_b,
+    local_anchor_a,
+    local_anchor_b,
+    rest_length.max(0.0.to_f32),
+    stiffness.max(0.0.to_f32),
+    damping.max(0.0.to_f32)
+  )
+end
+
+@[repr(C)]
+struct HingeJoint3D
+  body_a: Usize
+  body_b: Usize
+  local_anchor_a: Vec3
+  local_anchor_b: Vec3
+  local_axis_a: Vec3
+  local_axis_b: Vec3
+  compliance: F32
+end
+
+@[nogc]
+def hinge_joint_3d(
+    body_a: Usize,
+    body_b: Usize,
+    local_anchor_a: Vec3,
+    local_anchor_b: Vec3,
+    local_axis_a: Vec3,
+    local_axis_b: Vec3,
+    compliance: F32 = 0.0.to_f32
+  ) -> HingeJoint3D
+  ax_a = vec3_safe_normalize(local_axis_a, Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  ax_b = vec3_safe_normalize(local_axis_b, Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  HingeJoint3D.new(body_a, body_b, local_anchor_a, local_anchor_b, ax_a, ax_b, compliance.max(0.0.to_f32))
+end
+
 class PhysicsWorld3D
   bodies: Array[RigidBody3D]
+  overlaps: Array[SensorOverlap]
+  distance_joints: Array[DistanceJoint3D]
+  spring_joints: Array[SpringJoint3D]
+  hinge_joints: Array[HingeJoint3D]
   gravity: Vec3
   velocity_iterations: Usize
   position_iterations: Usize
@@ -2395,9 +3689,16 @@ class PhysicsWorld3D
   restitution_threshold: F32
   linear_damping: F32
   angular_damping: F32
+  sleep_linear_threshold: F32
+  sleep_angular_threshold: F32
+  sleep_time_threshold: F32
 
   def initialize(gravity: Vec3 = Vec3.new(0.0.to_f32, -9.81.to_f32, 0.0.to_f32))
     @bodies = Array[RigidBody3D].new()
+    @overlaps = Array[SensorOverlap].new()
+    @distance_joints = Array[DistanceJoint3D].new()
+    @spring_joints = Array[SpringJoint3D].new()
+    @hinge_joints = Array[HingeJoint3D].new()
     @gravity = gravity
     @velocity_iterations = 14
     @position_iterations = 4
@@ -2406,6 +3707,9 @@ class PhysicsWorld3D
     @restitution_threshold = 0.5.to_f32
     @linear_damping = 0.001.to_f32
     @angular_damping = 0.02.to_f32
+    @sleep_linear_threshold = 0.05.to_f32
+    @sleep_angular_threshold = 0.05.to_f32
+    @sleep_time_threshold = 0.5.to_f32
   end
 
   def add_body(body: RigidBody3D) -> Usize
@@ -2426,10 +3730,58 @@ class PhysicsWorld3D
     @bodies[id] = body
   end
 
+  def sensor_overlaps() -> Array[SensorOverlap]
+    @overlaps
+  end
+
+  def add_distance_joint(joint: DistanceJoint3D) -> Usize
+    id = @distance_joints.len
+    @distance_joints.push(joint)
+    id
+  end
+
+  def add_spring_joint(joint: SpringJoint3D) -> Usize
+    id = @spring_joints.len
+    @spring_joints.push(joint)
+    id
+  end
+
+  def add_hinge_joint(joint: HingeJoint3D) -> Usize
+    id = @hinge_joints.len
+    @hinge_joints.push(joint)
+    id
+  end
+
+  def wake_body(id: Usize) -> Void
+    b = @bodies[id]
+    b.wake()
+    @bodies[id] = b
+  end
+
+  def set_body_sleeping(id: Usize, sleeping: Bool) -> Void
+    b = @bodies[id]
+    b.set_sleeping(sleeping)
+    @bodies[id] = b
+  end
+
   def apply_force(id: Usize, f: Vec3) -> Void
     b = @bodies[id]
     if !b.is_static and b.inv_mass > 0.0.to_f32
+      if f.length_sq() > 0.0.to_f32
+        b.wake()
+      end
       b.force = b.force + f
+      @bodies[id] = b
+    end
+  end
+
+  def apply_torque(id: Usize, t_vec: Vec3) -> Void
+    b = @bodies[id]
+    if !b.is_static and !b.lock_rotation and b.inv_mass > 0.0.to_f32
+      if t_vec.length_sq() > 0.0.to_f32
+        b.wake()
+      end
+      b.torque = b.torque + t_vec
       @bodies[id] = b
     end
   end
@@ -2437,13 +3789,34 @@ class PhysicsWorld3D
   def apply_impulse(id: Usize, j: Vec3) -> Void
     b = @bodies[id]
     if !b.is_static and b.inv_mass > 0.0.to_f32
+      if j.length_sq() > 0.0.to_f32
+        b.wake()
+      end
       b.vel = b.vel + j * b.inv_mass
       @bodies[id] = b
     end
   end
 
-  def detect_pairs_internal() -> Array[SolverPair3D]
+  def apply_impulse_at_point(id: Usize, j: Vec3, world_point: Vec3) -> Void
+    b = @bodies[id]
+    if !b.is_static and b.inv_mass > 0.0.to_f32
+      if j.length_sq() > 0.0.to_f32
+        b.wake()
+      end
+      b.vel = b.vel + j * b.inv_mass
+      if !b.lock_rotation
+        r = world_point - b.pos
+        b.angular_vel = b.angular_vel + body_inv_inertia_world_mul(b, r.cross(j))
+      end
+      @bodies[id] = b
+    end
+  end
+
+  def detect_pairs_internal(skip_sleeping: Bool, record_sensors: Bool) -> Array[SolverPair3D]
     pairs = Array[SolverPair3D].new()
+    if record_sensors
+      @overlaps = Array[SensorOverlap].new()
+    end
     n = @bodies.len
     if n < 2
       return pairs
@@ -2476,18 +3849,37 @@ class PhysicsWorld3D
         j = cand_buf[k].to_usize
         if j > i
           bb = @bodies[j]
-          if !ba.is_static or !bb.is_static
-            m4 = collide_bodies_3d_manifold4(ba, bb)
-            if m4.hit
-              pairs.push(SolverPair3D.new(
-                  i,
-                  j,
-                  m4,
-                  StaticArray[F32, 4].zero(),
-                  StaticArray[F32, 4].zero(),
-                  StaticArray[F32, 4].zero(),
-                  StaticArray[F32, 4].zero()
-                ))
+          if (!ba.is_static or !bb.is_static) and layers_match(ba.layer, ba.mask, bb.layer, bb.mask)
+            is_sens = ba.is_sensor or bb.is_sensor
+            both_inactive = (ba.is_static or ba.is_sleeping) and (bb.is_static or bb.is_sleeping)
+            if !skip_sleeping or is_sens or !both_inactive
+              m4 = collide_bodies_3d_manifold4(ba, bb)
+              if m4.hit
+                if is_sens
+                  if record_sensors
+                    @overlaps.push(SensorOverlap.new(i, j))
+                  end
+                else
+                  if skip_sleeping
+                    if !ba.is_static and ba.is_sleeping and !bb.is_static and !bb.is_sleeping
+                      ba.wake()
+                      @bodies[i] = ba
+                    elsif !bb.is_static and bb.is_sleeping and !ba.is_static and !ba.is_sleeping
+                      bb.wake()
+                      @bodies[j] = bb
+                    end
+                  end
+                  pairs.push(SolverPair3D.new(
+                      i,
+                      j,
+                      m4,
+                      StaticArray[F32, 4].zero(),
+                      StaticArray[F32, 4].zero(),
+                      StaticArray[F32, 4].zero(),
+                      StaticArray[F32, 4].zero()
+                    ))
+                end
+              end
             end
           end
         end
@@ -2499,7 +3891,7 @@ class PhysicsWorld3D
   end
 
   def detect_pairs() -> Array[ContactPair3D]
-    raw = self.detect_pairs_internal()
+    raw = self.detect_pairs_internal(false, false)
     out = Array[ContactPair3D].new()
     i: Usize = 0
     while i < raw.len
@@ -2533,13 +3925,16 @@ class PhysicsWorld3D
     bodies_ref = @bodies
     bh = bvh.raycast_with(r, max_t, fn(id: U32, ray_in: Ray) -> RayHit do
         b = bodies_ref[id.to_usize]
+        if b.is_sensor
+          return ray_hit_miss()
+        end
         match b.shape
         when .sphere
           return ray_sphere(ray_in, Sphere.new(b.pos, b.radius))
         when .box
           return ray_obb(ray_in, b.world_obb())
         when .capsule
-          return ray_aabb(ray_in, b.world_aabb())
+          return ray_capsule(ray_in, b.world_capsule())
         end
       end)
     if !bh.hit
@@ -2548,19 +3943,97 @@ class PhysicsWorld3D
     WorldRayHit3D.new(true, bh.item_id.to_usize, bh.t, bh.point, bh.normal)
   end
 
+  def sweep_sphere(center: Vec3, radius: F32, dir: Vec3, max_dist: F32, mask: U32 = phys_mask_all) -> RayHit
+    if max_dist < 0.0.to_f32
+      return ray_hit_miss()
+    end
+    s = Sphere.new(center, radius.max(0.0.to_f32))
+    d = dir
+    if d.length_sq() > 0.000000000001.to_f32
+      d = d.normalize()
+    end
+    swept = s.to_aabb().merge(Sphere.new(center + d * max_dist, s.radius).to_aabb())
+
+    best = ray_hit_miss()
+    best_t = max_dist
+    n = @bodies.len
+    i: Usize = 0
+    while i < n
+      b = @bodies[i]
+      if !b.is_sensor and (b.layer & mask) != 0 and swept.intersects(b.world_aabb())
+        h = ray_hit_miss()
+        match b.shape
+        when .sphere
+          h = sweep_sphere_sphere(s, d, best_t, Sphere.new(b.pos, b.radius))
+        when .box
+          h = sweep_sphere_obb(s, d, best_t, b.world_obb())
+        when .capsule
+          h = sweep_sphere_capsule(s, d, best_t, b.world_capsule())
+        end
+        if h.hit and h.t <= best_t
+          if !best.hit or h.t < best_t
+            best = h
+            best_t = h.t
+          end
+        end
+      end
+      i += 1
+    end
+    best
+  end
+
+  def sweep_capsule(a: Vec3, b_pt: Vec3, radius: F32, dir: Vec3, max_dist: F32, mask: U32 = phys_mask_all) -> RayHit
+    if max_dist < 0.0.to_f32
+      return ray_hit_miss()
+    end
+    cap = Capsule3D.new(a, b_pt, radius.max(0.0.to_f32))
+    d = dir
+    if d.length_sq() > 0.000000000001.to_f32
+      d = d.normalize()
+    end
+    swept = cap.to_aabb().merge(Capsule3D.new(a + d * max_dist, b_pt + d * max_dist, cap.radius).to_aabb())
+
+    best = ray_hit_miss()
+    best_t = max_dist
+    n = @bodies.len
+    i: Usize = 0
+    while i < n
+      body = @bodies[i]
+      if !body.is_sensor and (body.layer & mask) != 0 and swept.intersects(body.world_aabb())
+        h = ray_hit_miss()
+        match body.shape
+        when .sphere
+          h = sweep_capsule_sphere(cap, d, best_t, Sphere.new(body.pos, body.radius))
+        when .box
+          h = sweep_capsule_obb(cap, d, best_t, body.world_obb())
+        when .capsule
+          h = sweep_capsule_capsule(cap, d, best_t, body.world_capsule())
+        end
+        if h.hit and h.t <= best_t
+          if !best.hit or h.t < best_t
+            best = h
+            best_t = h.t
+          end
+        end
+      end
+      i += 1
+    end
+    best
+  end
+
   def step(dt: F32) -> Void
     if dt <= 0.0.to_f32
       return
     end
     n = @bodies.len
 
-    # 1. Semi-implicit Euler force -> velocity integration.
+    # 1. Semi-implicit Euler force -> velocity integration (awake dynamic bodies).
     lin_damp = (1.0.to_f32 - @linear_damping * dt).max(0.0.to_f32)
     ang_damp = (1.0.to_f32 - @angular_damping * dt).max(0.0.to_f32)
     i: Usize = 0
     while i < n
       b = @bodies[i]
-      if !b.is_static and b.inv_mass > 0.0.to_f32
+      if !b.is_static and !b.is_sleeping and b.inv_mass > 0.0.to_f32
         accel = @gravity + b.force * b.inv_mass
         b.vel = (b.vel + accel * dt) * lin_damp
         if !b.lock_rotation
@@ -2573,8 +4046,55 @@ class PhysicsWorld3D
       i += 1
     end
 
-    # 2. BVH broadphase + narrowphase pair detection + restitution bias.
-    pairs = self.detect_pairs_internal()
+    # 1b. Apply SpringJoint3D forces (Hooke's law + velocity damping).
+    sji: Usize = 0
+    while sji < @spring_joints.len
+      sj = @spring_joints[sji]
+      if sj.body_a < n and sj.body_b < n and sj.body_a != sj.body_b
+        ba = @bodies[sj.body_a]
+        bb = @bodies[sj.body_b]
+        if (!ba.is_static and !ba.is_sleeping) or (!bb.is_static and !bb.is_sleeping)
+          if !ba.is_static and ba.is_sleeping
+            ba.wake()
+          end
+          if !bb.is_static and bb.is_sleeping
+            bb.wake()
+          end
+          ra = ba.orientation.rotate_vec3(sj.local_anchor_a)
+          rb = bb.orientation.rotate_vec3(sj.local_anchor_b)
+          pa = ba.pos + ra
+          pb = bb.pos + rb
+          delta = pb - pa
+          dist = delta.length()
+          if dist > phys_eps
+            dir = delta * (1.0.to_f32 / dist)
+            va = ba.vel + ba.angular_vel.cross(ra)
+            vb = bb.vel + bb.angular_vel.cross(rb)
+            vn = (vb - va).dot(dir)
+            f_mag = sj.stiffness * (dist - sj.rest_length) + sj.damping * vn
+            j_vec = dir * (f_mag * dt)
+            if !ba.is_static and ba.inv_mass > 0.0.to_f32
+              ba.vel = ba.vel + j_vec * ba.inv_mass
+              if !ba.lock_rotation
+                ba.angular_vel = ba.angular_vel + body_inv_inertia_world_mul(ba, ra.cross(j_vec))
+              end
+            end
+            if !bb.is_static and bb.inv_mass > 0.0.to_f32
+              bb.vel = bb.vel - j_vec * bb.inv_mass
+              if !bb.lock_rotation
+                bb.angular_vel = bb.angular_vel - body_inv_inertia_world_mul(bb, rb.cross(j_vec))
+              end
+            end
+            @bodies[sj.body_a] = ba
+            @bodies[sj.body_b] = bb
+          end
+        end
+      end
+      sji += 1
+    end
+
+    # 2. BVH broadphase + narrowphase pair detection + sensor recording + restitution bias.
+    pairs = self.detect_pairs_internal(true, true)
     bi: Usize = 0
     while bi < pairs.len
       p = pairs[bi]
@@ -2599,7 +4119,15 @@ class PhysicsWorld3D
       bi += 1
     end
 
-    # 3. Sequential-impulse velocity solver across contact points.
+    # 3. Sequential-impulse velocity solver across contact points & joints.
+    inv_dt = 1.0.to_f32 / dt
+    inv_dt2 = inv_dt * inv_dt
+    dj_lambda_acc = Array[F32].new()
+    dj_init: Usize = 0
+    while dj_init < @distance_joints.len
+      dj_lambda_acc.push(0.0.to_f32)
+      dj_init += 1
+    end
     iter: Usize = 0
     while iter < @velocity_iterations
       pi: Usize = 0
@@ -2710,14 +4238,189 @@ class PhysicsWorld3D
         pairs[pi] = p
         pi += 1
       end
+
+      # 3b. DistanceJoint3D velocity constraints.
+      dji: Usize = 0
+      while dji < @distance_joints.len
+        dj = @distance_joints[dji]
+        if dj.body_a < n and dj.body_b < n and dj.body_a != dj.body_b
+          ba = @bodies[dj.body_a]
+          bb = @bodies[dj.body_b]
+          if (!ba.is_static and !ba.is_sleeping) or (!bb.is_static and !bb.is_sleeping)
+            ra = ba.orientation.rotate_vec3(dj.local_anchor_a)
+            rb = bb.orientation.rotate_vec3(dj.local_anchor_b)
+            delta = (bb.pos + rb) - (ba.pos + ra)
+            dist = delta.length()
+            c_err = 0.0.to_f32
+            active = false
+            bilateral = (dj.max_dist - dj.min_dist).fabs() <= phys_eps
+            if bilateral
+              c_err = dist - dj.max_dist
+              active = true
+            elsif dist > dj.max_dist
+              c_err = dist - dj.max_dist
+              active = true
+            elsif dist < dj.min_dist
+              c_err = dist - dj.min_dist
+              active = true
+            end
+            if active
+              axis = vec3_safe_normalize(delta, Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+              va = ba.vel + ba.angular_vel.cross(ra)
+              vb = bb.vel + bb.angular_vel.cross(rb)
+              vn = (vb - va).dot(axis)
+              ra_x_a = ra.cross(axis)
+              rb_x_a = rb.cross(axis)
+              alpha = dj.compliance * inv_dt2
+              k_eff = ba.inv_mass + bb.inv_mass + \
+                body_inv_inertia_world_mul(ba, ra_x_a).cross(ra).dot(axis) + \
+                body_inv_inertia_world_mul(bb, rb_x_a).cross(rb).dot(axis) + alpha
+              if k_eff > phys_eps
+                bias = (@baumgarte_beta * inv_dt) * c_err
+                gamma = dj.damping * dt
+                gamma_eff = k_eff * gamma
+                k_soft = k_eff + gamma_eff
+                old_lambda = dj_lambda_acc[dji]
+                dlambda = (0.0.to_f32 - (vn + bias + gamma_eff * old_lambda)) / k_soft
+                new_lambda = old_lambda + dlambda
+                if !bilateral
+                  if dist > dj.max_dist and new_lambda > 0.0.to_f32
+                    new_lambda = 0.0.to_f32
+                  elsif dist < dj.min_dist and new_lambda < 0.0.to_f32
+                    new_lambda = 0.0.to_f32
+                  end
+                end
+                apply_lambda = new_lambda - old_lambda
+                dj_lambda_acc[dji] = new_lambda
+                if apply_lambda != 0.0.to_f32
+                  if !ba.is_static and ba.is_sleeping
+                    ba.wake()
+                  end
+                  if !bb.is_static and bb.is_sleeping
+                    bb.wake()
+                  end
+                  jv = axis * apply_lambda
+                  ba.vel = ba.vel - jv * ba.inv_mass
+                  bb.vel = bb.vel + jv * bb.inv_mass
+                  if !ba.lock_rotation
+                    ba.angular_vel = ba.angular_vel - body_inv_inertia_world_mul(ba, ra.cross(jv))
+                  end
+                  if !bb.lock_rotation
+                    bb.angular_vel = bb.angular_vel + body_inv_inertia_world_mul(bb, rb.cross(jv))
+                  end
+                  @bodies[dj.body_a] = ba
+                  @bodies[dj.body_b] = bb
+                end
+              end
+            end
+          end
+        end
+        dji += 1
+      end
+
+      # 3c. HingeJoint3D velocity constraints (3-DOF anchor + 2-DOF axis alignment).
+      hji: Usize = 0
+      while hji < @hinge_joints.len
+        hj = @hinge_joints[hji]
+        if hj.body_a < n and hj.body_b < n and hj.body_a != hj.body_b
+          ba = @bodies[hj.body_a]
+          bb = @bodies[hj.body_b]
+          if (!ba.is_static and !ba.is_sleeping) or (!bb.is_static and !bb.is_sleeping)
+            if !ba.is_static and ba.is_sleeping
+              ba.wake()
+            end
+            if !bb.is_static and bb.is_sleeping
+              bb.wake()
+            end
+            ra = ba.orientation.rotate_vec3(hj.local_anchor_a)
+            rb = bb.orientation.rotate_vec3(hj.local_anchor_b)
+            err_p = (bb.pos + rb) - (ba.pos + ra)
+            alpha = hj.compliance * inv_dt2
+
+            # Point-to-point constraint along X, Y, Z
+            ax_i: Usize = 0
+            while ax_i < 3
+              u = vec3_with(Vec3.zero(), ax_i, 1.0.to_f32)
+              va = ba.vel + ba.angular_vel.cross(ra)
+              vb = bb.vel + bb.angular_vel.cross(rb)
+              vn = (vb - va).dot(u)
+              ra_x_u = ra.cross(u)
+              rb_x_u = rb.cross(u)
+              k_p = ba.inv_mass + bb.inv_mass + \
+                body_inv_inertia_world_mul(ba, ra_x_u).cross(ra).dot(u) + \
+                body_inv_inertia_world_mul(bb, rb_x_u).cross(rb).dot(u) + alpha
+              if k_p > phys_eps
+                bias = (@baumgarte_beta * inv_dt) * err_p.dot(u)
+                lambda = (0.0.to_f32 - (vn + bias)) / k_p
+                jv = u * lambda
+                ba.vel = ba.vel - jv * ba.inv_mass
+                bb.vel = bb.vel + jv * bb.inv_mass
+                if !ba.lock_rotation
+                  ba.angular_vel = ba.angular_vel - body_inv_inertia_world_mul(ba, ra.cross(jv))
+                end
+                if !bb.lock_rotation
+                  bb.angular_vel = bb.angular_vel + body_inv_inertia_world_mul(bb, rb.cross(jv))
+                end
+              end
+              ax_i += 1
+            end
+
+            # Hinge axis alignment constraint along 2 axes perpendicular to world hinge axis A
+            ax_a = vec3_safe_normalize(ba.orientation.rotate_vec3(hj.local_axis_a), Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+            ax_b = vec3_safe_normalize(bb.orientation.rotate_vec3(hj.local_axis_b), Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+            ref_u = Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+            if ax_a.x.fabs() < 0.9.to_f32
+              ref_u = Vec3.new(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+            end
+            u1 = ax_a.cross(ref_u).normalize()
+            u2 = ax_a.cross(u1).normalize()
+            ang_err = ax_a.cross(ax_b)
+
+            # Axis u1
+            k_a1 = body_inv_inertia_world_mul(ba, u1).dot(u1) + body_inv_inertia_world_mul(bb, u1).dot(u1) + alpha
+            if k_a1 > phys_eps
+              w1 = (bb.angular_vel - ba.angular_vel).dot(u1)
+              b1 = (@baumgarte_beta * inv_dt) * ang_err.dot(u1)
+              lam1 = (0.0.to_f32 - (w1 + b1)) / k_a1
+              aj1 = u1 * lam1
+              if !ba.lock_rotation
+                ba.angular_vel = ba.angular_vel - body_inv_inertia_world_mul(ba, aj1)
+              end
+              if !bb.lock_rotation
+                bb.angular_vel = bb.angular_vel + body_inv_inertia_world_mul(bb, aj1)
+              end
+            end
+
+            # Axis u2
+            k_a2 = body_inv_inertia_world_mul(ba, u2).dot(u2) + body_inv_inertia_world_mul(bb, u2).dot(u2) + alpha
+            if k_a2 > phys_eps
+              w2 = (bb.angular_vel - ba.angular_vel).dot(u2)
+              b2 = (@baumgarte_beta * inv_dt) * ang_err.dot(u2)
+              lam2 = (0.0.to_f32 - (w2 + b2)) / k_a2
+              aj2 = u2 * lam2
+              if !ba.lock_rotation
+                ba.angular_vel = ba.angular_vel - body_inv_inertia_world_mul(ba, aj2)
+              end
+              if !bb.lock_rotation
+                bb.angular_vel = bb.angular_vel + body_inv_inertia_world_mul(bb, aj2)
+              end
+            end
+
+            @bodies[hj.body_a] = ba
+            @bodies[hj.body_b] = bb
+          end
+        end
+        hji += 1
+      end
+
       iter += 1
     end
 
-    # 4. Integrate positions and orientations.
+    # 4. Integrate positions and orientations (awake dynamic bodies).
     i = 0
     while i < n
       b = @bodies[i]
-      if !b.is_static and b.inv_mass > 0.0.to_f32
+      if !b.is_static and !b.is_sleeping and b.inv_mass > 0.0.to_f32
         b.pos = b.pos + b.vel * dt
         if !b.lock_rotation and b.angular_vel.length_sq() > 0.000000000001.to_f32
           half_dt = 0.5.to_f32 * dt
@@ -2735,7 +4438,7 @@ class PhysicsWorld3D
       i += 1
     end
 
-    # 5. Positional Baumgarte stabilization.
+    # 5. Positional Baumgarte stabilization (contacts + rigid joints).
     pos_it: Usize = 0
     while pos_it < @position_iterations
       pi: Usize = 0
@@ -2750,10 +4453,10 @@ class PhysicsWorld3D
             pen = (cur.max_depth - @slop).max(0.0.to_f32)
             if pen > 0.0.to_f32
               corr = cur.normal * (pen * @baumgarte_beta / inv_sum)
-              if !ba.is_static
+              if !ba.is_static and !ba.is_sleeping
                 ba.pos = ba.pos - corr * ba.inv_mass
               end
-              if !bb.is_static
+              if !bb.is_static and !bb.is_sleeping
                 bb.pos = bb.pos + corr * bb.inv_mass
               end
               @bodies[p.a] = ba
@@ -2763,7 +4466,91 @@ class PhysicsWorld3D
         end
         pi += 1
       end
+
+      # Positional correction for stiff distance joints
+      dji: Usize = 0
+      while dji < @distance_joints.len
+        dj = @distance_joints[dji]
+        if dj.body_a < n and dj.body_b < n and dj.body_a != dj.body_b and dj.compliance <= phys_eps
+          ba = @bodies[dj.body_a]
+          bb = @bodies[dj.body_b]
+          inv_sum = ba.inv_mass + bb.inv_mass
+          if inv_sum > 0.0.to_f32
+            ra = ba.orientation.rotate_vec3(dj.local_anchor_a)
+            rb = bb.orientation.rotate_vec3(dj.local_anchor_b)
+            delta = (bb.pos + rb) - (ba.pos + ra)
+            dist = delta.length()
+            c_err = 0.0.to_f32
+            if dist > dj.max_dist
+              c_err = dist - dj.max_dist
+            elsif dist < dj.min_dist
+              c_err = dist - dj.min_dist
+            end
+            if c_err.fabs() > phys_eps and dist > phys_eps
+              corr = delta * ((c_err * 0.5.to_f32) / (dist * inv_sum))
+              if !ba.is_static and !ba.is_sleeping
+                ba.pos = ba.pos + corr * ba.inv_mass
+              end
+              if !bb.is_static and !bb.is_sleeping
+                bb.pos = bb.pos - corr * bb.inv_mass
+              end
+              @bodies[dj.body_a] = ba
+              @bodies[dj.body_b] = bb
+            end
+          end
+        end
+        dji += 1
+      end
+
+      # Positional correction for stiff hinge joints
+      hji: Usize = 0
+      while hji < @hinge_joints.len
+        hj = @hinge_joints[hji]
+        if hj.body_a < n and hj.body_b < n and hj.body_a != hj.body_b and hj.compliance <= phys_eps
+          ba = @bodies[hj.body_a]
+          bb = @bodies[hj.body_b]
+          inv_sum = ba.inv_mass + bb.inv_mass
+          if inv_sum > 0.0.to_f32
+            ra = ba.orientation.rotate_vec3(hj.local_anchor_a)
+            rb = bb.orientation.rotate_vec3(hj.local_anchor_b)
+            err_p = (bb.pos + rb) - (ba.pos + ra)
+            if err_p.length_sq() > phys_eps * phys_eps
+              corr = err_p * (0.5.to_f32 / inv_sum)
+              if !ba.is_static and !ba.is_sleeping
+                ba.pos = ba.pos + corr * ba.inv_mass
+              end
+              if !bb.is_static and !bb.is_sleeping
+                bb.pos = bb.pos - corr * bb.inv_mass
+              end
+              @bodies[hj.body_a] = ba
+              @bodies[hj.body_b] = bb
+            end
+          end
+        end
+        hji += 1
+      end
+
       pos_it += 1
+    end
+
+    # 6. Sleep timer update & automatic deactivation.
+    i = 0
+    while i < n
+      b = @bodies[i]
+      if !b.is_static and !b.is_sleeping and b.can_sleep and b.inv_mass > 0.0.to_f32
+        if b.vel.length() < @sleep_linear_threshold and b.angular_vel.length() < @sleep_angular_threshold
+          b.sleep_timer = b.sleep_timer + dt
+          if b.sleep_timer >= @sleep_time_threshold
+            b.is_sleeping = true
+            b.vel = Vec3.zero()
+            b.angular_vel = Vec3.zero()
+          end
+        else
+          b.sleep_timer = 0.0.to_f32
+        end
+        @bodies[i] = b
+      end
+      i += 1
     end
   end
 end

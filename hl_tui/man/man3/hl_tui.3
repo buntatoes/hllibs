@@ -1,0 +1,33 @@
+.TH HL_TUI 3 "December 2026" "H 0.1.0" "H Library Manual"
+.SH NAME
+hl_tui \- terminal UI buffer, layout, widget, and ANSI input library for H
+.SH SYNOPSIS
+.B hlpkg pin
+\fIhl_tui\fR | \fIhllibs\fR
+.PP
+\fBimport "hl_tui" as tui\fR
+.br
+\fBimport "hllibs/hl_tui" as tui\fR
+.SH DESCRIPTION
+.B hl_tui
+provides a terminal user interface library written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It implements 2D character cell buffers with ANSI 16, 256-color, and 24-bit RGB styling, a minimal ANSI diff renderer (\fBrender_diff\fR), constraint-based horizontal and vertical rectangle layout splitting, core TUI widgets (boxes, wrapped paragraphs, selectable lists, tables, progress bars, spinners, and single-line text input), an ANSI key sequence parser, POSIX raw-mode terminal helpers with non-TTY fallbacks, and a headless double-buffered \fBVirtualTerminal\fR.
+.SH MODULES
+.TP
+.B hl_tui
+Package module (\fIsrc/lib.hln\fR) re-exporting \fBColor\fR, \fBColorKind\fR, \fBStyle\fR, \fBCell\fR, \fBBuffer\fR, \fBrender_diff\fR, \fBrender_full\fR, \fBRect\fR, \fBConstraint\fR, \fBsplit_h\fR, \fBsplit_v\fR, \fBBorderStyle\fR, \fBdraw_box\fR, \fBdraw_paragraph\fR, \fBdraw_list\fR, \fBdraw_table\fR, \fBdraw_progress_bar\fR, \fBspinner_frame\fR, \fBspinner_frame_ascii\fR, \fBTextInputState\fR, \fBdraw_text_input\fR, \fBKeyCode\fR, \fBKeyEvent\fR, \fBparse_key_sequence\fR, \fBparse_all_keys\fR, \fBTermSize\fR, \fBTerminal\fR, and \fBVirtualTerminal\fR.
+.SH INSTALL
+Pin as a dependency inside an H project (accepts \fBhl_tui\fR or \fBhl\-tui\fR):
+.PP
+.RS
+hlpkg pin hl_tui
+.br
+hlpkg sync \-\-locked
+.RE
+.PP
+Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hllibs/hl_tui"\fR, or pin a local checkout (\fBhlpkg pin ../hllibs/hl_tui\fR).
+.SH SEE ALSO
+.BR hllibs (3),
+.BR hlpkg (1),
+.BR h-lang (7)
+.SH BUGS
+For bugs, please email hlangdev@pm.me

@@ -1,0 +1,693 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H Redis RESP2/RESP3 client over std/net (TCP) and std/tls (client TLS),
+# with buffered reading, typed command helpers, pipelining, transactions, and pub/sub.
+
+import "std/result" as result
+import "std/net" as net
+import "std/tls" as tls
+import "resp" as resp
+
+type RespValue = resp.RespValue
+type RespPair = resp.RespPair
+type RespDecodeResult = resp.RespDecodeResult
+
+# --- Re-exported RESP2/RESP3 codec functions ---
+
+def encode_command(args: Array[String]) -> Array[U8]
+  resp.encode_command(args)
+end
+
+def encode_command_bytes(args: Array[Array[U8]]) -> Array[U8]
+  resp.encode_command_bytes(args)
+end
+
+def encode_value(val: RespValue) -> Array[U8]
+  resp.encode_value(val)
+end
+
+def decode_value(data: Slice[U8], offset: Usize) -> Result[RespDecodeResult, String]
+  resp.decode_value(data, offset)
+end
+
+def bytes_to_string(b: Array[U8]) -> String
+  resp.bytes_to_string(b)
+end
+
+def string_to_bytes(s: String) -> Array[U8]
+  resp.string_to_bytes(s)
+end
+
+def as_string(v: RespValue) -> String?
+  resp.as_string(v)
+end
+
+def as_bytes(v: RespValue) -> Array[U8]?
+  resp.as_bytes(v)
+end
+
+def as_i64(v: RespValue) -> I64?
+  resp.as_i64(v)
+end
+
+def is_null(v: RespValue) -> Bool
+  resp.is_null(v)
+end
+
+def is_err(v: RespValue) -> Bool
+  resp.is_err(v)
+end
+
+def err_message(v: RespValue) -> String?
+  resp.err_message(v)
+end
+
+# --- Internal reply parsing helpers ---
+
+priv def expect_ok(v: RespValue) -> Result[Bool, String]
+  match v
+  when .simple_err(msg)
+    return Result[Bool, String].err(msg)
+  when .simple_str(s)
+    if s == "OK" or s == "QUEUED"
+      return Result[Bool, String].ok(true)
+    end
+    return Result[Bool, String].err("unexpected RESP status reply: '#{s}'")
+  else
+    return Result[Bool, String].err("unexpected RESP reply for status command")
+  end
+end
+
+priv def expect_i64(v: RespValue) -> Result[I64, String]
+  match v
+  when .simple_err(msg)
+    return Result[I64, String].err(msg)
+  when .integer(n)
+    return Result[I64, String].ok(n)
+  else
+    return Result[I64, String].err("expected RESP integer reply")
+  end
+end
+
+priv def expect_opt_string(v: RespValue) -> Result[String?, String]
+  match v
+  when .simple_err(msg)
+    return Result[String?, String].err(msg)
+  when .null_val
+    return Result[String?, String].ok(nil)
+  when .bulk_str(b)
+    return Result[String?, String].ok(resp.bytes_to_string(b))
+  when .simple_str(s)
+    return Result[String?, String].ok(s)
+  when .verbatim_str(_, text)
+    return Result[String?, String].ok(text)
+  else
+    return Result[String?, String].err("expected RESP string or null reply")
+  end
+end
+
+priv def expect_opt_bytes(v: RespValue) -> Result[Array[U8]?, String]
+  match v
+  when .simple_err(msg)
+    return Result[Array[U8]?, String].err(msg)
+  when .null_val
+    return Result[Array[U8]?, String].ok(nil)
+  when .bulk_str(b)
+    return Result[Array[U8]?, String].ok(b)
+  when .simple_str(s)
+    return Result[Array[U8]?, String].ok(resp.string_to_bytes(s))
+  when .verbatim_str(_, text)
+    return Result[Array[U8]?, String].ok(resp.string_to_bytes(text))
+  else
+    return Result[Array[U8]?, String].err("expected RESP bulk bytes or null reply")
+  end
+end
+
+# --- RedisClient ---
+
+const default_max_read_buf_len: Usize = 67108864
+
+class RedisClient
+  tcp: net.TcpStream?
+  tls_stream: tls.TlsStream?
+  is_tls: Bool
+  read_buf: Array[U8]
+  read_pos: Usize
+  timeout_ms: I64
+  max_read_buf_len: Usize
+
+  def initialize(@tcp: net.TcpStream?, @tls_stream: tls.TlsStream?, @is_tls: Bool)
+    @read_buf = Array[U8].new()
+    @read_pos = 0
+    @timeout_ms = 0
+    @max_read_buf_len = default_max_read_buf_len
+  end
+
+  def set_max_read_buf(limit: Usize) -> Void
+    @max_read_buf_len = limit
+  end
+
+  def set_timeout_ms(timeout_ms: I64) -> Bool
+    @timeout_ms = timeout_ms
+    if @is_tls
+      ts = @tls_stream
+      if ts != nil
+        return ts.set_timeout_ms(timeout_ms)
+      end
+      return false
+    end
+    s = @tcp
+    if s != nil
+      return s.set_timeout_ms(timeout_ms)
+    end
+    false
+  end
+
+  def close() -> Void
+    if @is_tls
+      ts = @tls_stream
+      if ts != nil
+        ts.close()
+        @tls_stream = nil
+      end
+    else
+      s = @tcp
+      if s != nil
+        s.close()
+        @tcp = nil
+      end
+    end
+    @read_buf = Array[U8].new()
+    @read_pos = 0
+  end
+
+  def write_all(data: Slice[U8]) -> Result[Bool, String]
+    total: Usize = 0
+    while total < data.len
+      chunk = data.slice(total, data.len)
+      if @is_tls
+        ts = @tls_stream
+        if ts == nil
+          return Result[Bool, String].err("redis TLS connection closed")
+        end
+        n = ts.write_bytes(chunk)?
+        if n == 0
+          return Result[Bool, String].err("redis TLS write returned 0 bytes")
+        end
+        total += n
+      else
+        s = @tcp
+        if s == nil
+          return Result[Bool, String].err("redis TCP connection closed")
+        end
+        n = s.write_bytes(chunk)?
+        if n == 0
+          return Result[Bool, String].err("redis TCP write returned 0 bytes")
+        end
+        total += n
+      end
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  priv def compact_read_buf(force: Bool = false) -> Void
+    if @read_pos == 0
+      return
+    end
+    if @read_pos >= @read_buf.len
+      @read_buf = Array[U8].new()
+      @read_pos = 0
+      return
+    end
+    if force or @read_pos >= 65536
+      rem = Array[U8].new()
+      i = @read_pos
+      while i < @read_buf.len
+        rem.push(@read_buf[i])
+        i += 1
+      end
+      @read_buf = rem
+      @read_pos = 0
+    end
+  end
+
+  priv def read_more() -> Result[Usize, String]
+    if @read_pos > 0
+      self.compact_read_buf(true)
+    end
+    unread = @read_buf.len - @read_pos
+    if unread >= @max_read_buf_len
+      self.close()
+      return Result[Usize, String].err("redis read buffer exceeded max limit")
+    end
+    got: Usize = 0
+    with_arena(8192) do |a|
+      sl = a.alloc_slice[U8](4096)
+      if @is_tls
+        ts = @tls_stream
+        if ts == nil
+          return Result[Usize, String].err("redis TLS connection closed")
+        end
+        n = ts.read_bytes(sl)?
+        got = n
+      else
+        s = @tcp
+        if s == nil
+          return Result[Usize, String].err("redis TCP connection closed")
+        end
+        n = s.read_bytes(sl)?
+        got = n
+      end
+      if got == 0
+        return Result[Usize, String].err("redis connection closed by peer")
+      end
+      if got > @max_read_buf_len - unread
+        self.close()
+        return Result[Usize, String].err("redis read buffer exceeded max limit")
+      end
+      i: Usize = 0
+      while i < got
+        @read_buf.push(sl[i])
+        i += 1
+      end
+    end
+    Result[Usize, String].ok(got)
+  end
+
+  def read_value() -> Result[RespValue, String]
+    while true
+      if @read_pos < @read_buf.len
+        dec_r = resp.decode_value(@read_buf.as_slice, @read_pos)
+        match dec_r
+        when .ok(dec)
+          match dec
+          when .complete(val, next_off)
+            @read_pos = next_off
+            self.compact_read_buf()
+            return Result[RespValue, String].ok(val)
+          when .incomplete
+            # Need more bytes from socket
+          end
+        when .err(e)
+          self.close()
+          return Result[RespValue, String].err(e)
+        end
+      end
+      _ = self.read_more()?
+    end
+    Result[RespValue, String].err("unreachable")
+  end
+
+  def command(args: Array[String]) -> Result[RespValue, String]
+    wire = resp.encode_command(args)
+    _ = self.write_all(wire.as_slice)?
+    self.read_value()
+  end
+
+  def command_bytes(args: Array[Array[U8]]) -> Result[RespValue, String]
+    wire = resp.encode_command_bytes(args)
+    _ = self.write_all(wire.as_slice)?
+    self.read_value()
+  end
+
+  # --- Connection / Session commands ---
+
+  def ping() -> Result[String, String]
+    args: Array[String] = ["PING"]
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[String, String].err(msg)
+    when .simple_str(s)
+      return Result[String, String].ok(s)
+    when .bulk_str(b)
+      return Result[String, String].ok(resp.bytes_to_string(b))
+    else
+      return Result[String, String].err("unexpected reply to PING")
+    end
+  end
+
+  def auth(password: String) -> Result[Bool, String]
+    args: Array[String] = ["AUTH", password]
+    v = self.command(args)?
+    expect_ok(v)
+  end
+
+  def auth_user(username: String, password: String) -> Result[Bool, String]
+    args: Array[String] = ["AUTH", username, password]
+    v = self.command(args)?
+    expect_ok(v)
+  end
+
+  def hello(proto_ver: I64) -> Result[RespValue, String]
+    args: Array[String] = ["HELLO", "#{proto_ver}"]
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[RespValue, String].err(msg)
+    else
+      return Result[RespValue, String].ok(v)
+    end
+  end
+
+  def select_db(db: I64) -> Result[Bool, String]
+    args: Array[String] = ["SELECT", "#{db}"]
+    v = self.command(args)?
+    expect_ok(v)
+  end
+
+  # --- Key / String commands ---
+
+  def get(key: String) -> Result[String?, String]
+    args: Array[String] = ["GET", key]
+    v = self.command(args)?
+    expect_opt_string(v)
+  end
+
+  def get_bytes(key: String) -> Result[Array[U8]?, String]
+    args: Array[String] = ["GET", key]
+    v = self.command(args)?
+    expect_opt_bytes(v)
+  end
+
+  def set(key: String, val: String) -> Result[Bool, String]
+    args: Array[String] = ["SET", key, val]
+    v = self.command(args)?
+    expect_ok(v)
+  end
+
+  def set_ex(key: String, val: String, ttl_secs: I64) -> Result[Bool, String]
+    args: Array[String] = ["SET", key, val, "EX", "#{ttl_secs}"]
+    v = self.command(args)?
+    expect_ok(v)
+  end
+
+  def del(keys: Array[String]) -> Result[I64, String]
+    if keys.len == 0
+      return Result[I64, String].ok(0)
+    end
+    args = Array[String].new()
+    args.push("DEL")
+    i: Usize = 0
+    while i < keys.len
+      args.push(keys[i])
+      i += 1
+    end
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def exists(key: String) -> Result[Bool, String]
+    args: Array[String] = ["EXISTS", key]
+    v = self.command(args)?
+    n = expect_i64(v)?
+    Result[Bool, String].ok(n > 0)
+  end
+
+  def expire(key: String, secs: I64) -> Result[Bool, String]
+    args: Array[String] = ["EXPIRE", key, "#{secs}"]
+    v = self.command(args)?
+    n = expect_i64(v)?
+    Result[Bool, String].ok(n > 0)
+  end
+
+  def ttl(key: String) -> Result[I64, String]
+    args: Array[String] = ["TTL", key]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def incr(key: String) -> Result[I64, String]
+    args: Array[String] = ["INCR", key]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def decr(key: String) -> Result[I64, String]
+    args: Array[String] = ["DECR", key]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  # --- Hash commands ---
+
+  def hset(key: String, field: String, val: String) -> Result[I64, String]
+    args: Array[String] = ["HSET", key, field, val]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def hget(key: String, field: String) -> Result[String?, String]
+    args: Array[String] = ["HGET", key, field]
+    v = self.command(args)?
+    expect_opt_string(v)
+  end
+
+  def hdel(key: String, field: String) -> Result[I64, String]
+    args: Array[String] = ["HDEL", key, field]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  # --- List commands ---
+
+  def lpush(key: String, val: String) -> Result[I64, String]
+    args: Array[String] = ["LPUSH", key, val]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def rpush(key: String, val: String) -> Result[I64, String]
+    args: Array[String] = ["RPUSH", key, val]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def lpop(key: String) -> Result[String?, String]
+    args: Array[String] = ["LPOP", key]
+    v = self.command(args)?
+    expect_opt_string(v)
+  end
+
+  def rpop(key: String) -> Result[String?, String]
+    args: Array[String] = ["RPOP", key]
+    v = self.command(args)?
+    expect_opt_string(v)
+  end
+
+  def lrange(key: String, start: I64, stop: I64) -> Result[Array[String], String]
+    args: Array[String] = ["LRANGE", key, "#{start}", "#{stop}"]
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[Array[String], String].err(msg)
+    when .array(items)
+      out = Array[String].new()
+      i: Usize = 0
+      while i < items.len
+        s = resp.as_string(items[i])
+        if s == nil
+          return Result[Array[String], String].err("non-string element in LRANGE reply")
+        end
+        out.push(s)
+        i += 1
+      end
+      return Result[Array[String], String].ok(out)
+    else
+      return Result[Array[String], String].err("expected RESP array reply for LRANGE")
+    end
+  end
+
+  # --- Pub/Sub commands ---
+
+  def publish(channel: String, msg: String) -> Result[I64, String]
+    args: Array[String] = ["PUBLISH", channel, msg]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def subscribe(channel: String) -> Result[RespValue, String]
+    args: Array[String] = ["SUBSCRIBE", channel]
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[RespValue, String].err(msg)
+    else
+      return Result[RespValue, String].ok(v)
+    end
+  end
+
+  def read_message() -> Result[RespValue, String]
+    self.read_value()
+  end
+
+  # --- Transactions ---
+
+  def multi() -> Result[Bool, String]
+    args: Array[String] = ["MULTI"]
+    v = self.command(args)?
+    expect_ok(v)
+  end
+
+  def exec_tx() -> Result[Array[RespValue]?, String]
+    args: Array[String] = ["EXEC"]
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[Array[RespValue]?, String].err(msg)
+    when .null_val
+      return Result[Array[RespValue]?, String].ok(nil)
+    when .array(items)
+      return Result[Array[RespValue]?, String].ok(items)
+    else
+      return Result[Array[RespValue]?, String].err("expected RESP array or null reply for EXEC")
+    end
+  end
+
+  def discard() -> Result[Bool, String]
+    args: Array[String] = ["DISCARD"]
+    v = self.command(args)?
+    expect_ok(v)
+  end
+end
+
+# --- Connection factory functions ---
+
+def from_tcp(stream: net.TcpStream) -> RedisClient
+  RedisClient.new(stream, nil, false)
+end
+
+def from_tls(stream: tls.TlsStream) -> RedisClient
+  RedisClient.new(nil, stream, true)
+end
+
+def connect(host: String, port: U16 = 6379) -> Result[RedisClient, String]
+  stream = net.tcp_connect(host, port)?
+  Result[RedisClient, String].ok(from_tcp(stream))
+end
+
+def connect_timeout(host: String, port: U16, timeout_ms: I64) -> Result[RedisClient, String]
+  stream = net.tcp_connect_timeout(host, port, timeout_ms)?
+  client = from_tcp(stream)
+  if timeout_ms > 0
+    _ = client.set_timeout_ms(timeout_ms)
+  end
+  Result[RedisClient, String].ok(client)
+end
+
+def connect_tls(host: String, port: U16 = 6380) -> Result[RedisClient, String]
+  stream = tls.connect(host, port, 15000)?
+  Result[RedisClient, String].ok(from_tls(stream))
+end
+
+def connect_tls_timeout(host: String, port: U16, timeout_ms: I64) -> Result[RedisClient, String]
+  stream = tls.connect(host, port, timeout_ms)?
+  Result[RedisClient, String].ok(from_tls(stream))
+end
+
+def connect_tls_insecure(host: String, port: U16, timeout_ms: I64 = 15000) -> Result[RedisClient, String]
+  stream = tls.connect_insecure(host, port, timeout_ms)?
+  Result[RedisClient, String].ok(from_tls(stream))
+end
+
+# --- RedisPipeline ---
+
+class RedisPipeline
+  buf: Array[U8]
+  count: Usize
+
+  def initialize()
+    @buf = Array[U8].new()
+    @count = 0
+  end
+
+  def len() -> Usize
+    @count
+  end
+
+  def clear() -> Void
+    @buf = Array[U8].new()
+    @count = 0
+  end
+
+  priv def append_bytes(data: Array[U8]) -> Void
+    i: Usize = 0
+    while i < data.len
+      @buf.push(data[i])
+      i += 1
+    end
+  end
+
+  def queue(args: Array[String]) -> Void
+    wire = resp.encode_command(args)
+    self.append_bytes(wire)
+    @count += 1
+  end
+
+  def queue_bytes(args: Array[Array[U8]]) -> Void
+    wire = resp.encode_command_bytes(args)
+    self.append_bytes(wire)
+    @count += 1
+  end
+
+  def get(key: String) -> Void
+    args: Array[String] = ["GET", key]
+    self.queue(args)
+  end
+
+  def set(key: String, val: String) -> Void
+    args: Array[String] = ["SET", key, val]
+    self.queue(args)
+  end
+
+  def set_ex(key: String, val: String, ttl_secs: I64) -> Void
+    args: Array[String] = ["SET", key, val, "EX", "#{ttl_secs}"]
+    self.queue(args)
+  end
+
+  def del(keys: Array[String]) -> Void
+    args = Array[String].new()
+    args.push("DEL")
+    i: Usize = 0
+    while i < keys.len
+      args.push(keys[i])
+      i += 1
+    end
+    self.queue(args)
+  end
+
+  def incr(key: String) -> Void
+    args: Array[String] = ["INCR", key]
+    self.queue(args)
+  end
+
+  def decr(key: String) -> Void
+    args: Array[String] = ["DECR", key]
+    self.queue(args)
+  end
+
+  def exec(client: RedisClient) -> Result[Array[RespValue], String]
+    out = Array[RespValue].new()
+    if @count == 0
+      return Result[Array[RespValue], String].ok(out)
+    end
+    n_cmds = @count
+    payload = @buf
+    self.clear()
+    _ = client.write_all(payload.as_slice)?
+    i: Usize = 0
+    while i < n_cmds
+      val_r = client.read_value()
+      match val_r
+      when .ok(val)
+        out.push(val)
+      when .err(e)
+        client.close()
+        return Result[Array[RespValue], String].err(e)
+      end
+      i += 1
+    end
+    Result[Array[RespValue], String].ok(out)
+  end
+end

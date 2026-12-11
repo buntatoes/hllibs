@@ -1,0 +1,794 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Redis RESP2 and RESP3 wire protocol encoder and incremental decoder.
+
+import "std/result" as result
+import "std/str" as str
+
+const max_depth: Usize = 64
+const max_bulk_len: Usize = 536870912
+const max_collection_len: Usize = 1048576
+const max_line_len: Usize = 65536
+
+struct RespPair
+  key: RespValue
+  val: RespValue
+end
+
+enum RespValue
+  simple_str(String)
+  simple_err(String)
+  integer(I64)
+  bulk_str(Array[U8])
+  null_val
+  array(Array[RespValue])
+  boolean(Bool)
+  double_val(F64)
+  big_num(String)
+  verbatim_str(String, String)
+  map_val(Array[RespPair])
+  set_val(Array[RespValue])
+  push_val(Array[RespValue])
+end
+
+enum RespDecodeResult
+  complete(RespValue, Usize)
+  incomplete
+end
+
+# --- Value inspection helpers ---
+
+def bytes_to_string(b: Array[U8]) -> String
+  if b.len == 0
+    return ""
+  end
+  b.as_slice.to_string
+end
+
+def string_to_bytes(s: String) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out
+end
+
+def as_string(v: RespValue) -> String?
+  match v
+  when .simple_str(s)
+    return s
+  when .bulk_str(b)
+    return bytes_to_string(b)
+  when .verbatim_str(_, text)
+    return text
+  else
+    return nil
+  end
+end
+
+def as_bytes(v: RespValue) -> Array[U8]?
+  match v
+  when .bulk_str(b)
+    return b
+  when .simple_str(s)
+    return string_to_bytes(s)
+  when .verbatim_str(_, text)
+    return string_to_bytes(text)
+  else
+    return nil
+  end
+end
+
+def as_i64(v: RespValue) -> I64?
+  match v
+  when .integer(n)
+    return n
+  else
+    return nil
+  end
+end
+
+def is_null(v: RespValue) -> Bool
+  match v
+  when .null_val
+    return true
+  else
+    return false
+  end
+end
+
+def is_err(v: RespValue) -> Bool
+  match v
+  when .simple_err(_)
+    return true
+  else
+    return false
+  end
+end
+
+def err_message(v: RespValue) -> String?
+  match v
+  when .simple_err(msg)
+    return msg
+  else
+    return nil
+  end
+end
+
+# --- Low-level byte buffer helpers ---
+
+priv def push_str(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+priv def push_sanitized_line(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c != 13 and c != 10
+      out.push(c)
+    end
+    i += 1
+  end
+end
+
+priv def push_verbatim_fmt(out: Array[U8], fmt: String) -> Void
+  i: Usize = 0
+  while i < 3
+    if i < fmt.len
+      c = fmt[i]
+      if c == 13 or c == 10 or c == ':'
+        out.push(' ')
+      else
+        out.push(c)
+      end
+    else
+      out.push(' ')
+    end
+    i += 1
+  end
+end
+
+priv def push_bytes(out: Array[U8], b: Array[U8]) -> Void
+  i: Usize = 0
+  while i < b.len
+    out.push(b[i])
+    i += 1
+  end
+end
+
+priv def push_crlf(out: Array[U8]) -> Void
+  out.push(13)
+  out.push(10)
+end
+
+priv def push_i64(out: Array[U8], n: I64) -> Void
+  push_str(out, "#{n}")
+end
+
+priv def push_usize(out: Array[U8], n: Usize) -> Void
+  push_str(out, "#{n}")
+end
+
+priv def format_resp_double(d: F64) -> String
+  bits = bitcast[U64](d)
+  exp = (bits >> 52) & 0x7FF
+  frac = bits & 0x000FFFFFFFFFFFFF
+  sign = (bits >> 63) & 1
+  if exp == 0x7FF
+    if frac != 0
+      return "nan"
+    end
+    if sign == 1
+      return "-inf"
+    end
+    return "inf"
+  end
+  "#{d}"
+end
+
+# --- Encoding ---
+
+def encode_command(args: Array[String]) -> Array[U8]
+  out = Array[U8].new()
+  out.push('*')
+  push_usize(out, args.len)
+  push_crlf(out)
+  i: Usize = 0
+  while i < args.len
+    arg = args[i]
+    out.push('$')
+    push_usize(out, arg.len)
+    push_crlf(out)
+    push_str(out, arg)
+    push_crlf(out)
+    i += 1
+  end
+  out
+end
+
+def encode_command_bytes(args: Array[Array[U8]]) -> Array[U8]
+  out = Array[U8].new()
+  out.push('*')
+  push_usize(out, args.len)
+  push_crlf(out)
+  i: Usize = 0
+  while i < args.len
+    arg = args[i]
+    out.push('$')
+    push_usize(out, arg.len)
+    push_crlf(out)
+    push_bytes(out, arg)
+    push_crlf(out)
+    i += 1
+  end
+  out
+end
+
+priv def encode_value_into(val: RespValue, out: Array[U8], depth: Usize) -> Void
+  if depth > max_depth
+    push_str(out, "$-1\r\n")
+    return
+  end
+  match val
+  when .simple_str(s)
+    out.push('+')
+    push_sanitized_line(out, s)
+    push_crlf(out)
+  when .simple_err(s)
+    out.push('-')
+    push_sanitized_line(out, s)
+    push_crlf(out)
+  when .integer(n)
+    out.push(':')
+    push_i64(out, n)
+    push_crlf(out)
+  when .bulk_str(b)
+    out.push('$')
+    push_usize(out, b.len)
+    push_crlf(out)
+    push_bytes(out, b)
+    push_crlf(out)
+  when .null_val
+    push_str(out, "$-1\r\n")
+  when .array(items)
+    out.push('*')
+    push_usize(out, items.len)
+    push_crlf(out)
+    i: Usize = 0
+    while i < items.len
+      encode_value_into(items[i], out, depth + 1)
+      i += 1
+    end
+  when .boolean(b)
+    out.push('#')
+    if b
+      out.push('t')
+    else
+      out.push('f')
+    end
+    push_crlf(out)
+  when .double_val(d)
+    out.push(',')
+    push_str(out, format_resp_double(d))
+    push_crlf(out)
+  when .big_num(s)
+    out.push('(')
+    push_sanitized_line(out, s)
+    push_crlf(out)
+  when .verbatim_str(fmt, text)
+    # RESP3 verbatim string: =<len>\r\n<3-byte-fmt>:<text>\r\n
+    total_len: Usize = 4 + text.len
+    out.push('=')
+    push_usize(out, total_len)
+    push_crlf(out)
+    push_verbatim_fmt(out, fmt)
+    out.push(':')
+    push_str(out, text)
+    push_crlf(out)
+  when .map_val(pairs)
+    out.push('%')
+    push_usize(out, pairs.len)
+    push_crlf(out)
+    i: Usize = 0
+    while i < pairs.len
+      encode_value_into(pairs[i].key, out, depth + 1)
+      encode_value_into(pairs[i].val, out, depth + 1)
+      i += 1
+    end
+  when .set_val(items)
+    out.push('~')
+    push_usize(out, items.len)
+    push_crlf(out)
+    i: Usize = 0
+    while i < items.len
+      encode_value_into(items[i], out, depth + 1)
+      i += 1
+    end
+  when .push_val(items)
+    out.push('>')
+    push_usize(out, items.len)
+    push_crlf(out)
+    i: Usize = 0
+    while i < items.len
+      encode_value_into(items[i], out, depth + 1)
+      i += 1
+    end
+  end
+end
+
+def encode_value(val: RespValue) -> Array[U8]
+  out = Array[U8].new()
+  encode_value_into(val, out, 0)
+  out
+end
+
+# --- Strict CRLF & numeric parsing for decoding ---
+
+enum LineScan
+  found(String, Usize)
+  incomplete
+end
+
+priv def read_crlf_line(data: Slice[U8], start: Usize) -> Result[LineScan, String]
+  i = start
+  n = data.len
+  while i < n
+    b = data[i]
+    if b == 13
+      if i - start > max_line_len
+        return Result[LineScan, String].err("RESP line exceeds maximum length")
+      end
+      if i + 1 >= n
+        return Result[LineScan, String].ok(LineScan.incomplete)
+      end
+      if data[i + 1] != 10
+        return Result[LineScan, String].err("RESP malformed line: CR not followed by LF")
+      end
+      line = data.slice(start, i).to_string
+      return Result[LineScan, String].ok(LineScan.found(line, i + 2))
+    elsif b == 10
+      return Result[LineScan, String].err("RESP malformed line: bare LF without CR")
+    end
+    if i - start >= max_line_len
+      return Result[LineScan, String].err("RESP line exceeds maximum length")
+    end
+    i += 1
+  end
+  Result[LineScan, String].ok(LineScan.incomplete)
+end
+
+priv def is_valid_big_num(s: String) -> Bool
+  if s.len == 0
+    return false
+  end
+  i: Usize = 0
+  if s[0] == '+' or s[0] == '-'
+    i = 1
+  end
+  if i >= s.len
+    return false
+  end
+  while i < s.len
+    c = s[i]
+    if c < '0' or c > '9'
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def parse_resp_double(s: String) -> Result[F64, String]
+  if s.len == 0
+    return Result[F64, String].err("RESP empty double")
+  end
+  if s == "inf" or s == "+inf"
+    bits: U64 = 0x7FF0000000000000
+    return Result[F64, String].ok(bitcast[F64](bits))
+  end
+  if s == "-inf"
+    bits: U64 = 0xFFF0000000000000
+    return Result[F64, String].ok(bitcast[F64](bits))
+  end
+  if s == "nan" or s == "-nan" or s == "+nan"
+    bits: U64 = 0x7FF8000000000000
+    return Result[F64, String].ok(bitcast[F64](bits))
+  end
+
+  i: Usize = 0
+  neg = false
+  if s[i] == '-'
+    neg = true
+    i += 1
+  elsif s[i] == '+'
+    i += 1
+  end
+  if i >= s.len
+    return Result[F64, String].err("RESP invalid double: '#{s}'")
+  end
+
+  int_part: F64 = 0.0
+  has_digits = false
+  while i < s.len and s[i] >= '0' and s[i] <= '9'
+    has_digits = true
+    int_part = int_part * 10.0 + (s[i] - '0').to_f64
+    i += 1
+  end
+
+  frac_part: F64 = 0.0
+  frac_scale: F64 = 0.1
+  if i < s.len and s[i] == '.'
+    i += 1
+    while i < s.len and s[i] >= '0' and s[i] <= '9'
+      has_digits = true
+      frac_part = frac_part + (s[i] - '0').to_f64 * frac_scale
+      frac_scale = frac_scale * 0.1
+      i += 1
+    end
+  end
+
+  if !has_digits
+    return Result[F64, String].err("RESP invalid double: '#{s}'")
+  end
+
+  val = int_part + frac_part
+
+  if i < s.len and (s[i] == 'e' or s[i] == 'E')
+    i += 1
+    exp_neg = false
+    if i < s.len and s[i] == '-'
+      exp_neg = true
+      i += 1
+    elsif i < s.len and s[i] == '+'
+      i += 1
+    end
+    if i >= s.len or s[i] < '0' or s[i] > '9'
+      return Result[F64, String].err("RESP invalid double exponent: '#{s}'")
+    end
+    exp_val: I64 = 0
+    while i < s.len and s[i] >= '0' and s[i] <= '9'
+      if exp_val <= 308
+        exp_val = exp_val * 10 + (s[i] - '0').to_i64
+      end
+      i += 1
+    end
+    if exp_val > 308
+      if val == 0.0 or exp_neg
+        val = 0.0
+      else
+        inf_bits: U64 = 0x7FF0000000000000
+        val = bitcast[F64](inf_bits)
+      end
+    else
+      e: I64 = 0
+      while e < exp_val
+        if exp_neg
+          val = val / 10.0
+        else
+          val = val * 10.0
+        end
+        e += 1
+      end
+    end
+  end
+
+  if i != s.len
+    return Result[F64, String].err("RESP trailing characters in double: '#{s}'")
+  end
+
+  if neg
+    val = -val
+  end
+  Result[F64, String].ok(val)
+end
+
+# --- Incremental Recursive Decoder ---
+
+priv def decode_at(data: Slice[U8], offset: Usize, depth: Usize) -> Result[RespDecodeResult, String]
+  if depth > max_depth
+    return Result[RespDecodeResult, String].err("RESP max recursion depth exceeded")
+  end
+  if offset >= data.len
+    return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+  end
+
+  prefix = data[offset]
+  body_start = offset + 1
+
+  # Simple string: +<str>\r\n
+  if prefix == '+'
+    scan = read_crlf_line(data, body_start)?
+    match scan
+    when .incomplete
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+    when .found(line, next_off)
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.simple_str(line), next_off))
+    end
+  end
+
+  # Simple error: -<msg>\r\n
+  if prefix == '-'
+    scan = read_crlf_line(data, body_start)?
+    match scan
+    when .incomplete
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+    when .found(line, next_off)
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.simple_err(line), next_off))
+    end
+  end
+
+  # Integer: :<i64>\r\n
+  if prefix == ':'
+    scan = read_crlf_line(data, body_start)?
+    match scan
+    when .incomplete
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+    when .found(line, next_off)
+      parsed = str.parse_i64(line)
+      if parsed == nil
+        return Result[RespDecodeResult, String].err("RESP invalid integer: '#{line}'")
+      end
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.integer(parsed), next_off))
+    end
+  end
+
+  # RESP3 null: _\r\n
+  if prefix == '_'
+    scan = read_crlf_line(data, body_start)?
+    match scan
+    when .incomplete
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+    when .found(line, next_off)
+      if line.len != 0
+        return Result[RespDecodeResult, String].err("RESP invalid null payload: '#{line}'")
+      end
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.null_val, next_off))
+    end
+  end
+
+  # RESP3 boolean: #t\r\n or #f\r\n
+  if prefix == '#'
+    scan = read_crlf_line(data, body_start)?
+    match scan
+    when .incomplete
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+    when .found(line, next_off)
+      if line == "t"
+        return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.boolean(true), next_off))
+      elsif line == "f"
+        return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.boolean(false), next_off))
+      else
+        return Result[RespDecodeResult, String].err("RESP invalid boolean: '#{line}'")
+      end
+    end
+  end
+
+  # RESP3 double: ,<f64>\r\n
+  if prefix == ','
+    scan = read_crlf_line(data, body_start)?
+    match scan
+    when .incomplete
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+    when .found(line, next_off)
+      dv = parse_resp_double(line)?
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.double_val(dv), next_off))
+    end
+  end
+
+  # RESP3 big number: (<digits>\r\n
+  if prefix == '('
+    scan = read_crlf_line(data, body_start)?
+    match scan
+    when .incomplete
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+    when .found(line, next_off)
+      if !is_valid_big_num(line)
+        return Result[RespDecodeResult, String].err("RESP invalid big number: '#{line}'")
+      end
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.big_num(line), next_off))
+    end
+  end
+
+  # Bulk string: $<len>\r\n<bytes>\r\n or $-1\r\n
+  if prefix == '$'
+    scan = read_crlf_line(data, body_start)?
+    match scan
+    when .incomplete
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+    when .found(line, data_start)
+      len_opt = str.parse_i64(line)
+      if len_opt == nil
+        return Result[RespDecodeResult, String].err("RESP invalid bulk string length: '#{line}'")
+      end
+      if len_opt == -1
+        return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.null_val, data_start))
+      end
+      if len_opt < 0
+        return Result[RespDecodeResult, String].err("RESP negative bulk string length: #{len_opt}")
+      end
+      blen = len_opt.to_usize
+      if blen > max_bulk_len
+        return Result[RespDecodeResult, String].err("RESP bulk string exceeds max length")
+      end
+      if data.len - data_start < blen + 2
+        return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+      end
+      end_pos = data_start + blen
+      if data[end_pos] != 13 or data[end_pos + 1] != 10
+        return Result[RespDecodeResult, String].err("RESP bulk string missing trailing CRLF")
+      end
+      buf = Array[U8].new()
+      i: Usize = 0
+      while i < blen
+        buf.push(data[data_start + i])
+        i += 1
+      end
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.bulk_str(buf), end_pos + 2))
+    end
+  end
+
+  # RESP3 blob error: !<len>\r\n<bytes>\r\n -> simple_err
+  if prefix == '!'
+    scan = read_crlf_line(data, body_start)?
+    match scan
+    when .incomplete
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+    when .found(line, data_start)
+      len_opt = str.parse_i64(line)
+      if len_opt == nil or len_opt < 0
+        return Result[RespDecodeResult, String].err("RESP invalid blob error length: '#{line}'")
+      end
+      blen = len_opt.to_usize
+      if blen > max_bulk_len
+        return Result[RespDecodeResult, String].err("RESP blob error exceeds max length")
+      end
+      if data.len - data_start < blen + 2
+        return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+      end
+      end_pos = data_start + blen
+      if data[end_pos] != 13 or data[end_pos + 1] != 10
+        return Result[RespDecodeResult, String].err("RESP blob error missing trailing CRLF")
+      end
+      msg = data.slice(data_start, end_pos).to_string
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.simple_err(msg), end_pos + 2))
+    end
+  end
+
+  # RESP3 verbatim string: =<len>\r\n<3-byte-fmt>:<data>\r\n
+  if prefix == '='
+    scan = read_crlf_line(data, body_start)?
+    match scan
+    when .incomplete
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+    when .found(line, data_start)
+      len_opt = str.parse_i64(line)
+      if len_opt == nil or len_opt < 4
+        return Result[RespDecodeResult, String].err("RESP invalid verbatim string length: '#{line}'")
+      end
+      blen = len_opt.to_usize
+      if blen > max_bulk_len
+        return Result[RespDecodeResult, String].err("RESP verbatim string exceeds max length")
+      end
+      if data.len - data_start < blen + 2
+        return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+      end
+      end_pos = data_start + blen
+      if data[end_pos] != 13 or data[end_pos + 1] != 10
+        return Result[RespDecodeResult, String].err("RESP verbatim string missing trailing CRLF")
+      end
+      if data[data_start + 3] != ':'
+        return Result[RespDecodeResult, String].err("RESP verbatim string missing format separator ':'")
+      end
+      fmt = data.slice(data_start, data_start + 3).to_string
+      text = data.slice(data_start + 4, end_pos).to_string
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.verbatim_str(fmt, text), end_pos + 2))
+    end
+  end
+
+  # Array (*), Set (~), Push (>)
+  if prefix == '*' or prefix == '~' or prefix == '>'
+    scan = read_crlf_line(data, body_start)?
+    match scan
+    when .incomplete
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+    when .found(line, cur)
+      cnt_opt = str.parse_i64(line)
+      if cnt_opt == nil
+        return Result[RespDecodeResult, String].err("RESP invalid collection length: '#{line}'")
+      end
+      if cnt_opt == -1 and prefix == '*'
+        return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.null_val, cur))
+      end
+      if cnt_opt < 0
+        return Result[RespDecodeResult, String].err("RESP negative collection length: #{cnt_opt}")
+      end
+      count = cnt_opt.to_usize
+      if count > max_collection_len
+        return Result[RespDecodeResult, String].err("RESP collection exceeds max length")
+      end
+      if depth + 1 > max_depth
+        return Result[RespDecodeResult, String].err("RESP max recursion depth exceeded")
+      end
+      items = Array[RespValue].new()
+      pos = cur
+      i: Usize = 0
+      while i < count
+        elem_res = decode_at(data, pos, depth + 1)?
+        match elem_res
+        when .incomplete
+          return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+        when .complete(ev, next_pos)
+          items.push(ev)
+          pos = next_pos
+        end
+        i += 1
+      end
+      if prefix == '*'
+        return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.array(items), pos))
+      elsif prefix == '~'
+        return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.set_val(items), pos))
+      else
+        return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.push_val(items), pos))
+      end
+    end
+  end
+
+  # RESP3 Map: %<pair_count>\r\n<k1><v1>...
+  if prefix == '%'
+    scan = read_crlf_line(data, body_start)?
+    match scan
+    when .incomplete
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+    when .found(line, cur)
+      cnt_opt = str.parse_i64(line)
+      if cnt_opt == nil or cnt_opt < 0
+        return Result[RespDecodeResult, String].err("RESP invalid map length: '#{line}'")
+      end
+      count = cnt_opt.to_usize
+      if count > max_collection_len
+        return Result[RespDecodeResult, String].err("RESP map exceeds max length")
+      end
+      if depth + 1 > max_depth
+        return Result[RespDecodeResult, String].err("RESP max recursion depth exceeded")
+      end
+      pairs = Array[RespPair].new()
+      pos = cur
+      i: Usize = 0
+      while i < count
+        k_res = decode_at(data, pos, depth + 1)?
+        k_val = RespValue.null_val
+        match k_res
+        when .incomplete
+          return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+        when .complete(kv, next_pos)
+          k_val = kv
+          pos = next_pos
+        end
+        v_res = decode_at(data, pos, depth + 1)?
+        match v_res
+        when .incomplete
+          return Result[RespDecodeResult, String].ok(RespDecodeResult.incomplete)
+        when .complete(vv, next_pos2)
+          pairs.push(RespPair { key: k_val, val: vv })
+          pos = next_pos2
+        end
+        i += 1
+      end
+      return Result[RespDecodeResult, String].ok(RespDecodeResult.complete(RespValue.map_val(pairs), pos))
+    end
+  end
+
+  Result[RespDecodeResult, String].err("RESP unknown type prefix byte #{prefix}")
+end
+
+def decode_value(data: Slice[U8], offset: Usize) -> Result[RespDecodeResult, String]
+  decode_at(data, offset, 0)
+end

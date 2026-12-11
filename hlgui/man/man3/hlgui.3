@@ -1,4 +1,4 @@
-.TH HLGUI 3 "December 2026" "H 0.2.0" "H Library Manual"
+.TH HLGUI 3 "December 2026" "H 0.4.0" "H Library Manual"
 .SH NAME
 hlgui \- immediate-mode GUI toolkit for H
 .SH SYNOPSIS
@@ -17,14 +17,21 @@ is an immediate-mode graphical user interface library written in H (Apache-2.0 l
 .BR hlwin (3),
 and
 .BR hlshaders (3)
-to provide structured layout containers (\fBvstack\fR, \fBhstack\fR, \fBcolumns\fR, \fBpanel\fR, \fBpanel_w\fR) and immediate-mode widgets (\fBheader_bar\fR, \fBtabs\fR, \fBbutton\fR, \fBcompact_button\fR, \fBaccent_button\fR, \fBtoggle\fR, \fBcheckbox\fR, \fBslider\fR, \fBprogress_bar\fR, \fBlabel\fR, \fBmuted_label\fR, \fBheading\fR, \fBsubheading\fR, \fBkv_row\fR, \fBbadge\fR, \fBseparator\fR, \fBgradient_preview\fR, \fBviewport_box\fR, \fBtext_input\fR).
+to provide structured layout containers (\fBvstack\fR, \fBhstack\fR, \fBcolumns\fR, \fBpanel\fR, \fBpanel_w\fR, \fBscroll_area\fR, \fBmodal\fR), clip-stack management (\fBpush_clip\fR, \fBpop_clip\fR, \fBcurrent_clip\fR), deferred overlay widgets (\fBcombo_box\fR, \fBcontext_menu\fR, \fBcontext_menu_for\fR), and immediate-mode controls (\fBheader_bar\fR, \fBtabs\fR, \fBbutton\fR, \fBcompact_button\fR, \fBaccent_button\fR, \fBtoggle\fR, \fBcheckbox\fR, \fBslider\fR, \fBprogress_bar\fR, \fBlabel\fR, \fBmuted_label\fR, \fBheading\fR, \fBsubheading\fR, \fBkv_row\fR, \fBbadge\fR, \fBseparator\fR, \fBgradient_preview\fR, \fBviewport_box\fR, \fBtext_input\fR).
+.PP
+.B InputState.sync_from_win
+maps full
+.BR hlwin (3)
+\fBWinInput\fR state into \fBUi\fR, including left/right/middle mouse buttons, pointer deltas, horizontal and vertical scroll wheels, modifier keys, UTF-8 text input, navigation/editing keys, and Ctrl shortcuts.
+.B Ui
+supports \fBTab\fR / \fBShift+Tab\fR focus cycling across focusable widgets, UTF-8 cursor/selection editing with \fBCtrl+A\fR/\fBC\fR/\fBX\fR/\fBV\fR in \fBtext_input\fR, and clipboard hooks (\fBset_clipboard_hooks\fR, \fBset_clipboard\fR, \fBget_clipboard\fR) with an in-memory fallback for headless rendering.
 .SH MODULES
 .TP
 .B hlgui
 Package root re-exporting \fBhlgui/ui\fR (\fIsrc/lib.hln\fR).
 .TP
 .B hlgui/ui
-Core \fBLayoutFrame\fR, \fBInputState\fR, and \fBUi\fR immediate-mode widget renderer (\fIsrc/ui.hln\fR).
+Core \fBLayoutFrame\fR, \fBScrollState\fR, \fBTextEditState\fR, \fBInputState\fR, and \fBUi\fR immediate-mode widget renderer (\fIsrc/ui.hln\fR).
 .SH INSTALL
 Pin as a project dependency in \fIh.toml\fR or with \fBhlpkg\fR:
 .PP

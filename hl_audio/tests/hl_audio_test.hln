@@ -601,18 +601,24 @@ def test_audio_mixer_voices_and_null_sink_pipeline() -> Void
 end
 
 def test_dynamic_sink_probes_safe_without_audio_hw() -> Void
+  p_pw = audio.probe_pipewire()
   p_pulse = audio.probe_pulse()
   p_alsa = audio.probe_alsa()
   p_winmm = audio.probe_winmm()
   p_wasapi = audio.probe_wasapi()
   p_mac = audio.probe_audiotoolbox()
 
+  t.assert(p_pw.symbols_ok == audio.has_pipewire(), "has_pipewire matches probe_pipewire().symbols_ok")
+
   # All probes must succeed cleanly without crashing regardless of host OS / daemon status
   if Target.os == "linux"
     t.assert(!p_winmm.lib_loaded, "winmm probe not loaded on Linux")
     t.assert(!p_wasapi.lib_loaded, "wasapi probe not loaded on Linux")
     t.assert(!p_mac.lib_loaded, "audiotoolbox probe not loaded on Linux")
-    # If libpulse-simple.so.0 / libasound.so.2 exist on Linux host, symbol check must pass
+    # If libpipewire-0.3.so.0 / libpulse-simple.so.0 / libasound.so.2 exist on Linux host, symbol check must pass
+    if p_pw.lib_loaded
+      t.assert(p_pw.symbols_ok, "PipeWire symbols resolved when libpipewire-0.3 present")
+    end
     if p_pulse.lib_loaded
       t.assert(p_pulse.symbols_ok, "PulseAudio symbols resolved when libpulse-simple present")
     end
@@ -626,6 +632,7 @@ def test_dynamic_sink_probes_safe_without_audio_hw() -> Void
   t.assert(result.is_err(audio.open_pulse(0, 2)), "open_pulse invalid rate rejected")
   t.assert(result.is_err(audio.open_alsa(48000, 0)), "open_alsa invalid channels rejected")
   t.assert(result.is_err(audio.open_null(0, 2)), "open_null invalid rate rejected")
+  t.assert(result.is_err(audio.open_sink(sink.AudioBackend.pipewire, 48000, 2)), "open PipeWire returns clean Result.err (probe-only)")
   t.assert(result.is_err(audio.open_sink(sink.AudioBackend.audiotoolbox, 48000, 2)), "open AudioToolbox clean Result.err without macOS AudioQueue runloop")
 
   # open_sink_null always succeeds headlessly

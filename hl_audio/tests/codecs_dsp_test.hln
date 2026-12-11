@@ -1,0 +1,817 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Tests for QOA codec, FLAC decoder, BiquadFilter, DelayLine, SimpleReverb,
+# and 3D spatial audio in hl_audio.
+
+import "std/math" as math
+import "std/result" as result
+import "std/test" as t
+import "lib" as audio
+import "dsp" as dsp
+import "flac" as flac
+
+def calc_psnr_s16(orig: Slice[I16], dec: Slice[I16]) -> F64
+  if orig.len == 0 or orig.len != dec.len
+    return 0.0
+  end
+  mse: F64 = 0.0
+  i: Usize = 0
+  while i < orig.len
+    d = orig[i].to_f64 - dec[i].to_f64
+    mse += d * d
+    i += 1
+  end
+  mse = mse / orig.len.to_f64
+  if mse <= 0.000000000001
+    return 120.0
+  end
+  max_sq = 32767.0 * 32767.0
+  10.0 * (math.ln_f64(max_sq / mse) / math.ln10)
+end
+
+def test_qoa_roundtrip_psnr_multichannel_and_errors() -> Void
+  # 1. Mono multi-frame sine wave (5133 frames = 1 full 5120-frame block + partial 13-sample slice)
+  frames: Usize = 5133
+  mono_s16 = Array[I16].new()
+  i: Usize = 0
+  while i < frames
+    phase = math.tau * 440.0 * i.to_f64 / 48000.0
+    v = (math.sin_f64(phase) * 26000.0).round().to_i16
+    mono_s16.push(v)
+    i += 1
+  end
+
+  match audio.qoa_encode_s16(mono_s16.as_slice, 48000, 1)
+  when .ok(encoded)
+    # QOA should be significantly smaller than raw 16-bit PCM (5133 * 2 = 10266 bytes)
+    t.assert(encoded.len < mono_s16.len * 2 / 3, "QOA compresses mono PCM significantly")
+    match audio.qoa_decode_s16(encoded.as_slice)
+    when .ok(dec)
+      t.assert_eq_i64(dec.sample_rate.to_i64, 48000, "QOA decoded sample rate == 48000")
+      t.assert_eq_i64(dec.channels.to_i64, 1, "QOA decoded channels == 1")
+      t.assert_eq_i64(dec.frame_count().to_i64, frames.to_i64, "QOA decoded frame count == 5133")
+      psnr = calc_psnr_s16(mono_s16.as_slice, dec.samples.as_slice)
+      t.assert(psnr > 40.0, "QOA mono sine PSNR > 40 dB")
+    when .err(e)
+      t.fail("qoa_decode_s16 err: #{e}")
+    end
+  when .err(e)
+    t.fail("qoa_encode_s16 err: #{e}")
+  end
+
+  # 2. Stereo F32 round-trip (L=440Hz, R=880Hz) + clip_from_qoa
+  st_frames: Usize = 600
+  stereo_f32 = Array[F32].new()
+  stereo_s16 = Array[I16].new()
+  fi: Usize = 0
+  while fi < st_frames
+    pl = math.tau * 440.0 * fi.to_f64 / 44100.0
+    pr = math.tau * 880.0 * fi.to_f64 / 44100.0
+    lv = (math.sin_f64(pl) * 0.8).to_f32
+    rv = (math.cos_f64(pr) * 0.7).to_f32
+    stereo_f32.push(lv)
+    stereo_f32.push(rv)
+    stereo_s16.push(audio.f32_to_s16(lv))
+    stereo_s16.push(audio.f32_to_s16(rv))
+    fi += 1
+  end
+
+  match audio.qoa_encode(stereo_f32.as_slice, 44100, 2)
+  when .ok(qbytes)
+    match audio.qoa_decode(qbytes.as_slice)
+    when .ok(qd)
+      t.assert_eq_i64(qd.sample_rate.to_i64, 44100, "QOA stereo rate == 44100")
+      t.assert_eq_i64(qd.channels.to_i64, 2, "QOA stereo channels == 2")
+      t.assert_eq_i64(qd.frame_count().to_i64, st_frames.to_i64, "QOA stereo frame count")
+      dec_s16 = audio.f32_to_s16_array(qd.samples.as_slice)
+      psnr_st = calc_psnr_s16(stereo_s16.as_slice, dec_s16.as_slice)
+      t.assert(psnr_st > 38.0, "QOA stereo PSNR > 38 dB")
+
+      clip = audio.clip_from_qoa(qd)
+      t.assert_eq_i64(clip.frame_count().to_i64, st_frames.to_i64, "clip_from_qoa frame count")
+    when .err(e)
+      t.fail("qoa_decode stereo err: #{e}")
+    end
+  when .err(e)
+    t.fail("qoa_encode stereo err: #{e}")
+  end
+
+  # 3. 4-channel QOA roundtrip
+  q4_s16 = Array[I16].new()
+  fi = 0
+  while fi < 120
+    q4_s16.push((math.sin_f64(math.tau * 220.0 * fi.to_f64 / 48000.0) * 18000.0).round().to_i16)
+    q4_s16.push((math.sin_f64(math.tau * 330.0 * fi.to_f64 / 48000.0) * 18000.0).round().to_i16)
+    q4_s16.push((math.sin_f64(math.tau * 440.0 * fi.to_f64 / 48000.0) * 18000.0).round().to_i16)
+    q4_s16.push((math.sin_f64(math.tau * 550.0 * fi.to_f64 / 48000.0) * 18000.0).round().to_i16)
+    fi += 1
+  end
+  match audio.qoa_encode_s16(q4_s16.as_slice, 48000, 4)
+  when .ok(q4_bytes)
+    match audio.qoa_decode_s16(q4_bytes.as_slice)
+    when .ok(q4_dec)
+      t.assert_eq_i64(q4_dec.channels.to_i64, 4, "QOA 4-channel count")
+      t.assert_eq_i64(q4_dec.frame_count().to_i64, 120, "QOA 4-channel frame count")
+      t.assert(calc_psnr_s16(q4_s16.as_slice, q4_dec.samples.as_slice) > 38.0, "QOA 4-channel PSNR > 38 dB")
+    when .err(e)
+      t.fail("qoa_decode_s16 4ch err: #{e}")
+    end
+  when .err(e)
+    t.fail("qoa_encode_s16 4ch err: #{e}")
+  end
+
+  # 4. Strict error rejections
+  empty = Array[U8].new()
+  t.assert(result.is_err(audio.qoa_decode(empty.as_slice)), "QOA rejects empty input")
+  t.assert(result.is_err(audio.qoa_encode_s16(mono_s16.as_slice, 48000, 0)), "QOA rejects 0 channels")
+  t.assert(result.is_err(audio.qoa_encode_s16(mono_s16.as_slice, 48000, 9)), "QOA rejects >8 channels")
+  t.assert(result.is_err(audio.qoa_encode_s16(mono_s16.as_slice, 0, 1)), "QOA rejects 0 sample rate")
+
+  match audio.qoa_encode_s16(q4_s16.as_slice, 48000, 4)
+  when .ok(valid)
+    t.assert(result.is_err(audio.qoa_decode(valid.as_slice.slice(0, valid.len - 4))), "QOA rejects truncated frame")
+    bad_magic = Array[U8].new()
+    bi: Usize = 0
+    while bi < valid.len
+      bad_magic.push(valid[bi])
+      bi += 1
+    end
+    bad_magic[0] = 'X'
+    t.assert(result.is_err(audio.qoa_decode(bad_magic.as_slice)), "QOA rejects bad magic")
+  when .err(_)
+  end
+end
+
+# --- Helper to construct synthetic FLAC streams for testing all subframe & channel modes ---
+
+def flac_write_stream_header(bw: flac.FlacBitWriter, sample_rate: U32, channels: U16, bps: U16, total_samples: U64, with_padding: Bool) -> Void
+  bw.write_bits('f'.to_u64, 8)
+  bw.write_bits('L'.to_u64, 8)
+  bw.write_bits('a'.to_u64, 8)
+  bw.write_bits('C'.to_u64, 8)
+
+  # STREAMINFO
+  if with_padding
+    bw.write_bits(0x00, 8)
+  else
+    bw.write_bits(0x80, 8)
+  end
+  bw.write_bits(34, 24)
+  bw.write_bits(16, 16)
+  bw.write_bits(4096, 16)
+  bw.write_bits(0, 24)
+  bw.write_bits(0, 24)
+  bw.write_bits(sample_rate.to_u64, 20)
+  bw.write_bits((channels - 1).to_u64, 3)
+  bw.write_bits((bps - 1).to_u64, 5)
+  bw.write_bits(total_samples, 36)
+  mi: Usize = 0
+  while mi < 16
+    bw.write_bits(0, 8)
+    mi += 1
+  end
+
+  if with_padding
+    # PADDING metadata block (last=1, type=1, len=4)
+    bw.write_bits(0x81, 8)
+    bw.write_bits(4, 24)
+    bw.write_bits(0, 32)
+  end
+end
+
+def flac_write_frame_header(bw: flac.FlacBitWriter, block_size: Usize, ch_assign: U32, frame_num: U64) -> Usize
+  frame_start = bw.out.len
+  bw.write_bits(0x3FFE, 14)
+  bw.write_bits(0, 1)
+  bw.write_bits(0, 1)
+  bw.write_bits(6, 4) # 8-bit (block_size - 1)
+  bw.write_bits(0, 4) # sample rate from STREAMINFO
+  bw.write_bits(ch_assign.to_u64, 4)
+  bw.write_bits(0, 3) # bps from STREAMINFO
+  bw.write_bits(0, 1)
+  bw.write_utf8_u64(frame_num)
+  bw.write_bits((block_size - 1).to_u64, 8)
+  c8 = audio.flac_crc8(bw.out.as_slice, frame_start, bw.out.len - frame_start)
+  bw.write_bits(c8.to_u64, 8)
+  frame_start
+end
+
+def flac_finish_frame(bw: flac.FlacBitWriter, frame_start: Usize) -> Void
+  bw.align_zero()
+  c16 = audio.flac_crc16(bw.out.as_slice, frame_start, bw.out.len - frame_start)
+  bw.write_bits(c16.to_u64, 16)
+end
+
+def flac_write_rice_residuals(bw: flac.FlacBitWriter, residuals: Slice[I64], coding_method: U32, rice_param: U32) -> Void
+  bw.write_bits(coding_method.to_u64, 2)
+  bw.write_bits(0, 4) # partition order 0 (1 partition)
+  pbits: U32 = 4
+  if coding_method == 1
+    pbits = 5
+  end
+  bw.write_bits(rice_param.to_u64, pbits)
+  mask: U64 = 0
+  if rice_param > 0
+    mask = (1.to_u64 << rice_param.to_u64) - 1
+  end
+  i: Usize = 0
+  while i < residuals.len
+    r = residuals[i]
+    u: U64 = 0
+    if r >= 0
+      u = (r.to_u64) << 1
+    else
+      u = (((-r - 1).to_u64) << 1) | 1
+    end
+    q = (u >> rice_param.to_u64).to_u32
+    rem = u & mask
+    bw.write_unary(q)
+    if rice_param > 0
+      bw.write_bits(rem, rice_param)
+    end
+    i += 1
+  end
+end
+
+def test_flac_decode_all_subframes_channels_and_errors() -> Void
+  # 1. Verbatim stereo 16-bit roundtrip
+  verb_in = Array[I32].new()
+  i: Usize = 0
+  while i < 64
+    verb_in.push((i.to_i32 * 300) - 9000)
+    verb_in.push(12000 - (i.to_i32 * 250))
+    i += 1
+  end
+  match audio.flac_encode_verbatim(verb_in.as_slice, 48000, 2, 16)
+  when .ok(fbytes)
+    match audio.flac_decode_i32(fbytes.as_slice)
+    when .ok(dec)
+      t.assert_eq_i64(dec.sample_rate.to_i64, 48000, "FLAC verbatim rate")
+      t.assert_eq_i64(dec.channels.to_i64, 2, "FLAC verbatim channels")
+      t.assert_eq_i64(dec.bits_per_sample.to_i64, 16, "FLAC verbatim bps")
+      t.assert_eq_i64(dec.samples.len.to_i64, verb_in.len.to_i64, "FLAC verbatim sample count")
+      k: Usize = 0
+      while k < verb_in.len
+        t.assert_eq_i64(dec.samples[k].to_i64, verb_in[k].to_i64, "FLAC verbatim bit-exact sample")
+        k += 1
+      end
+    when .err(e)
+      t.fail("FLAC verbatim decode err: #{e}")
+    end
+
+    match audio.flac_decode(fbytes.as_slice)
+    when .ok(fdec)
+      clip = audio.clip_from_flac(fdec)
+      t.assert_eq_i64(clip.frame_count().to_i64, 64, "clip_from_flac frame count")
+    when .err(e)
+      t.fail("FLAC f32 decode err: #{e}")
+    end
+
+    # Corrupted CRC-16 must fail
+    bad_crc16 = Array[U8].new()
+    bi: Usize = 0
+    while bi < fbytes.len
+      bad_crc16.push(fbytes[bi])
+      bi += 1
+    end
+    bad_crc16[bad_crc16.len - 1] = bad_crc16[bad_crc16.len - 1] ^ 0xFF
+    t.assert(result.is_err(audio.flac_decode(bad_crc16.as_slice)), "FLAC rejects bad CRC-16")
+  when .err(e)
+    t.fail("FLAC encode verbatim err: #{e}")
+  end
+
+  # 2. CONSTANT subframe with wasted bits + PADDING metadata block
+  bw_c = flac.FlacBitWriter.new()
+  flac_write_stream_header(bw_c, 44100, 1, 16, 16, true)
+  fs = flac_write_frame_header(bw_c, 16, 0, 0)
+  # Subframe: pad=0, type=0 (CONSTANT), wasted_flag=1, wasted unary(1) => 2 wasted bits
+  bw_c.write_bits(0, 1)
+  bw_c.write_bits(0, 6)
+  bw_c.write_bits(1, 1)
+  bw_c.write_unary(1) # k=1 -> 2 wasted bits
+  # Effective bps = 14; write value 123 -> shifted left by 2 => 492
+  bw_c.write_signed(123, 14)
+  flac_finish_frame(bw_c, fs)
+  match audio.flac_decode_i32(bw_c.out.as_slice)
+  when .ok(dec_c)
+    t.assert_eq_i64(dec_c.samples.len.to_i64, 16, "FLAC CONSTANT sample count")
+    k: Usize = 0
+    while k < 16
+      t.assert_eq_i64(dec_c.samples[k].to_i64, 492, "FLAC CONSTANT with wasted bits == 492")
+      k += 1
+    end
+  when .err(e)
+    t.fail("FLAC CONSTANT decode err: #{e}")
+  end
+
+  # 3. FIXED subframes for all orders 0, 1, 2, 3, 4 (testing Rice and Rice2)
+  order: U32 = 0
+  while order <= 4
+    expected = Array[I64].new()
+    si: I64 = 0
+    while si < 16
+      if order == 0
+        expected.push((si % 5) - 2)
+      elsif order == 1
+        expected.push(100 + si * 7)
+      elsif order == 2
+        expected.push(50 + si * si)
+      elsif order == 3
+        expected.push(si * si * si - 200)
+      else
+        expected.push(si * si * si * 2 - si * 3 + 11)
+      end
+      si += 1
+    end
+
+    # Compute exact residuals for this fixed predictor order
+    res = Array[I64].new()
+    ri: Usize = order.to_usize
+    while ri < 16
+      pred: I64 = 0
+      if order == 1
+        pred = expected[ri - 1]
+      elsif order == 2
+        pred = 2 * expected[ri - 1] - expected[ri - 2]
+      elsif order == 3
+        pred = 3 * expected[ri - 1] - 3 * expected[ri - 2] + expected[ri - 3]
+      elsif order == 4
+        pred = 4 * expected[ri - 1] - 6 * expected[ri - 2] + 4 * expected[ri - 3] - expected[ri - 4]
+      end
+      res.push(expected[ri] - pred)
+      ri += 1
+    end
+
+    bw_f = flac.FlacBitWriter.new()
+    flac_write_stream_header(bw_f, 48000, 1, 16, 16, false)
+    fs_f = flac_write_frame_header(bw_f, 16, 0, 0)
+    bw_f.write_bits(0, 1)
+    bw_f.write_bits((8 + order).to_u64, 6)
+    bw_f.write_bits(0, 1)
+    wi: Usize = 0
+    while wi < order.to_usize
+      bw_f.write_signed(expected[wi], 16)
+      wi += 1
+    end
+    # Use RICE (0) for even orders, RICE2 (1) for odd orders
+    method: U32 = order & 1
+    flac_write_rice_residuals(bw_f, res.as_slice, method, 4)
+    flac_finish_frame(bw_f, fs_f)
+
+    match audio.flac_decode_i32(bw_f.out.as_slice)
+    when .ok(dec_f)
+      t.assert_eq_i64(dec_f.samples.len.to_i64, 16, "FLAC FIXED order #{order} count")
+      k: Usize = 0
+      while k < 16
+        t.assert_eq_i64(dec_f.samples[k].to_i64, expected[k], "FLAC FIXED order #{order} sample #{k}")
+        k += 1
+      end
+    when .err(e)
+      t.fail("FLAC FIXED order #{order} decode err: #{e}")
+    end
+    order += 1
+  end
+
+  # 4. LPC subframe (order 2: coeffs = [1024, -512], qlp_shift = 9 => pred = 2*s[i-1] - s[i-2])
+  lpc_exp = Array[I64].new()
+  lpc_exp.push(100)
+  lpc_exp.push(120)
+  lpc_res = Array[I64].new()
+  li: Usize = 2
+  while li < 16
+    r_val: I64 = ((li.to_i64 * 3) % 7) - 3
+    pred = (1024 * lpc_exp[li - 1] - 512 * lpc_exp[li - 2]) >> 9
+    lpc_exp.push(pred + r_val)
+    lpc_res.push(r_val)
+    li += 1
+  end
+
+  bw_lpc = flac.FlacBitWriter.new()
+  flac_write_stream_header(bw_lpc, 48000, 1, 16, 16, false)
+  fs_lpc = flac_write_frame_header(bw_lpc, 16, 0, 0)
+  bw_lpc.write_bits(0, 1)
+  bw_lpc.write_bits(33, 6) # LPC order 2 (31 + 2 = 33)
+  bw_lpc.write_bits(0, 1)
+  bw_lpc.write_signed(lpc_exp[0], 16)
+  bw_lpc.write_signed(lpc_exp[1], 16)
+  bw_lpc.write_bits(11, 4) # precision = 12 bits
+  bw_lpc.write_signed(9, 5) # qlp_shift = 9
+  bw_lpc.write_signed(1024, 12)
+  bw_lpc.write_signed(-512, 12)
+  flac_write_rice_residuals(bw_lpc, lpc_res.as_slice, 0, 2)
+  flac_finish_frame(bw_lpc, fs_lpc)
+
+  match audio.flac_decode_i32(bw_lpc.out.as_slice)
+  when .ok(dec_lpc)
+    t.assert_eq_i64(dec_lpc.samples.len.to_i64, 16, "FLAC LPC sample count")
+    k: Usize = 0
+    while k < 16
+      t.assert_eq_i64(dec_lpc.samples[k].to_i64, lpc_exp[k], "FLAC LPC bit-exact sample #{k}")
+      k += 1
+    end
+  when .err(e)
+    t.fail("FLAC LPC decode err: #{e}")
+  end
+
+  # 5. Mid-side stereo (ch_assign = 10) with odd & even side values
+  ms_l: Array[I64] = [1000, -501, 32000, -32000, 17, -18, 0, 1234]
+  ms_r: Array[I64] = [999, -500, -31999, 31999, -16, 19, 1, -1233]
+  bw_ms = flac.FlacBitWriter.new()
+  flac_write_stream_header(bw_ms, 48000, 2, 16, 8, false)
+  fs_ms = flac_write_frame_header(bw_ms, 8, 10, 0)
+  # Subframe 0: mid = (L + R) >> 1 (16-bit verbatim)
+  bw_ms.write_bits(0, 1)
+  bw_ms.write_bits(1, 6)
+  bw_ms.write_bits(0, 1)
+  k: Usize = 0
+  while k < 8
+    mid = (ms_l[k] + ms_r[k]) >> 1
+    bw_ms.write_signed(mid, 16)
+    k += 1
+  end
+  # Subframe 1: side = L - R (17-bit verbatim!)
+  bw_ms.write_bits(0, 1)
+  bw_ms.write_bits(1, 6)
+  bw_ms.write_bits(0, 1)
+  k = 0
+  while k < 8
+    side = ms_l[k] - ms_r[k]
+    bw_ms.write_signed(side, 17)
+    k += 1
+  end
+  flac_finish_frame(bw_ms, fs_ms)
+
+  match audio.flac_decode_i32(bw_ms.out.as_slice)
+  when .ok(dec_ms)
+    t.assert_eq_i64(dec_ms.samples.len.to_i64, 16, "FLAC mid-side sample count")
+    k = 0
+    while k < 8
+      t.assert_eq_i64(dec_ms.samples[k * 2].to_i64, ms_l[k], "FLAC mid-side L[#{k}]")
+      t.assert_eq_i64(dec_ms.samples[k * 2 + 1].to_i64, ms_r[k], "FLAC mid-side R[#{k}]")
+      k += 1
+    end
+  when .err(e)
+    t.fail("FLAC mid-side decode err: #{e}")
+  end
+
+  # 5b. Left-side (ch_assign = 8) and Right-side (ch_assign = 9) stereo
+  ls_l: Array[I64] = [500, -1000, 2000, -3000]
+  ls_r: Array[I64] = [300, -400, 1500, -1000]
+
+  bw_ls = flac.FlacBitWriter.new()
+  flac_write_stream_header(bw_ls, 48000, 2, 16, 4, false)
+  fs_ls = flac_write_frame_header(bw_ls, 4, 8, 0)
+  # ch0 = left (16b verbatim), ch1 = side = left - right (17b verbatim)
+  bw_ls.write_bits(0, 1)
+  bw_ls.write_bits(1, 6)
+  bw_ls.write_bits(0, 1)
+  k = 0
+  while k < 4
+    bw_ls.write_signed(ls_l[k], 16)
+    k += 1
+  end
+  bw_ls.write_bits(0, 1)
+  bw_ls.write_bits(1, 6)
+  bw_ls.write_bits(0, 1)
+  k = 0
+  while k < 4
+    bw_ls.write_signed(ls_l[k] - ls_r[k], 17)
+    k += 1
+  end
+  flac_finish_frame(bw_ls, fs_ls)
+  match audio.flac_decode_i32(bw_ls.out.as_slice)
+  when .ok(dec_ls)
+    k = 0
+    while k < 4
+      t.assert_eq_i64(dec_ls.samples[k * 2].to_i64, ls_l[k], "FLAC left-side L[#{k}]")
+      t.assert_eq_i64(dec_ls.samples[k * 2 + 1].to_i64, ls_r[k], "FLAC left-side R[#{k}]")
+      k += 1
+    end
+  when .err(e)
+    t.fail("FLAC left-side decode err: #{e}")
+  end
+
+  bw_rs = flac.FlacBitWriter.new()
+  flac_write_stream_header(bw_rs, 48000, 2, 16, 4, false)
+  fs_rs = flac_write_frame_header(bw_rs, 4, 9, 0)
+  # ch0 = side = left - right (17b verbatim), ch1 = right (16b verbatim)
+  bw_rs.write_bits(0, 1)
+  bw_rs.write_bits(1, 6)
+  bw_rs.write_bits(0, 1)
+  k = 0
+  while k < 4
+    bw_rs.write_signed(ls_l[k] - ls_r[k], 17)
+    k += 1
+  end
+  bw_rs.write_bits(0, 1)
+  bw_rs.write_bits(1, 6)
+  bw_rs.write_bits(0, 1)
+  k = 0
+  while k < 4
+    bw_rs.write_signed(ls_r[k], 16)
+    k += 1
+  end
+  flac_finish_frame(bw_rs, fs_rs)
+  match audio.flac_decode_i32(bw_rs.out.as_slice)
+  when .ok(dec_rs)
+    k = 0
+    while k < 4
+      t.assert_eq_i64(dec_rs.samples[k * 2].to_i64, ls_l[k], "FLAC right-side L[#{k}]")
+      t.assert_eq_i64(dec_rs.samples[k * 2 + 1].to_i64, ls_r[k], "FLAC right-side R[#{k}]")
+      k += 1
+    end
+  when .err(e)
+    t.fail("FLAC right-side decode err: #{e}")
+  end
+
+  # 6. Error cases
+  empty = Array[U8].new()
+  t.assert(result.is_err(audio.flac_decode(empty.as_slice)), "FLAC rejects empty")
+  bad_magic = Array[U8].new()
+  k = 0
+  while k < 48
+    bad_magic.push(0)
+    k += 1
+  end
+  t.assert(result.is_err(audio.flac_decode(bad_magic.as_slice)), "FLAC rejects bad magic")
+
+  # Corrupted CRC-8 in frame header
+  bad_crc8 = Array[U8].new()
+  k = 0
+  while k < bw_ms.out.len
+    bad_crc8.push(bw_ms.out[k])
+    k += 1
+  end
+  # Flip frame header byte right after STREAMINFO (byte 42 + 2)
+  bad_crc8[44] = bad_crc8[44] ^ 0x01
+  t.assert(result.is_err(audio.flac_decode(bad_crc8.as_slice)), "FLAC rejects corrupted header CRC-8")
+end
+
+def measure_biquad_sine_rms(flt: Ptr[dsp.BiquadFilter], sample_rate: F64, freq_hz: F64) -> F64
+  flt.reset()
+  total: Usize = 4096
+  settle: Usize = 1024
+  sum_sq: F64 = 0.0
+  i: Usize = 0
+  while i < total
+    x = math.sin_f64(math.tau * freq_hz * i.to_f64 / sample_rate).to_f32
+    y = flt.process_sample(x).to_f64
+    if i >= settle
+      sum_sq += y * y
+    end
+    i += 1
+  end
+  (sum_sq / (total - settle).to_f64).sqrt()
+end
+
+def test_biquad_filter_frequency_responses() -> Void
+  sr: F32 = 48000.0.to_f32
+
+  # Lowpass at 1000 Hz: passes 200 Hz, attenuates 8000 Hz
+  lp = audio.biquad_lowpass(sr, 1000.0.to_f32, 0.70710678.to_f32)
+  lp_low = measure_biquad_sine_rms(&lp, 48000.0, 200.0)
+  lp_high = measure_biquad_sine_rms(&lp, 48000.0, 8000.0)
+  t.assert(lp_low > 0.65, "lowpass passes 200 Hz")
+  t.assert(lp_high < 0.05, "lowpass strongly attenuates 8000 Hz")
+
+  # Highpass at 2000 Hz: attenuates 200 Hz, passes 8000 Hz
+  hp = audio.biquad_highpass(sr, 2000.0.to_f32, 0.70710678.to_f32)
+  hp_low = measure_biquad_sine_rms(&hp, 48000.0, 200.0)
+  hp_high = measure_biquad_sine_rms(&hp, 48000.0, 8000.0)
+  t.assert(hp_low < 0.05, "highpass strongly attenuates 200 Hz")
+  t.assert(hp_high > 0.65, "highpass passes 8000 Hz")
+
+  # Bandpass at 1000 Hz: passes 1000 Hz, attenuates 150 Hz and 8000 Hz
+  bp = audio.biquad_bandpass(sr, 1000.0.to_f32, 2.0.to_f32)
+  bp_mid = measure_biquad_sine_rms(&bp, 48000.0, 1000.0)
+  bp_low = measure_biquad_sine_rms(&bp, 48000.0, 150.0)
+  bp_high = measure_biquad_sine_rms(&bp, 48000.0, 8000.0)
+  t.assert(bp_mid > 0.60, "bandpass passes center 1000 Hz")
+  t.assert(bp_low < 0.15, "bandpass attenuates 150 Hz")
+  t.assert(bp_high < 0.15, "bandpass attenuates 8000 Hz")
+
+  # Notch at 1000 Hz: rejects 1000 Hz, passes 200 Hz and 6000 Hz
+  nt = audio.biquad_notch(sr, 1000.0.to_f32, 2.0.to_f32)
+  nt_mid = measure_biquad_sine_rms(&nt, 48000.0, 1000.0)
+  nt_low = measure_biquad_sine_rms(&nt, 48000.0, 200.0)
+  nt_high = measure_biquad_sine_rms(&nt, 48000.0, 6000.0)
+  t.assert(nt_mid < 0.05, "notch strongly rejects 1000 Hz")
+  t.assert(nt_low > 0.65, "notch passes 200 Hz")
+  t.assert(nt_high > 0.65, "notch passes 6000 Hz")
+
+  # Peaking EQ (+12 dB at 1000 Hz): boosts 1000 Hz (~4x), leaves 100 Hz near unity (~0.707)
+  eq = audio.biquad_peaking_eq(sr, 1000.0.to_f32, 1.5.to_f32, 12.0.to_f32)
+  eq_mid = measure_biquad_sine_rms(&eq, 48000.0, 1000.0)
+  eq_low = measure_biquad_sine_rms(&eq, 48000.0, 100.0)
+  t.assert(eq_mid > 2.5, "peaking EQ +12 dB boosts 1000 Hz")
+  t.assert(eq_low > 0.65 and eq_low < 0.80, "peaking EQ leaves 100 Hz near unity")
+
+  # In-place processing matches sample-by-sample after reset
+  buf_a: Array[F32] = [1.0.to_f32, 0.5.to_f32, -0.25.to_f32, 0.0.to_f32, 0.75.to_f32]
+  buf_b: Array[F32] = [1.0.to_f32, 0.5.to_f32, -0.25.to_f32, 0.0.to_f32, 0.75.to_f32]
+  lp.reset()
+  i: Usize = 0
+  while i < buf_a.len
+    buf_a[i] = lp.process_sample(buf_a[i])
+    i += 1
+  end
+  lp.reset()
+  lp.process_inplace(buf_b.as_slice)
+  i = 0
+  while i < buf_a.len
+    t.assert((buf_a[i] - buf_b[i]).fabs() < 0.00001.to_f32, "biquad process_inplace matches process_sample")
+    i += 1
+  end
+end
+
+def test_delay_line_and_simple_reverb() -> Void
+  # 1. Integer delay of 10 samples with feedback 0.5, 100% wet
+  dl = audio.DelayLine.new(64, 10.0.to_f32, 0.5.to_f32, 1.0.to_f32, 0.0.to_f32)
+  imp = Array[F32].new()
+  i: Usize = 0
+  while i < 40
+    if i == 0
+      imp.push(1.0.to_f32)
+    else
+      imp.push(0.0.to_f32)
+    end
+    i += 1
+  end
+  dl.process_inplace(imp.as_slice)
+  t.assert(imp[0].fabs() < 0.0001.to_f32, "wet-only delay sample 0 is silent")
+  t.assert((imp[10] - 1.0.to_f32).fabs() < 0.0001.to_f32, "delay echo 1 at sample 10 == 1.0")
+  t.assert((imp[20] - 0.5.to_f32).fabs() < 0.0001.to_f32, "delay echo 2 at sample 20 == 0.5")
+  t.assert((imp[30] - 0.25.to_f32).fabs() < 0.0001.to_f32, "delay echo 3 at sample 30 == 0.25")
+
+  # 2. Fractional delay of 4.5 samples (linear interpolation splits impulse 0.5 / 0.5 at samples 4 & 5)
+  dl.reset()
+  dl.set_delay(4.5.to_f32)
+  dl.set_feedback(0.0.to_f32)
+  dl.set_mix(1.0.to_f32, 0.0.to_f32)
+  f_imp: StaticArray[F32, 8] = [1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32]
+  dl.process_inplace(f_imp.as_slice)
+  t.assert((f_imp[4] - 0.5.to_f32).fabs() < 0.0001.to_f32, "fractional delay 4.5 sample[4] == 0.5")
+  t.assert((f_imp[5] - 0.5.to_f32).fabs() < 0.0001.to_f32, "fractional delay 4.5 sample[5] == 0.5")
+
+  # 3. SimpleReverb impulse response: dry spike, diffuse tail, energy decay, boundedness
+  rev = audio.SimpleReverb.new(48000, 0.5.to_f32, 0.4.to_f32, 0.5.to_f32, 0.5.to_f32)
+  ir = Array[F32].new()
+  i = 0
+  while i < 12000
+    if i == 0
+      ir.push(1.0.to_f32)
+    else
+      ir.push(0.0.to_f32)
+    end
+    i += 1
+  end
+  rev.process_inplace(ir.as_slice)
+
+  t.assert((ir[0] - 0.5.to_f32).fabs() < 0.001.to_f32, "reverb dry impulse at sample 0")
+  early_energy: F64 = 0.0
+  late_energy: F64 = 0.0
+  i = 1
+  while i < ir.len
+    v = ir[i]
+    t.assert(math.is_finite_f32(v) and v.fabs() <= 2.0.to_f32, "reverb impulse sample finite and bounded")
+    if i >= 1400 and i < 4000
+      early_energy += v.to_f64 * v.to_f64
+    elsif i >= 9000 and i < 12000
+      late_energy += v.to_f64 * v.to_f64
+    end
+    i += 1
+  end
+  t.assert(early_energy > 0.001, "reverb generates non-zero diffuse tail")
+  t.assert(late_energy < early_energy, "reverb tail energy decays over time")
+
+  rev.reset()
+  t.assert(rev.process_sample(0.0.to_f32).fabs() < 0.00001.to_f32, "reverb reset clears state")
+end
+
+def test_spatial_3d_gain_and_panning() -> Void
+  listener = audio.spatial_listener_default()
+
+  # Directly in front at min_distance (1.0): gain=1.0, pan=0.0
+  front = audio.spatial_source_at(0.0.to_f32, 0.0.to_f32, -1.0.to_f32, 1.0.to_f32, 20.0.to_f32, 1.0.to_f32, dsp.DistanceModel.inverse_clamped)
+  m_front = audio.compute_spatial_gain_pan(listener, front)
+  t.assert((m_front.gain - 1.0.to_f32).fabs() < 0.0001.to_f32, "front at min_dist gain == 1.0")
+  t.assert(m_front.pan.fabs() < 0.0001.to_f32, "front pan == 0.0")
+  t.assert((m_front.left_gain - m_front.right_gain).fabs() < 0.0001.to_f32, "front equal L/R gain")
+
+  # Hard right at distance 2.0 (2x min_distance -> inverse gain = 0.5)
+  right_src = audio.spatial_source_at(2.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, 20.0.to_f32, 1.0.to_f32, dsp.DistanceModel.inverse_clamped)
+  m_right = audio.compute_spatial_gain_pan(listener, right_src)
+  t.assert((m_right.gain - 0.5.to_f32).fabs() < 0.0001.to_f32, "inverse rolloff at 2*min_dist == 0.5")
+  t.assert((m_right.pan - 1.0.to_f32).fabs() < 0.0001.to_f32, "right source pan == +1.0")
+  t.assert(m_right.left_gain.fabs() < 0.0001.to_f32, "right source left_gain == 0")
+  t.assert((m_right.right_gain - 0.5.to_f32).fabs() < 0.0001.to_f32, "right source right_gain == 0.5")
+
+  # Hard left beyond max_distance (clamped to max_distance = 10.0 -> gain = 1/10 = 0.1)
+  left_far = audio.spatial_source_at(-50.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, 10.0.to_f32, 1.0.to_f32, dsp.DistanceModel.inverse_clamped)
+  m_left = audio.compute_spatial_gain_pan(listener, left_far)
+  t.assert((m_left.gain - 0.1.to_f32).fabs() < 0.0001.to_f32, "inverse rolloff clamped at max_distance")
+  t.assert((m_left.pan + 1.0.to_f32).fabs() < 0.0001.to_f32, "left source pan == -1.0")
+
+  # Linear rolloff model: min=2, max=12 -> midpoint dist=7 => gain=0.5; dist>=12 => gain=0.0
+  lin_mid = audio.spatial_source_at(0.0.to_f32, 0.0.to_f32, -7.0.to_f32, 2.0.to_f32, 12.0.to_f32, 1.0.to_f32, dsp.DistanceModel.linear_clamped)
+  m_lin_mid = audio.compute_spatial_gain_pan(listener, lin_mid)
+  t.assert((m_lin_mid.gain - 0.5.to_f32).fabs() < 0.0001.to_f32, "linear rolloff midpoint == 0.5")
+
+  lin_far = audio.spatial_source_at(0.0.to_f32, 0.0.to_f32, -20.0.to_f32, 2.0.to_f32, 12.0.to_f32, 1.0.to_f32, dsp.DistanceModel.linear_clamped)
+  m_lin_far = audio.compute_spatial_gain_pan(listener, lin_far)
+  t.assert(m_lin_far.gain.fabs() < 0.0001.to_f32, "linear rolloff beyond max_distance == 0.0")
+
+  # Coincident source/listener (distance 0)
+  same_pos = audio.spatial_source_at(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  m_same = audio.compute_spatial_gain_pan(listener, same_pos)
+  t.assert((m_same.gain - 1.0.to_f32).fabs() < 0.0001.to_f32 and m_same.pan == 0.0.to_f32, "coincident source safe")
+
+  # Rotated listener facing +X, up +Y => right vector is +Z
+  rot_listener = dsp.SpatialListener.new(
+    dsp.Vec3.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    dsp.Vec3.new(1.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    dsp.Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  )
+  src_z = audio.spatial_source_at(0.0.to_f32, 0.0.to_f32, 5.0.to_f32)
+  m_rot = audio.compute_spatial_gain_pan(rot_listener, src_z)
+  t.assert((m_rot.pan - 1.0.to_f32).fabs() < 0.0001.to_f32, "rotated listener pans +Z source hard right")
+end
+
+def test_delay_line_sub_sample_fractional_no_ghost() -> Void
+  # max_delay=4 => internal ring length is 6; sweep 16 samples to wrap around twice.
+  dl = audio.DelayLine.new(4, 0.5.to_f32, 0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  imp = Array[F32].new()
+  i: Usize = 0
+  while i < 16
+    if i == 0
+      imp.push(1.0.to_f32)
+    else
+      imp.push(0.0.to_f32)
+    end
+    i += 1
+  end
+  dl.process_inplace(imp.as_slice)
+  t.assert((imp[0] - 0.5.to_f32).fabs() < 0.0001.to_f32, "0.5-sample delay impulse[0] == 0.5")
+  t.assert((imp[1] - 0.5.to_f32).fabs() < 0.0001.to_f32, "0.5-sample delay impulse[1] == 0.5")
+  i = 2
+  while i < 16
+    t.assert(imp[i].fabs() < 0.0001.to_f32, "0.5-sample delay has no ghost echo at sample #{i}")
+    i += 1
+  end
+end
+
+def test_flac_short_stream_min_block_size_and_frame_bps() -> Void
+  # 1. Short stream (< 16 frames) must still write min_block_size >= 16 in STREAMINFO (bytes 8..9).
+  short_in: StaticArray[I32, 4] = [100, -200, 300, -400]
+  enc_res = audio.flac_encode_verbatim(short_in.as_slice, 48000, 1, 16)
+  t.assert(result.is_ok(enc_res), "short FLAC stream encodes")
+  match enc_res
+  when .ok(bytes)
+    t.assert(bytes.len >= 42, "short FLAC has STREAMINFO")
+    min_bs = (bytes[8].to_u32 << 8) | bytes[9].to_u32
+    t.assert(min_bs >= 16, "FLAC STREAMINFO min_block_size >= 16 per RFC 9639")
+    match audio.flac_decode_i32(bytes.as_slice)
+    when .ok(dec)
+      t.assert_eq_i64(dec.samples.len.to_i64, 4, "short FLAC decodes 4 samples")
+      t.assert_eq_i64(dec.samples[2].to_i64, 300, "short FLAC sample[2] exact")
+    when .err(e)
+      t.fail("short FLAC decode err: #{e}")
+    end
+  when .err(e)
+    t.fail("short FLAC encode err: #{e}")
+  end
+
+  # 2. Per-frame ss_code normalization: STREAMINFO declares 16-bit, frame overrides ss_code=1 (8-bit)
+  #    with constant sample 64 => normalized F32 must be 64 / 128.0 = 0.5 (not 64 / 32768.0).
+  bw = flac.FlacBitWriter.new()
+  flac_write_stream_header(bw, 48000, 1, 16, 16, false)
+  frame_start = bw.out.len
+  bw.write_bits(0x3FFE, 14) # sync
+  bw.write_bits(0, 1)       # reserved
+  bw.write_bits(0, 1)       # fixed block strategy
+  bw.write_bits(6, 4)       # 8-bit (bs - 1)
+  bw.write_bits(0, 4)       # sample rate from STREAMINFO
+  bw.write_bits(0, 4)       # 1 channel
+  bw.write_bits(1, 3)       # ss_code = 1 => 8 bits per sample
+  bw.write_bits(0, 1)       # reserved
+  bw.write_utf8_u64(0)      # frame number 0
+  bw.write_bits(15, 8)      # block_size - 1 = 15 (16 samples)
+  crc8 = flac.flac_crc8(bw.out.as_slice, frame_start, bw.out.len - frame_start)
+  bw.write_bits(crc8.to_u64, 8)
+  # Subframe: pad=0, type=0 (CONSTANT), wasted=0, 8-bit signed value 64
+  bw.write_bits(0, 1)
+  bw.write_bits(0, 6)
+  bw.write_bits(0, 1)
+  bw.write_signed(64, 8)
+  flac_finish_frame(bw, frame_start)
+
+  match audio.flac_decode(bw.out.as_slice)
+  when .ok(fdec)
+    t.assert_eq_i64(fdec.samples.len.to_i64, 16, "frame-bps FLAC sample count")
+    t.assert((fdec.samples[0] - 0.5.to_f32).fabs() < 0.001.to_f32, "flac_decode normalizes using frame ss_code bps (8-bit: 64/128 == 0.5)")
+  when .err(e)
+    t.fail("frame-bps FLAC decode err: #{e}")
+  end
+end
+

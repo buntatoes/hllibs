@@ -1,6 +1,6 @@
 .TH HL_CRYPTO 3 "December 2026" "H 0.1.0" "H Library Manual"
 .SH NAME
-hl_crypto \- cryptographic hashes, MACs, KDF, AEAD, and CSPRNG helpers for H
+hl_crypto \- cryptographic hashes, MACs, KDFs, AEADs, signatures, key exchange, and CSPRNG helpers for H
 .SH SYNOPSIS
 .B hlpkg pin
 \fIhl_crypto\fR | \fIhllibs\fR
@@ -10,11 +10,11 @@ hl_crypto \- cryptographic hashes, MACs, KDF, AEAD, and CSPRNG helpers for H
 \fBimport "hllibs/hl_crypto" as crypto\fR
 .SH DESCRIPTION
 .B hl_crypto
-provides pure-H cryptographic primitives (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR): FIPS 180-4 SHA-384 and SHA-512, FIPS 202 SHA3-256, SHA3-512, SHAKE128, and SHAKE256, RFC 2104 / RFC 4231 HMAC-SHA256 and HMAC-SHA512, RFC 5869 HKDF-SHA256 and HKDF-SHA512, PBKDF2-HMAC-SHA256 and PBKDF2-HMAC-SHA512, BLAKE3 256-bit hashing, keyed hashing, and key derivation, RFC 8439 ChaCha20-Poly1305 and HChaCha20 / XChaCha20-Poly1305 AEAD, RFC 7748 constant-time X25519 key exchange, and OS CSPRNG helpers backed by \fIstd/rand\fR.
+provides pure-H cryptographic primitives (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR): FIPS 180-4 SHA-384 and SHA-512, FIPS 202 SHA3-256, SHA3-512, SHAKE128, and SHAKE256, RFC 2104 / RFC 4231 HMAC-SHA256 and HMAC-SHA512, RFC 5869 HKDF-SHA256 and HKDF-SHA512, PBKDF2-HMAC-SHA256 and PBKDF2-HMAC-SHA512, RFC 9106 Argon2id password hashing, BLAKE3 256-bit hashing, keyed hashing, and key derivation, RFC 8439 ChaCha20-Poly1305 and HChaCha20 / XChaCha20-Poly1305 AEAD, NIST SP 800-38D AES-128-GCM and AES-256-GCM AEAD, RFC 7748 constant-time X25519 key exchange, RFC 8032 pure Ed25519 signatures, and OS CSPRNG helpers backed by \fIstd/rand\fR.
 .SH MODULES
 .TP
 .B hl_crypto
-Top-level re-exports (\fBsha384_hash*\fR, \fBsha512_hash*\fR, \fBsha3_256*\fR, \fBsha3_512*\fR, \fBshake128\fR, \fBshake256\fR, \fBhmac_sha256\fR, \fBhmac_sha512\fR, \fBhkdf_sha256*\fR, \fBhkdf_sha512*\fR, \fBpbkdf2_hmac_sha256\fR, \fBpbkdf2_hmac_sha512\fR, \fBblake3_*\fR, \fBseal\fR, \fBopen\fR, \fBhchacha20\fR, \fBxchacha20_seal\fR, \fBxchacha20_open\fR, \fBx25519_fn\fR, \fBx25519_public_key\fR, \fBx25519_shared_secret\fR, \fBx25519_keypair\fR, \fBconstant_time_eq\fR) and CSPRNG helpers (\fBrandom_bytes\fR, \fBrandom_key32\fR, \fBrandom_nonce12\fR, \fBrandom_nonce24\fR) (\fIsrc/lib.hln\fR).
+Top-level re-exports (\fBsha384_hash*\fR, \fBsha512_hash*\fR, \fBsha3_256*\fR, \fBsha3_512*\fR, \fBshake128\fR, \fBshake256\fR, \fBhmac_sha256\fR, \fBhmac_sha512\fR, \fBhkdf_sha256*\fR, \fBhkdf_sha512*\fR, \fBpbkdf2_hmac_sha256\fR, \fBpbkdf2_hmac_sha512\fR, \fBargon2id_hash*\fR, \fBblake3_*\fR, \fBseal\fR, \fBopen\fR, \fBhchacha20\fR, \fBxchacha20_seal\fR, \fBxchacha20_open\fR, \fBaes128_gcm_seal\fR, \fBaes128_gcm_open\fR, \fBaes256_gcm_seal\fR, \fBaes256_gcm_open\fR, \fBx25519_fn\fR, \fBx25519_public_key\fR, \fBx25519_shared_secret\fR, \fBx25519_keypair\fR, \fBed25519_public_key\fR, \fBed25519_keypair*\fR, \fBed25519_sign\fR, \fBed25519_verify\fR, \fBconstant_time_eq\fR) and CSPRNG helpers (\fBrandom_bytes\fR, \fBrandom_key32\fR, \fBrandom_nonce12\fR, \fBrandom_nonce24\fR) (\fIsrc/lib.hln\fR).
 .TP
 .B hl_crypto/sha512
 \fBhash\fR, \fBhash_bytes\fR, \fBhash_str\fR, \fBhash_str_bytes\fR, \fBsha384_hash\fR, \fBsha384_hash_bytes\fR, and \fB@[nogc]\fR streaming \fBSha512State\fR.
@@ -31,14 +31,23 @@ Top-level re-exports (\fBsha384_hash*\fR, \fBsha512_hash*\fR, \fBsha3_256*\fR, \
 .B hl_crypto/kdf
 \fBhkdf_sha512*\fR, \fBpbkdf2_hmac_sha256\fR, and \fBpbkdf2_hmac_sha512\fR.
 .TP
+.B hl_crypto/argon2
+\fBargon2id_hash\fR and \fBargon2id_hash_with_ad\fR (RFC 9106 Argon2id with internal RFC 7693 BLAKE2b).
+.TP
 .B hl_crypto/blake3
 \fBhash\fR, \fBhash_hex\fR, \fBkeyed_hash\fR, \fBkeyed_hash32\fR, \fBderive_key\fR, and \fB@[nogc]\fR streaming \fBBlake3Hasher\fR.
 .TP
 .B hl_crypto/chacha20_poly1305
 \fBchacha20_block\fR, \fBchacha20_encrypt\fR, \fBhchacha20\fR, \fBPoly1305State\fR, \fBpoly1305_mac\fR, \fBseal\fR, \fBopen\fR, \fBxchacha20_seal*\fR, \fBxchacha20_open*\fR, \fBseal_detached\fR, \fBopen_detached\fR, and \fBAeadSealed\fR.
 .TP
+.B hl_crypto/aes_gcm
+\fBaes128_encrypt_block\fR, \fBaes256_encrypt_block\fR, \fBaes128_gcm_seal*\fR, \fBaes128_gcm_open*\fR, \fBaes256_gcm_seal*\fR, \fBaes256_gcm_open*\fR, and \fBAesGcmSealed\fR (12-byte nonce, 16-byte tag, constant-time tag verification).
+.TP
 .B hl_crypto/x25519
 \fBX25519Keypair\fR, \fBx25519\fR, \fBx25519_public_key\fR, \fBx25519_shared_secret\fR, and \fBx25519_keypair\fR.
+.TP
+.B hl_crypto/ed25519
+\fBEd25519Keypair\fR, \fBed25519_public_key\fR, \fBed25519_public_key_slice\fR, \fBed25519_keypair_from_seed\fR, \fBed25519_keypair\fR, \fBed25519_sign\fR, \fBed25519_sign_slice\fR, and \fBed25519_verify\fR.
 .SH INSTALL
 Pin as a dependency inside an H project (accepts \fBhl_crypto\fR or \fBhl\-crypto\fR):
 .PP

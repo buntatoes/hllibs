@@ -21,6 +21,14 @@ struct Health
   max_hp: I32
 end
 
+struct Armor
+  defense: I32
+end
+
+struct Frozen
+  reason: I32
+end
+
 def test_entity_and_generational_allocator() -> Void
   n0 = Entity.zero()
   n1 = ecs.entity_null()
@@ -597,4 +605,487 @@ def test_adversarial_edge_cases() -> Void
   # world.clear() clears last_spawned() too
   world.clear()
   t.assert_eq_i64(world.last_spawned().len.to_i64, 0, "world.clear clears last_spawned")
+end
+
+def test_query4_and_without_exclusions() -> Void
+  alloc = ecs.EntityAllocator.new()
+  sa = ecs.Store[Pos].new()
+  sb = ecs.Store[Vel].new()
+  sc = ecs.Store[Health].new()
+  sd = ecs.Store[Armor].new()
+  frozen_store = ecs.Store[Frozen].new()
+  frozen_tags = ecs.TagSet.new()
+
+  ents = Array[Entity].new()
+  i: Usize = 0
+  while i < 40
+    e = alloc.spawn()
+    ents.push(e)
+    _ = sa.insert(e, Pos.new(i.to_f32, 0.0.to_f32))
+    if (i % 2) == 0
+      _ = sb.insert(e, Vel.new(1.0.to_f32, 0.0.to_f32))
+    end
+    if (i % 4) == 0
+      _ = sc.insert(e, Health.new(100, 100))
+    end
+    if (i % 8) == 0
+      _ = sd.insert(e, Armor.new((i + 1).to_i32))
+    end
+    i += 1
+  end
+  # Entities in all 4 stores: 0, 8, 16, 24, 32 (5 entities)
+  # Test intersect4 with all 4 permutations of smallest store
+  i4_abcd = ecs.intersect4[Pos, Vel, Health, Armor](sa, sb, sc, sd)
+  i4_dabc = ecs.intersect4[Armor, Pos, Vel, Health](sd, sa, sb, sc)
+  i4_adbc = ecs.intersect4[Pos, Armor, Vel, Health](sa, sd, sb, sc)
+  i4_abdc = ecs.intersect4[Pos, Vel, Armor, Health](sa, sb, sd, sc)
+  t.assert_eq_i64(i4_abcd.len.to_i64, 5, "intersect4(A, B, C, D) == 5")
+  t.assert_eq_i64(i4_dabc.len.to_i64, 5, "intersect4(D, A, B, C) == 5")
+  t.assert_eq_i64(i4_adbc.len.to_i64, 5, "intersect4(A, D, B, C) == 5")
+  t.assert_eq_i64(i4_abdc.len.to_i64, 5, "intersect4(A, B, D, C) == 5")
+
+  # query4 across all 4 permutations of smallest store
+  sum_def: I64 = 0
+  sum_def_p = &sum_def
+  ecs.query4[Pos, Vel, Health, Armor](sa, sb, sc, sd, fn(_e: Entity, _p: Pos, _v: Vel, _h: Health, a: Armor) -> Void do
+      sum_def_p.* += a.defense.to_i64
+    end)
+  # defense values: 1 + 9 + 17 + 25 + 33 = 85
+  t.assert_eq_i64(sum_def, 85, "query4(A, B, C, D) sums exact defense")
+
+  sum_def2: I64 = 0
+  sum_def2_p = &sum_def2
+  ecs.query4[Armor, Pos, Vel, Health](sd, sa, sb, sc, fn(_e: Entity, a: Armor, _p: Pos, _v: Vel, _h: Health) -> Void do
+      sum_def2_p.* += a.defense.to_i64
+    end)
+  t.assert_eq_i64(sum_def2, 85, "query4(D, A, B, C) sums exact defense")
+
+  sum_def3: I64 = 0
+  sum_def3_p = &sum_def3
+  ecs.query4[Pos, Armor, Vel, Health](sa, sd, sb, sc, fn(_e: Entity, _p: Pos, a: Armor, _v: Vel, _h: Health) -> Void do
+      sum_def3_p.* += a.defense.to_i64
+    end)
+  t.assert_eq_i64(sum_def3, 85, "query4(A, D, B, C) sums exact defense")
+
+  sum_def4: I64 = 0
+  sum_def4_p = &sum_def4
+  ecs.query4[Pos, Vel, Armor, Health](sa, sb, sd, sc, fn(_e: Entity, _p: Pos, _v: Vel, a: Armor, _h: Health) -> Void do
+      sum_def4_p.* += a.defense.to_i64
+    end)
+  t.assert_eq_i64(sum_def4, 85, "query4(A, B, D, C) sums exact defense")
+
+  # intersect4_into with arena slice (exact + truncated)
+  with_arena(2048) do |a|
+    buf = a.alloc_slice[Entity](16)
+    n4 = ecs.intersect4_into[Pos, Vel, Health, Armor](sa, sb, sc, sd, buf)
+    t.assert_eq_i64(n4.to_i64, 5, "intersect4_into == 5")
+    tiny = a.alloc_slice[Entity](2)
+    n4_trunc = ecs.intersect4_into[Pos, Vel, Health, Armor](sa, sb, sc, sd, tiny)
+    t.assert_eq_i64(n4_trunc.to_i64, 5, "intersect4_into truncated reports full count 5")
+  end
+
+  # Exclusion filters with both Store[Frozen] and TagSet
+  # Exclude entities 0, 8, 16 via frozen_store, and 4, 12, 20 via frozen_tags
+  _ = frozen_store.insert(ents[0], Frozen.new(1))
+  _ = frozen_store.insert(ents[8], Frozen.new(1))
+  _ = frozen_store.insert(ents[16], Frozen.new(1))
+  _ = frozen_tags.add(ents[4])
+  _ = frozen_tags.add(ents[12])
+  _ = frozen_tags.add(ents[20])
+
+  # sa & sb has 20 entities (evens 0..38). Excluding 3 evens -> 17
+  w2_store = ecs.intersect2_without[Pos, Vel](sa, sb, frozen_store)
+  w2_store_rev = ecs.intersect2_without[Vel, Pos](sb, sa, frozen_store)
+  w2_tag = ecs.intersect2_without[Pos, Vel](sa, sb, frozen_tags)
+  t.assert_eq_i64(w2_store.len.to_i64, 17, "intersect2_without(Store) == 17")
+  t.assert_eq_i64(w2_store_rev.len.to_i64, 17, "intersect2_without reversed(Store) == 17")
+  t.assert_eq_i64(w2_tag.len.to_i64, 17, "intersect2_without(TagSet) == 17")
+
+  # sa & sb & sc has 10 entities (multiples of 4: 0,4,8,12,16,20,24,28,32,36).
+  # Excluding 3 -> 7
+  w3_store = ecs.intersect3_without[Pos, Vel, Health](sa, sb, sc, frozen_store)
+  w3_tag = ecs.intersect3_without[Pos, Vel, Health](sa, sb, sc, frozen_tags)
+  t.assert_eq_i64(w3_store.len.to_i64, 7, "intersect3_without(Store) == 7")
+  t.assert_eq_i64(w3_tag.len.to_i64, 7, "intersect3_without(TagSet) == 7")
+
+  # query2_without with Store and TagSet
+  q2w_cnt: Usize = 0
+  q2w_p = &q2w_cnt
+  ecs.query2_without[Pos, Vel](sa, sb, frozen_store, fn(e: Entity, _p: Pos, _v: Vel) -> Void do
+      t.assert(!frozen_store.has(e), "query2_without(Store) never visits excluded entity")
+      q2w_p.* += 1
+    end)
+  t.assert_eq_i64(q2w_cnt.to_i64, 17, "query2_without(Store) visited 17 entities")
+
+  q2w_tag_cnt: Usize = 0
+  q2w_tag_p = &q2w_tag_cnt
+  ecs.query2_without[Vel, Pos](sb, sa, frozen_tags, fn(e: Entity, _v: Vel, _p: Pos) -> Void do
+      t.assert(!frozen_tags.has(e), "query2_without(TagSet) never visits excluded entity")
+      q2w_tag_p.* += 1
+    end)
+  t.assert_eq_i64(q2w_tag_cnt.to_i64, 17, "query2_without(TagSet) visited 17 entities")
+
+  # query3_without with Store and TagSet
+  q3w_cnt: Usize = 0
+  q3w_p = &q3w_cnt
+  ecs.query3_without[Pos, Vel, Health](sa, sb, sc, frozen_store, fn(e: Entity, _p: Pos, _v: Vel, _h: Health) -> Void do
+      t.assert(!frozen_store.has(e), "query3_without(Store) never visits excluded entity")
+      q3w_p.* += 1
+    end)
+  t.assert_eq_i64(q3w_cnt.to_i64, 7, "query3_without(Store) visited 7 entities")
+
+  q3w_tag_cnt: Usize = 0
+  q3w_tag_p = &q3w_tag_cnt
+  ecs.query3_without[Health, Pos, Vel](sc, sa, sb, frozen_tags, fn(e: Entity, _h: Health, _p: Pos, _v: Vel) -> Void do
+      t.assert(!frozen_tags.has(e), "query3_without(TagSet) never visits excluded entity")
+      q3w_tag_p.* += 1
+    end)
+  t.assert_eq_i64(q3w_tag_cnt.to_i64, 7, "query3_without(TagSet) visited 7 entities")
+
+  # intersect2_without_into and intersect3_without_into
+  with_arena(2048) do |a|
+    buf = a.alloc_slice[Entity](32)
+    c2w = ecs.intersect2_without_into[Pos, Vel](sa, sb, frozen_tags, buf)
+    c3w = ecs.intersect3_without_into[Pos, Vel, Health](sa, sb, sc, frozen_store, buf)
+    t.assert_eq_i64(c2w.to_i64, 17, "intersect2_without_into == 17")
+    t.assert_eq_i64(c3w.to_i64, 7, "intersect3_without_into == 7")
+  end
+
+  # Stale handle in exclusion store must NOT exclude newer-gen live entity
+  old_e = ents[24]
+  _ = alloc.despawn(old_e)
+  _ = sa.remove(old_e)
+  _ = sb.remove(old_e)
+  new_e = alloc.spawn()
+  t.assert(new_e.id == old_e.id and new_e.gen != old_e.gen, "recycled slot for exclusion test")
+  _ = sa.insert(new_e, Pos.new(24.0.to_f32, 0.0.to_f32))
+  _ = sb.insert(new_e, Vel.new(1.0.to_f32, 0.0.to_f32))
+  _ = frozen_store.insert(old_e, Frozen.new(9))
+  w2_stale = ecs.intersect2_without[Pos, Vel](sa, sb, frozen_store)
+  t.assert_eq_i64(w2_stale.len.to_i64, 17, "stale handle in exclusion store does not exclude live recycled entity")
+end
+
+def test_change_detection_ticks() -> Void
+  world = ecs.EcsWorld.new()
+  pos = ecs.Store[Pos].new()
+  ecs.register_store[Pos](world, pos)
+
+  t.assert_eq_u64(world.tick(), 1, "world starts at tick 1")
+  t.assert_eq_u64(pos.tick(), 1, "registered store synced to tick 1")
+
+  e1 = world.spawn()
+  e2 = world.spawn()
+  e3 = world.spawn()
+
+  # Insert e1 at tick 1
+  _ = pos.insert(e1, Pos.new(1.0.to_f32, 0.0.to_f32))
+  t.assert(pos.added_since(e1, 0), "e1 added_since(0) at tick 1")
+  t.assert(!pos.added_since(e1, 1), "e1 not added_since(1) at tick 1")
+  t.assert(pos.changed_since(e1, 0), "e1 changed_since(0) at tick 1")
+  t.assert(!pos.changed_since(e1, 1), "e1 not changed_since(1) at tick 1")
+  t.assert(!pos.added_since(e2, 0), "absent entity added_since false")
+  t.assert(!pos.changed_since(e2, 0), "absent entity changed_since false")
+
+  # Advance world tick to 2; registered store auto-updates
+  t2 = world.advance_tick()
+  t.assert_eq_u64(t2, 2, "advance_tick returns 2")
+  t.assert_eq_u64(world.tick(), 2, "world.tick() == 2")
+  t.assert_eq_u64(pos.tick(), 2, "registered store auto-updated to tick 2")
+
+  # Mutate e1 and insert e2 at tick 2
+  _ = pos.set(e1, Pos.new(10.0.to_f32, 0.0.to_f32))
+  _ = pos.insert(e2, Pos.new(2.0.to_f32, 0.0.to_f32))
+  t.assert(!pos.added_since(e1, 1), "e1 added_tick stayed 1 after set")
+  t.assert(pos.changed_since(e1, 1), "e1 changed_since(1) true after set at tick 2")
+  t.assert(pos.added_since(e2, 1), "e2 added_since(1) true at tick 2")
+  t.assert(pos.changed_since(e2, 1), "e2 changed_since(1) true at tick 2")
+
+  # each_added(1) visits only e2; each_changed(1) visits both e1 and e2
+  added_cnt: Usize = 0
+  added_p = &added_cnt
+  pos.each_added(1, fn(e: Entity, _p: Pos) -> Void do
+      t.assert(e == e2, "each_added(1) only visits e2")
+      added_p.* += 1
+    end)
+  t.assert_eq_i64(added_cnt.to_i64, 1, "each_added(1) count == 1")
+
+  changed_cnt: Usize = 0
+  changed_p = &changed_cnt
+  pos.each_changed(1, fn(_e: Entity, _p: Pos) -> Void do
+      changed_p.* += 1
+    end)
+  t.assert_eq_i64(changed_cnt.to_i64, 2, "each_changed(1) count == 2")
+
+  # Advance to tick 3, insert e3, then swap-remove e1 and verify e3's ticks survive swap-remove
+  _ = world.advance_tick()
+  _ = pos.insert(e3, Pos.new(3.0.to_f32, 0.0.to_f32))
+  t.assert(pos.remove(e1), "remove e1 triggers swap-remove of e3")
+  t.assert(!pos.added_since(e1, 0), "removed e1 added_since false")
+  t.assert(pos.added_since(e3, 2), "swapped e3 retains added_tick == 3")
+  t.assert(!pos.added_since(e2, 2), "e2 retains added_tick == 2")
+
+  # Advance to tick 4, test set_at and each_mut
+  _ = world.advance_tick()
+  pos.set_at(0, Pos.new(30.0.to_f32, 0.0.to_f32))
+  t.assert(pos.changed_since(pos.entity_at(0), 3), "set_at updates changed_tick to 4")
+  t.assert(!pos.changed_since(e2, 3), "e2 untouched by set_at(0)")
+
+  _ = world.advance_tick()
+  pos.each_mut(fn(_e: Entity, p: Pos) -> Pos do
+      Pos.new(p.x + 1.0.to_f32, p.y)
+    end)
+  t.assert(pos.changed_since(e2, 4), "each_mut updates e2 changed_tick to 5")
+  t.assert(pos.changed_since(e3, 4), "each_mut updates e3 changed_tick to 5")
+  t.assert(!pos.added_since(e2, 4), "each_mut does not alter added_tick")
+
+  # Standalone explicit tick helpers: insert_at_tick, set_at_tick, set_tick
+  standalone = ecs.Store[Health].new()
+  standalone.set_tick(10)
+  _ = standalone.insert_at_tick(e2, Health.new(50, 100), 7)
+  at_opt = standalone.added_tick(e2)
+  ct_opt = standalone.changed_tick(e2)
+  t.assert(at_opt != nil and at_opt == 7, "insert_at_tick sets added_tick == 7")
+  t.assert(ct_opt != nil and ct_opt == 7, "insert_at_tick sets changed_tick == 7")
+  _ = standalone.set_at_tick(e2, Health.new(40, 100), 12)
+  at_opt2 = standalone.added_tick(e2)
+  ct_opt2 = standalone.changed_tick(e2)
+  t.assert(at_opt2 != nil and at_opt2 == 7, "set_at_tick preserves added_tick == 7")
+  t.assert(ct_opt2 != nil and ct_opt2 == 12, "set_at_tick updates changed_tick == 12")
+end
+
+def test_staged_scheduler() -> Void
+  world = ecs.EcsWorld.new()
+  pos = ecs.Store[Pos].new()
+  ecs.register_store[Pos](world, pos)
+  sched = ecs.Scheduler.new()
+
+  log = Array[String].new()
+  startup_runs: I64 = 0
+  startup_runs_p = &startup_runs
+
+  sched.add_system(ecs.SystemStage.startup, "init_a", fn(w: ecs.EcsWorld) -> Void do
+      log.push("startup_a")
+      startup_runs_p.* += 1
+      e = w.spawn()
+      _ = pos.insert(e, Pos.new(0.0.to_f32, 0.0.to_f32))
+    end)
+  sched.add_system(ecs.SystemStage.startup, "init_b", fn(_w: ecs.EcsWorld) -> Void do
+      log.push("startup_b")
+    end)
+  sched.add_system(ecs.SystemStage.render, "draw", fn(_w: ecs.EcsWorld) -> Void do
+      log.push("render")
+    end)
+  sched.add_system(ecs.SystemStage.pre_update, "input", fn(_w: ecs.EcsWorld) -> Void do
+      log.push("pre_update")
+    end)
+  sched.add_system(ecs.SystemStage.update, "move", fn(_w: ecs.EcsWorld) -> Void do
+      log.push("update_1")
+      pos.each_mut(fn(_e: Entity, p: Pos) -> Pos do
+          Pos.new(p.x + 1.0.to_f32, p.y)
+        end)
+    end)
+  sched.add_system(ecs.SystemStage.update, "ai", fn(_w: ecs.EcsWorld) -> Void do
+      log.push("update_2")
+    end)
+  sched.add_system(ecs.SystemStage.post_update, "sync", fn(_w: ecs.EcsWorld) -> Void do
+      log.push("post_update")
+    end)
+  sched.add_named_system("physics", "step_phys", fn(_w: ecs.EcsWorld) -> Void do
+      log.push("physics")
+    end)
+
+  t.assert_eq_i64(sched.system_count().to_i64, 8, "scheduler has 8 systems")
+  t.assert_eq_i64(sched.stage_system_count(ecs.SystemStage.update).to_i64, 2, "update stage has 2 systems")
+  t.assert(!sched.has_run_startup(), "startup not yet run")
+
+  # Startup runs once even when called twice
+  sched.run_startup(world)
+  sched.run_startup(world)
+  t.assert(sched.has_run_startup(), "has_run_startup true")
+  t.assert_eq_i64(startup_runs, 1, "startup ran exactly once")
+  t.assert_eq_i64(log.len.to_i64, 2, "2 startup entries logged")
+  t.assert_eq_str(log[0], "startup_a", "startup_a ran first")
+  t.assert_eq_str(log[1], "startup_b", "startup_b ran second")
+
+  # Frame 1: pre_update -> update_1 -> update_2 -> post_update -> render, then tick advances 1 -> 2
+  while log.len > 0
+    _ = log.pop()
+  end
+  tick_before = world.tick()
+  sched.run_frame(world)
+  t.assert_eq_u64(world.tick(), tick_before + 1, "run_frame advances world tick")
+  t.assert_eq_i64(log.len.to_i64, 5, "5 frame systems ran")
+  t.assert_eq_str(log[0], "pre_update", "stage order: pre_update")
+  t.assert_eq_str(log[1], "update_1", "stage order: update_1")
+  t.assert_eq_str(log[2], "update_2", "stage order: update_2")
+  t.assert_eq_str(log[3], "post_update", "stage order: post_update")
+  t.assert_eq_str(log[4], "render", "stage order: render")
+
+  # Custom named stage
+  while log.len > 0
+    _ = log.pop()
+  end
+  sched.run_named_stage("physics", world)
+  t.assert_eq_i64(log.len.to_i64, 1, "custom physics stage ran 1 system")
+  t.assert_eq_str(log[0], "physics", "custom physics stage logged")
+
+  # Enable / disable systems
+  t.assert(sched.set_enabled("ai", false), "disable ai returns true")
+  t.assert(!sched.set_enabled("no_such_sys", false), "disable missing returns false")
+  t.assert(!sched.is_enabled("ai"), "ai is disabled")
+  t.assert(sched.is_enabled("move"), "move still enabled")
+
+  while log.len > 0
+    _ = log.pop()
+  end
+  sched.run_frame(world)
+  t.assert_eq_i64(log.len.to_i64, 4, "disabled ai skipped on frame 2")
+  t.assert_eq_str(log[0], "pre_update", "frame 2: pre_update")
+  t.assert_eq_str(log[1], "update_1", "frame 2: update_1")
+  t.assert_eq_str(log[2], "post_update", "frame 2: post_update")
+  t.assert_eq_str(log[3], "render", "frame 2: render")
+  t.assert_eq_u64(world.tick(), 3, "tick advanced to 3 after frame 2")
+
+  t.assert(sched.set_enabled("ai", true), "re-enable ai returns true")
+  t.assert(sched.is_enabled("ai"), "ai re-enabled")
+  while log.len > 0
+    _ = log.pop()
+  end
+  sched.run_stage(ecs.SystemStage.update, world)
+  t.assert_eq_i64(log.len.to_i64, 2, "both update systems run after re-enable")
+end
+
+def test_entity_hierarchy() -> Void
+  world = ecs.EcsWorld.new()
+  pos = ecs.Store[Pos].new()
+  h = ecs.Hierarchy.new()
+  ecs.register_store[Pos](world, pos)
+  ecs.register_hierarchy(world, h)
+
+  root = world.spawn()
+  a = world.spawn()
+  b = world.spawn()
+  a1 = world.spawn()
+  a2 = world.spawn()
+  a1_leaf = world.spawn()
+  b1 = world.spawn()
+
+  _ = pos.insert(root, Pos.new(0.0.to_f32, 0.0.to_f32))
+  _ = pos.insert(a, Pos.new(1.0.to_f32, 0.0.to_f32))
+  _ = pos.insert(b, Pos.new(2.0.to_f32, 0.0.to_f32))
+  _ = pos.insert(a1, Pos.new(3.0.to_f32, 0.0.to_f32))
+  _ = pos.insert(a2, Pos.new(4.0.to_f32, 0.0.to_f32))
+  _ = pos.insert(a1_leaf, Pos.new(5.0.to_f32, 0.0.to_f32))
+  _ = pos.insert(b1, Pos.new(6.0.to_f32, 0.0.to_f32))
+
+  # Build tree: root -> [a, b], a -> [a1, a2], a1 -> [a1_leaf], b -> [b1]
+  t.assert(h.set_parent(a, root), "a parented to root")
+  t.assert(h.set_parent(b, root), "b parented to root")
+  t.assert(h.set_parent(a1, a), "a1 parented to a")
+  t.assert(h.set_parent(a2, a), "a2 parented to a")
+  t.assert(h.set_parent(a1_leaf, a1), "a1_leaf parented to a1")
+  t.assert(h.set_parent(b1, b), "b1 parented to b")
+
+  # Queries
+  pa = h.parent_of(a)
+  t.assert(pa != nil and pa == root, "parent_of(a) == root")
+  t.assert(h.parent_of(root) == nil, "parent_of(root) == nil")
+  t.assert(h.has_children(root), "root has children")
+  t.assert(!h.has_children(a1_leaf), "leaf has no children")
+  t.assert_eq_i64(h.children_of(root).len.to_i64, 2, "root has 2 children")
+  t.assert_eq_i64(h.children_of(a).len.to_i64, 2, "a has 2 children")
+
+  # Ancestor checks
+  t.assert(h.is_ancestor_of(root, a), "root ancestor of a")
+  t.assert(h.is_ancestor_of(root, a1_leaf), "root ancestor of a1_leaf")
+  t.assert(h.is_ancestor_of(a, a1_leaf), "a ancestor of a1_leaf")
+  t.assert(!h.is_ancestor_of(b, a1_leaf), "b not ancestor of a1_leaf")
+  t.assert(!h.is_ancestor_of(a1_leaf, root), "a1_leaf not ancestor of root")
+  t.assert(!h.is_ancestor_of(a, a), "entity not ancestor of itself")
+
+  # Cycle detection & null rejection
+  t.assert(!h.set_parent(a, a), "self-parenting rejected")
+  t.assert(!h.set_parent(root, a), "direct cycle rejected")
+  t.assert(!h.set_parent(root, a1_leaf), "deep cycle rejected")
+  t.assert(!h.set_parent(a, ecs.entity_null()), "null parent rejected")
+  t.assert(!h.set_parent(ecs.entity_null(), root), "null child rejected")
+  t.assert(h.parent_of(root) == nil, "root still has no parent after rejected cycles")
+
+  # walk_descendants visits all 6 descendants in pre-order
+  visited = Array[Entity].new()
+  h.walk_descendants(root, fn(e: Entity) -> Void do
+      visited.push(e)
+    end)
+  t.assert_eq_i64(visited.len.to_i64, 6, "walk_descendants visited all 6 descendants")
+  t.assert(visited[0] == a, "pre-order[0] == a")
+  t.assert(visited[1] == a1, "pre-order[1] == a1")
+  t.assert(visited[2] == a1_leaf, "pre-order[2] == a1_leaf")
+  t.assert(visited[3] == a2, "pre-order[3] == a2")
+  t.assert(visited[4] == b, "pre-order[4] == b")
+  t.assert(visited[5] == b1, "pre-order[5] == b1")
+
+  # Reparent a1 (with subtree a1_leaf) from a to b
+  t.assert(h.set_parent(a1, b), "reparent a1 to b")
+  t.assert(h.set_parent(a1, b), "idempotent set_parent returns true")
+  t.assert_eq_i64(h.children_of(a).len.to_i64, 1, "a now has 1 child (a2)")
+  t.assert_eq_i64(h.children_of(b).len.to_i64, 2, "b now has 2 children (b1, a1)")
+  t.assert(h.is_ancestor_of(b, a1_leaf), "b is now ancestor of a1_leaf")
+  t.assert(!h.is_ancestor_of(a, a1_leaf), "a is no longer ancestor of a1_leaf")
+
+  # remove_parent detaches a2 from a
+  t.assert(h.remove_parent(a2), "remove_parent(a2) succeeds")
+  t.assert(!h.remove_parent(a2), "double remove_parent returns false")
+  t.assert(h.parent_of(a2) == nil, "a2 has no parent")
+  t.assert(!h.has_children(a), "a has no children after a2 detached")
+
+  # despawn_recursive(world, b) removes b, b1, a1, a1_leaf (4 entities)
+  # and leaves root, a, a2 alive (3 entities)
+  despawned = h.despawn_recursive(world, b)
+  t.assert_eq_i64(despawned.to_i64, 4, "despawn_recursive despawned 4 entities")
+  t.assert(!world.is_alive(b), "b despawned")
+  t.assert(!world.is_alive(b1), "b1 despawned")
+  t.assert(!world.is_alive(a1), "a1 despawned")
+  t.assert(!world.is_alive(a1_leaf), "a1_leaf despawned")
+  t.assert(world.is_alive(root), "root still alive")
+  t.assert(world.is_alive(a), "a still alive")
+  t.assert(world.is_alive(a2), "a2 still alive")
+  t.assert_eq_i64(world.alive_count().to_i64, 3, "3 entities remain alive")
+  t.assert_eq_i64(pos.len().to_i64, 3, "registered Pos store cleaned up 4 despawned entities")
+  t.assert_eq_i64(h.children_of(root).len.to_i64, 1, "root now has 1 child (a)")
+  t.assert(!h.has_children(b), "despawned b has no children")
+
+  # Direct world.despawn(root) detaches root and orphans child a cleanly
+  t.assert(world.despawn(root), "direct world.despawn(root)")
+  t.assert(h.parent_of(a) == nil, "a orphaned cleanly when root directly despawned")
+  t.assert(!h.has_children(root), "despawned root has no children")
+
+  # Stale child and stale parent handles in Hierarchy.set_parent must fail and leave no partial state
+  h2 = ecs.Hierarchy.new()
+  live_parent = Entity.new(10, 2)
+  stale_parent = Entity.new(10, 1)
+  live_child = Entity.new(20, 2)
+  stale_child = Entity.new(20, 1)
+  other_child = Entity.new(30, 2)
+  other_parent = Entity.new(40, 2)
+
+  t.assert(h2.set_parent(live_child, live_parent), "setup live_child -> live_parent")
+  t.assert(h2.set_parent(other_child, other_parent), "setup other_child -> other_parent")
+
+  # Stale child rejected without corrupting other_parent's children or live_child's parent
+  t.assert(!h2.set_parent(stale_child, other_parent), "set_parent rejects stale child")
+  t.assert_eq_i64(h2.children_of(other_parent).len.to_i64, 1, "other_parent children untouched after stale child rejection")
+  lp_chk = h2.parent_of(live_child)
+  t.assert(lp_chk != nil and lp_chk == live_parent, "live_child parent untouched after stale child rejection")
+
+  # Stale parent rejected and rolls back other_child's parent and old_parent's children
+  t.assert(!h2.set_parent(other_child, stale_parent), "set_parent rejects stale parent")
+  op_chk = h2.parent_of(other_child)
+  t.assert(op_chk != nil and op_chk == other_parent, "other_child parent rolled back after stale parent rejection")
+  t.assert_eq_i64(h2.children_of(other_parent).len.to_i64, 1, "other_parent children intact after stale parent rejection")
+  t.assert_eq_i64(h2.children_of(live_parent).len.to_i64, 1, "live_parent children intact after stale parent rejection")
+
+  # Stale parent with previously unparented child rolls back @parents entry completely
+  unparented = Entity.new(50, 1)
+  t.assert(!h2.set_parent(unparented, stale_parent), "set_parent rejects stale parent for unparented child")
+  t.assert(h2.parent_of(unparented) == nil, "unparented child has no leaked parent entry after rollback")
 end

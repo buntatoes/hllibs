@@ -1,0 +1,592 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# RFC 9106 Argon2id password hashing / key derivation with internal RFC 7693 BLAKE2b.
+
+import "std/binary" as binary
+import "std/result" as result
+
+const argon2_version: U32 = 0x13
+const argon2_type_id: U32 = 2
+const argon2_sync_points: U32 = 4
+const argon2_block_qwords: Usize = 128
+const argon2_block_bytes: Usize = 1024
+
+const b2b_iv: StaticArray[U64, 8] = [
+  0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+  0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179
+]
+
+const b2b_sigma: StaticArray[U8, 160] = [
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+  14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+  11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+  7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+  9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+  2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+  12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+  13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+  6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+  10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0
+]
+
+@[nogc]
+priv def b2b_g(v: Ptr[U64], a: Usize, b: Usize, c: Usize, d: Usize, x: U64, y: U64) -> Void
+  v[a] = v[a] + v[b] + x
+  v[d] = (v[d] ^ v[a]).rotr(32)
+  v[c] = v[c] + v[d]
+  v[b] = (v[b] ^ v[c]).rotr(24)
+  v[a] = v[a] + v[b] + y
+  v[d] = (v[d] ^ v[a]).rotr(16)
+  v[c] = v[c] + v[d]
+  v[b] = (v[b] ^ v[c]).rotr(63)
+end
+
+@[nogc]
+priv def b2b_compress(h: Ptr[U64], block: Slice[U8], t0: U64, t1: U64, last: Bool) -> Void
+  m = StaticArray[U64, 16].zero()
+  i: Usize = 0
+  while i < 16
+    m[i] = binary.get_u64_le(block, i * 8)
+    i += 1
+  end
+
+  v = StaticArray[U64, 16].zero()
+  i = 0
+  while i < 8
+    v[i] = h[i]
+    v[i + 8] = b2b_iv[i]
+    i += 1
+  end
+
+  v[12] ^= t0
+  v[13] ^= t1
+  if last
+    v[14] = ~v[14]
+  end
+
+  r: Usize = 0
+  while r < 12
+    sb = (r % 10) * 16
+    b2b_g(&v[0], 0, 4, 8, 12, m[b2b_sigma[sb + 0].to_usize], m[b2b_sigma[sb + 1].to_usize])
+    b2b_g(&v[0], 1, 5, 9, 13, m[b2b_sigma[sb + 2].to_usize], m[b2b_sigma[sb + 3].to_usize])
+    b2b_g(&v[0], 2, 6, 10, 14, m[b2b_sigma[sb + 4].to_usize], m[b2b_sigma[sb + 5].to_usize])
+    b2b_g(&v[0], 3, 7, 11, 15, m[b2b_sigma[sb + 6].to_usize], m[b2b_sigma[sb + 7].to_usize])
+    b2b_g(&v[0], 0, 5, 10, 15, m[b2b_sigma[sb + 8].to_usize], m[b2b_sigma[sb + 9].to_usize])
+    b2b_g(&v[0], 1, 6, 11, 12, m[b2b_sigma[sb + 10].to_usize], m[b2b_sigma[sb + 11].to_usize])
+    b2b_g(&v[0], 2, 7, 8, 13, m[b2b_sigma[sb + 12].to_usize], m[b2b_sigma[sb + 13].to_usize])
+    b2b_g(&v[0], 3, 4, 9, 14, m[b2b_sigma[sb + 14].to_usize], m[b2b_sigma[sb + 15].to_usize])
+    r += 1
+  end
+
+  i = 0
+  while i < 8
+    h[i] ^= v[i] ^ v[i + 8]
+    i += 1
+  end
+end
+
+struct Blake2bState
+  h: StaticArray[U64, 8]
+  buf: StaticArray[U8, 128]
+  buf_len: Usize
+  t0: U64
+  t1: U64
+  out_len: Usize
+
+  @[nogc]
+  mut def init(out_len: Usize) -> Void
+    i: Usize = 0
+    while i < 8
+      @h[i] = b2b_iv[i]
+      i += 1
+    end
+    @h[0] ^= 0x01010000 ^ out_len.to_u64
+    @buf = StaticArray[U8, 128].zero()
+    @buf_len = 0
+    @t0 = 0
+    @t1 = 0
+    @out_len = out_len
+  end
+
+  @[nogc]
+  mut def update(data: Slice[U8]) -> Void
+    off: Usize = 0
+    while off < data.len
+      if @buf_len == 128
+        @t0 += 128
+        if @t0 < 128
+          @t1 += 1
+        end
+        b2b_compress(&@h[0], @buf.as_slice, @t0, @t1, false)
+        @buf_len = 0
+      end
+      space = 128 - @buf_len
+      take = data.len - off
+      if take > space
+        take = space
+      end
+      i: Usize = 0
+      while i < take
+        @buf[@buf_len + i] = data[off + i]
+        i += 1
+      end
+      @buf_len += take
+      off += take
+    end
+  end
+
+  @[nogc]
+  mut def update_u32_le(v: U32) -> Void
+    tmp = StaticArray[U8, 4].zero()
+    binary.put_u32_le(tmp.as_slice, 0, v)
+    self.update(tmp.as_slice)
+  end
+
+  @[nogc]
+  mut def finish(out: Slice[U8]) -> Void
+    @t0 += @buf_len.to_u64
+    if @t0 < @buf_len.to_u64
+      @t1 += 1
+    end
+    i = @buf_len
+    while i < 128
+      @buf[i] = 0
+      i += 1
+    end
+    b2b_compress(&@h[0], @buf.as_slice, @t0, @t1, true)
+
+    full = StaticArray[U8, 64].zero()
+    j: Usize = 0
+    while j < 8
+      binary.put_u64_le(full.as_slice, j * 8, @h[j])
+      j += 1
+    end
+    j = 0
+    while j < @out_len
+      out[j] = full[j]
+      j += 1
+    end
+  end
+end
+
+# RFC 9106 Section 3.3 variable-length hash H'(input, out.len).
+@[nogc]
+priv def blake2b_long(out: Slice[U8], input: Slice[U8]) -> Void
+  out_len = out.len
+  if out_len <= 64
+    st = Blake2bState.zero()
+    st.init(out_len)
+    st.update_u32_le(out_len.to_u32)
+    st.update(input)
+    st.finish(out)
+    return
+  end
+
+  v = StaticArray[U8, 64].zero()
+  st0 = Blake2bState.zero()
+  st0.init(64)
+  st0.update_u32_le(out_len.to_u32)
+  st0.update(input)
+  st0.finish(v.as_slice)
+
+  # Copy first 32 bytes of V_1.
+  i: Usize = 0
+  while i < 32
+    out[i] = v[i]
+    i += 1
+  end
+
+  written: Usize = 32
+  rem = out_len - 32
+  while rem > 64
+    vn = StaticArray[U8, 64].zero()
+    st = Blake2bState.zero()
+    st.init(64)
+    st.update(v.as_slice)
+    st.finish(vn.as_slice)
+    v = vn
+    i = 0
+    while i < 32
+      out[written + i] = v[i]
+      i += 1
+    end
+    written += 32
+    rem -= 32
+  end
+
+  st_last = Blake2bState.zero()
+  st_last.init(rem)
+  st_last.update(v.as_slice)
+  st_last.finish(out.slice(written, out_len))
+end
+
+@[nogc]
+priv def fblamka(x: U64, y: U64) -> U64
+  xl = x & 0xFFFFFFFF
+  yl = y & 0xFFFFFFFF
+  x + y + 2 * xl * yl
+end
+
+@[nogc]
+priv def argon2_gb(v: Ptr[U64], a: Usize, b: Usize, c: Usize, d: Usize) -> Void
+  v[a] = fblamka(v[a], v[b])
+  v[d] = (v[d] ^ v[a]).rotr(32)
+  v[c] = fblamka(v[c], v[d])
+  v[b] = (v[b] ^ v[c]).rotr(24)
+  v[a] = fblamka(v[a], v[b])
+  v[d] = (v[d] ^ v[a]).rotr(16)
+  v[c] = fblamka(v[c], v[d])
+  v[b] = (v[b] ^ v[c]).rotr(63)
+end
+
+@[nogc]
+priv def argon2_p_round(v: Ptr[U64]) -> Void
+  argon2_gb(v, 0, 4, 8, 12)
+  argon2_gb(v, 1, 5, 9, 13)
+  argon2_gb(v, 2, 6, 10, 14)
+  argon2_gb(v, 3, 7, 11, 15)
+  argon2_gb(v, 0, 5, 10, 15)
+  argon2_gb(v, 1, 6, 11, 12)
+  argon2_gb(v, 2, 7, 8, 13)
+  argon2_gb(v, 3, 4, 9, 14)
+end
+
+# RFC 9106 Section 3.5 compression function G(X, Y).
+@[nogc]
+priv def argon2_compress_block(
+  x_ptr: Ptr[U64],
+  y_ptr: Ptr[U64],
+  out_ptr: Ptr[U64],
+  xor_out: Bool
+) -> Void
+  r = StaticArray[U64, 128].zero()
+  z = StaticArray[U64, 128].zero()
+  i: Usize = 0
+  while i < 128
+    v = x_ptr[i] ^ y_ptr[i]
+    r[i] = v
+    z[i] = v
+    i += 1
+  end
+
+  # Apply P row-wise (8 rows of 16 U64 words).
+  row: Usize = 0
+  while row < 8
+    argon2_p_round(&z[row * 16])
+    row += 1
+  end
+
+  # Apply P column-wise (8 columns of 16 U64 words, 2 words per row).
+  col: Usize = 0
+  while col < 8
+    tmp = StaticArray[U64, 16].zero()
+    k: Usize = 0
+    while k < 8
+      idx = k * 16 + col * 2
+      tmp[k * 2] = z[idx]
+      tmp[k * 2 + 1] = z[idx + 1]
+      k += 1
+    end
+    argon2_p_round(&tmp[0])
+    k = 0
+    while k < 8
+      idx = k * 16 + col * 2
+      z[idx] = tmp[k * 2]
+      z[idx + 1] = tmp[k * 2 + 1]
+      k += 1
+    end
+    col += 1
+  end
+
+  i = 0
+  while i < 128
+    res = z[i] ^ r[i]
+    if xor_out
+      out_ptr[i] ^= res
+    else
+      out_ptr[i] = res
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+priv def argon2_next_addresses(addr_block: Ptr[U64], input_block: Ptr[U64]) -> Void
+  zero_block = StaticArray[U64, 128].zero()
+  tmp_block = StaticArray[U64, 128].zero()
+  input_block[6] += 1
+  argon2_compress_block(&zero_block[0], input_block, &tmp_block[0], false)
+  argon2_compress_block(&zero_block[0], &tmp_block[0], addr_block, false)
+end
+
+@[nogc]
+priv def argon2_index_alpha(
+  pass: U32,
+  slice_idx: U32,
+  index: U32,
+  q: U32,
+  sl: U32,
+  same_lane: Bool,
+  pseudo_rand: U32
+) -> U32
+  ref_area_size: U32 = 0
+  if pass == 0
+    if slice_idx == 0
+      ref_area_size = index - 1
+    elsif same_lane
+      ref_area_size = slice_idx * sl + index - 1
+    else
+      if index == 0
+        ref_area_size = slice_idx * sl - 1
+      else
+        ref_area_size = slice_idx * sl
+      end
+    end
+  else
+    if same_lane
+      ref_area_size = q - sl + index - 1
+    else
+      if index == 0
+        ref_area_size = q - sl - 1
+      else
+        ref_area_size = q - sl
+      end
+    end
+  end
+
+  p64 = pseudo_rand.to_u64
+  x = (p64 * p64) >> 32
+  y = (ref_area_size.to_u64 * x) >> 32
+  rel_pos = (ref_area_size.to_u64 - 1 - y).to_u32
+
+  start_pos: U32 = 0
+  if pass != 0 and slice_idx != 3
+    start_pos = (slice_idx + 1) * sl
+  end
+  (start_pos + rel_pos) % q
+end
+
+# Computes an RFC 9106 Argon2id hash with optional secret key and associated data.
+def argon2id_hash_with_ad(
+  password: Slice[U8],
+  salt: Slice[U8],
+  secret: Slice[U8],
+  ad: Slice[U8],
+  time_cost: U32,
+  mem_kib: U32,
+  parallelism: U32,
+  out_len: Usize
+) -> Result[Array[U8], String]
+  if parallelism < 1 or parallelism > 16777215
+    return Result[Array[U8], String].err("argon2id: parallelism must be in 1..16777215")
+  end
+  if time_cost < 1
+    return Result[Array[U8], String].err("argon2id: time_cost must be >= 1")
+  end
+  if mem_kib.to_u64 < 8 * parallelism.to_u64
+    return Result[Array[U8], String].err("argon2id: mem_kib must be >= 8 * parallelism")
+  end
+  if out_len < 4 or out_len.to_u64 > 0xFFFFFFFF
+    return Result[Array[U8], String].err("argon2id: out_len must be in 4..4294967295")
+  end
+  if salt.len < 8 or salt.len.to_u64 > 0xFFFFFFFF
+    return Result[Array[U8], String].err("argon2id: salt length must be in 8..4294967295")
+  end
+  if password.len.to_u64 > 0xFFFFFFFF or secret.len.to_u64 > 0xFFFFFFFF or ad.len.to_u64 > 0xFFFFFFFF
+    return Result[Array[U8], String].err("argon2id: input length exceeds 4294967295 bytes")
+  end
+
+  # Compute initial 64-byte hash H_0.
+  h0 = StaticArray[U8, 64].zero()
+  st0 = Blake2bState.zero()
+  st0.init(64)
+  st0.update_u32_le(parallelism)
+  st0.update_u32_le(out_len.to_u32)
+  st0.update_u32_le(mem_kib)
+  st0.update_u32_le(time_cost)
+  st0.update_u32_le(argon2_version)
+  st0.update_u32_le(argon2_type_id)
+  st0.update_u32_le(password.len.to_u32)
+  st0.update(password)
+  st0.update_u32_le(salt.len.to_u32)
+  st0.update(salt)
+  st0.update_u32_le(secret.len.to_u32)
+  st0.update(secret)
+  st0.update_u32_le(ad.len.to_u32)
+  st0.update(ad)
+  st0.finish(h0.as_slice)
+
+  # Memory dimensions: m' = 4 * p * floor(m / (4 * p)), q = m' / p, sl = q / 4.
+  sl: U32 = mem_kib / (argon2_sync_points * parallelism)
+  q: U32 = sl * argon2_sync_points
+  m_prime: U32 = q * parallelism
+
+  total_qwords: Usize = m_prime.to_usize * argon2_block_qwords
+  blocks = Heap.alloc_slice[U64](total_qwords)
+  defer Heap.free_slice(blocks)
+
+  # Initialize first two blocks of each lane: B[lane][0] and B[lane][1].
+  h0_ext = StaticArray[U8, 72].zero()
+  i: Usize = 0
+  while i < 64
+    h0_ext[i] = h0[i]
+    i += 1
+  end
+  blk_bytes = StaticArray[U8, 1024].zero()
+
+  lane: U32 = 0
+  while lane < parallelism
+    binary.put_u32_le(h0_ext.as_slice, 68, lane)
+
+    # Block 0
+    binary.put_u32_le(h0_ext.as_slice, 64, 0)
+    blake2b_long(blk_bytes.as_slice, h0_ext.as_slice)
+    base0: Usize = (lane * q).to_usize * argon2_block_qwords
+    w: Usize = 0
+    while w < argon2_block_qwords
+      blocks[base0 + w] = binary.get_u64_le(blk_bytes.as_slice, w * 8)
+      w += 1
+    end
+
+    # Block 1
+    binary.put_u32_le(h0_ext.as_slice, 64, 1)
+    blake2b_long(blk_bytes.as_slice, h0_ext.as_slice)
+    base1: Usize = (lane * q + 1).to_usize * argon2_block_qwords
+    w = 0
+    while w < argon2_block_qwords
+      blocks[base1 + w] = binary.get_u64_le(blk_bytes.as_slice, w * 8)
+      w += 1
+    end
+
+    lane += 1
+  end
+
+  # Fill memory across passes, slices, and lanes.
+  addr_block = StaticArray[U64, 128].zero()
+  input_block = StaticArray[U64, 128].zero()
+
+  pass: U32 = 0
+  while pass < time_cost
+    slice_idx: U32 = 0
+    while slice_idx < argon2_sync_points
+      data_independent = (pass == 0 and slice_idx < 2)
+      lane = 0
+      while lane < parallelism
+        if data_independent
+          k: Usize = 0
+          while k < 128
+            input_block[k] = 0
+            k += 1
+          end
+          input_block[0] = pass.to_u64
+          input_block[1] = lane.to_u64
+          input_block[2] = slice_idx.to_u64
+          input_block[3] = m_prime.to_u64
+          input_block[4] = time_cost.to_u64
+          input_block[5] = argon2_type_id.to_u64
+          input_block[6] = 0
+        end
+
+        index: U32 = 0
+        while index < sl
+          if data_independent and (index % 128) == 0
+            argon2_next_addresses(&addr_block[0], &input_block[0])
+          end
+          if pass == 0 and slice_idx == 0 and index < 2
+            index += 1
+            next
+          end
+
+          curr_col = slice_idx * sl + index
+          curr_blk = lane * q + curr_col
+          prev_blk: U32 = 0
+          if curr_col == 0
+            prev_blk = lane * q + q - 1
+          else
+            prev_blk = curr_blk - 1
+          end
+
+          pseudo_rand: U64 = 0
+          if data_independent
+            pseudo_rand = addr_block[(index % 128).to_usize]
+          else
+            pseudo_rand = blocks[prev_blk.to_usize * argon2_block_qwords]
+          end
+
+          j1 = (pseudo_rand & 0xFFFFFFFF).to_u32
+          j2 = (pseudo_rand >> 32).to_u32
+
+          ref_lane: U32 = j2 % parallelism
+          if pass == 0 and slice_idx == 0
+            ref_lane = lane
+          end
+
+          ref_col = argon2_index_alpha(pass, slice_idx, index, q, sl, ref_lane == lane, j1)
+          ref_blk = ref_lane * q + ref_col
+
+          prev_off = prev_blk.to_usize * argon2_block_qwords
+          ref_off = ref_blk.to_usize * argon2_block_qwords
+          curr_off = curr_blk.to_usize * argon2_block_qwords
+
+          argon2_compress_block(
+            &blocks[prev_off],
+            &blocks[ref_off],
+            &blocks[curr_off],
+            pass > 0
+          )
+
+          index += 1
+        end
+        lane += 1
+      end
+      slice_idx += 1
+    end
+    pass += 1
+  end
+
+  # Finalization: XOR last block of every lane.
+  final_block = StaticArray[U64, 128].zero()
+  lane = 0
+  while lane < parallelism
+    last_off = (lane * q + q - 1).to_usize * argon2_block_qwords
+    w: Usize = 0
+    while w < argon2_block_qwords
+      final_block[w] ^= blocks[last_off + w]
+      w += 1
+    end
+    lane += 1
+  end
+
+  final_bytes = StaticArray[U8, 1024].zero()
+  w: Usize = 0
+  while w < argon2_block_qwords
+    binary.put_u64_le(final_bytes.as_slice, w * 8, final_block[w])
+    w += 1
+  end
+
+  out_buf = Heap.alloc_slice[U8](out_len)
+  defer Heap.free_slice(out_buf)
+  blake2b_long(out_buf, final_bytes.as_slice)
+
+  out = Array[U8].new()
+  idx: Usize = 0
+  while idx < out_len
+    out.push(out_buf[idx])
+    idx += 1
+  end
+  Result[Array[U8], String].ok(out)
+end
+
+# Computes an RFC 9106 Argon2id hash for a password and salt.
+def argon2id_hash(
+  password: Slice[U8],
+  salt: Slice[U8],
+  time_cost: U32,
+  mem_kib: U32,
+  parallelism: U32,
+  out_len: Usize
+) -> Result[Array[U8], String]
+  empty = "".slice(0, 0)
+  argon2id_hash_with_ad(password, salt, empty, empty, time_cost, mem_kib, parallelism, out_len)
+end

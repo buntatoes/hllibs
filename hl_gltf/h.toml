@@ -1,0 +1,11 @@
+[package]
+name = "hl_gltf"
+version = "0.1.0"
+
+[build]
+entry = "src/lib.hln"
+opt = 2
+
+[dependencies]
+hl_linalg = "../hl_linalg"
+hl_image = "../hl_image"

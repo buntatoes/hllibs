@@ -451,3 +451,478 @@ def test_loopback_subprotocol_custom_headers_recv_message_and_validation() -> Vo
   fr_bad_close = WsFrame.new(true, WsOpcode.close, false, bad_close)
   t.assert(result.is_err(dummy.validate_data_frame(fr_bad_close)), "validate_data_frame rejects close code 1005")
 end
+
+def test_permessage_deflate_unit_and_rsv1_validation() -> Void
+  # Extension header parsing & negotiation
+  t.assert(ws.offer_has_permessage_deflate("permessage-deflate; client_max_window_bits"), "offer_has_permessage_deflate matches")
+  t.assert(ws.offer_has_permessage_deflate("x-foo, PerMessage-Deflate; client_no_context_takeover"), "offer_has_permessage_deflate case-insensitive list")
+  t.assert(!ws.offer_has_permessage_deflate("x-other-ext; param=1"), "offer_has_permessage_deflate rejects unrelated ext")
+  t.assert_eq_str(ws.negotiate_deflate_extension("permessage-deflate"), ws.ws_deflate_ext, "negotiate_deflate_extension returns canonical header")
+  t.assert_eq_str(ws.negotiate_deflate_extension(""), "", "negotiate_deflate_extension empty when unoffered")
+
+  # Handshake formatting & parsing with permessage-deflate
+  k = "dGhlIHNhbXBsZSBub25jZQ=="
+  req_r = ws.format_upgrade_request_with("example.com", "/ws", k, "", "", true)
+  t.assert(result.is_ok(req_r), "format_upgrade_request_with deflate ok")
+  match req_r
+  when .ok(req_s)
+    match ws.parse_upgrade_request(req_s)
+    when .ok(req)
+      t.assert(ws.offer_has_permessage_deflate(req.extensions), "parsed request carries permessage-deflate")
+    when .err(e)
+      t.fail("parse_upgrade_request err: #{e}")
+    end
+  when .err(e)
+    t.fail("format_upgrade_request_with err: #{e}")
+  end
+
+  acc = ws.compute_accept_key(k)
+  resp_def = ws.format_upgrade_response(acc, "", ws.ws_deflate_ext)
+  match ws.parse_upgrade_response_details(resp_def, k, "", true, true)
+  when .ok(det)
+    t.assert(det.deflate_enabled, "parse_upgrade_response_details enables deflate when offered")
+  when .err(e)
+    t.fail("parse_upgrade_response_details err: #{e}")
+  end
+  t.assert(result.is_err(ws.parse_upgrade_response_details(resp_def, k, "", true, false)), "reject unsolicited permessage-deflate in 101 response")
+
+  # RFC 7692 Section 7.2.3.1 exact "Hello" wire vector (BFINAL=0, tail stripped)
+  rfc_hello: Array[U8] = [0xF2.to_u8, 0x48.to_u8, 0xCD.to_u8, 0xC9.to_u8, 0xC9.to_u8, 0x07.to_u8, 0x00.to_u8]
+  match ws.deflate_decompress_message(rfc_hello.as_slice)
+  when .ok(dec)
+    t.assert_eq_str(dec.as_slice.to_string, "Hello", "RFC 7692 Section 7.2.3.1 Hello vector")
+  when .err(e)
+    t.fail("RFC 7692 vector decompress err: #{e}")
+  end
+  hello_s = "Hello"
+  comp_hello = ws.deflate_compress_message(hello_s.slice(0, hello_s.len))
+  t.assert_eq(comp_hello.len.to_i64, rfc_hello.len.to_i64, "deflate_compress_message('Hello') length matches RFC 7692")
+  hi_chk: Usize = 0
+  while hi_chk < rfc_hello.len and hi_chk < comp_hello.len
+    t.assert_eq(comp_hello[hi_chk].to_i64, rfc_hello[hi_chk].to_i64, "deflate_compress_message('Hello') byte matches RFC 7692")
+    hi_chk += 1
+  end
+
+  # RFC 7692 / RFC 6455 extension response validation
+  resp_no_takeover = ws.format_upgrade_response(acc, "", "permessage-deflate")
+  t.assert(result.is_err(ws.parse_upgrade_response_details(resp_no_takeover, k, "", true, true)), "reject permessage-deflate without server_no_context_takeover")
+  resp_unsol_ext = ws.format_upgrade_response(acc, "", "x-unsolicited")
+  t.assert(result.is_err(ws.parse_upgrade_response_details(resp_unsol_ext, k, "", true, false)), "reject unsolicited extension when none offered")
+  t.assert(result.is_err(ws.parse_upgrade_response_details(resp_unsol_ext, k, "", true, true)), "reject unsolicited non-deflate extension")
+  resp_mixed_ext = ws.format_upgrade_response(acc, "", ws.ws_deflate_ext + ", x-extra")
+  t.assert(result.is_err(ws.parse_upgrade_response_details(resp_mixed_ext, k, "", true, true)), "reject unsolicited extra extension alongside deflate")
+
+  # Header injection validation in format_upgrade_request_with
+  t.assert(result.is_err(ws.format_upgrade_request_with("example.com", "/ws", "abc\r\nX-Inject: 1")), "reject CRLF in client_key")
+  t.assert(result.is_err(ws.format_upgrade_request_with("example.com", "/ws", k, "", "X-Test: a\rb")), "reject embedded CR in extra_headers")
+
+  # Compress + decompress roundtrip on compressible payload
+  sample = "permessage-deflate-test-payload-0123456789-"
+  big = sample + sample + sample + sample + sample + sample + sample + sample
+  comp = ws.deflate_compress_message(big.slice(0, big.len))
+  t.assert(comp.len < big.len, "deflate actually compresses repetitive text")
+  match ws.deflate_decompress_message(comp.as_slice)
+  when .ok(dec)
+    t.assert_eq_str(dec.as_slice.to_string, big, "deflate roundtrip matches original")
+  when .err(e)
+    t.fail("deflate roundtrip err: #{e}")
+  end
+  t.assert(result.is_err(ws.deflate_decompress_message(comp.as_slice, 16)), "deflate_decompress_message enforces max_bytes")
+
+  # RSV1 header pack/unpack validation
+  mk: StaticArray[U8, 4] = [0x11, 0x22, 0x33, 0x44]
+  buf = StaticArray[U8, 16].zero()
+  hdr = WsFrameHeader.zero()
+  n = ws.pack_frame_header_rsv(true, ws.ws_rsv1, WsOpcode.text, false, mk, 10, buf.as_slice)
+  t.assert_eq(n, 2, "pack_frame_header_rsv text RSV1")
+  t.assert(ws.unpack_frame_header_ext(buf.as_slice.slice(0, 2), &hdr, false) < 0, "reject RSV1 when allow_rsv1 == false")
+  t.assert_eq(ws.unpack_frame_header_ext(buf.as_slice.slice(0, 2), &hdr, true), 2, "accept RSV1 when allow_rsv1 == true")
+  t.assert_eq(hdr.rsv.to_i64, 4, "unpacked rsv == 4 (RSV1)")
+  # Reject RSV1 on control and continuation frames
+  t.assert(ws.pack_frame_header_rsv(true, ws.ws_rsv1, WsOpcode.ping, false, mk, 0, buf.as_slice) < 0, "reject RSV1 on ping")
+  t.assert(ws.pack_frame_header_rsv(true, ws.ws_rsv1, WsOpcode.cont, false, mk, 0, buf.as_slice) < 0, "reject RSV1 on cont")
+  bad_rsv2: Array[U8] = [0xA1.to_u8, 0x00.to_u8] # FIN + RSV2 + text
+  t.assert(ws.unpack_frame_header_ext(bad_rsv2.as_slice, &hdr, true) < 0, "reject RSV2 even when allow_rsv1 == true")
+  bad_ping_rsv1: Array[U8] = [0xC9.to_u8, 0x00.to_u8] # FIN + RSV1 + ping
+  t.assert(ws.unpack_frame_header_ext(bad_ping_rsv1.as_slice, &hdr, true) < 0, "reject RSV1 on incoming ping")
+  bad_cont_rsv1: Array[U8] = [0xC0.to_u8, 0x00.to_u8] # FIN + RSV1 + cont
+  t.assert(ws.unpack_frame_header_ext(bad_cont_rsv1.as_slice, &hdr, true) < 0, "reject RSV1 on incoming cont")
+end
+
+def test_permessage_deflate_loopback_text_and_binary() -> Void
+  ln_r = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(ln_r), "tcp_listen for deflate loopback")
+  match ln_r
+  when .ok(srv)
+    defer srv.close()
+    port = srv.local_port()
+
+    server_th = thread.spawn(fn() -> Void do
+      match srv.accept()
+      when .ok(peer)
+        _ = peer.set_timeout_ms(5000)
+        match ws.accept_conn_deflate(peer)
+        when .ok(sconn)
+          defer sconn.close()
+          if sconn.is_deflate_enabled()
+            while true
+              match sconn.recv_message()
+              when .ok(f)
+                if f.opcode == WsOpcode.text and f.is_compressed()
+                  _ = sconn.send_text("z:" + f.as_text())
+                elsif f.opcode == WsOpcode.bin and f.is_compressed()
+                  _ = sconn.send_binary(f.payload.as_slice)
+                elsif f.opcode == WsOpcode.close
+                  _ = sconn.send_close(f.close_code() ?? 1000, f.close_reason())
+                  break
+                end
+              when .err(_)
+                break
+              end
+            end
+          end
+        when .err(_)
+          peer.close()
+        end
+      when .err(_)
+      end
+    end)
+
+    match ws.connect_deflate("ws://127.0.0.1:#{port}/compressed", 5000)
+    when .ok(c)
+      defer c.close()
+      t.assert(c.is_deflate_enabled(), "client negotiated permessage-deflate")
+
+      # 1. Compressed text roundtrip
+      chunk = "The quick brown fox jumps over the lazy dog. "
+      payload = chunk + chunk + chunk + chunk + chunk + chunk
+      t.assert(result.is_ok(c.send_text(payload)), "send compressed text")
+      match c.recv_message()
+      when .ok(ft)
+        t.assert(ft.opcode == WsOpcode.text, "compressed echo opcode == text")
+        t.assert(ft.is_compressed(), "compressed echo had RSV1 set on wire")
+        t.assert_eq_str(ft.as_text(), "z:" + payload, "compressed text roundtrip exact")
+      when .err(e)
+        t.fail("recv compressed text err: #{e}")
+      end
+
+      # 2. Compressed binary roundtrip
+      bin_data = Array[U8].new()
+      bi: Usize = 0
+      while bi < 400
+        bin_data.push(((bi % 16) * 17).to_u8)
+        bi += 1
+      end
+      t.assert(result.is_ok(c.send_binary(bin_data.as_slice)), "send compressed binary")
+      match c.recv_message()
+      when .ok(fb)
+        t.assert(fb.opcode == WsOpcode.bin, "compressed binary opcode")
+        t.assert(fb.is_compressed(), "compressed binary had RSV1 set on wire")
+        t.assert_eq(fb.payload.len.to_i64, 400, "compressed binary len == 400")
+        t.assert_eq(fb.payload[0].to_i64, 0, "compressed binary byte 0")
+        t.assert_eq(fb.payload[15].to_i64, 255, "compressed binary byte 15")
+        t.assert_eq(fb.payload[399].to_i64, 255, "compressed binary byte 399")
+      when .err(e)
+        t.fail("recv compressed binary err: #{e}")
+      end
+
+      t.assert(result.is_ok(c.close_handshake(1000, "zdone")), "deflate close_handshake")
+    when .err(e)
+      t.fail("ws.connect_deflate err: #{e}")
+    end
+
+    t.assert(server_th.join(), "deflate server thread joined")
+  when .err(e)
+    t.fail("tcp_listen deflate err: #{e}")
+  end
+
+  # Verify graceful fallback when client offers deflate to a non-deflate server
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(srv2)
+    defer srv2.close()
+    port2 = srv2.local_port()
+    th2 = thread.spawn(fn() -> Void do
+      match srv2.accept()
+      when .ok(peer)
+        _ = peer.set_timeout_ms(5000)
+        match ws.accept_conn(peer)
+        when .ok(sconn)
+          defer sconn.close()
+          match sconn.recv_message()
+          when .ok(f)
+            if !sconn.is_deflate_enabled() and !f.is_compressed()
+              _ = sconn.send_text("plain:" + f.as_text())
+            end
+          when .err(_)
+          end
+        when .err(_)
+          peer.close()
+        end
+      when .err(_)
+      end
+    end)
+
+    match ws.connect_deflate("ws://127.0.0.1:#{port2}/plain", 5000)
+    when .ok(c2)
+      defer c2.close()
+      t.assert(!c2.is_deflate_enabled(), "deflate disabled when server does not accept it")
+      t.assert(result.is_ok(c2.send_text("hello")), "send plain text after fallback")
+      match c2.recv_message()
+      when .ok(f)
+        t.assert(!f.is_compressed(), "fallback frame is uncompressed")
+        t.assert_eq_str(f.as_text(), "plain:hello", "fallback text roundtrip")
+      when .err(e)
+        t.fail("fallback recv err: #{e}")
+      end
+    when .err(e)
+      t.fail("fallback connect err: #{e}")
+    end
+    t.assert(th2.join(), "fallback server thread joined")
+  when .err(e)
+    t.fail("tcp_listen fallback err: #{e}")
+  end
+end
+
+def test_streaming_fragments_and_max_message_size() -> Void
+  # Fragment state guards on unconnected dummy
+  dummy = WsConn.new(net.TcpStream.new(-1), true, Array[U8].new().as_slice)
+  t.assert(result.is_err(dummy.send_fragment_cont("x".slice(0, 1))), "send_fragment_cont fails when not in fragment")
+  t.assert(result.is_err(dummy.send_fragment_end("x".slice(0, 1))), "send_fragment_end fails when not in fragment")
+  t.assert(result.is_err(dummy.send_fragment_start(WsOpcode.ping, "x".slice(0, 1))), "send_fragment_start rejects control opcode")
+
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(srv)
+    defer srv.close()
+    port = srv.local_port()
+
+    server_th = thread.spawn(fn() -> Void do
+      match srv.accept()
+      when .ok(peer)
+        _ = peer.set_timeout_ms(5000)
+        match ws.accept_conn(peer)
+        when .ok(sconn)
+          defer sconn.close()
+          # 1. Stream-receive 3 fragments one-by-one via recv_stream_frame
+          parts = ""
+          count: I64 = 0
+          while true
+            match sconn.recv_stream_frame()
+            when .ok(sf)
+              count += 1
+              parts = parts + sf.as_text()
+              if sf.fin
+                break
+              end
+            when .err(_)
+              break
+            end
+          end
+          _ = sconn.send_text("#{count}:" + parts)
+
+          # 2. Enforce max_bytes limit on next message (limit = 64 bytes; client sends 90 bytes across 3 fragments)
+          lim_r = sconn.recv_message_limited(64)
+          if result.is_err(lim_r)
+            _ = sconn.send_text("limit-enforced")
+          else
+            _ = sconn.send_text("limit-missed")
+          end
+        when .err(_)
+          peer.close()
+        end
+      when .err(_)
+      end
+    end)
+
+    match ws.connect_url("ws://127.0.0.1:#{port}/stream", 5000)
+    when .ok(c)
+      defer c.close()
+      s1 = "alpha-"
+      s2 = "beta-"
+      s3 = "gamma"
+      t.assert(result.is_ok(c.send_fragment_start(WsOpcode.text, s1.slice(0, s1.len))), "send_fragment_start")
+      t.assert(result.is_err(c.send_text("illegal-mid-frag")), "send_text rejected while in fragment")
+      t.assert(result.is_ok(c.send_ping("mid".slice(0, 3))), "interleaved ping allowed during fragment")
+      t.assert(result.is_ok(c.send_fragment_cont(s2.slice(0, s2.len))), "send_fragment_cont")
+      t.assert(result.is_ok(c.send_fragment_end(s3.slice(0, s3.len))), "send_fragment_end")
+
+      # recv_message absorbs the auto-pong to "mid" and delivers server's summary
+      match c.recv_message()
+      when .ok(f)
+        t.assert_eq_str(f.as_text(), "3:alpha-beta-gamma", "server received 3 streaming fragments")
+      when .err(e)
+        t.fail("stream summary recv err: #{e}")
+      end
+
+      # Now send 3 x 30 = 90 bytes (> 64-byte server limit)
+      chunk30 = "012345678901234567890123456789"
+      t.assert(result.is_ok(c.send_fragment_start(WsOpcode.text, chunk30.slice(0, chunk30.len))), "oversize frag 1")
+      t.assert(result.is_ok(c.send_fragment_cont(chunk30.slice(0, chunk30.len))), "oversize frag 2")
+      t.assert(result.is_ok(c.send_fragment_end(chunk30.slice(0, chunk30.len))), "oversize frag 3")
+
+      match c.recv_message()
+      when .ok(f2)
+        t.assert_eq_str(f2.as_text(), "limit-enforced", "server enforced recv_message_limited(64)")
+      when .err(e)
+        t.fail("limit reply err: #{e}")
+      end
+    when .err(e)
+      t.fail("stream connect err: #{e}")
+    end
+
+    t.assert(server_th.join(), "stream server thread joined")
+  when .err(e)
+    t.fail("tcp_listen stream err: #{e}")
+  end
+end
+
+def test_heartbeat_ping_roundtrip_and_liveness() -> Void
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(srv)
+    defer srv.close()
+    port = srv.local_port()
+
+    server_th = thread.spawn(fn() -> Void do
+      match srv.accept()
+      when .ok(peer)
+        _ = peer.set_timeout_ms(5000)
+        match ws.accept_conn(peer)
+        when .ok(sconn)
+          defer sconn.close()
+          # recv_message automatically replies Pong to all client Pings
+          while true
+            match sconn.recv_message()
+            when .ok(f)
+              if f.opcode == WsOpcode.text
+                _ = sconn.send_text("ok:" + f.as_text())
+              elsif f.opcode == WsOpcode.close
+                _ = sconn.send_close(f.close_code() ?? 1000, f.close_reason())
+                break
+              end
+            when .err(_)
+              break
+            end
+          end
+        when .err(_)
+          peer.close()
+        end
+      when .err(_)
+      end
+    end)
+
+    match ws.connect_url("ws://127.0.0.1:#{port}/hb", 5000)
+    when .ok(c)
+      defer c.close()
+      c.set_heartbeat(HeartbeatConfig.new(100, 200))
+      t.assert(c.check_alive(), "connection alive right after connect")
+
+      # 1. ping_roundtrip with 64-bit ID
+      match c.ping_roundtrip(0x1122334455667788)
+      when .ok(rtt)
+        t.assert(rtt >= 0 and rtt < 5000, "ping_roundtrip RTT within bounds")
+      when .err(e)
+        t.fail("ping_roundtrip err: #{e}")
+      end
+
+      # 2. send_ping_with_id followed by text; recv_message tracks Pong and delivers text
+      t.assert(result.is_ok(c.send_ping_with_id(0xAABBCCDD)), "send_ping_with_id ok")
+      t.assert(result.is_ok(c.send_text("after-hb")), "send_text after ping")
+      match c.recv_message()
+      when .ok(f)
+        t.assert_eq_str(f.as_text(), "ok:after-hb", "recv_message delivered text past Pong")
+      when .err(e)
+        t.fail("recv after hb err: #{e}")
+      end
+
+      # 3. Deterministic heartbeat liveness & interval checks
+      lp = c.last_pong_time_ms()
+      t.assert(lp > 0, "last_pong_time_ms recorded")
+      t.assert(c.check_alive(lp + 50), "alive at +50ms")
+      t.assert(!c.needs_ping(lp + 50), "does not need ping at +50ms (< 100ms interval)")
+      t.assert(c.needs_ping(lp + 150), "needs ping at +150ms (>= 100ms interval)")
+      t.assert(c.check_alive(lp + 250), "still alive at +250ms (<= 100+200ms)")
+      t.assert(!c.check_alive(lp + 350), "timed out at +350ms (> 100+200ms)")
+
+      t.assert(result.is_ok(c.close_handshake(1000, "hb-done")), "hb close_handshake")
+      t.assert(!c.check_alive(), "closed connection is not alive")
+    when .err(e)
+      t.fail("hb connect err: #{e}")
+    end
+
+    t.assert(server_th.join(), "hb server thread joined")
+  when .err(e)
+    t.fail("tcp_listen hb err: #{e}")
+  end
+end
+
+def test_ping_roundtrip_buffers_interleaved_and_close_handshake_cleanup() -> Void
+  # 1. Server sends an interleaved text frame before Pong; ping_roundtrip must buffer it
+  match net.tcp_listen("127.0.0.1", 0)
+  when .ok(srv)
+    defer srv.close()
+    port = srv.local_port()
+
+    server_th = thread.spawn(fn() -> Void do
+      match srv.accept()
+      when .ok(peer)
+        _ = peer.set_timeout_ms(5000)
+        match ws.accept_conn(peer)
+        when .ok(sconn)
+          defer sconn.close()
+          # Read client's ping frame
+          match sconn.recv_raw_frame()
+          when .ok(pf)
+            if pf.opcode == WsOpcode.ping
+              # Send data frame BEFORE replying with pong
+              _ = sconn.send_text("interleaved-msg")
+              _ = sconn.send_pong(pf.payload.as_slice)
+            end
+          when .err(_)
+          end
+          # Wait for client close, then reply with invalid close code 1005 to test close_handshake cleanup
+          match sconn.recv_raw_frame()
+          when .ok(cf)
+            if cf.opcode == WsOpcode.close
+              _ = sconn.send_close(1005, "bad")
+            end
+          when .err(_)
+          end
+        when .err(_)
+          peer.close()
+        end
+      when .err(_)
+      end
+    end)
+
+    match ws.connect_url("ws://127.0.0.1:#{port}/interleave", 5000)
+    when .ok(c)
+      defer c.close()
+      match c.ping_roundtrip(0x5566778899AABBCC)
+      when .ok(rtt)
+        t.assert(rtt >= 0 and rtt < 5000, "ping_roundtrip succeeded with interleaved frame")
+      when .err(e)
+        t.fail("ping_roundtrip interleave err: #{e}")
+      end
+
+      # Buffered text frame must be delivered by subsequent recv_message
+      match c.recv_message()
+      when .ok(msg)
+        t.assert(msg.opcode == WsOpcode.text, "buffered interleaved frame is text")
+        t.assert_eq_str(msg.as_text(), "interleaved-msg", "buffered interleaved frame payload preserved")
+      when .err(e)
+        t.fail("recv buffered frame err: #{e}")
+      end
+
+      # close_handshake fails on peer's invalid close code 1005, yet still closes socket
+      ch_r = c.close_handshake(1000, "bye")
+      t.assert(result.is_err(ch_r), "close_handshake returns Err on invalid peer close code 1005")
+      t.assert(c.closed, "close_handshake still closes connection on validation error")
+      t.assert(!c.check_alive(), "connection is not alive after failed close_handshake")
+    when .err(e)
+      t.fail("connect interleave err: #{e}")
+    end
+
+    t.assert(server_th.join(), "interleave server thread joined")
+  when .err(e)
+    t.fail("tcp_listen interleave err: #{e}")
+  end
+end

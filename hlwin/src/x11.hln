@@ -30,8 +30,12 @@ const x11_ev_enter_notify: I32 = 7
 const x11_ev_leave_notify: I32 = 8
 const x11_ev_expose: I32 = 12
 const x11_ev_configure_notify: I32 = 22
+const x11_ev_selection_clear: I32 = 29
+const x11_ev_selection_request: I32 = 30
+const x11_ev_selection_notify: I32 = 31
 const x11_ev_client_message: I32 = 33
 const x11_event_mask: I64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x8000 | 0x20000
+const x11_grab_pointer_mask: U32 = 0x4 | 0x8 | 0x40
 
 @[repr(C)]
 struct X11Pollfd
@@ -56,12 +60,24 @@ struct X11Window
   wm_delete_atom: U64
   net_wm_state_atom: U64
   net_wm_state_fs_atom: U64
+  clipboard_atom: U64
+  utf8_string_atom: U64
+  targets_atom: U64
+  hlwin_sel_atom: U64
   depth: I32
   conn_fd: I32
   width: I32
   height: I32
   current_cursor: CursorShape
   active_xcursor: U64
+  pointer_locked: Bool
+  warp_pending: Bool
+  warp_ignore_x: I32
+  warp_ignore_y: I32
+  owns_clipboard: Bool
+  clipboard_notify_done: Bool
+  clipboard_buf: StaticArray[U8, 4096]
+  clipboard_len: Usize
 
   fn_open_display: Ptr[U8]?
   fn_close_display: Ptr[U8]?
@@ -92,6 +108,14 @@ struct X11Window
   fn_xfree: Ptr[U8]?
   fn_change_property: Ptr[U8]?
   fn_send_event: Ptr[U8]?
+  fn_grab_pointer: Ptr[U8]?
+  fn_ungrab_pointer: Ptr[U8]?
+  fn_warp_pointer: Ptr[U8]?
+  fn_set_selection_owner: Ptr[U8]?
+  fn_get_selection_owner: Ptr[U8]?
+  fn_convert_selection: Ptr[U8]?
+  fn_get_window_property: Ptr[U8]?
+  fn_delete_property: Ptr[U8]?
 
   input: WinInput
 end
@@ -308,6 +332,14 @@ def x11_window_open_mode(w: Ptr[X11Window], title: Ptr[U8], width: I32, height: 
   w.fn_xfree = x11_dlsym(dl, "XFree")
   w.fn_change_property = x11_dlsym(dl, "XChangeProperty")
   w.fn_send_event = x11_dlsym(dl, "XSendEvent")
+  w.fn_grab_pointer = x11_dlsym(dl, "XGrabPointer")
+  w.fn_ungrab_pointer = x11_dlsym(dl, "XUngrabPointer")
+  w.fn_warp_pointer = x11_dlsym(dl, "XWarpPointer")
+  w.fn_set_selection_owner = x11_dlsym(dl, "XSetSelectionOwner")
+  w.fn_get_selection_owner = x11_dlsym(dl, "XGetSelectionOwner")
+  w.fn_convert_selection = x11_dlsym(dl, "XConvertSelection")
+  w.fn_get_window_property = x11_dlsym(dl, "XGetWindowProperty")
+  w.fn_delete_property = x11_dlsym(dl, "XDeleteProperty")
 
   if w.fn_open_display == nil or w.fn_close_display == nil or w.fn_default_screen == nil or \
      w.fn_root_window == nil or w.fn_default_visual == nil or w.fn_default_depth == nil or \
@@ -372,6 +404,10 @@ def x11_window_open_mode(w: Ptr[X11Window], title: Ptr[U8], width: I32, height: 
     _ = set_proto(dpy, wid, &atom, 1)
     w.net_wm_state_atom = intern(dpy, "_NET_WM_STATE", 0)
     w.net_wm_state_fs_atom = intern(dpy, "_NET_WM_STATE_FULLSCREEN", 0)
+    w.clipboard_atom = intern(dpy, "CLIPBOARD", 0)
+    w.utf8_string_atom = intern(dpy, "UTF8_STRING", 0)
+    w.targets_atom = intern(dpy, "TARGETS", 0)
+    w.hlwin_sel_atom = intern(dpy, "HLWIN_CLIPBOARD", 0)
     if fullscreen and w.net_wm_state_atom != 0 and w.net_wm_state_fs_atom != 0 and w.fn_change_property != nil
       cp_opt = w.fn_change_property
       if cp_opt != nil
@@ -460,6 +496,204 @@ def x11_update_mods(inp: Ptr[WinInput], state: U32) -> Void
   inp.shift_down = (state & 1) != 0
   inp.ctrl_down = (state & 4) != 0
   inp.alt_down = (state & 8) != 0
+  inp.super_down = (state & 64) != 0
+end
+
+@[nogc]
+def x11_push_lookup_bytes(inp: Ptr[WinInput], buf: Ptr[U8], len: Usize) -> Void
+  i: Usize = 0
+  while i < len
+    b = buf[i]
+    if b >= 0x80
+      win_input_push_codepoint(inp, b.to_u32)
+    else
+      win_input_push_char(inp, b)
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def x11_window_set_pointer_lock(w: Ptr[X11Window], locked: Bool) -> Bool
+  if locked
+    if w.pointer_locked
+      return true
+    end
+    dpy_opt = w.display
+    gp_opt = w.fn_grab_pointer
+    if !w.connected or dpy_opt == nil or w.win_id == 0 or gp_opt == nil
+      return false
+    end
+    dpy: Ptr[U8] = dpy_opt
+    grab_ptr = bitcast[@[nogc] Fn(Ptr[U8], U64, I32, U32, I32, I32, U64, U64, U64) -> I32](gp_opt)
+    # GrabModeAsync=1, confine_to=w.win_id, CurrentTime=0; GrabSuccess==0
+    if grab_ptr(dpy, w.win_id, 1, x11_grab_pointer_mask, 1, 1, w.win_id, 0, 0) != 0
+      return false
+    end
+    wp_opt = w.fn_warp_pointer
+    if wp_opt != nil and w.width > 0 and w.height > 0
+      cx = w.width / 2
+      cy = w.height / 2
+      warp_ptr = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, I32, I32, U32, U32, I32, I32) -> I32](wp_opt)
+      _ = warp_ptr(dpy, 0, w.win_id, 0, 0, 0, 0, cx, cy)
+      w.warp_pending = true
+      w.warp_ignore_x = cx
+      w.warp_ignore_y = cy
+    end
+    fl_opt = w.fn_flush
+    if fl_opt != nil
+      flush = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](fl_opt)
+      _ = flush(dpy)
+    end
+    w.pointer_locked = true
+    return true
+  end
+
+  if w.pointer_locked
+    dpy_opt = w.display
+    ug_opt = w.fn_ungrab_pointer
+    if dpy_opt != nil and ug_opt != nil
+      dpy: Ptr[U8] = dpy_opt
+      ungrab = bitcast[@[nogc] Fn(Ptr[U8], U64) -> I32](ug_opt)
+      _ = ungrab(dpy, 0)
+      fl_opt = w.fn_flush
+      if fl_opt != nil
+        flush = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](fl_opt)
+        _ = flush(dpy)
+      end
+    end
+  end
+  w.pointer_locked = false
+  w.warp_pending = false
+  true
+end
+
+@[nogc]
+def x11_window_is_pointer_locked(w: Ptr[X11Window]) -> Bool
+  w.pointer_locked
+end
+
+@[nogc]
+def x11_window_set_clipboard(w: Ptr[X11Window], data: Ptr[U8], len: Usize) -> Bool
+  n = len
+  if n > 4095
+    n = 4095
+  end
+  i: Usize = 0
+  while i < n
+    w.clipboard_buf[i] = data[i]
+    i += 1
+  end
+  w.clipboard_buf[n] = 0
+  w.clipboard_len = n
+  w.owns_clipboard = true
+
+  dpy_opt = w.display
+  sso_opt = w.fn_set_selection_owner
+  if w.connected and dpy_opt != nil and sso_opt != nil and w.clipboard_atom != 0 and w.win_id != 0
+    dpy: Ptr[U8] = dpy_opt
+    set_owner = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64) -> I32](sso_opt)
+    _ = set_owner(dpy, w.clipboard_atom, w.win_id, 0)
+    fl_opt = w.fn_flush
+    if fl_opt != nil
+      flush = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](fl_opt)
+      _ = flush(dpy)
+    end
+  end
+  true
+end
+
+@[nogc]
+def x11_handle_selection_request(w: Ptr[X11Window], dpy: Ptr[U8], ev: Ptr[U8]) -> Void
+  requestor = x11_read_u64(ev, 40)
+  selection = x11_read_u64(ev, 48)
+  target = x11_read_u64(ev, 56)
+  prop = x11_read_u64(ev, 64)
+  req_time = x11_read_u64(ev, 72)
+
+  reply_prop: U64 = 0
+  cp_opt = w.fn_change_property
+  if cp_opt != nil and prop != 0
+    chg_prop = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, I32, I32, Ptr[U8], I32) -> I32](cp_opt)
+    if target == w.targets_atom and w.targets_atom != 0
+      atoms = StaticArray[U64, 2].zero()
+      atoms[0] = w.targets_atom
+      atoms[1] = w.utf8_string_atom
+      _ = chg_prop(dpy, requestor, prop, 4, 32, 0, bitcast[Ptr[U8]](&atoms[0]), 2)
+      reply_prop = prop
+    elsif (target == w.utf8_string_atom and w.utf8_string_atom != 0) or target == 31
+      _ = chg_prop(dpy, requestor, prop, target, 8, 0, &w.clipboard_buf[0], w.clipboard_len.to_i32)
+      reply_prop = prop
+    end
+  end
+
+  se_opt = w.fn_send_event
+  if se_opt != nil
+    send_ev = bitcast[@[nogc] Fn(Ptr[U8], U64, I32, I64, Ptr[U8]) -> I32](se_opt)
+    nev = StaticArray[U8, 192].zero()
+    x11_write_i32(&nev[0], 0, x11_ev_selection_notify)
+    x11_write_i32(&nev[0], 16, 1)
+    x11_write_u64(&nev[0], 24, bitcast[U64](dpy))
+    x11_write_u64(&nev[0], 32, requestor)
+    x11_write_u64(&nev[0], 40, selection)
+    x11_write_u64(&nev[0], 48, target)
+    x11_write_u64(&nev[0], 56, reply_prop)
+    x11_write_u64(&nev[0], 64, req_time)
+    _ = send_ev(dpy, requestor, 0, 0, &nev[0])
+    fl_opt = w.fn_flush
+    if fl_opt != nil
+      flush = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](fl_opt)
+      _ = flush(dpy)
+    end
+  end
+end
+
+@[nogc]
+def x11_handle_selection_notify(w: Ptr[X11Window], dpy: Ptr[U8], ev: Ptr[U8]) -> Void
+  prop = x11_read_u64(ev, 56)
+  w.clipboard_notify_done = true
+  gwp_opt = w.fn_get_window_property
+  if prop == 0 or gwp_opt == nil
+    return
+  end
+  get_prop = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, I64, I64, I32, U64, Ptr[U64], Ptr[I32], Ptr[U64], Ptr[U64], Ptr[Ptr[U8]?]) -> I32](gwp_opt)
+  actual_type: U64 = 0
+  actual_fmt: I32 = 0
+  nitems: U64 = 0
+  bytes_after: U64 = 0
+  data_opt: Ptr[U8]? = nil
+  rc = get_prop(dpy, w.win_id, prop, 0, 1024, 1, 0, &actual_type, &actual_fmt, &nitems, &bytes_after, &data_opt)
+  if rc == 0 and data_opt != nil and actual_fmt == 8
+    dp: Ptr[U8] = data_opt
+    n = nitems.to_usize
+    if n > 4095
+      n = 4095
+    end
+    i: Usize = 0
+    while i < n
+      w.clipboard_buf[i] = dp[i]
+      i += 1
+    end
+    w.clipboard_buf[n] = 0
+    w.clipboard_len = n
+    xf_opt = w.fn_xfree
+    if xf_opt != nil
+      xf = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](xf_opt)
+      _ = xf(dp)
+    end
+  elsif data_opt != nil
+    dp: Ptr[U8] = data_opt
+    xf_opt = w.fn_xfree
+    if xf_opt != nil
+      xf = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](xf_opt)
+      _ = xf(dp)
+    end
+  end
+  dp_opt = w.fn_delete_property
+  if dp_opt != nil
+    del_prop = bitcast[@[nogc] Fn(Ptr[U8], U64, U64) -> I32](dp_opt)
+    _ = del_prop(dpy, w.win_id, prop)
+  end
 end
 
 @[nogc]
@@ -494,7 +728,31 @@ def x11_pump_events(w: Ptr[X11Window], timeout_ms: I32) -> Bool
       win_input_leave(&w.input)
       w.needs_redraw = true
     elsif etype == x11_ev_motion_notify
-      win_input_set_pos(&w.input, x11_read_i32(&ev[0], 64), x11_read_i32(&ev[0], 68))
+      mx = x11_read_i32(&ev[0], 64)
+      my = x11_read_i32(&ev[0], 68)
+      if w.pointer_locked and w.width > 0 and w.height > 0
+        cx = w.width / 2
+        cy = w.height / 2
+        if w.warp_pending and mx == w.warp_ignore_x and my == w.warp_ignore_y
+          w.warp_pending = false
+        else
+          dx = mx - cx
+          dy = my - cy
+          if dx != 0 or dy != 0
+            win_input_add_rel_motion(&w.input, dx, dy)
+            wp_opt = w.fn_warp_pointer
+            if wp_opt != nil
+              warp_ptr = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, I32, I32, U32, U32, I32, I32) -> I32](wp_opt)
+              _ = warp_ptr(dpy, 0, w.win_id, 0, 0, 0, 0, cx, cy)
+              w.warp_pending = true
+              w.warp_ignore_x = cx
+              w.warp_ignore_y = cy
+            end
+          end
+        end
+      else
+        win_input_set_pos(&w.input, mx, my)
+      end
       x11_update_mods(&w.input, x11_read_u32(&ev[0], 80))
       w.needs_redraw = true
     elsif etype == x11_ev_button_press or etype == x11_ev_button_release
@@ -526,22 +784,13 @@ def x11_pump_events(w: Ptr[X11Window], timeout_ms: I32) -> Bool
         kbuf = StaticArray[U8, 16].zero()
         ksym: U64 = 0
         kn = lookup(&ev[0], &kbuf[0], 16, &ksym, nil)
-        if ksym == 0xFF1B
-          w.input.escape_pressed = true
-        elsif ksym == 0xFF08
-          w.input.backspace_count = w.input.backspace_count + 1
-        elsif ksym == 0xFF09
-          w.input.tab_pressed = true
-        elsif ksym == 0xFF0D
-          w.input.enter_pressed = true
-        elsif ksym == 0xFFC8
-          w.input.f11_pressed = true
+        ek = win_x11_keysym_to_edit_key(ksym)
+        if ek != EditKey.none
+          win_input_press_key(&w.input, ek)
+        elsif w.input.ctrl_down and ksym >= 32 and ksym <= 126
+          win_input_record_ctrl_key(&w.input, ksym.to_u8)
         elsif kn > 0
-          ki: I32 = 0
-          while ki < kn
-            win_input_push_char(&w.input, kbuf[ki.to_usize])
-            ki += 1
-          end
+          x11_push_lookup_bytes(&w.input, &kbuf[0], kn.to_usize)
         end
         w.needs_redraw = true
       end
@@ -556,6 +805,12 @@ def x11_pump_events(w: Ptr[X11Window], timeout_ms: I32) -> Bool
         _ = x11_recreate_buffer(w, nw, nh)
         w.needs_redraw = true
       end
+    elsif etype == x11_ev_selection_clear
+      w.owns_clipboard = false
+    elsif etype == x11_ev_selection_request
+      x11_handle_selection_request(w, dpy, &ev[0])
+    elsif etype == x11_ev_selection_notify
+      x11_handle_selection_notify(w, dpy, &ev[0])
     elsif etype == x11_ev_client_message
       atom = x11_read_u64(&ev[0], 56)
       if w.wm_delete_atom != 0 and atom == w.wm_delete_atom
@@ -568,7 +823,47 @@ def x11_pump_events(w: Ptr[X11Window], timeout_ms: I32) -> Bool
 end
 
 @[nogc]
+def x11_window_get_clipboard(w: Ptr[X11Window], out: Ptr[U8], cap: Usize) -> Usize
+  dpy_opt = w.display
+  gso_opt = w.fn_get_selection_owner
+  cs_opt = w.fn_convert_selection
+  if w.connected and !w.owns_clipboard and dpy_opt != nil and gso_opt != nil and cs_opt != nil and \
+     w.clipboard_atom != 0 and w.utf8_string_atom != 0 and w.hlwin_sel_atom != 0
+    dpy: Ptr[U8] = dpy_opt
+    get_owner = bitcast[@[nogc] Fn(Ptr[U8], U64) -> U64](gso_opt)
+    owner = get_owner(dpy, w.clipboard_atom)
+    if owner != 0 and owner != w.win_id
+      w.clipboard_notify_done = false
+      conv_sel = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, U64, U64) -> I32](cs_opt)
+      _ = conv_sel(dpy, w.clipboard_atom, w.utf8_string_atom, w.hlwin_sel_atom, w.win_id, 0)
+      fl_opt = w.fn_flush
+      if fl_opt != nil
+        flush = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](fl_opt)
+        _ = flush(dpy)
+      end
+      spins: I32 = 0
+      while spins < 6 and !w.clipboard_notify_done and !w.closed
+        _ = x11_pump_events(w, 15)
+        spins += 1
+      end
+    end
+  end
+
+  copy_n = w.clipboard_len
+  if copy_n > cap
+    copy_n = cap
+  end
+  ci: Usize = 0
+  while ci < copy_n
+    out[ci] = w.clipboard_buf[ci]
+    ci += 1
+  end
+  copy_n
+end
+
+@[nogc]
 def x11_window_close(w: Ptr[X11Window]) -> Void
+  _ = x11_window_set_pointer_lock(w, false)
   x11_destroy_buffer(w)
   dpy_opt = w.display
   if dpy_opt != nil

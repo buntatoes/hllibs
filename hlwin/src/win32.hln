@@ -1,0 +1,1004 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Low-level @[nogc] Win32 windowing backend loaded dynamically via std/ffi
+# (user32.dll, gdi32.dll, kernel32.dll). Compiles cleanly on Linux and
+# returns unavailable when Win32 DLLs are not present.
+
+import "std/ffi" as ffi
+import "events"
+
+extern "C" def w32_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def w32_free(ptr: Ptr[U8]?) -> Void = "free"
+
+# Win32 window styles & constants
+const ws_overlappedwindow: U32 = 0x00CF0000
+const ws_popup: U32 = 0x80000000
+const ws_visible: U32 = 0x10000000
+const cs_owndc: U32 = 0x0020
+const sw_show: I32 = 5
+const pm_remove: U32 = 1
+const gwl_style: I32 = -16
+const gwlp_userdata: I32 = -21
+const swp_framechanged: U32 = 0x0020
+const swp_nozorder: U32 = 0x0004
+const dib_rgb_colors: U32 = 0
+const srccopy: U32 = 0x00CC0020
+const cf_text: U32 = 1
+const cf_unicodetext: U32 = 13
+const gmem_moveable: U32 = 0x0002
+const cw_usedefault: I32 = -2147483648
+
+# Win32 messages
+const wm_destroy: U32 = 0x0002
+const wm_size: U32 = 0x0005
+const wm_paint: U32 = 0x000F
+const wm_close: U32 = 0x0010
+const wm_nccreate: U32 = 0x0081
+const wm_keydown: U32 = 0x0100
+const wm_keyup: U32 = 0x0101
+const wm_char: U32 = 0x0102
+const wm_mousemove: U32 = 0x0200
+const wm_lbuttondown: U32 = 0x0201
+const wm_lbuttonup: U32 = 0x0202
+const wm_rbuttondown: U32 = 0x0204
+const wm_rbuttonup: U32 = 0x0205
+const wm_mbuttondown: U32 = 0x0207
+const wm_mbuttonup: U32 = 0x0208
+const wm_mousewheel: U32 = 0x020A
+const wm_mousehwheel: U32 = 0x020E
+
+# Win32 virtual keys for modifiers
+const vk_shift: U32 = 0x10
+const vk_control: U32 = 0x11
+const vk_menu: U32 = 0x12
+const vk_lwin: U32 = 0x5B
+const vk_rwin: U32 = 0x5C
+
+@[repr(C)]
+struct Win32Rect
+  left: I32
+  top: I32
+  right: I32
+  bottom: I32
+end
+
+@[repr(C)]
+struct Win32Point
+  x: I32
+  y: I32
+end
+
+@[repr(C)]
+struct Win32Msg
+  hwnd: Ptr[U8]?
+  message: U32
+  pad0: U32
+  wparam: U64
+  lparam: I64
+  time: U32
+  pt_x: I32
+  pt_y: I32
+  pad1: U32
+end
+
+@[repr(C)]
+struct Win32WndClassExA
+  cb_size: U32
+  style: U32
+  lpfn_wnd_proc: Ptr[U8]?
+  cb_cls_extra: I32
+  cb_wnd_extra: I32
+  h_instance: Ptr[U8]?
+  h_icon: Ptr[U8]?
+  h_cursor: Ptr[U8]?
+  hbr_background: Ptr[U8]?
+  lpsz_menu_name: Ptr[U8]?
+  lpsz_class_name: Ptr[U8]?
+  h_icon_sm: Ptr[U8]?
+end
+
+@[repr(C)]
+struct Win32BitmapInfoHeader
+  bi_size: U32
+  bi_width: I32
+  bi_height: I32
+  bi_planes: U16
+  bi_bit_count: U16
+  bi_compression: U32
+  bi_size_image: U32
+  bi_x_pels_per_meter: I32
+  bi_y_pels_per_meter: I32
+  bi_clr_used: U32
+  bi_clr_important: U32
+end
+
+struct Win32Window
+  connected: Bool
+  closed: Bool
+  fullscreen: Bool
+  needs_redraw: Bool
+  pointer_locked: Bool
+  warp_pending: Bool
+  warp_ignore_x: I32
+  warp_ignore_y: I32
+
+  user32: ffi.DynLib
+  gdi32: ffi.DynLib
+  kernel32: ffi.DynLib
+  hinstance: Ptr[U8]?
+  hwnd: Ptr[U8]?
+  hdc: Ptr[U8]?
+  pixels: Ptr[U8]?
+  width: I32
+  height: I32
+  saved_style: I64
+  saved_rect: Win32Rect
+  current_cursor: CursorShape
+
+  fn_register_class: Ptr[Void]?
+  fn_create_window: Ptr[Void]?
+  fn_destroy_window: Ptr[Void]?
+  fn_show_window: Ptr[Void]?
+  fn_peek_message: Ptr[Void]?
+  fn_translate_message: Ptr[Void]?
+  fn_dispatch_message: Ptr[Void]?
+  fn_def_window_proc: Ptr[Void]?
+  fn_get_dc: Ptr[Void]?
+  fn_release_dc: Ptr[Void]?
+  fn_get_client_rect: Ptr[Void]?
+  fn_get_window_rect: Ptr[Void]?
+  fn_adjust_window_rect: Ptr[Void]?
+  fn_client_to_screen: Ptr[Void]?
+  fn_get_window_long_ptr: Ptr[Void]?
+  fn_set_window_long_ptr: Ptr[Void]?
+  fn_set_window_pos: Ptr[Void]?
+  fn_get_system_metrics: Ptr[Void]?
+  fn_open_clipboard: Ptr[Void]?
+  fn_close_clipboard: Ptr[Void]?
+  fn_empty_clipboard: Ptr[Void]?
+  fn_get_clipboard_data: Ptr[Void]?
+  fn_set_clipboard_data: Ptr[Void]?
+  fn_clip_cursor: Ptr[Void]?
+  fn_set_cursor_pos: Ptr[Void]?
+  fn_show_cursor: Ptr[Void]?
+  fn_load_cursor: Ptr[Void]?
+  fn_set_cursor: Ptr[Void]?
+  fn_stretch_dibits: Ptr[Void]?
+  fn_get_module_handle: Ptr[Void]?
+  fn_global_alloc: Ptr[Void]?
+  fn_global_free: Ptr[Void]?
+  fn_global_lock: Ptr[Void]?
+  fn_global_unlock: Ptr[Void]?
+
+  clipboard_buf: StaticArray[U8, 4096]
+  clipboard_len: Usize
+  input: WinInput
+end
+
+g_win32_active: Ptr[Win32Window]? = nil
+g_win32_def_proc: Ptr[Void]? = nil
+g_win32_get_wlp: Ptr[Void]? = nil
+g_win32_set_wlp: Ptr[Void]? = nil
+
+@[nogc]
+def win32_window_empty() -> Win32Window
+  Win32Window.zero()
+end
+
+@[nogc]
+def win32_set_wnd_proc_hooks(active: Ptr[Win32Window]?, get_wlp: Ptr[Void]?, set_wlp: Ptr[Void]?) -> Void
+  g_win32_active = active
+  g_win32_get_wlp = get_wlp
+  g_win32_set_wlp = set_wlp
+end
+
+@[nogc]
+def win32_is_available() -> Bool
+  u_opt = ffi.open_cstr("user32.dll", 0)
+  if u_opt == nil
+    return false
+  end
+  u: ffi.DynLib = u_opt
+  g_opt = ffi.open_cstr("gdi32.dll", 0)
+  if g_opt == nil
+    _ = u.close()
+    return false
+  end
+  g: ffi.DynLib = g_opt
+  _ = g.close()
+  _ = u.close()
+  true
+end
+
+@[nogc]
+def win32_recreate_buffer(w: Ptr[Win32Window], width: I32, height: I32) -> Bool
+  if width <= 0 or height <= 0
+    return false
+  end
+  if w.pixels != nil
+    w32_free(w.pixels)
+    w.pixels = nil
+  end
+  raw = w32_calloc(width.to_usize * height.to_usize, 4)
+  if raw == nil
+    return false
+  end
+  w.pixels = raw
+  w.width = width
+  w.height = height
+  true
+end
+
+@[nogc]
+def win32_sign_extend_i16(v: U32) -> I32
+  s = (v & 0xFFFF).to_i32
+  if s >= 32768
+    return s - 65536
+  end
+  s
+end
+
+@[nogc]
+def win32_dispatch_message(w: Ptr[Win32Window], msg: U32, wp: U64, lp: I64) -> Bool
+  if msg == wm_close or msg == wm_destroy
+    w.closed = true
+    return true
+  elsif msg == wm_paint
+    w.needs_redraw = true
+    return false
+  elsif msg == wm_size
+    nw = (lp & 0xFFFF).to_i32
+    nh = ((lp >> 16) & 0xFFFF).to_i32
+    if nw > 0 and nh > 0 and (nw != w.width or nh != w.height)
+      _ = win32_recreate_buffer(w, nw, nh)
+      w.needs_redraw = true
+    end
+    return true
+  elsif msg == wm_mousemove
+    mx = win32_sign_extend_i16((lp & 0xFFFF).to_u32)
+    my = win32_sign_extend_i16(((lp >> 16) & 0xFFFF).to_u32)
+    w.input.mouse_inside = true
+    if w.pointer_locked and w.width > 0 and w.height > 0
+      cx = w.width / 2
+      cy = w.height / 2
+      if w.warp_pending and mx == w.warp_ignore_x and my == w.warp_ignore_y
+        w.warp_pending = false
+      else
+        dx = mx - cx
+        dy = my - cy
+        if dx != 0 or dy != 0
+          win_input_add_rel_motion(&w.input, dx, dy)
+          hwnd_opt = w.hwnd
+          if hwnd_opt != nil and w.fn_client_to_screen != nil and w.fn_set_cursor_pos != nil
+            pt = Win32Point.new(cx, cy)
+            cts = bitcast[@[nogc] Fn(Ptr[U8], Ptr[Win32Point]) -> I32](w.fn_client_to_screen)
+            scp = bitcast[@[nogc] Fn(I32, I32) -> I32](w.fn_set_cursor_pos)
+            hwnd_p: Ptr[U8] = hwnd_opt
+            _ = cts(hwnd_p, &pt)
+            _ = scp(pt.x, pt.y)
+            w.warp_pending = true
+            w.warp_ignore_x = cx
+            w.warp_ignore_y = cy
+          end
+        end
+      end
+    else
+      win_input_set_pos(&w.input, mx, my)
+    end
+    w.needs_redraw = true
+    return true
+  elsif msg == wm_lbuttondown or msg == wm_lbuttonup
+    win_input_set_button(&w.input, MouseButton.left, msg == wm_lbuttondown)
+    w.needs_redraw = true
+    return true
+  elsif msg == wm_rbuttondown or msg == wm_rbuttonup
+    win_input_set_button(&w.input, MouseButton.right, msg == wm_rbuttondown)
+    w.needs_redraw = true
+    return true
+  elsif msg == wm_mbuttondown or msg == wm_mbuttonup
+    win_input_set_button(&w.input, MouseButton.middle, msg == wm_mbuttondown)
+    w.needs_redraw = true
+    return true
+  elsif msg == wm_mousewheel
+    delta = win32_sign_extend_i16(((wp >> 16) & 0xFFFF).to_u32)
+    if delta > 0
+      w.input.scroll_y = w.input.scroll_y - 1
+    elsif delta < 0
+      w.input.scroll_y = w.input.scroll_y + 1
+    end
+    w.needs_redraw = true
+    return true
+  elsif msg == wm_mousehwheel
+    delta = win32_sign_extend_i16(((wp >> 16) & 0xFFFF).to_u32)
+    if delta > 0
+      w.input.scroll_x = w.input.scroll_x + 1
+    elsif delta < 0
+      w.input.scroll_x = w.input.scroll_x - 1
+    end
+    w.needs_redraw = true
+    return true
+  elsif msg == wm_keydown
+    vk = (wp & 0xFFFF).to_u32
+    if vk == vk_shift
+      w.input.shift_down = true
+    elsif vk == vk_control
+      w.input.ctrl_down = true
+    elsif vk == vk_menu
+      w.input.alt_down = true
+    elsif vk == vk_lwin or vk == vk_rwin
+      w.input.super_down = true
+    else
+      ek = win_vk_to_edit_key(vk)
+      if ek != EditKey.none
+        win_input_press_key(&w.input, ek)
+      elsif w.input.ctrl_down and vk >= 65 and vk <= 90
+        win_input_record_ctrl_key(&w.input, vk.to_u8)
+      end
+    end
+    w.needs_redraw = true
+    return true
+  elsif msg == wm_keyup
+    vk = (wp & 0xFFFF).to_u32
+    if vk == vk_shift
+      w.input.shift_down = false
+    elsif vk == vk_control
+      w.input.ctrl_down = false
+    elsif vk == vk_menu
+      w.input.alt_down = false
+    elsif vk == vk_lwin or vk == vk_rwin
+      w.input.super_down = false
+    end
+    return true
+  elsif msg == wm_char
+    cp = (wp & 0xFFFFFFFF).to_u32
+    if !w.input.ctrl_down and cp >= 32 and cp != 127
+      win_input_push_codepoint(&w.input, cp)
+      w.needs_redraw = true
+    end
+    return true
+  end
+  false
+end
+
+@[nogc]
+def win32_utf8_to_utf16(src: Ptr[U8], src_len: Usize, dst: Ptr[U16], dst_cap: Usize) -> Usize
+  si: Usize = 0
+  di: Usize = 0
+  while si < src_len and di < dst_cap
+    b0 = src[si].to_u32
+    cp: U32 = 0xFFFD
+    if b0 < 0x80
+      cp = b0
+      si += 1
+    elsif (b0 & 0xE0) == 0xC0 and si + 1 < src_len
+      b1 = src[si + 1].to_u32
+      if (b1 & 0xC0) == 0x80
+        v = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+        if v >= 0x80
+          cp = v
+        end
+        si += 2
+      else
+        si += 1
+      end
+    elsif (b0 & 0xF0) == 0xE0 and si + 2 < src_len
+      b1 = src[si + 1].to_u32
+      b2 = src[si + 2].to_u32
+      if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80
+        v = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+        if v >= 0x800 and !(v >= 0xD800 and v <= 0xDFFF)
+          cp = v
+        end
+        si += 3
+      else
+        si += 1
+      end
+    elsif (b0 & 0xF8) == 0xF0 and si + 3 < src_len
+      b1 = src[si + 1].to_u32
+      b2 = src[si + 2].to_u32
+      b3 = src[si + 3].to_u32
+      if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80 and (b3 & 0xC0) == 0x80
+        v = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+        if v >= 0x10000 and v <= 0x10FFFF
+          cp = v
+        end
+        si += 4
+      else
+        si += 1
+      end
+    else
+      si += 1
+    end
+
+    if cp <= 0xFFFF
+      dst[di] = cp.to_u16
+      di += 1
+    else
+      if di + 2 > dst_cap
+        break
+      end
+      adj = cp - 0x10000
+      dst[di] = (0xD800 | (adj >> 10)).to_u16
+      dst[di + 1] = (0xDC00 | (adj & 0x3FF)).to_u16
+      di += 2
+    end
+  end
+  di
+end
+
+@[nogc]
+def win32_utf16_to_utf8(src: Ptr[U16], dst: Ptr[U8], dst_cap: Usize) -> Usize
+  si: Usize = 0
+  di: Usize = 0
+  while src[si] != 0
+    u0 = src[si].to_u32
+    si += 1
+    cp: U32 = u0
+    if u0 >= 0xD800 and u0 <= 0xDBFF
+      u1 = src[si].to_u32
+      if u1 >= 0xDC00 and u1 <= 0xDFFF
+        cp = 0x10000 + (((u0 - 0xD800) << 10) | (u1 - 0xDC00))
+        si += 1
+      else
+        cp = 0xFFFD
+      end
+    elsif u0 >= 0xDC00 and u0 <= 0xDFFF
+      cp = 0xFFFD
+    end
+
+    if cp < 0x80
+      if di + 1 > dst_cap
+        break
+      end
+      dst[di] = cp.to_u8
+      di += 1
+    elsif cp < 0x800
+      if di + 2 > dst_cap
+        break
+      end
+      dst[di] = (0xC0 | (cp >> 6)).to_u8
+      dst[di + 1] = (0x80 | (cp & 0x3F)).to_u8
+      di += 2
+    elsif cp < 0x10000
+      if di + 3 > dst_cap
+        break
+      end
+      dst[di] = (0xE0 | (cp >> 12)).to_u8
+      dst[di + 1] = (0x80 | ((cp >> 6) & 0x3F)).to_u8
+      dst[di + 2] = (0x80 | (cp & 0x3F)).to_u8
+      di += 3
+    else
+      if di + 4 > dst_cap
+        break
+      end
+      dst[di] = (0xF0 | (cp >> 18)).to_u8
+      dst[di + 1] = (0x80 | ((cp >> 12) & 0x3F)).to_u8
+      dst[di + 2] = (0x80 | ((cp >> 6) & 0x3F)).to_u8
+      dst[di + 3] = (0x80 | (cp & 0x3F)).to_u8
+      di += 4
+    end
+  end
+  di
+end
+
+@[nogc]
+def win32_wnd_proc(hwnd: Ptr[U8]?, msg: U32, wp: U64, lp: I64) -> I64
+  if msg == wm_nccreate and hwnd != nil and lp != 0 and g_win32_set_wlp != nil
+    hwnd_p: Ptr[U8] = hwnd
+    create_param = bitcast[Ptr[I64]](lp).*
+    if create_param != 0
+      swlp = bitcast[@[nogc] Fn(Ptr[U8], I32, I64) -> I64](g_win32_set_wlp)
+      _ = swlp(hwnd_p, gwlp_userdata, create_param)
+    end
+  end
+  win_opt: Ptr[Win32Window]? = nil
+  if hwnd != nil and g_win32_get_wlp != nil
+    hwnd_p: Ptr[U8] = hwnd
+    gwlp = bitcast[@[nogc] Fn(Ptr[U8], I32) -> I64](g_win32_get_wlp)
+    raw = gwlp(hwnd_p, gwlp_userdata)
+    if raw != 0
+      win_opt = bitcast[Ptr[Win32Window]](raw)
+    end
+  end
+  if win_opt == nil
+    win_opt = g_win32_active
+  end
+  if win_opt != nil
+    w: Ptr[Win32Window] = win_opt
+    if win32_dispatch_message(w, msg, wp, lp)
+      return 0
+    end
+  end
+  dp = g_win32_def_proc
+  if dp != nil
+    def_proc = bitcast[@[nogc] Fn(Ptr[U8]?, U32, U64, I64) -> I64](dp)
+    return def_proc(hwnd, msg, wp, lp)
+  end
+  0
+end
+
+@[nogc]
+def win32_window_set_pointer_lock(w: Ptr[Win32Window], locked: Bool) -> Bool
+  if locked
+    if w.pointer_locked
+      return true
+    end
+    hwnd_opt = w.hwnd
+    if !w.connected or hwnd_opt == nil or w.fn_clip_cursor == nil or w.fn_get_client_rect == nil or w.fn_client_to_screen == nil
+      return false
+    end
+    hwnd_p: Ptr[U8] = hwnd_opt
+    rc = Win32Rect.zero()
+    gcr = bitcast[@[nogc] Fn(Ptr[U8], Ptr[Win32Rect]) -> I32](w.fn_get_client_rect)
+    cts = bitcast[@[nogc] Fn(Ptr[U8], Ptr[Win32Point]) -> I32](w.fn_client_to_screen)
+    clip = bitcast[@[nogc] Fn(Ptr[Win32Rect]?) -> I32](w.fn_clip_cursor)
+    if gcr(hwnd_p, &rc) == 0
+      return false
+    end
+    tl = Win32Point.new(rc.left, rc.top)
+    br = Win32Point.new(rc.right, rc.bottom)
+    _ = cts(hwnd_p, &tl)
+    _ = cts(hwnd_p, &br)
+    screen_rc = Win32Rect.new(tl.x, tl.y, br.x, br.y)
+    if clip(&screen_rc) == 0
+      return false
+    end
+    if w.fn_show_cursor != nil
+      sc = bitcast[@[nogc] Fn(I32) -> I32](w.fn_show_cursor)
+      _ = sc(0)
+    end
+    if w.fn_set_cursor_pos != nil and w.width > 0 and w.height > 0
+      cx = w.width / 2
+      cy = w.height / 2
+      mid = Win32Point.new(cx, cy)
+      _ = cts(hwnd_p, &mid)
+      scp = bitcast[@[nogc] Fn(I32, I32) -> I32](w.fn_set_cursor_pos)
+      _ = scp(mid.x, mid.y)
+      w.warp_pending = true
+      w.warp_ignore_x = cx
+      w.warp_ignore_y = cy
+    end
+    w.pointer_locked = true
+    return true
+  end
+
+  if w.pointer_locked
+    if w.fn_clip_cursor != nil
+      clip = bitcast[@[nogc] Fn(Ptr[Win32Rect]?) -> I32](w.fn_clip_cursor)
+      _ = clip(nil)
+    end
+    if w.fn_show_cursor != nil
+      sc = bitcast[@[nogc] Fn(I32) -> I32](w.fn_show_cursor)
+      _ = sc(1)
+    end
+  end
+  w.pointer_locked = false
+  w.warp_pending = false
+  true
+end
+
+@[nogc]
+def win32_window_is_pointer_locked(w: Ptr[Win32Window]) -> Bool
+  w.pointer_locked
+end
+
+@[nogc]
+def win32_window_set_fullscreen(w: Ptr[Win32Window], enable: Bool) -> Void
+  hwnd_opt = w.hwnd
+  if !w.connected or hwnd_opt == nil or w.fn_set_window_long_ptr == nil or w.fn_set_window_pos == nil
+    w.fullscreen = enable
+    return
+  end
+  hwnd_p: Ptr[U8] = hwnd_opt
+  swlp = bitcast[@[nogc] Fn(Ptr[U8], I32, I64) -> I64](w.fn_set_window_long_ptr)
+  swp = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]?, I32, I32, I32, I32, U32) -> I32](w.fn_set_window_pos)
+  if enable and !w.fullscreen
+    if w.fn_get_window_long_ptr != nil
+      gwlp = bitcast[@[nogc] Fn(Ptr[U8], I32) -> I64](w.fn_get_window_long_ptr)
+      w.saved_style = gwlp(hwnd_p, gwl_style)
+    else
+      w.saved_style = ws_overlappedwindow.to_i64
+    end
+    if w.fn_get_window_rect != nil
+      gwr = bitcast[@[nogc] Fn(Ptr[U8], Ptr[Win32Rect]) -> I32](w.fn_get_window_rect)
+      _ = gwr(hwnd_p, &w.saved_rect)
+    end
+    sw: I32 = 1920
+    sh: I32 = 1080
+    if w.fn_get_system_metrics != nil
+      gsm = bitcast[@[nogc] Fn(I32) -> I32](w.fn_get_system_metrics)
+      sw = gsm(0)
+      sh = gsm(1)
+    end
+    _ = swlp(hwnd_p, gwl_style, (ws_popup | ws_visible).to_i64)
+    _ = swp(hwnd_p, nil, 0, 0, sw, sh, swp_framechanged | swp_nozorder)
+    w.fullscreen = true
+    w.needs_redraw = true
+  elsif !enable and w.fullscreen
+    style = w.saved_style
+    if style == 0
+      style = (ws_overlappedwindow | ws_visible).to_i64
+    end
+    rw = w.saved_rect.right - w.saved_rect.left
+    rh = w.saved_rect.bottom - w.saved_rect.top
+    if rw <= 0
+      rw = w.width
+    end
+    if rh <= 0
+      rh = w.height
+    end
+    _ = swlp(hwnd_p, gwl_style, style)
+    _ = swp(hwnd_p, nil, w.saved_rect.left, w.saved_rect.top, rw, rh, swp_framechanged | swp_nozorder)
+    w.fullscreen = false
+    w.needs_redraw = true
+  end
+end
+
+@[nogc]
+def win32_window_set_clipboard(w: Ptr[Win32Window], data: Ptr[U8], len: Usize) -> Bool
+  n = len
+  if n > 4095
+    n = 4095
+  end
+  i: Usize = 0
+  while i < n
+    w.clipboard_buf[i] = data[i]
+    i += 1
+  end
+  w.clipboard_buf[n] = 0
+  w.clipboard_len = n
+
+  if w.connected and w.hwnd != nil and w.fn_open_clipboard != nil and w.fn_close_clipboard != nil and \
+     w.fn_empty_clipboard != nil and w.fn_set_clipboard_data != nil and w.fn_global_alloc != nil and \
+     w.fn_global_lock != nil and w.fn_global_unlock != nil
+    open_cb = bitcast[@[nogc] Fn(Ptr[U8]?) -> I32](w.fn_open_clipboard)
+    close_cb = bitcast[@[nogc] Fn() -> I32](w.fn_close_clipboard)
+    empty_cb = bitcast[@[nogc] Fn() -> I32](w.fn_empty_clipboard)
+    set_cb = bitcast[@[nogc] Fn(U32, Ptr[U8]?) -> Ptr[U8]?](w.fn_set_clipboard_data)
+    galloc = bitcast[@[nogc] Fn(U32, Usize) -> Ptr[U8]?](w.fn_global_alloc)
+    glock = bitcast[@[nogc] Fn(Ptr[U8]) -> Ptr[U8]?](w.fn_global_lock)
+    gunlock = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](w.fn_global_unlock)
+    if open_cb(w.hwnd) != 0
+      _ = empty_cb()
+      u16_tmp = StaticArray[U16, 4096].zero()
+      u16_len = win32_utf8_to_utf16(&w.clipboard_buf[0], n, &u16_tmp[0], 4095)
+      u16_tmp[u16_len] = 0
+      hmem_opt = galloc(gmem_moveable, (u16_len + 1) * 2)
+      if hmem_opt != nil
+        hmem: Ptr[U8] = hmem_opt
+        dst_opt = glock(hmem)
+        if dst_opt != nil
+          dst = bitcast[Ptr[U16]](dst_opt)
+          ci: Usize = 0
+          while ci <= u16_len
+            dst[ci] = u16_tmp[ci]
+            ci += 1
+          end
+          _ = gunlock(hmem)
+          if set_cb(cf_unicodetext, hmem) == nil and w.fn_global_free != nil
+            gfree = bitcast[@[nogc] Fn(Ptr[U8]) -> Ptr[U8]?](w.fn_global_free)
+            _ = gfree(hmem)
+          end
+        elsif w.fn_global_free != nil
+          gfree = bitcast[@[nogc] Fn(Ptr[U8]) -> Ptr[U8]?](w.fn_global_free)
+          _ = gfree(hmem)
+        end
+      end
+      _ = close_cb()
+    end
+  end
+  true
+end
+
+@[nogc]
+def win32_window_get_clipboard(w: Ptr[Win32Window], out: Ptr[U8], cap: Usize) -> Usize
+  if w.connected and w.hwnd != nil and w.fn_open_clipboard != nil and w.fn_close_clipboard != nil and \
+     w.fn_get_clipboard_data != nil and w.fn_global_lock != nil and w.fn_global_unlock != nil
+    open_cb = bitcast[@[nogc] Fn(Ptr[U8]?) -> I32](w.fn_open_clipboard)
+    close_cb = bitcast[@[nogc] Fn() -> I32](w.fn_close_clipboard)
+    get_cb = bitcast[@[nogc] Fn(U32) -> Ptr[U8]?](w.fn_get_clipboard_data)
+    glock = bitcast[@[nogc] Fn(Ptr[U8]) -> Ptr[U8]?](w.fn_global_lock)
+    gunlock = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](w.fn_global_unlock)
+    if open_cb(w.hwnd) != 0
+      hmem_opt = get_cb(cf_unicodetext)
+      if hmem_opt != nil
+        hmem: Ptr[U8] = hmem_opt
+        src_opt = glock(hmem)
+        if src_opt != nil
+          src = bitcast[Ptr[U16]](src_opt)
+          n = win32_utf16_to_utf8(src, &w.clipboard_buf[0], 4095)
+          w.clipboard_buf[n] = 0
+          w.clipboard_len = n
+          _ = gunlock(hmem)
+        end
+      end
+      _ = close_cb()
+    end
+  end
+
+  copy_n = w.clipboard_len
+  if copy_n > cap
+    copy_n = cap
+  end
+  ci: Usize = 0
+  while ci < copy_n
+    out[ci] = w.clipboard_buf[ci]
+    ci += 1
+  end
+  copy_n
+end
+
+@[nogc]
+def win32_set_cursor(w: Ptr[Win32Window], shape: CursorShape) -> Void
+  if !w.connected or shape == w.current_cursor
+    return
+  end
+  if w.fn_load_cursor != nil and w.fn_set_cursor != nil
+    load_cur = bitcast[@[nogc] Fn(Ptr[U8]?, Usize) -> Ptr[U8]?](w.fn_load_cursor)
+    set_cur = bitcast[@[nogc] Fn(Ptr[U8]?) -> Ptr[U8]?](w.fn_set_cursor)
+    id: Usize = 32512
+    match shape
+    when .pointer
+      id = 32649
+    when .text
+      id = 32513
+    else
+      id = 32512
+    end
+    hcur = load_cur(nil, id)
+    if hcur != nil
+      _ = set_cur(hcur)
+    end
+  end
+  w.current_cursor = shape
+end
+
+@[nogc]
+def win32_window_close(w: Ptr[Win32Window]) -> Void
+  _ = win32_window_set_pointer_lock(w, false)
+  if w.pixels != nil
+    w32_free(w.pixels)
+    w.pixels = nil
+  end
+  hdc_opt = w.hdc
+  hwnd_opt = w.hwnd
+  if hdc_opt != nil and hwnd_opt != nil and w.fn_release_dc != nil
+    rel_dc = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> I32](w.fn_release_dc)
+    hwnd_p: Ptr[U8] = hwnd_opt
+    hdc_p: Ptr[U8] = hdc_opt
+    _ = rel_dc(hwnd_p, hdc_p)
+    w.hdc = nil
+  end
+  if hwnd_opt != nil and w.fn_destroy_window != nil
+    hwnd_p: Ptr[U8] = hwnd_opt
+    if w.fn_set_window_long_ptr != nil
+      swlp = bitcast[@[nogc] Fn(Ptr[U8], I32, I64) -> I64](w.fn_set_window_long_ptr)
+      _ = swlp(hwnd_p, gwlp_userdata, 0)
+    end
+    dw = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](w.fn_destroy_window)
+    _ = dw(hwnd_p)
+    w.hwnd = nil
+  end
+  act_opt = g_win32_active
+  if act_opt != nil
+    act_p: Ptr[Win32Window] = act_opt
+    if act_p == w
+      g_win32_active = nil
+    end
+  end
+  _ = w.user32.close()
+  _ = w.gdi32.close()
+  _ = w.kernel32.close()
+  w.connected = false
+  w.closed = true
+end
+
+@[nogc]
+def win32_window_open_mode(w: Ptr[Win32Window], title: Ptr[U8], width: I32, height: I32, fullscreen: Bool) -> Bool
+  w.* = win32_window_empty()
+  u_opt = ffi.open_cstr("user32.dll", 0)
+  if u_opt == nil
+    return false
+  end
+  w.user32 = u_opt
+
+  g_opt = ffi.open_cstr("gdi32.dll", 0)
+  if g_opt == nil
+    _ = w.user32.close()
+    return false
+  end
+  w.gdi32 = g_opt
+
+  k_opt = ffi.open_cstr("kernel32.dll", 0)
+  if k_opt == nil
+    _ = w.gdi32.close()
+    _ = w.user32.close()
+    return false
+  end
+  w.kernel32 = k_opt
+
+  w.fn_register_class = w.user32.sym_cstr("RegisterClassExA")
+  w.fn_create_window = w.user32.sym_cstr("CreateWindowExA")
+  w.fn_destroy_window = w.user32.sym_cstr("DestroyWindow")
+  w.fn_show_window = w.user32.sym_cstr("ShowWindow")
+  w.fn_peek_message = w.user32.sym_cstr("PeekMessageA")
+  w.fn_translate_message = w.user32.sym_cstr("TranslateMessage")
+  w.fn_dispatch_message = w.user32.sym_cstr("DispatchMessageA")
+  w.fn_def_window_proc = w.user32.sym_cstr("DefWindowProcA")
+  w.fn_get_dc = w.user32.sym_cstr("GetDC")
+  w.fn_release_dc = w.user32.sym_cstr("ReleaseDC")
+  w.fn_get_client_rect = w.user32.sym_cstr("GetClientRect")
+  w.fn_get_window_rect = w.user32.sym_cstr("GetWindowRect")
+  w.fn_adjust_window_rect = w.user32.sym_cstr("AdjustWindowRectEx")
+  w.fn_client_to_screen = w.user32.sym_cstr("ClientToScreen")
+  w.fn_get_window_long_ptr = w.user32.sym_cstr("GetWindowLongPtrA")
+  w.fn_set_window_long_ptr = w.user32.sym_cstr("SetWindowLongPtrA")
+  w.fn_set_window_pos = w.user32.sym_cstr("SetWindowPos")
+  w.fn_get_system_metrics = w.user32.sym_cstr("GetSystemMetrics")
+  w.fn_open_clipboard = w.user32.sym_cstr("OpenClipboard")
+  w.fn_close_clipboard = w.user32.sym_cstr("CloseClipboard")
+  w.fn_empty_clipboard = w.user32.sym_cstr("EmptyClipboard")
+  w.fn_get_clipboard_data = w.user32.sym_cstr("GetClipboardData")
+  w.fn_set_clipboard_data = w.user32.sym_cstr("SetClipboardData")
+  w.fn_clip_cursor = w.user32.sym_cstr("ClipCursor")
+  w.fn_set_cursor_pos = w.user32.sym_cstr("SetCursorPos")
+  w.fn_show_cursor = w.user32.sym_cstr("ShowCursor")
+  w.fn_load_cursor = w.user32.sym_cstr("LoadCursorA")
+  w.fn_set_cursor = w.user32.sym_cstr("SetCursor")
+  w.fn_stretch_dibits = w.gdi32.sym_cstr("StretchDIBits")
+  w.fn_get_module_handle = w.kernel32.sym_cstr("GetModuleHandleA")
+  w.fn_global_alloc = w.kernel32.sym_cstr("GlobalAlloc")
+  w.fn_global_free = w.kernel32.sym_cstr("GlobalFree")
+  w.fn_global_lock = w.kernel32.sym_cstr("GlobalLock")
+  w.fn_global_unlock = w.kernel32.sym_cstr("GlobalUnlock")
+
+  if w.fn_register_class == nil or w.fn_create_window == nil or w.fn_peek_message == nil or \
+     w.fn_translate_message == nil or w.fn_dispatch_message == nil or w.fn_def_window_proc == nil or \
+     w.fn_get_dc == nil or w.fn_stretch_dibits == nil
+    win32_window_close(w)
+    return false
+  end
+
+  g_win32_def_proc = w.fn_def_window_proc
+  g_win32_get_wlp = w.fn_get_window_long_ptr
+  g_win32_set_wlp = w.fn_set_window_long_ptr
+  g_win32_active = w
+
+  if w.fn_get_module_handle != nil
+    gmh = bitcast[@[nogc] Fn(Ptr[U8]?) -> Ptr[U8]?](w.fn_get_module_handle)
+    w.hinstance = gmh(nil)
+  end
+
+  wc = Win32WndClassExA.zero()
+  wc.cb_size = 80
+  wc.style = cs_owndc
+  wc.lpfn_wnd_proc = bitcast[Ptr[U8]](&win32_wnd_proc)
+  wc.h_instance = w.hinstance
+  wc.lpsz_class_name = "HlWinWindowClass"
+  reg_cls = bitcast[@[nogc] Fn(Ptr[Win32WndClassExA]) -> U16](w.fn_register_class)
+  _ = reg_cls(&wc)
+
+  outer_w = width
+  outer_h = height
+  if w.fn_adjust_window_rect != nil
+    adj_rc = Win32Rect.new(0, 0, width, height)
+    awr = bitcast[@[nogc] Fn(Ptr[Win32Rect], U32, I32, U32) -> I32](w.fn_adjust_window_rect)
+    if awr(&adj_rc, ws_overlappedwindow, 0, 0) != 0
+      outer_w = adj_rc.right - adj_rc.left
+      outer_h = adj_rc.bottom - adj_rc.top
+    end
+  end
+
+  create_win = bitcast[@[nogc] Fn(U32, Ptr[U8], Ptr[U8], U32, I32, I32, I32, I32, Ptr[U8]?, Ptr[U8]?, Ptr[U8]?, Ptr[U8]?) -> Ptr[U8]?](w.fn_create_window)
+  hwnd_opt = create_win(0, "HlWinWindowClass", title, ws_overlappedwindow | ws_visible, cw_usedefault, cw_usedefault, outer_w, outer_h, nil, nil, w.hinstance, bitcast[Ptr[U8]](w))
+  if hwnd_opt == nil
+    win32_window_close(w)
+    return false
+  end
+  w.hwnd = hwnd_opt
+  hwnd_p: Ptr[U8] = hwnd_opt
+
+  if w.fn_set_window_long_ptr != nil
+    swlp = bitcast[@[nogc] Fn(Ptr[U8], I32, I64) -> I64](w.fn_set_window_long_ptr)
+    _ = swlp(hwnd_p, gwlp_userdata, bitcast[I64](w))
+  end
+
+  get_dc = bitcast[@[nogc] Fn(Ptr[U8]) -> Ptr[U8]?](w.fn_get_dc)
+  w.hdc = get_dc(hwnd_p)
+  if w.hdc == nil
+    win32_window_close(w)
+    return false
+  end
+
+  client_w = width
+  client_h = height
+  if w.fn_get_client_rect != nil
+    crc = Win32Rect.zero()
+    gcr = bitcast[@[nogc] Fn(Ptr[U8], Ptr[Win32Rect]) -> I32](w.fn_get_client_rect)
+    if gcr(hwnd_p, &crc) != 0
+      cw = crc.right - crc.left
+      ch = crc.bottom - crc.top
+      if cw > 0 and ch > 0
+        client_w = cw
+        client_h = ch
+      end
+    end
+  end
+
+  if !win32_recreate_buffer(w, client_w, client_h)
+    win32_window_close(w)
+    return false
+  end
+
+  if w.fn_show_window != nil
+    show_win = bitcast[@[nogc] Fn(Ptr[U8], I32) -> I32](w.fn_show_window)
+    _ = show_win(hwnd_p, sw_show)
+  end
+
+  w.connected = true
+  w.needs_redraw = true
+  if fullscreen
+    win32_window_set_fullscreen(w, true)
+  end
+  true
+end
+
+@[nogc]
+def win32_window_open(w: Ptr[Win32Window], title: Ptr[U8], width: I32, height: I32) -> Bool
+  win32_window_open_mode(w, title, width, height, false)
+end
+
+@[nogc]
+def win32_window_pixel_buffer(w: Ptr[Win32Window]) -> WinPixelBuffer
+  p_opt = w.pixels
+  if p_opt == nil
+    return WinPixelBuffer.new(nil, 0, 0, 120)
+  end
+  WinPixelBuffer.new(bitcast[Ptr[U32]](p_opt), w.width, w.height, 120)
+end
+
+@[nogc]
+def win32_begin_frame_input(w: Ptr[Win32Window]) -> Void
+  win_input_clear_edges(&w.input)
+end
+
+@[nogc]
+def win32_pump_events(w: Ptr[Win32Window], timeout_ms: I32) -> Bool
+  _ = timeout_ms
+  if !w.connected or w.fn_peek_message == nil or w.fn_translate_message == nil or w.fn_dispatch_message == nil
+    return false
+  end
+  g_win32_active = w
+  peek_msg = bitcast[@[nogc] Fn(Ptr[Win32Msg], Ptr[U8]?, U32, U32, U32) -> I32](w.fn_peek_message)
+  trans_msg = bitcast[@[nogc] Fn(Ptr[Win32Msg]) -> I32](w.fn_translate_message)
+  disp_msg = bitcast[@[nogc] Fn(Ptr[Win32Msg]) -> I64](w.fn_dispatch_message)
+  msg = Win32Msg.zero()
+  while peek_msg(&msg, nil, 0, 0, pm_remove) != 0
+    _ = trans_msg(&msg)
+    _ = disp_msg(&msg)
+  end
+  !w.closed
+end
+
+@[nogc]
+def win32_window_present(w: Ptr[Win32Window]) -> Bool
+  hdc_opt = w.hdc
+  pix_opt = w.pixels
+  if !w.connected or hdc_opt == nil or pix_opt == nil or w.fn_stretch_dibits == nil
+    return false
+  end
+  hdc_p: Ptr[U8] = hdc_opt
+  pix_p: Ptr[U8] = pix_opt
+  bmi = Win32BitmapInfoHeader.zero()
+  bmi.bi_size = 40
+  bmi.bi_width = w.width
+  bmi.bi_height = 0 - w.height
+  bmi.bi_planes = 1
+  bmi.bi_bit_count = 32
+  bmi.bi_compression = 0
+  stretch = bitcast[@[nogc] Fn(Ptr[U8], I32, I32, I32, I32, I32, I32, I32, I32, Ptr[U8], Ptr[Win32BitmapInfoHeader], U32, U32) -> I32](w.fn_stretch_dibits)
+  _ = stretch(hdc_p, 0, 0, w.width, w.height, 0, 0, w.width, w.height, pix_p, &bmi, dib_rgb_colors, srccopy)
+  w.needs_redraw = false
+  true
+end

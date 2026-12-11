@@ -1,0 +1,1423 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H Baseline JPEG (SOF0) decoder and encoder.
+# Decoder supports SOF0 (8-bit precision), DQT (8-bit & 16-bit), DHT, DRI/RST,
+# SOS, EOI, APP/COM marker skipping, 1-component grayscale and 3-component
+# YCbCr (4:4:4, 4:2:2, 4:2:0 and general MCU subsampling).
+
+import "std/binary" as binary
+import "std/result" as result
+import "image" as img
+
+const jpeg_mode_444: I32 = 0
+const jpeg_mode_422: I32 = 1
+const jpeg_mode_420: I32 = 2
+const jpeg_mode_gray: I32 = 3
+
+@[nogc]
+def fill_zigzag(zz: Slice[U8]) -> Void
+  zz[0] = 0
+  zz[1] = 1
+  zz[2] = 8
+  zz[3] = 16
+  zz[4] = 9
+  zz[5] = 2
+  zz[6] = 3
+  zz[7] = 10
+  zz[8] = 17
+  zz[9] = 24
+  zz[10] = 32
+  zz[11] = 25
+  zz[12] = 18
+  zz[13] = 11
+  zz[14] = 4
+  zz[15] = 5
+  zz[16] = 12
+  zz[17] = 19
+  zz[18] = 26
+  zz[19] = 33
+  zz[20] = 40
+  zz[21] = 48
+  zz[22] = 41
+  zz[23] = 34
+  zz[24] = 27
+  zz[25] = 20
+  zz[26] = 13
+  zz[27] = 6
+  zz[28] = 7
+  zz[29] = 14
+  zz[30] = 21
+  zz[31] = 28
+  zz[32] = 35
+  zz[33] = 42
+  zz[34] = 49
+  zz[35] = 56
+  zz[36] = 57
+  zz[37] = 50
+  zz[38] = 43
+  zz[39] = 36
+  zz[40] = 29
+  zz[41] = 22
+  zz[42] = 15
+  zz[43] = 23
+  zz[44] = 30
+  zz[45] = 37
+  zz[46] = 44
+  zz[47] = 51
+  zz[48] = 58
+  zz[49] = 59
+  zz[50] = 52
+  zz[51] = 45
+  zz[52] = 38
+  zz[53] = 31
+  zz[54] = 39
+  zz[55] = 46
+  zz[56] = 53
+  zz[57] = 60
+  zz[58] = 61
+  zz[59] = 54
+  zz[60] = 47
+  zz[61] = 55
+  zz[62] = 62
+  zz[63] = 63
+end
+
+@[nogc]
+def fill_dct_basis(tbl: Slice[F64]) -> Void
+  # Orthonormal 8-point DCT-II basis: alpha(u) * cos((2*x + 1) * u * pi / 16)
+  a0 = 0.35355339059327376
+  c1 = 0.49039264020161522
+  c2 = 0.46193976625564337
+  c3 = 0.41573480615127262
+  c4 = 0.35355339059327376
+  c5 = 0.27778511650980111
+  c6 = 0.19134171618254492
+  c7 = 0.09754516100806417
+
+  # u = 0
+  tbl[0] = a0
+  tbl[1] = a0
+  tbl[2] = a0
+  tbl[3] = a0
+  tbl[4] = a0
+  tbl[5] = a0
+  tbl[6] = a0
+  tbl[7] = a0
+  # u = 1
+  tbl[8] = c1
+  tbl[9] = c3
+  tbl[10] = c5
+  tbl[11] = c7
+  tbl[12] = -c7
+  tbl[13] = -c5
+  tbl[14] = -c3
+  tbl[15] = -c1
+  # u = 2
+  tbl[16] = c2
+  tbl[17] = c6
+  tbl[18] = -c6
+  tbl[19] = -c2
+  tbl[20] = -c2
+  tbl[21] = -c6
+  tbl[22] = c6
+  tbl[23] = c2
+  # u = 3
+  tbl[24] = c3
+  tbl[25] = -c7
+  tbl[26] = -c1
+  tbl[27] = -c5
+  tbl[28] = c5
+  tbl[29] = c1
+  tbl[30] = c7
+  tbl[31] = -c3
+  # u = 4
+  tbl[32] = c4
+  tbl[33] = -c4
+  tbl[34] = -c4
+  tbl[35] = c4
+  tbl[36] = c4
+  tbl[37] = -c4
+  tbl[38] = -c4
+  tbl[39] = c4
+  # u = 5
+  tbl[40] = c5
+  tbl[41] = -c1
+  tbl[42] = c7
+  tbl[43] = c3
+  tbl[44] = -c3
+  tbl[45] = -c7
+  tbl[46] = c1
+  tbl[47] = -c5
+  # u = 6
+  tbl[48] = c6
+  tbl[49] = -c2
+  tbl[50] = c2
+  tbl[51] = -c6
+  tbl[52] = -c6
+  tbl[53] = c2
+  tbl[54] = -c2
+  tbl[55] = c6
+  # u = 7
+  tbl[56] = c7
+  tbl[57] = -c5
+  tbl[58] = c3
+  tbl[59] = -c1
+  tbl[60] = c1
+  tbl[61] = -c3
+  tbl[62] = c5
+  tbl[63] = -c7
+end
+
+@[nogc]
+def idct_8x8(basis: Slice[F64], coeffs: Slice[F64], out_px: Slice[U8]) -> Void
+  tmp = StaticArray[F64, 64].zero()
+  # 1D IDCT along rows
+  r: Usize = 0
+  while r < 8
+    row = r * 8
+    x: Usize = 0
+    while x < 8
+      sum: F64 = 0.0
+      u: Usize = 0
+      while u < 8
+        sum += coeffs[row + u] * basis[u * 8 + x]
+        u += 1
+      end
+      tmp[row + x] = sum
+      x += 1
+    end
+    r += 1
+  end
+  # 1D IDCT along columns + level shift (+128) + clamp [0, 255]
+  c: Usize = 0
+  while c < 8
+    y: Usize = 0
+    while y < 8
+      sum: F64 = 0.0
+      v: Usize = 0
+      while v < 8
+        sum += tmp[v * 8 + c] * basis[v * 8 + y]
+        v += 1
+      end
+      out_px[y * 8 + c] = img.clamp_u8_f64(sum + 128.0)
+      y += 1
+    end
+    c += 1
+  end
+end
+
+@[nogc]
+def fdct_8x8(basis: Slice[F64], src_px: Slice[F64], out_coeffs: Slice[F64]) -> Void
+  tmp = StaticArray[F64, 64].zero()
+  # 1D FDCT along rows
+  r: Usize = 0
+  while r < 8
+    row = r * 8
+    u: Usize = 0
+    while u < 8
+      sum: F64 = 0.0
+      x: Usize = 0
+      while x < 8
+        sum += src_px[row + x] * basis[u * 8 + x]
+        x += 1
+      end
+      tmp[row + u] = sum
+      u += 1
+    end
+    r += 1
+  end
+  # 1D FDCT along columns
+  c: Usize = 0
+  while c < 8
+    v: Usize = 0
+    while v < 8
+      sum: F64 = 0.0
+      y: Usize = 0
+      while y < 8
+        sum += tmp[y * 8 + c] * basis[v * 8 + y]
+        y += 1
+      end
+      out_coeffs[v * 8 + c] = sum
+      v += 1
+    end
+    c += 1
+  end
+end
+
+struct JpegHuffDec
+  valid: Bool
+  counts: StaticArray[U16, 17]
+  first_code: StaticArray[U32, 17]
+  first_sym: StaticArray[U16, 17]
+  symbols: StaticArray[U8, 256]
+end
+
+struct JpegComp
+  id: U8
+  h_samp: U8
+  v_samp: U8
+  qt_id: U8
+  dc_tab: U8
+  ac_tab: U8
+  dc_pred: I32
+end
+
+struct JpegBitReader
+  data: Slice[U8]
+  pos: Usize
+  bit_buf: U32
+  bit_cnt: U32
+  marker_hit: U8
+
+  mut def refill_byte() -> Result[Bool, String]
+    if @marker_hit != 0
+      return Result[Bool, String].ok(false)
+    end
+    if @pos >= @data.len
+      return Result[Bool, String].ok(false)
+    end
+    b = @data[@pos]
+    @pos += 1
+    if b == 0xFF
+      while @pos < @data.len and @data[@pos] == 0xFF
+        @pos += 1
+      end
+      if @pos >= @data.len
+        return Result[Bool, String].err("jpeg decode: truncated marker in entropy stream")
+      end
+      m = @data[@pos]
+      @pos += 1
+      if m == 0x00
+        @bit_buf = (@bit_buf << 8) | 0xFF
+        @bit_cnt += 8
+        return Result[Bool, String].ok(true)
+      end
+      @marker_hit = m
+      return Result[Bool, String].ok(false)
+    end
+    @bit_buf = (@bit_buf << 8) | b.to_u32
+    @bit_cnt += 8
+    Result[Bool, String].ok(true)
+  end
+
+  mut def read_bit() -> Result[U32, String]
+    if @bit_cnt == 0
+      ok = self.refill_byte()?
+      if !ok
+        return Result[U32, String].err("jpeg decode: unexpected end of entropy bitstream")
+      end
+    end
+    @bit_cnt -= 1
+    bit = (@bit_buf >> @bit_cnt) & 1
+    Result[U32, String].ok(bit)
+  end
+
+  mut def read_bits(n: U32) -> Result[I32, String]
+    if n == 0
+      return Result[I32, String].ok(0)
+    end
+    while @bit_cnt < n
+      ok = self.refill_byte()?
+      if !ok
+        return Result[I32, String].err("jpeg decode: unexpected end of entropy bitstream")
+      end
+    end
+    @bit_cnt -= n
+    mask: U32 = (1.to_u32 << n) - 1
+    val = (@bit_buf >> @bit_cnt) & mask
+    Result[I32, String].ok(val.to_i32)
+  end
+
+  mut def decode_huff(tab: Ptr[JpegHuffDec]) -> Result[U8, String]
+    code: U32 = 0
+    len: Usize = 1
+    while len <= 16
+      b = self.read_bit()?
+      code = (code << 1) | b
+      cnt = tab.counts[len].to_u32
+      if cnt > 0
+        fc = tab.first_code[len]
+        if code >= fc and code < fc + cnt
+          sidx = tab.first_sym[len].to_usize + (code - fc).to_usize
+          return Result[U8, String].ok(tab.symbols[sidx])
+        end
+      end
+      len += 1
+    end
+    Result[U8, String].err("jpeg decode: invalid Huffman code")
+  end
+
+  mut def consume_restart(expected_idx: U8) -> Result[Bool, String]
+    @bit_cnt = 0
+    @bit_buf = 0
+    want: U8 = 0xD0 + (expected_idx & 7)
+    if @marker_hit != 0
+      got = @marker_hit
+      @marker_hit = 0
+      if got != want
+        return Result[Bool, String].err("jpeg decode: restart marker mismatch")
+      end
+      return Result[Bool, String].ok(true)
+    end
+    while @pos < @data.len and @data[@pos] != 0xFF
+      @pos += 1
+    end
+    while @pos < @data.len and @data[@pos] == 0xFF
+      @pos += 1
+    end
+    if @pos >= @data.len
+      return Result[Bool, String].err("jpeg decode: missing restart marker")
+    end
+    got = @data[@pos]
+    @pos += 1
+    if got != want
+      return Result[Bool, String].err("jpeg decode: restart marker mismatch")
+    end
+    Result[Bool, String].ok(true)
+  end
+end
+
+@[nogc]
+def jpeg_extend(v: I32, nbits: U32) -> I32
+  if nbits == 0
+    return 0
+  end
+  vt = 1 << (nbits - 1).to_i32
+  if v < vt
+    return v - ((1 << nbits.to_i32) - 1)
+  end
+  v
+end
+
+def build_huff_dec(counts_in: Slice[U8], syms_in: Slice[U8], out: Ptr[JpegHuffDec]) -> Result[Bool, String]
+  if counts_in.len != 16
+    return Result[Bool, String].err("jpeg decode: invalid DHT counts length")
+  end
+  out.valid = false
+  code: U32 = 0
+  sym_idx: Usize = 0
+  len: Usize = 1
+  while len <= 16
+    c = counts_in[len - 1].to_u32
+    out.counts[len] = c.to_u16
+    out.first_code[len] = code
+    out.first_sym[len] = sym_idx.to_u16
+    code += c
+    if code > (1.to_u32 << len.to_u32)
+      return Result[Bool, String].err("jpeg decode: oversubscribed Huffman table")
+    end
+    code = code << 1
+    sym_idx += c.to_usize
+    len += 1
+  end
+  if sym_idx != syms_in.len or sym_idx > 256
+    return Result[Bool, String].err("jpeg decode: DHT symbol count mismatch")
+  end
+  i: Usize = 0
+  while i < sym_idx
+    out.symbols[i] = syms_in[i]
+    i += 1
+  end
+  out.valid = true
+  Result[Bool, String].ok(true)
+end
+
+def decode_block(
+  br: Ptr[JpegBitReader],
+  dc_tab: Ptr[JpegHuffDec],
+  ac_tab: Ptr[JpegHuffDec],
+  qt: Slice[U16],
+  zz: Slice[U8],
+  basis: Slice[F64],
+  dc_pred: Ptr[I32],
+  out_px: Slice[U8]
+) -> Result[Bool, String]
+  coeffs = StaticArray[F64, 64].zero()
+
+  # DC coefficient
+  dc_sym = br.decode_huff(dc_tab)?
+  dc_cat = dc_sym.to_u32
+  if dc_cat > 11
+    return Result[Bool, String].err("jpeg decode: invalid DC Huffman category")
+  end
+  dc_raw = br.read_bits(dc_cat)?
+  dc_diff = jpeg_extend(dc_raw, dc_cat)
+  dc_val = dc_pred.* + dc_diff
+  dc_pred.* = dc_val
+  coeffs[0] = dc_val.to_f64 * qt[0].to_f64
+
+  # AC coefficients
+  k: Usize = 1
+  while k < 64
+    ac_sym = br.decode_huff(ac_tab)?
+    if ac_sym == 0x00
+      break
+    end
+    run = (ac_sym >> 4).to_usize
+    size = (ac_sym & 0x0F).to_u32
+    if ac_sym == 0xF0
+      k += 16
+      if k > 64
+        return Result[Bool, String].err("jpeg decode: AC ZRL exceeds block bounds")
+      end
+      next
+    end
+    if size == 0 or size > 10
+      return Result[Bool, String].err("jpeg decode: invalid AC Huffman category")
+    end
+    k += run
+    if k >= 64
+      return Result[Bool, String].err("jpeg decode: AC run exceeds block bounds")
+    end
+    ac_raw = br.read_bits(size)?
+    ac_val = jpeg_extend(ac_raw, size)
+    coeffs[zz[k].to_usize] = ac_val.to_f64 * qt[k].to_f64
+    k += 1
+  end
+
+  idct_8x8(basis, coeffs.as_slice, out_px)
+  Result[Bool, String].ok(true)
+end
+
+def decode(data: Slice[U8]) -> Result[Image, String]
+  if data.len < 4
+    return Result[Image, String].err("jpeg decode: input too short")
+  end
+  if data[0] != 0xFF or data[1] != 0xD8
+    return Result[Image, String].err("jpeg decode: missing SOI marker")
+  end
+
+  qtables = StaticArray[U16, 256].zero() # 4 tables * 64 entries (zig-zag order)
+  qvalid = StaticArray[Bool, 4].zero()
+  dc_tabs = StaticArray[JpegHuffDec, 4].zero()
+  ac_tabs = StaticArray[JpegHuffDec, 4].zero()
+  comps = StaticArray[JpegComp, 3].zero()
+
+  saw_sof = false
+  width: U32 = 0
+  height: U32 = 0
+  nf: Usize = 0
+  restart_interval: U32 = 0
+  pos: Usize = 2
+
+  while pos < data.len
+    # Find next 0xFF marker prefix
+    if data[pos] != 0xFF
+      return Result[Image, String].err("jpeg decode: expected marker prefix 0xFF")
+    end
+    while pos < data.len and data[pos] == 0xFF
+      pos += 1
+    end
+    if pos >= data.len
+      return Result[Image, String].err("jpeg decode: truncated marker")
+    end
+    marker = data[pos]
+    pos += 1
+
+    if marker == 0xD9
+      return Result[Image, String].err("jpeg decode: EOI before SOS")
+    elsif marker == 0x00 or (marker >= 0xD0 and marker <= 0xD7) or marker == 0x01
+      next
+    end
+
+    if pos + 2 > data.len
+      return Result[Image, String].err("jpeg decode: truncated segment length")
+    end
+    seg_len = binary.get_u16_be(data, pos).to_usize
+    if seg_len < 2 or pos + seg_len > data.len
+      return Result[Image, String].err("jpeg decode: invalid segment length")
+    end
+    seg_start = pos + 2
+    seg_end = pos + seg_len
+    pos = seg_end
+
+    if marker == 0xDB
+      # DQT
+      p = seg_start
+      while p < seg_end
+        pq_tq = data[p]
+        p += 1
+        pq = pq_tq >> 4
+        tq = (pq_tq & 0x0F).to_usize
+        if tq > 3 or (pq != 0 and pq != 1)
+          return Result[Image, String].err("jpeg decode: invalid DQT header")
+        end
+        need: Usize = 64
+        if pq == 1
+          need = 128
+        end
+        if p + need > seg_end
+          return Result[Image, String].err("jpeg decode: truncated DQT table")
+        end
+        qi: Usize = 0
+        while qi < 64
+          if pq == 0
+            qtables[tq * 64 + qi] = data[p + qi].to_u16
+          else
+            qtables[tq * 64 + qi] = binary.get_u16_be(data, p + qi * 2)
+          end
+          qi += 1
+        end
+        qvalid[tq] = true
+        p += need
+      end
+    elsif marker == 0xC4
+      # DHT
+      p = seg_start
+      while p < seg_end
+        if p + 17 > seg_end
+          return Result[Image, String].err("jpeg decode: truncated DHT header")
+        end
+        tc_th = data[p]
+        p += 1
+        tc = tc_th >> 4
+        th = (tc_th & 0x0F).to_usize
+        if (tc != 0 and tc != 1) or th > 3
+          return Result[Image, String].err("jpeg decode: invalid DHT table class or ID")
+        end
+        counts = data.slice(p, p + 16)
+        p += 16
+        total_syms: Usize = 0
+        ci: Usize = 0
+        while ci < 16
+          total_syms += counts[ci].to_usize
+          ci += 1
+        end
+        if p + total_syms > seg_end
+          return Result[Image, String].err("jpeg decode: truncated DHT symbols")
+        end
+        syms = data.slice(p, p + total_syms)
+        p += total_syms
+        if tc == 0
+          _ = build_huff_dec(counts, syms, &dc_tabs[th])?
+        else
+          _ = build_huff_dec(counts, syms, &ac_tabs[th])?
+        end
+      end
+    elsif marker == 0xDD
+      # DRI
+      if seg_len != 4
+        return Result[Image, String].err("jpeg decode: invalid DRI segment length")
+      end
+      restart_interval = binary.get_u16_be(data, seg_start).to_u32
+    elsif marker == 0xC0
+      # SOF0 (Baseline DCT)
+      if saw_sof
+        return Result[Image, String].err("jpeg decode: duplicate SOF0 marker")
+      end
+      if seg_len < 11
+        return Result[Image, String].err("jpeg decode: truncated SOF0 segment")
+      end
+      prec = data[seg_start]
+      if prec != 8
+        return Result[Image, String].err("jpeg decode: only 8-bit baseline JPEG supported")
+      end
+      height = binary.get_u16_be(data, seg_start + 1).to_u32
+      width = binary.get_u16_be(data, seg_start + 3).to_u32
+      nf = data[seg_start + 5].to_usize
+      if nf != 1 and nf != 3
+        return Result[Image, String].err("jpeg decode: only 1-component grayscale and 3-component YCbCr supported")
+      end
+      if seg_len != 8 + nf * 3
+        return Result[Image, String].err("jpeg decode: SOF0 length mismatch")
+      end
+      _ = img.check_image_dims(width, height)?
+      ci: Usize = 0
+      while ci < nf
+        off = seg_start + 6 + ci * 3
+        cid = data[off]
+        prev_ci: Usize = 0
+        while prev_ci < ci
+          if comps[prev_ci].id == cid
+            return Result[Image, String].err("jpeg decode: duplicate component ID in SOF0")
+          end
+          prev_ci += 1
+        end
+        hv = data[off + 1]
+        hs = hv >> 4
+        vs = hv & 0x0F
+        qid = data[off + 2]
+        if hs < 1 or hs > 4 or vs < 1 or vs > 4 or qid > 3
+          return Result[Image, String].err("jpeg decode: invalid component sampling or quantization table ID")
+        end
+        comps[ci] = JpegComp { id: cid, h_samp: hs, v_samp: vs, qt_id: qid, dc_tab: 0, ac_tab: 0, dc_pred: 0 }
+        ci += 1
+      end
+      saw_sof = true
+    elsif (marker >= 0xC1 and marker <= 0xC3) or (marker >= 0xC5 and marker <= 0xC7) or \
+          (marker >= 0xC9 and marker <= 0xCB) or (marker >= 0xCD and marker <= 0xCF)
+      return Result[Image, String].err("jpeg decode: unsupported JPEG SOF mode (only baseline SOF0 supported)")
+    elsif (marker >= 0xE0 and marker <= 0xEF) or marker == 0xFE
+      # APP0..APP15 (JFIF, EXIF, etc.) and COM: skipped cleanly
+    elsif marker == 0xDA
+      # SOS: Start of Scan
+      if !saw_sof
+        return Result[Image, String].err("jpeg decode: SOS before SOF0")
+      end
+      if seg_len < 6
+        return Result[Image, String].err("jpeg decode: truncated SOS segment")
+      end
+      ns = data[seg_start].to_usize
+      if ns != nf or seg_len != 6 + ns * 2
+        return Result[Image, String].err("jpeg decode: SOS component count mismatch")
+      end
+      scan_order = StaticArray[Usize, 3].zero()
+      seen_comp = StaticArray[Bool, 3].zero()
+      si: Usize = 0
+      while si < ns
+        cs = data[seg_start + 1 + si * 2]
+        td_ta = data[seg_start + 2 + si * 2]
+        td = td_ta >> 4
+        ta = td_ta & 0x0F
+        if td > 3 or ta > 3
+          return Result[Image, String].err("jpeg decode: invalid SOS Huffman table selector")
+        end
+        found = false
+        ci: Usize = 0
+        while ci < nf
+          if comps[ci].id == cs
+            if seen_comp[ci]
+              return Result[Image, String].err("jpeg decode: duplicate component selector in SOS")
+            end
+            seen_comp[ci] = true
+            scan_order[si] = ci
+            comps[ci].dc_tab = td
+            comps[ci].ac_tab = ta
+            found = true
+            break
+          end
+          ci += 1
+        end
+        if !found
+          return Result[Image, String].err("jpeg decode: SOS component selector not found in SOF0")
+        end
+        si += 1
+      end
+      ss = data[seg_start + 1 + ns * 2]
+      se = data[seg_start + 2 + ns * 2]
+      ahal = data[seg_start + 3 + ns * 2]
+      if ss != 0 or se != 63 or ahal != 0
+        return Result[Image, String].err("jpeg decode: non-baseline SOS spectral selection")
+      end
+
+      # Validate tables and sampling factors
+      max_h: Usize = 1
+      max_v: Usize = 1
+      ci: Usize = 0
+      while ci < nf
+        if !qvalid[comps[ci].qt_id.to_usize]
+          return Result[Image, String].err("jpeg decode: missing quantization table")
+        end
+        if !dc_tabs[comps[ci].dc_tab.to_usize].valid or !ac_tabs[comps[ci].ac_tab.to_usize].valid
+          return Result[Image, String].err("jpeg decode: missing Huffman table")
+        end
+        if comps[ci].h_samp.to_usize > max_h
+          max_h = comps[ci].h_samp.to_usize
+        end
+        if comps[ci].v_samp.to_usize > max_v
+          max_v = comps[ci].v_samp.to_usize
+        end
+        ci += 1
+      end
+
+      mcu_w = max_h * 8
+      mcu_h = max_v * 8
+      wu = width.to_usize
+      hu = height.to_usize
+      mcu_cols = (wu + mcu_w - 1) / mcu_w
+      mcu_rows = (hu + mcu_h - 1) / mcu_h
+      total_mcus = mcu_cols * mcu_rows
+
+      out_im = img.create_image(width, height)?
+      dst = out_im.pixels.as_slice
+
+      br = JpegBitReader { data: data, pos: pos, bit_buf: 0, bit_cnt: 0, marker_hit: 0 }
+      zz = StaticArray[U8, 64].zero()
+      basis = StaticArray[F64, 64].zero()
+      fill_zigzag(zz.as_slice)
+      fill_dct_basis(basis.as_slice)
+      blk_px = StaticArray[U8, 64].zero()
+      c0_buf = StaticArray[U8, 1024].zero()
+      c1_buf = StaticArray[U8, 1024].zero()
+      c2_buf = StaticArray[U8, 1024].zero()
+
+      mcu_idx: Usize = 0
+      rst_idx: U8 = 0
+      mr: Usize = 0
+      while mr < mcu_rows
+        mc: Usize = 0
+        while mc < mcu_cols
+          # Decode all blocks for each component in SOS scan order
+          scan_i: Usize = 0
+          while scan_i < nf
+            comp_i = scan_order[scan_i]
+            hs = comps[comp_i].h_samp.to_usize
+            vs = comps[comp_i].v_samp.to_usize
+            qoff = comps[comp_i].qt_id.to_usize * 64
+            qt_slice = qtables.as_slice.slice(qoff, qoff + 64)
+            dc_id = comps[comp_i].dc_tab.to_usize
+            ac_id = comps[comp_i].ac_tab.to_usize
+            stride_c = hs * 8
+
+            bv: Usize = 0
+            while bv < vs
+              bh: Usize = 0
+              while bh < hs
+                _ = decode_block(&br, &dc_tabs[dc_id], &ac_tabs[ac_id], qt_slice, zz.as_slice, basis.as_slice, &comps[comp_i].dc_pred, blk_px.as_slice)?
+                by: Usize = 0
+                while by < 8
+                  bx: Usize = 0
+                  while bx < 8
+                    vpx = blk_px[by * 8 + bx]
+                    dst_c = (bv * 8 + by) * stride_c + (bh * 8 + bx)
+                    if comp_i == 0
+                      c0_buf[dst_c] = vpx
+                    elsif comp_i == 1
+                      c1_buf[dst_c] = vpx
+                    else
+                      c2_buf[dst_c] = vpx
+                    end
+                    bx += 1
+                  end
+                  by += 1
+                end
+                bh += 1
+              end
+              bv += 1
+            end
+            scan_i += 1
+          end
+
+          # Upsample & convert MCU pixels to RGBA8
+          base_x = mc * mcu_w
+          base_y = mr * mcu_h
+          h0 = comps[0].h_samp.to_usize
+          v0 = comps[0].v_samp.to_usize
+          s0 = h0 * 8
+          h1: Usize = 1
+          v1: Usize = 1
+          s1: Usize = 8
+          h2: Usize = 1
+          v2: Usize = 1
+          s2: Usize = 8
+          if nf == 3
+            h1 = comps[1].h_samp.to_usize
+            v1 = comps[1].v_samp.to_usize
+            s1 = h1 * 8
+            h2 = comps[2].h_samp.to_usize
+            v2 = comps[2].v_samp.to_usize
+            s2 = h2 * 8
+          end
+
+          dy: Usize = 0
+          while dy < mcu_h
+            iy = base_y + dy
+            if iy >= hu
+              break
+            end
+            y0_idx = ((dy * v0) / max_v) * s0
+            y1_idx = ((dy * v1) / max_v) * s1
+            y2_idx = ((dy * v2) / max_v) * s2
+            dx: Usize = 0
+            while dx < mcu_w
+              ix = base_x + dx
+              if ix >= wu
+                break
+              end
+              doff = (iy * wu + ix) * 4
+              yv = c0_buf[y0_idx + (dx * h0) / max_h]
+              if nf == 1
+                dst[doff] = yv
+                dst[doff + 1] = yv
+                dst[doff + 2] = yv
+                dst[doff + 3] = 255
+              else
+                cb = c1_buf[y1_idx + (dx * h1) / max_h].to_f64 - 128.0
+                cr = c2_buf[y2_idx + (dx * h2) / max_h].to_f64 - 128.0
+                yf = yv.to_f64
+                dst[doff] = img.clamp_u8_f64(yf + 1.402 * cr)
+                dst[doff + 1] = img.clamp_u8_f64(yf - 0.344136 * cb - 0.714136 * cr)
+                dst[doff + 2] = img.clamp_u8_f64(yf + 1.772 * cb)
+                dst[doff + 3] = 255
+              end
+              dx += 1
+            end
+            dy += 1
+          end
+
+          mcu_idx += 1
+          if restart_interval > 0 and (mcu_idx % restart_interval.to_usize) == 0 and mcu_idx < total_mcus
+            _ = br.consume_restart(rst_idx)?
+            rst_idx = (rst_idx + 1) & 7
+            ri: Usize = 0
+            while ri < nf
+              comps[ri].dc_pred = 0
+              ri += 1
+            end
+          end
+
+          mc += 1
+        end
+        mr += 1
+      end
+
+      return Result[Image, String].ok(out_im)
+    else
+      # Skip unknown length-prefixed marker cleanly
+    end
+  end
+
+  Result[Image, String].err("jpeg decode: missing SOS scan data")
+end
+
+# ---------------------------------------------------------------------------
+# Baseline JPEG Encoder (Annex K quantization & Huffman tables)
+# ---------------------------------------------------------------------------
+
+struct JpegHuffEnc
+  code: StaticArray[U16, 256]
+  len: StaticArray[U8, 256]
+end
+
+def build_huff_enc(bits: Slice[U8], vals: Slice[U8]) -> JpegHuffEnc
+  enc = JpegHuffEnc.zero()
+  code: U32 = 0
+  vi: Usize = 0
+  l: Usize = 1
+  while l <= 16
+    cnt = bits[l - 1].to_usize
+    i: Usize = 0
+    while i < cnt
+      sym = vals[vi].to_usize
+      enc.code[sym] = code.to_u16
+      enc.len[sym] = l.to_u8
+      code += 1
+      vi += 1
+      i += 1
+    end
+    code = code << 1
+    l += 1
+  end
+  enc
+end
+
+struct JpegBitWriter
+  out: Array[U8]
+  bit_buf: U32
+  bit_cnt: U32
+
+  mut def write_bits(val: U32, n: U32) -> Void
+    if n == 0
+      return
+    end
+    mask: U32 = (1.to_u32 << n) - 1
+    @bit_buf = (@bit_buf << n) | (val & mask)
+    @bit_cnt += n
+    while @bit_cnt >= 8
+      @bit_cnt -= 8
+      b = ((@bit_buf >> @bit_cnt) & 0xFF).to_u8
+      @out.push(b)
+      if b == 0xFF
+        @out.push(0x00)
+      end
+    end
+  end
+
+  mut def flush_ones() -> Void
+    if @bit_cnt > 0
+      pad = 8 - @bit_cnt
+      self.write_bits((1.to_u32 << pad) - 1, pad)
+    end
+  end
+end
+
+@[nogc]
+def jpeg_bit_size(v: I32) -> U32
+  a = v
+  if a < 0
+    a = -a
+  end
+  n: U32 = 0
+  while a > 0
+    a = a >> 1
+    n += 1
+  end
+  n
+end
+
+def encode_block(
+  bw: Ptr[JpegBitWriter],
+  src_px: Slice[F64],
+  qt: Slice[U8],
+  zz: Slice[U8],
+  basis: Slice[F64],
+  dc_enc: Ptr[JpegHuffEnc],
+  ac_enc: Ptr[JpegHuffEnc],
+  dc_pred: Ptr[I32]
+) -> Void
+  coeffs = StaticArray[F64, 64].zero()
+  fdct_8x8(basis, src_px, coeffs.as_slice)
+
+  qzz = StaticArray[I32, 64].zero()
+  k: Usize = 0
+  while k < 64
+    c = coeffs[zz[k].to_usize] / qt[k].to_f64
+    if c >= 0.0
+      qzz[k] = (c + 0.5).floor().to_i32
+    else
+      qzz[k] = -((-c + 0.5).floor().to_i32)
+    end
+    k += 1
+  end
+
+  # DC differential
+  diff = qzz[0] - dc_pred.*
+  dc_pred.* = qzz[0]
+  dc_sz = jpeg_bit_size(diff)
+  bw.write_bits(dc_enc.code[dc_sz.to_usize].to_u32, dc_enc.len[dc_sz.to_usize].to_u32)
+  if dc_sz > 0
+    dval = diff
+    if dval < 0
+      dval += (1 << dc_sz.to_i32) - 1
+    end
+    bw.write_bits(dval.to_u32, dc_sz)
+  end
+
+  # AC RLE
+  last_nz: Usize = 0
+  i: Usize = 63
+  while i >= 1
+    if qzz[i] != 0
+      last_nz = i
+      break
+    end
+    i -= 1
+  end
+
+  run: U32 = 0
+  k = 1
+  while k <= last_nz
+    v = qzz[k]
+    if v == 0
+      run += 1
+      if run == 16
+        bw.write_bits(ac_enc.code[0xF0].to_u32, ac_enc.len[0xF0].to_u32)
+        run = 0
+      end
+    else
+      sz = jpeg_bit_size(v)
+      sym = ((run << 4) | sz).to_usize
+      bw.write_bits(ac_enc.code[sym].to_u32, ac_enc.len[sym].to_u32)
+      av = v
+      if av < 0
+        av += (1 << sz.to_i32) - 1
+      end
+      bw.write_bits(av.to_u32, sz)
+      run = 0
+    end
+    k += 1
+  end
+
+  if last_nz < 63
+    bw.write_bits(ac_enc.code[0x00].to_u32, ac_enc.len[0x00].to_u32)
+  end
+end
+
+def scale_qtable(base: Slice[U8], quality: I32, out: Slice[U8]) -> Void
+  q = quality
+  if q < 1
+    q = 1
+  elsif q > 100
+    q = 100
+  end
+  scale: I32 = 0
+  if q < 50
+    scale = 5000 / q
+  else
+    scale = 200 - q * 2
+  end
+  i: Usize = 0
+  while i < 64
+    v = (base[i].to_i32 * scale + 50) / 100
+    if v < 1
+      v = 1
+    elsif v > 255
+      v = 255
+    end
+    out[i] = v.to_u8
+    i += 1
+  end
+end
+
+def push_u16_be(out: Array[U8], v: U16) -> Void
+  out.push(((v >> 8) & 0xFF).to_u8)
+  out.push((v & 0xFF).to_u8)
+end
+
+def push_dht(out: Array[U8], tc_th: U8, bits: Slice[U8], vals: Slice[U8]) -> Void
+  out.push(0xFF)
+  out.push(0xC4)
+  push_u16_be(out, (2 + 1 + 16 + vals.len).to_u16)
+  out.push(tc_th)
+  i: Usize = 0
+  while i < 16
+    out.push(bits[i])
+    i += 1
+  end
+  vi: Usize = 0
+  while vi < vals.len
+    out.push(vals[vi])
+    vi += 1
+  end
+end
+
+def sample_rgb_clamped(im: Image, x: Usize, y: Usize, out_y: Ptr[F64], out_cb: Ptr[F64], out_cr: Ptr[F64]) -> Void
+  cx = x
+  if cx >= im.width.to_usize
+    cx = im.width.to_usize - 1
+  end
+  cy = y
+  if cy >= im.height.to_usize
+    cy = im.height.to_usize - 1
+  end
+  off = (cy * im.width.to_usize + cx) * 4
+  r = im.pixels[off].to_f64
+  g = im.pixels[off + 1].to_f64
+  b = im.pixels[off + 2].to_f64
+  out_y.* = 0.299 * r + 0.587 * g + 0.114 * b - 128.0
+  out_cb.* = -0.168736 * r - 0.331264 * g + 0.5 * b
+  out_cr.* = 0.5 * r - 0.418688 * g - 0.081312 * b
+end
+
+def encode_ex(im: Image, quality: I32 = 85, mode: I32 = 0, restart_interval: U16 = 0) -> Result[Array[U8], String]
+  if !im.is_valid()
+    return Result[Array[U8], String].err("jpeg encode: invalid image")
+  end
+  if im.width > 65535 or im.height > 65535
+    return Result[Array[U8], String].err("jpeg encode: image dimensions exceed 16-bit JPEG limit")
+  end
+  if mode < 0 or mode > 3
+    return Result[Array[U8], String].err("jpeg encode: invalid subsampling mode")
+  end
+
+  # Annex K luminance & chrominance tables (in zig-zag order)
+  luma_natural = [
+    16, 11, 10, 16,  24,  40,  51,  61,
+    12, 12, 14, 19,  26,  58,  60,  55,
+    14, 13, 16, 24,  40,  57,  69,  56,
+    14, 17, 22, 29,  51,  87,  80,  62,
+    18, 22, 37, 56,  68, 109, 103,  77,
+    24, 35, 55, 64,  81, 104, 113,  92,
+    49, 64, 78, 87, 103, 121, 120, 101,
+    72, 92, 95, 98, 112, 100, 103,  99
+  ]
+  chroma_natural = [
+    17, 18, 24, 47, 99, 99, 99, 99,
+    18, 21, 26, 66, 99, 99, 99, 99,
+    24, 26, 56, 99, 99, 99, 99, 99,
+    47, 66, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99
+  ]
+  zz = StaticArray[U8, 64].zero()
+  basis = StaticArray[F64, 64].zero()
+  fill_zigzag(zz.as_slice)
+  fill_dct_basis(basis.as_slice)
+  luma_zz_base = StaticArray[U8, 64].zero()
+  chroma_zz_base = StaticArray[U8, 64].zero()
+  qi: Usize = 0
+  while qi < 64
+    zi = zz[qi].to_usize
+    luma_zz_base[qi] = luma_natural[zi].to_u8
+    chroma_zz_base[qi] = chroma_natural[zi].to_u8
+    qi += 1
+  end
+
+  qt_y = StaticArray[U8, 64].zero()
+  qt_c = StaticArray[U8, 64].zero()
+  scale_qtable(luma_zz_base.as_slice, quality, qt_y.as_slice)
+  scale_qtable(chroma_zz_base.as_slice, quality, qt_c.as_slice)
+
+  # Standard Annex K Huffman tables
+  bits_dc_y = [0.to_u8, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+  vals_dc_y = [0.to_u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+  bits_dc_c = [0.to_u8, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]
+  vals_dc_c = [0.to_u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+  bits_ac_y = [0.to_u8, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7D]
+  vals_ac_y = [
+    0x01.to_u8, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12,
+    0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08,
+    0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16,
+    0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+    0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
+    0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79,
+    0x7A, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98,
+    0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+    0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6,
+    0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5,
+    0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4,
+    0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2,
+    0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA,
+    0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+    0xF9, 0xFA
+  ]
+  bits_ac_c = [0.to_u8, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77]
+  vals_ac_c = [
+    0x00.to_u8, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21,
+    0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91,
+    0xA1, 0xB1, 0xC1, 0x09, 0x23, 0x33, 0x52, 0xF0,
+    0x15, 0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34,
+    0xE1, 0x25, 0xF1, 0x17, 0x18, 0x19, 0x1A, 0x26,
+    0x27, 0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38,
+    0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+    0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+    0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96,
+    0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5,
+    0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4,
+    0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3,
+    0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2,
+    0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA,
+    0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9,
+    0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+    0xF9, 0xFA
+  ]
+
+  dc_y_enc = build_huff_enc(bits_dc_y.as_slice, vals_dc_y.as_slice)
+  ac_y_enc = build_huff_enc(bits_ac_y.as_slice, vals_ac_y.as_slice)
+  dc_c_enc = build_huff_enc(bits_dc_c.as_slice, vals_dc_c.as_slice)
+  ac_c_enc = build_huff_enc(bits_ac_c.as_slice, vals_ac_c.as_slice)
+
+  is_gray = mode == jpeg_mode_gray
+  y_hs: Usize = 1
+  y_vs: Usize = 1
+  if mode == jpeg_mode_422
+    y_hs = 2
+  elsif mode == jpeg_mode_420
+    y_hs = 2
+    y_vs = 2
+  end
+
+  out = Array[U8].new()
+  # SOI
+  out.push(0xFF)
+  out.push(0xD8)
+
+  # APP0 JFIF 1.01
+  out.push(0xFF)
+  out.push(0xE0)
+  push_u16_be(out, 16)
+  out.push('J')
+  out.push('F')
+  out.push('I')
+  out.push('F')
+  out.push(0)
+  out.push(1)
+  out.push(1)
+  out.push(0)
+  push_u16_be(out, 1)
+  push_u16_be(out, 1)
+  out.push(0)
+  out.push(0)
+
+  # DQT 0 (Luminance)
+  out.push(0xFF)
+  out.push(0xDB)
+  push_u16_be(out, 67)
+  out.push(0x00)
+  i: Usize = 0
+  while i < 64
+    out.push(qt_y[i])
+    i += 1
+  end
+  if !is_gray
+    # DQT 1 (Chrominance)
+    out.push(0xFF)
+    out.push(0xDB)
+    push_u16_be(out, 67)
+    out.push(0x01)
+    i = 0
+    while i < 64
+      out.push(qt_c[i])
+      i += 1
+    end
+  end
+
+  # SOF0
+  nf: U8 = 3
+  if is_gray
+    nf = 1
+  end
+  out.push(0xFF)
+  out.push(0xC0)
+  push_u16_be(out, (8 + nf.to_u16 * 3))
+  out.push(8)
+  push_u16_be(out, im.height.to_u16)
+  push_u16_be(out, im.width.to_u16)
+  out.push(nf)
+  out.push(1)
+  out.push(((y_hs << 4) | y_vs).to_u8)
+  out.push(0)
+  if !is_gray
+    out.push(2)
+    out.push(0x11)
+    out.push(1)
+    out.push(3)
+    out.push(0x11)
+    out.push(1)
+  end
+
+  # DHT
+  push_dht(out, 0x00, bits_dc_y.as_slice, vals_dc_y.as_slice)
+  push_dht(out, 0x10, bits_ac_y.as_slice, vals_ac_y.as_slice)
+  if !is_gray
+    push_dht(out, 0x01, bits_dc_c.as_slice, vals_dc_c.as_slice)
+    push_dht(out, 0x11, bits_ac_c.as_slice, vals_ac_c.as_slice)
+  end
+
+  # DRI
+  if restart_interval > 0
+    out.push(0xFF)
+    out.push(0xDD)
+    push_u16_be(out, 4)
+    push_u16_be(out, restart_interval)
+  end
+
+  # SOS
+  out.push(0xFF)
+  out.push(0xDA)
+  push_u16_be(out, (6 + nf.to_u16 * 2))
+  out.push(nf)
+  out.push(1)
+  out.push(0x00)
+  if !is_gray
+    out.push(2)
+    out.push(0x11)
+    out.push(3)
+    out.push(0x11)
+  end
+  out.push(0)
+  out.push(63)
+  out.push(0)
+
+  # Entropy coding
+  bw = JpegBitWriter { out: out, bit_buf: 0, bit_cnt: 0 }
+  mcu_w = y_hs * 8
+  mcu_h = y_vs * 8
+  mcu_cols = (im.width.to_usize + mcu_w - 1) / mcu_w
+  mcu_rows = (im.height.to_usize + mcu_h - 1) / mcu_h
+  total_mcus = mcu_cols * mcu_rows
+
+  dc_y: I32 = 0
+  dc_cb: I32 = 0
+  dc_cr: I32 = 0
+  y_blk = StaticArray[F64, 64].zero()
+  cb_blk = StaticArray[F64, 64].zero()
+  cr_blk = StaticArray[F64, 64].zero()
+
+  mcu_idx: Usize = 0
+  rst_idx: U8 = 0
+  mr: Usize = 0
+  while mr < mcu_rows
+    mc: Usize = 0
+    while mc < mcu_cols
+      base_x = mc * mcu_w
+      base_y = mr * mcu_h
+
+      # Encode Y blocks
+      bv: Usize = 0
+      while bv < y_vs
+        bh: Usize = 0
+        while bh < y_hs
+          by: Usize = 0
+          while by < 8
+            bx: Usize = 0
+            while bx < 8
+              yv: F64 = 0.0
+              cbv: F64 = 0.0
+              crv: F64 = 0.0
+              sample_rgb_clamped(im, base_x + bh * 8 + bx, base_y + bv * 8 + by, &yv, &cbv, &crv)
+              y_blk[by * 8 + bx] = yv
+              bx += 1
+            end
+            by += 1
+          end
+          encode_block(&bw, y_blk.as_slice, qt_y.as_slice, zz.as_slice, basis.as_slice, &dc_y_enc, &ac_y_enc, &dc_y)
+          bh += 1
+        end
+        bv += 1
+      end
+
+      # Encode Cb & Cr blocks (subsampled by y_hs x y_vs)
+      if !is_gray
+        inv_cnt = 1.0 / (y_hs * y_vs).to_f64
+        by: Usize = 0
+        while by < 8
+          bx: Usize = 0
+          while bx < 8
+            sum_cb: F64 = 0.0
+            sum_cr: F64 = 0.0
+            sv: Usize = 0
+            while sv < y_vs
+              sh: Usize = 0
+              while sh < y_hs
+                yv: F64 = 0.0
+                cbv: F64 = 0.0
+                crv: F64 = 0.0
+                sample_rgb_clamped(im, base_x + bx * y_hs + sh, base_y + by * y_vs + sv, &yv, &cbv, &crv)
+                sum_cb += cbv
+                sum_cr += crv
+                sh += 1
+              end
+              sv += 1
+            end
+            cb_blk[by * 8 + bx] = sum_cb * inv_cnt
+            cr_blk[by * 8 + bx] = sum_cr * inv_cnt
+            bx += 1
+          end
+          by += 1
+        end
+        encode_block(&bw, cb_blk.as_slice, qt_c.as_slice, zz.as_slice, basis.as_slice, &dc_c_enc, &ac_c_enc, &dc_cb)
+        encode_block(&bw, cr_blk.as_slice, qt_c.as_slice, zz.as_slice, basis.as_slice, &dc_c_enc, &ac_c_enc, &dc_cr)
+      end
+
+      mcu_idx += 1
+      if restart_interval > 0 and (mcu_idx % restart_interval.to_usize) == 0 and mcu_idx < total_mcus
+        bw.flush_ones()
+        bw.out.push(0xFF)
+        bw.out.push(0xD0 + rst_idx)
+        rst_idx = (rst_idx + 1) & 7
+        dc_y = 0
+        dc_cb = 0
+        dc_cr = 0
+      end
+
+      mc += 1
+    end
+    mr += 1
+  end
+
+  bw.flush_ones()
+  # EOI
+  bw.out.push(0xFF)
+  bw.out.push(0xD9)
+
+  Result[Array[U8], String].ok(bw.out)
+end
+
+def encode(im: Image, quality: I32 = 85) -> Result[Array[U8], String]
+  encode_ex(im, quality, jpeg_mode_444, 0)
+end

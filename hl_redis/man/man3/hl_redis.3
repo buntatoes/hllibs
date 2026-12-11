@@ -1,0 +1,34 @@
+.TH HL_REDIS 3 "December 2026" "H 0.1.0" "H Library Manual"
+.SH NAME
+hl_redis \- Redis RESP2/RESP3 wire codec and TCP/TLS client for H
+.SH SYNOPSIS
+.B hlpkg pin
+\fIhl_redis\fR | \fIhllibs\fR
+.PP
+\fBimport "hl_redis" as redis\fR
+.br
+\fBimport "hllibs/hl_redis" as redis\fR
+.SH DESCRIPTION
+.B hl_redis
+implements a Redis RESP2 and RESP3 wire protocol encoder and incremental decoder together with a buffered TCP and client-TLS Redis client in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). The decoder enforces CRLF line endings, bulk and collection length caps, and a maximum container recursion depth of 64, returning \fBRespDecodeResult.incomplete\fR for partial frames and \fBErr\fR for malformed input. \fBRedisClient\fR wraps \fIstd/net\fR \fBTcpStream\fR or client-side \fIstd/tls\fR \fBTlsStream\fR (client TLS 1.2/1.3 only; no server-side TLS) and supports generic commands, typed helpers for strings, keys, hashes, lists, pub/sub, transactions, and single-write \fBRedisPipeline\fR batching.
+.SH MODULES
+.TP
+.B hl_redis
+Package module (\fIsrc/lib.hln\fR, re-exporting \fIsrc/resp.hln\fR) providing \fBRespValue\fR (\fBsimple_str\fR, \fBsimple_err\fR, \fBinteger\fR, \fBbulk_str\fR, \fBnull_val\fR, \fBarray\fR, \fBboolean\fR, \fBdouble_val\fR, \fBbig_num\fR, \fBverbatim_str\fR, \fBmap_val\fR, \fBset_val\fR, \fBpush_val\fR), \fBRespPair\fR, \fBRespDecodeResult\fR, codec functions (\fBencode_command\fR, \fBencode_command_bytes\fR, \fBencode_value\fR, \fBdecode_value\fR, \fBas_string\fR, \fBas_bytes\fR, \fBas_i64\fR, \fBis_null\fR, \fBis_err\fR, \fBerr_message\fR), connection factories (\fBconnect\fR, \fBconnect_timeout\fR, \fBconnect_tls\fR, \fBconnect_tls_timeout\fR, \fBconnect_tls_insecure\fR, \fBfrom_tcp\fR, \fBfrom_tls\fR), \fBRedisClient\fR (\fBcommand\fR, \fBcommand_bytes\fR, \fBread_value\fR, \fBping\fR, \fBauth\fR, \fBauth_user\fR, \fBhello\fR, \fBselect_db\fR, \fBget\fR, \fBget_bytes\fR, \fBset\fR, \fBset_ex\fR, \fBdel\fR, \fBexists\fR, \fBexpire\fR, \fBttl\fR, \fBincr\fR, \fBdecr\fR, \fBhset\fR, \fBhget\fR, \fBhdel\fR, \fBlpush\fR, \fBrpush\fR, \fBlpop\fR, \fBrpop\fR, \fBlrange\fR, \fBpublish\fR, \fBsubscribe\fR, \fBread_message\fR, \fBmulti\fR, \fBexec_tx\fR, \fBdiscard\fR, \fBset_timeout_ms\fR, \fBclose\fR), and \fBRedisPipeline\fR (\fBqueue\fR, \fBqueue_bytes\fR, \fBget\fR, \fBset\fR, \fBset_ex\fR, \fBdel\fR, \fBincr\fR, \fBdecr\fR, \fBlen\fR, \fBclear\fR, \fBexec\fR).
+.SH INSTALL
+Pin as a dependency inside an H project (accepts \fBhl_redis\fR or \fBhl\-redis\fR):
+.PP
+.RS
+hlpkg pin hl_redis
+.br
+hlpkg sync \-\-locked
+.RE
+.PP
+Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hllibs/hl_redis"\fR, or pin a local checkout (\fBhlpkg pin ../hllibs/hl_redis\fR).
+.SH SEE ALSO
+.BR hllibs (3),
+.BR hl_ws (3),
+.BR hlpkg (1),
+.BR h-lang (7)
+.SH BUGS
+For bugs, please email hlangdev@pm.me

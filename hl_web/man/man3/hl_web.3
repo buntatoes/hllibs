@@ -1,0 +1,34 @@
+.TH HL_WEB 3 "December 2026" "H 0.1.0" "H Library Manual"
+.SH NAME
+hl_web \- HTTP/1.1 web router, middleware, form/multipart parser, static file handler, SSE helper, and TCP server for H
+.SH SYNOPSIS
+.B hlpkg pin
+\fIhl_web\fR | \fIhllibs\fR
+.PP
+\fBimport "hl_web" as web\fR
+.br
+\fBimport "hllibs/hl_web" as web\fR
+.SH DESCRIPTION
+.B hl_web
+implements an HTTP/1.1 web framework and server utility library for H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It provides URL pattern routing with named path parameters (\fB:id\fR), wildcard suffixes (\fB*path\fR), nested route groups, and automatic 404 Not Found versus 405 Method Not Allowed (with \fBAllow\fR header) responses; request and response abstractions with query, \fBapplication/x-www-form-urlencoded\fR, and \fBmultipart/form-data\fR parsing; composable middleware chains with built-in CORS, request logging, and security-header middlewares; static directory serving with MIME type detection, \fBindex.html\fR fallback, and path-traversal / realpath containment checks; Server-Sent Events (SSE) formatting; and both in-memory request dispatch (\fBApp.handle_request\fR) and HTTP/1.1 keep-alive TCP serving over \fIstd/net\fR and \fIstd/http\fR. Because \fIstd/tls\fR is client-only, server listeners accept plain TCP HTTP/1.1 connections.
+.SH MODULES
+.TP
+.B hl_web
+Package module (\fIsrc/lib.hln\fR) exporting \fBApp\fR (\fBget\fR, \fBpost\fR, \fBput\fR, \fBpatch\fR, \fBdelete\fR, \fBhead\fR, \fBoptions\fR, \fBroute\fR, \fBgroup\fR, \fBuse\fR, \fBmount_static\fR, \fBhandle_request\fR, \fBserve_conn\fR, \fBserve_once\fR, \fBserve_listener\fR, \fBserve\fR), \fBRouteGroup\fR, \fBWebRequest\fR, \fBWebResponse\fR, \fBContext\fR, \fBHandler\fR, \fBNext\fR, \fBMiddleware\fR, \fBmake_request\fR, \fBfrom_http_request\fR, \fBstatus_reason\fR, \fBresponse\fR, \fBtext\fR, \fBhtml\fR, \fBjson\fR, \fBbytes\fR, \fBredirect\fR, \fBstatus_only\fR, \fBformat_web_response\fR, \fBpercent_decode\fR, \fBparse_query\fR, \fBparse_form_urlencoded\fR, \fBMultipartPart\fR, \fBextract_multipart_boundary\fR, \fBparse_multipart\fR, \fBCorsConfig\fR, \fBdefault_cors_config\fR, \fBcors_middleware\fR, \fBlogger_middleware\fR, \fBsecurity_headers_middleware\fR, \fBstatic_dir\fR, \fBmime_type_for_path\fR, \fBsanitize_static_rel_path\fR, \fBSseEvent\fR, \fBformat_sse_event\fR, and \fBsse_response\fR.
+.SH INSTALL
+Pin as a dependency inside an H project (accepts \fBhl_web\fR or \fBhl\-web\fR):
+.PP
+.RS
+hlpkg pin hl_web
+.br
+hlpkg sync \-\-locked
+.RE
+.PP
+Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hllibs/hl_web"\fR, or pin a local checkout (\fBhlpkg pin ../hllibs/hl_web\fR).
+.SH SEE ALSO
+.BR hllibs (3),
+.BR hl_ws (3),
+.BR hlpkg (1),
+.BR h-lang (7)
+.SH BUGS
+For bugs, please email hlangdev@pm.me

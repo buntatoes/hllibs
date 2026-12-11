@@ -1,0 +1,484 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H QOA (Quite OK Audio) encoder and decoder implementing the QOA
+# specification (LMS adaptive predictor, 16-entry quantization/dequantization
+# tables, 20-sample slices packed into 64-bit big-endian words, multi-channel
+# support, and strict bounds checking).
+
+import "std/binary" as binary
+import "std/result"
+import "sample" as sample
+
+const qoa_min_filesize: Usize = 16
+const qoa_max_channels: U16 = 8
+const qoa_slice_len: Usize = 20
+const qoa_slices_per_frame: Usize = 256
+const qoa_frame_len: Usize = 5120
+const qoa_lms_len: Usize = 4
+const qoa_max_sample_rate: U32 = 16777215
+
+const qoa_quant_tab: StaticArray[I32, 17] = [
+  7, 7, 7, 5, 5, 3, 3, 1,
+  0,
+  0, 2, 2, 4, 4, 6, 6, 6
+]
+
+const qoa_scalefactor_tab: StaticArray[I32, 16] = [
+  1, 7, 21, 45, 84, 138, 211, 304,
+  421, 562, 731, 928, 1157, 1419, 1715, 2048
+]
+
+const qoa_reciprocal_tab: StaticArray[I32, 16] = [
+  65536, 9363, 3121, 1457, 781, 475, 311, 216,
+  156, 117, 90, 71, 57, 47, 39, 32
+]
+
+const qoa_dequant_tab: StaticArray[I32, 128] = [
+  1,    -1,    3,    -3,    5,    -5,     7,     -7,
+  5,    -5,   18,   -18,   32,   -32,    49,    -49,
+  16,  -16,   53,   -53,   95,   -95,   147,   -147,
+  34,  -34,  113,  -113,  203,  -203,   315,   -315,
+  63,  -63,  210,  -210,  378,  -378,   588,   -588,
+  104, -104, 345,  -345,  621,  -621,   966,   -966,
+  158, -158, 528,  -528,  950,  -950,  1477,  -1477,
+  228, -228, 760,  -760, 1368, -1368,  2128,  -2128,
+  316, -316, 1053, -1053, 1895, -1895, 2947,  -2947,
+  422, -422, 1405, -1405, 2529, -2529, 3934,  -3934,
+  548, -548, 1828, -1828, 3290, -3290, 5117,  -5117,
+  696, -696, 2320, -2320, 4176, -4176, 6496,  -6496,
+  868, -868, 2893, -2893, 5207, -5207, 8099,  -8099,
+  1064, -1064, 3548, -3548, 6386, -6386, 9933, -9933,
+  1286, -1286, 4288, -4288, 7718, -7718, 12005, -12005,
+  1536, -1536, 5120, -5120, 9216, -9216, 14336, -14336
+]
+
+struct QoaLms
+  history: StaticArray[I32, 4]
+  weights: StaticArray[I32, 4]
+
+  @[nogc]
+  def predict() -> I32
+    pred: I64 = 0
+    pred += @weights[0].to_i64 * @history[0].to_i64
+    pred += @weights[1].to_i64 * @history[1].to_i64
+    pred += @weights[2].to_i64 * @history[2].to_i64
+    pred += @weights[3].to_i64 * @history[3].to_i64
+    (pred >> 13).to_i32
+  end
+
+  @[nogc]
+  mut def update(samp: I32, residual: I32) -> Void
+    delta = residual >> 4
+    i: Usize = 0
+    while i < 4
+      if @history[i] < 0
+        @weights[i] = @weights[i] - delta
+      else
+        @weights[i] = @weights[i] + delta
+      end
+      i += 1
+    end
+    @history[0] = @history[1]
+    @history[1] = @history[2]
+    @history[2] = @history[3]
+    @history[3] = samp
+  end
+end
+
+@[nogc]
+def qoa_lms_default() -> QoaLms
+  lms = QoaLms.zero()
+  lms.weights[0] = 0
+  lms.weights[1] = 0
+  lms.weights[2] = -8192
+  lms.weights[3] = 16384
+  lms
+end
+
+class QoaData
+  sample_rate: U32
+  channels: U16
+  samples: Array[F32]
+
+  def initialize(@sample_rate: U32, @channels: U16, @samples: Array[F32])
+  end
+
+  def frame_count() -> Usize
+    if @channels == 0
+      return 0
+    end
+    @samples.len / @channels.to_usize
+  end
+
+  def duration_sec() -> F64
+    if @sample_rate == 0 or @channels == 0
+      return 0.0
+    end
+    self.frame_count().to_f64 / @sample_rate.to_f64
+  end
+end
+
+class QoaS16Data
+  sample_rate: U32
+  channels: U16
+  samples: Array[I16]
+
+  def initialize(@sample_rate: U32, @channels: U16, @samples: Array[I16])
+  end
+
+  def frame_count() -> Usize
+    if @channels == 0
+      return 0
+    end
+    @samples.len / @channels.to_usize
+  end
+end
+
+@[nogc]
+def qoa_clamp_i32(v: I32, lo: I32, hi: I32) -> I32
+  if v < lo
+    return lo
+  end
+  if v > hi
+    return hi
+  end
+  v
+end
+
+@[nogc]
+def qoa_clamp_s16(v: I32) -> I32
+  if v < -32768
+    return -32768
+  end
+  if v > 32767
+    return 32767
+  end
+  v
+end
+
+@[nogc]
+def qoa_div(v: I32, scalefactor: Usize) -> I32
+  recip = qoa_reciprocal_tab[scalefactor].to_i64
+  n = ((v.to_i64 * recip + 32768) >> 16).to_i32
+  sv: I32 = 0
+  if v > 0
+    sv = 1
+  elsif v < 0
+    sv = -1
+  end
+  sn: I32 = 0
+  if n > 0
+    sn = 1
+  elsif n < 0
+    sn = -1
+  end
+  n + sv - sn
+end
+
+def qoa_push_u64_be(out: Array[U8], v: U64) -> Void
+  out.push(((v >> 56) & 0xFF).to_u8)
+  out.push(((v >> 48) & 0xFF).to_u8)
+  out.push(((v >> 40) & 0xFF).to_u8)
+  out.push(((v >> 32) & 0xFF).to_u8)
+  out.push(((v >> 24) & 0xFF).to_u8)
+  out.push(((v >> 16) & 0xFF).to_u8)
+  out.push(((v >> 8) & 0xFF).to_u8)
+  out.push((v & 0xFF).to_u8)
+end
+
+def qoa_encode_s16(samples: Slice[I16], sample_rate: U32, channels: U16) -> Result[Array[U8], String]
+  if channels == 0 or channels > qoa_max_channels
+    return Result[Array[U8], String].err("QOA channels must be in 1..8")
+  end
+  if sample_rate == 0 or sample_rate > qoa_max_sample_rate
+    return Result[Array[U8], String].err("QOA sample rate must be in 1..16777215")
+  end
+  ch = channels.to_usize
+  if (samples.len % ch) != 0
+    return Result[Array[U8], String].err("QOA sample count must be a multiple of channels")
+  end
+  total_frames = samples.len / ch
+  if total_frames == 0
+    return Result[Array[U8], String].err("QOA requires at least one sample frame")
+  end
+  if total_frames.to_u64 > 0xFFFFFFFF.to_u64
+    return Result[Array[U8], String].err("QOA sample frame count exceeds 32-bit header limit")
+  end
+
+  out = Array[U8].new()
+  # File header: "qoaf" + 32-bit big-endian total samples per channel
+  out.push('q')
+  out.push('o')
+  out.push('a')
+  out.push('f')
+  t32 = total_frames.to_u32
+  out.push(((t32 >> 24) & 0xFF).to_u8)
+  out.push(((t32 >> 16) & 0xFF).to_u8)
+  out.push(((t32 >> 8) & 0xFF).to_u8)
+  out.push((t32 & 0xFF).to_u8)
+
+  lms_arr = StaticArray[QoaLms, 8].zero()
+  prev_sf = StaticArray[Usize, 8].zero()
+  ci: Usize = 0
+  while ci < ch
+    lms_arr[ci] = qoa_lms_default()
+    prev_sf[ci] = 0
+    ci += 1
+  end
+
+  frame_offset: Usize = 0
+  while frame_offset < total_frames
+    fsamples = total_frames - frame_offset
+    if fsamples > qoa_frame_len
+      fsamples = qoa_frame_len
+    end
+    slices = (fsamples + qoa_slice_len - 1) / qoa_slice_len
+    fsize = 8 + ch * 16 + slices * ch * 8
+
+    # Frame header: ch(8) | samplerate(24) | fsamples(16) | fsize(16)
+    fhdr: U64 = (channels.to_u64 << 56) | (sample_rate.to_u64 << 32) | (fsamples.to_u64 << 16) | fsize.to_u64
+    qoa_push_u64_be(out, fhdr)
+
+    # Write LMS history & weights for each channel
+    c: Usize = 0
+    while c < ch
+      h_word: U64 = 0
+      w_word: U64 = 0
+      k: Usize = 0
+      while k < 4
+        hc = qoa_clamp_s16(lms_arr[c].history[k])
+        wc = qoa_clamp_s16(lms_arr[c].weights[k])
+        lms_arr[c].history[k] = hc
+        lms_arr[c].weights[k] = wc
+        h16 = hc.to_i16.to_u16.to_u64
+        w16 = wc.to_i16.to_u16.to_u64
+        h_word = (h_word << 16) | h16
+        w_word = (w_word << 16) | w16
+        k += 1
+      end
+      qoa_push_u64_be(out, h_word)
+      qoa_push_u64_be(out, w_word)
+      c += 1
+    end
+
+    # Encode slices
+    slice_start: Usize = 0
+    while slice_start < fsamples
+      slice_len = fsamples - slice_start
+      if slice_len > qoa_slice_len
+        slice_len = qoa_slice_len
+      end
+
+      c = 0
+      while c < ch
+        best_rank: U64 = 0xFFFFFFFFFFFFFFFF.to_u64
+        best_slice: U64 = 0
+        best_lms = lms_arr[c]
+        best_sf: Usize = 0
+
+        sfi: Usize = 0
+        while sfi < 16
+          sf = (sfi + prev_sf[c]) & 15
+          cand_lms = lms_arr[c]
+          cand_slice: U64 = sf.to_u64
+          current_rank: U64 = 0
+
+          si: Usize = 0
+          while si < slice_len
+            samp = samples[(frame_offset + slice_start + si) * ch + c].to_i32
+            predicted = cand_lms.predict()
+            residual = samp - predicted
+            scaled = qoa_div(residual, sf)
+            clamped = qoa_clamp_i32(scaled, -8, 8)
+            quantized = qoa_quant_tab[(clamped + 8).to_usize]
+            dequantized = qoa_dequant_tab[sf * 8 + quantized.to_usize]
+            reconstructed = qoa_clamp_s16(predicted + dequantized)
+
+            w0 = cand_lms.weights[0].to_i64
+            w1 = cand_lms.weights[1].to_i64
+            w2 = cand_lms.weights[2].to_i64
+            w3 = cand_lms.weights[3].to_i64
+            w_pen = ((w0 * w0 + w1 * w1 + w2 * w2 + w3 * w3) >> 18) - 0x8FF
+            if w_pen < 0
+              w_pen = 0
+            end
+
+            err = (samp - reconstructed).to_i64
+            err_sq = (err * err).to_u64
+            pen_sq = (w_pen * w_pen).to_u64
+            current_rank = current_rank + err_sq + pen_sq
+            if current_rank > best_rank
+              break
+            end
+
+            cand_lms.update(reconstructed, dequantized)
+            cand_slice = (cand_slice << 3) | quantized.to_u64
+            si += 1
+          end
+
+          if current_rank < best_rank
+            best_rank = current_rank
+            best_slice = cand_slice
+            best_lms = cand_lms
+            best_sf = sf
+          end
+          sfi += 1
+        end
+
+        prev_sf[c] = best_sf
+        lms_arr[c] = best_lms
+        # Left-align partial final slice
+        if slice_len < qoa_slice_len
+          best_slice = best_slice << ((qoa_slice_len - slice_len) * 3).to_u64
+        end
+        qoa_push_u64_be(out, best_slice)
+        c += 1
+      end
+
+      slice_start += slice_len
+    end
+
+    frame_offset += fsamples
+  end
+
+  Result[Array[U8], String].ok(out)
+end
+
+def qoa_encode(samples: Slice[F32], sample_rate: U32, channels: U16) -> Result[Array[U8], String]
+  s16 = sample.f32_to_s16_array(samples)
+  qoa_encode_s16(s16.as_slice, sample_rate, channels)
+end
+
+def qoa_decode_s16(data: Slice[U8]) -> Result[QoaS16Data, String]
+  if data.len < qoa_min_filesize
+    return Result[QoaS16Data, String].err("truncated QOA data")
+  end
+  if data[0] != 'q' or data[1] != 'o' or data[2] != 'a' or data[3] != 'f'
+    return Result[QoaS16Data, String].err("missing QOA 'qoaf' magic")
+  end
+  header_samples = binary.get_u32_be(data, 4).to_usize
+
+  # Peek first frame header to get channels and sample rate
+  first_hdr = binary.get_u64_be(data, 8)
+  channels = ((first_hdr >> 56) & 0xFF).to_u16
+  sample_rate = ((first_hdr >> 32) & 0xFFFFFF).to_u32
+  if channels == 0 or channels > qoa_max_channels
+    return Result[QoaS16Data, String].err("invalid QOA channel count")
+  end
+  if sample_rate == 0
+    return Result[QoaS16Data, String].err("invalid QOA sample rate")
+  end
+
+  ch = channels.to_usize
+  out = Array[I16].new()
+  lms_arr = StaticArray[QoaLms, 8].zero()
+
+  pos: Usize = 8
+  decoded_frames: Usize = 0
+  while pos < data.len
+    if data.len - pos < 8
+      return Result[QoaS16Data, String].err("truncated QOA frame header")
+    end
+    fhdr = binary.get_u64_be(data, pos)
+    pos += 8
+
+    f_ch = ((fhdr >> 56) & 0xFF).to_u16
+    f_sr = ((fhdr >> 32) & 0xFFFFFF).to_u32
+    fsamples = ((fhdr >> 16) & 0xFFFF).to_usize
+    fsize = (fhdr & 0xFFFF).to_usize
+
+    if f_ch != channels
+      return Result[QoaS16Data, String].err("QOA frame channel count mismatch")
+    end
+    if f_sr != sample_rate
+      return Result[QoaS16Data, String].err("QOA frame sample rate mismatch")
+    end
+    if fsamples == 0 or fsamples > qoa_frame_len
+      return Result[QoaS16Data, String].err("invalid QOA frame sample count")
+    end
+
+    slices = (fsamples + qoa_slice_len - 1) / qoa_slice_len
+    expected_fsize = 8 + ch * 16 + slices * ch * 8
+    if fsize != expected_fsize
+      return Result[QoaS16Data, String].err("QOA frame size mismatch")
+    end
+    payload_bytes = expected_fsize - 8
+    if data.len - pos < payload_bytes
+      return Result[QoaS16Data, String].err("truncated QOA frame payload")
+    end
+
+    # Read LMS state per channel
+    c: Usize = 0
+    while c < ch
+      h_word = binary.get_u64_be(data, pos)
+      w_word = binary.get_u64_be(data, pos + 8)
+      pos += 16
+      k: Usize = 0
+      while k < 4
+        shift = ((3 - k) * 16).to_u64
+        lms_arr[c].history[k] = ((h_word >> shift) & 0xFFFF).to_u16.to_i16.to_i32
+        lms_arr[c].weights[k] = ((w_word >> shift) & 0xFFFF).to_u16.to_i16.to_i32
+        k += 1
+      end
+      c += 1
+    end
+
+    # Reserve space in output for this frame
+    frame_base = out.len
+    total_frame_samps = fsamples * ch
+    zi: Usize = 0
+    while zi < total_frame_samps
+      out.push(0.to_i16)
+      zi += 1
+    end
+
+    # Decode slices
+    slice_start: Usize = 0
+    while slice_start < fsamples
+      slice_len = fsamples - slice_start
+      if slice_len > qoa_slice_len
+        slice_len = qoa_slice_len
+      end
+
+      c = 0
+      while c < ch
+        word = binary.get_u64_be(data, pos)
+        pos += 8
+        sf = ((word >> 60) & 0xF).to_usize
+
+        si: Usize = 0
+        while si < slice_len
+          q_shift = (57 - si * 3).to_u64
+          quantized = ((word >> q_shift) & 0x7).to_usize
+          predicted = lms_arr[c].predict()
+          dequantized = qoa_dequant_tab[sf * 8 + quantized]
+          reconstructed = qoa_clamp_s16(predicted + dequantized)
+          lms_arr[c].update(reconstructed, dequantized)
+          out[frame_base + (slice_start + si) * ch + c] = reconstructed.to_i16
+          si += 1
+        end
+        c += 1
+      end
+
+      slice_start += slice_len
+    end
+
+    decoded_frames += fsamples
+    if header_samples > 0 and decoded_frames >= header_samples
+      break
+    end
+  end
+
+  if header_samples > 0 and decoded_frames != header_samples
+    return Result[QoaS16Data, String].err("QOA decoded sample count does not match header")
+  end
+
+  Result[QoaS16Data, String].ok(QoaS16Data.new(sample_rate, channels, out))
+end
+
+def qoa_decode(data: Slice[U8]) -> Result[QoaData, String]
+  s16_data = qoa_decode_s16(data)?
+  f32_samples = sample.s16_to_f32_array(s16_data.samples.as_slice)
+  Result[QoaData, String].ok(QoaData.new(s16_data.sample_rate, s16_data.channels, f32_samples))
+end

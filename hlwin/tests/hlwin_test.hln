@@ -10,6 +10,7 @@ import "std/thread" as thread
 import "events"
 import "wayland"
 import "x11"
+import "win32"
 import "window"
 
 extern "C" def t_socketpair(domain: I32, kind: I32, proto: I32, sv: Ptr[I32]) -> I32 = "socketpair"
@@ -455,4 +456,615 @@ def test_fullscreen_xdg_toplevel_and_state() -> Void
   _ = wl_close(sv[1])
   w.recv_buf = nil
   wl_window_close(&w)
+end
+
+def test_wayland_pointer_lock_and_relative_motion() -> Void
+  sv = StaticArray[I32, 2].zero()
+  t.assert_eq(t_socketpair(1, 1, 0, &sv[0]), 0, "socketpair for pointer lock")
+
+  w = wl_window_empty()
+  w.fd = sv[0]
+  w.connected = true
+  w.registry_id = 2
+  w.surface_id = 10
+  w.pointer_id = 11
+
+  # Advertise zwp_relative_pointer_manager_v1 and zwp_pointer_constraints_v1 via registry
+  gmsg = wl_msg_init()
+  push_wl_global(&gmsg, 2, 20, "zwp_relative_pointer_manager_v1", 1)
+  push_wl_global(&gmsg, 2, 21, "zwp_pointer_constraints_v1", 1)
+  # Dispatch the two registry.global events directly
+  off: Usize = 0
+  while off + 8 <= gmsg.len
+    oid = wl_get_u32(&gmsg.data[0], off)
+    sz_op = wl_get_u32(&gmsg.data[0], off + 4)
+    msz = (sz_op >> 16).to_usize
+    op = (sz_op & 0xFFFF).to_u16
+    wl_handle_event(&w, oid, op, &gmsg.data[off + 8], msz - 8)
+    off = off + msz
+  end
+  t.assert(w.rel_pointer_mgr_id != 0, "bound zwp_relative_pointer_manager_v1")
+  t.assert(w.pointer_constraints_id != 0, "bound zwp_pointer_constraints_v1")
+
+  # Drain registry.bind messages
+  drain = StaticArray[U8, 256].zero()
+  _ = t_recv(sv[1], &drain[0], 256, 0x40)
+
+  # Lock pointer
+  t.assert(!wl_window_is_pointer_locked(&w), "pointer initially unlocked")
+  t.assert(wl_window_set_pointer_lock(&w, true), "wl_window_set_pointer_lock(true)")
+  t.assert(wl_window_is_pointer_locked(&w), "pointer is locked")
+  t.assert(w.locked_pointer_id != 0 and w.rel_pointer_id != 0, "allocated locked + relative pointer ids")
+
+  wire = StaticArray[U8, 128].zero()
+  got = t_recv(sv[1], &wire[0], 128, 0x40)
+  # lock_pointer = 28 bytes (8 hdr + 5*4 args), get_relative_pointer = 16 bytes (8 hdr + 2*4 args) => 44 bytes
+  t.assert_eq(got, 44.to_isize, "lock_pointer + get_relative_pointer wire size")
+  t.assert_eq(wl_get_u32(&wire[0], 0), w.pointer_constraints_id, "lock_pointer target")
+  t.assert_eq((wl_get_u32(&wire[0], 4) & 0xFFFF).to_i32, 1, "lock_pointer opcode 1")
+  t.assert_eq(wl_get_u32(&wire[0], 8), w.locked_pointer_id, "lock_pointer new_id")
+  t.assert_eq(wl_get_u32(&wire[0], 12), w.surface_id, "lock_pointer surface")
+  t.assert_eq(wl_get_u32(&wire[0], 16), w.pointer_id, "lock_pointer pointer")
+  t.assert_eq(wl_get_u32(&wire[0], 24), 2.to_u32, "lock_pointer lifetime persistent")
+  t.assert_eq(wl_get_u32(&wire[0], 28), w.rel_pointer_mgr_id, "get_relative_pointer target")
+  t.assert_eq((wl_get_u32(&wire[0], 32) & 0xFFFF).to_i32, 1, "get_relative_pointer opcode 1")
+  t.assert_eq(wl_get_u32(&wire[0], 36), w.rel_pointer_id, "get_relative_pointer new_id")
+
+  # Simulate zwp_locked_pointer_v1.locked (opcode 0)
+  empty_pl = StaticArray[U8, 8].zero()
+  wl_handle_event(&w, w.locked_pointer_id, 0, &empty_pl[0], 0)
+  t.assert(w.pointer_lock_active, "locked event sets pointer_lock_active")
+
+  # Simulate zwp_relative_pointer_v1.relative_motion (opcode 0): +12.5px, -4.0px then +0.5px, 0px
+  rpl = StaticArray[U8, 24].zero()
+  wl_put_u32(&rpl[0], 8, bitcast[U32]((12 * 256 + 128).to_i32))
+  wl_put_u32(&rpl[0], 12, bitcast[U32]((-4 * 256).to_i32))
+  wl_handle_event(&w, w.rel_pointer_id, 0, &rpl[0], 24)
+  t.assert_eq(w.input.mouse_dx, 12, "relative_motion dx whole part")
+  t.assert_eq(w.input.mouse_dy, -4, "relative_motion dy negative")
+
+  wl_put_u32(&rpl[0], 8, bitcast[U32](128.to_i32))
+  wl_put_u32(&rpl[0], 12, 0)
+  wl_handle_event(&w, w.rel_pointer_id, 0, &rpl[0], 24)
+  t.assert_eq(w.input.mouse_dx, 13, "relative_motion subpixel accumulator carries +1px")
+
+  # Unlock emits destroy (opcode 0) for both objects (16 bytes total)
+  t.assert(wl_window_set_pointer_lock(&w, false), "wl_window_set_pointer_lock(false)")
+  t.assert(!wl_window_is_pointer_locked(&w), "pointer unlocked")
+  t.assert(!w.pointer_lock_active, "pointer_lock_active cleared")
+  wire2 = StaticArray[U8, 64].zero()
+  got2 = t_recv(sv[1], &wire2[0], 64, 0x40)
+  t.assert_eq(got2, 16.to_isize, "unlock sends two 8-byte destroy messages")
+  t.assert_eq((wl_get_u32(&wire2[0], 4) & 0xFFFF).to_i32, 0, "locked_pointer destroy opcode 0")
+  t.assert_eq((wl_get_u32(&wire2[0], 12) & 0xFFFF).to_i32, 0, "rel_pointer destroy opcode 0")
+
+  _ = wl_close(sv[1])
+  wl_window_close(&w)
+
+  # Unified Window pointer lock returns false on headless window
+  uw = window_empty()
+  t.assert(!window_set_pointer_lock(&uw, true), "headless pointer lock returns false")
+  t.assert(!window_is_pointer_locked(&uw), "headless pointer not locked")
+end
+
+def test_clipboard_wayland_wire_and_unified_api() -> Void
+  # 1. Unified Window fallback clipboard round-trip (headless)
+  uw = window_empty()
+  t.assert(window_set_clipboard(&uw, "Hello H clipboard!"), "headless set clipboard")
+  t.assert_eq(window_get_clipboard(&uw), "Hello H clipboard!", "headless get clipboard")
+  t.assert(window_set_clipboard(&uw, ""), "headless clear clipboard")
+  t.assert_eq(window_get_clipboard(&uw), "", "headless get empty clipboard")
+
+  # 2. Wayland data_device_manager binding, set_selection wire framing, and send fd handling
+  base_fd = next_unused_fd()
+  sv = StaticArray[I32, 2].zero()
+  t.assert_eq(t_socketpair(1, 1, 0, &sv[0]), 0, "socketpair for clipboard")
+
+  w = wl_window_empty()
+  w.fd = sv[0]
+  w.connected = true
+  w.registry_id = 2
+  w.seat_id = 9
+  w.last_input_serial = 77
+
+  gmsg = wl_msg_init()
+  push_wl_global(&gmsg, 2, 30, "wl_data_device_manager", 3)
+  wl_handle_event(&w, 2, 0, &gmsg.data[8], gmsg.len - 8)
+  t.assert(w.data_device_mgr_id != 0, "bound wl_data_device_manager")
+  t.assert(w.data_device_id != 0, "auto-created wl_data_device")
+
+  drain = StaticArray[U8, 256].zero()
+  _ = t_recv(sv[1], &drain[0], 256, 0x40)
+
+  clip_str = "copy-paste-utf8"
+  t.assert(wl_window_set_clipboard(&w, clip_str.cstr, clip_str.len), "wl_window_set_clipboard")
+  t.assert(w.data_source_id != 0, "allocated wl_data_source")
+
+  wire = StaticArray[U8, 256].zero()
+  got = t_recv(sv[1], &wire[0], 256, 0x40)
+  t.assert(got > 40.to_isize, "set_clipboard emits create_data_source + offers + set_selection")
+  t.assert_eq(wl_get_u32(&wire[0], 0), w.data_device_mgr_id, "create_data_source target")
+  t.assert_eq((wl_get_u32(&wire[0], 4) & 0xFFFF).to_i32, 0, "create_data_source opcode 0")
+  t.assert_eq(wl_get_u32(&wire[0], 8), w.data_source_id, "create_data_source new_id")
+
+  # Simulate compositor sending wl_data_source.send(mime, fd) over SCM_RIGHTS
+  pfds = StaticArray[I32, 2].zero()
+  t.assert_eq(wl_pipe(&pfds[0]), 0, "pipe for wl_data_source.send")
+  smsg = wl_msg_init()
+  s0 = wl_msg_begin(&smsg, w.data_source_id, 1)
+  wl_msg_str(&smsg, "text/plain;charset=utf-8")
+  wl_msg_end(&smsg, s0, 1)
+  t.assert(wl_send_msg(sv[1], &smsg, pfds[1]), "send wl_data_source.send with SCM_RIGHTS fd")
+  _ = wl_close(pfds[1])
+
+  t.assert(wl_pump_events(&w, 50), "wl_pump_events handles data_source.send")
+  out_buf = StaticArray[U8, 64].zero()
+  nr = wl_read(pfds[0], &out_buf[0], 64)
+  _ = wl_close(pfds[0])
+  t.assert_eq(nr, 15.to_isize, "data_source.send wrote exact clipboard length")
+  t.assert(wl_bytes_eq_cstr(&out_buf[0], 15, "copy-paste-utf8"), "data_source.send wrote exact bytes")
+
+  # Simulate incoming wl_data_device.data_offer + wl_data_offer.offer + wl_data_device.selection
+  offer_id: U32 = 900
+  opl = StaticArray[U8, 64].zero()
+  wl_put_u32(&opl[0], 0, offer_id)
+  wl_handle_event(&w, w.data_device_id, 0, &opl[0], 4)
+  mmsg = wl_msg_init()
+  ms = wl_msg_begin(&mmsg, offer_id, 0)
+  wl_msg_str(&mmsg, "text/plain;charset=utf-8")
+  wl_msg_end(&mmsg, ms, 0)
+  wl_handle_event(&w, offer_id, 0, &mmsg.data[8], mmsg.len - 8)
+  wl_handle_event(&w, w.data_device_id, 5, &opl[0], 4)
+  t.assert_eq(w.sel_offer_id, offer_id, "tracked selection offer id")
+  t.assert(w.sel_offer_has_utf8, "tracked UTF-8 mime offer")
+
+  _ = wl_close(sv[1])
+  wl_window_close(&w)
+  t.assert_eq(next_unused_fd(), base_fd, "zero fd leak after clipboard wire test")
+
+  # 3. X11 fallback clipboard buffer round-trip
+  xw = x11_window_empty()
+  xs = "x11-clip"
+  t.assert(x11_window_set_clipboard(&xw, xs.cstr, xs.len), "x11 set clipboard fallback")
+  xout = StaticArray[U8, 32].zero()
+  xn = x11_window_get_clipboard(&xw, &xout[0], 32)
+  t.assert_eq(xn, 8.to_usize, "x11 get clipboard len")
+  t.assert(wl_bytes_eq_cstr(&xout[0], 8, "x11-clip"), "x11 get clipboard bytes")
+end
+
+def test_utf8_text_input_and_keymap_helpers() -> Void
+  inp = win_input_empty()
+  win_input_push_char(&inp, 65) # 'A'
+  win_input_push_codepoint(&inp, 0x00E9) # 'é' -> C3 A9
+  win_input_push_codepoint(&inp, 0x20AC) # '€' -> E2 82 AC
+  win_input_push_codepoint(&inp, 0x1F600) # U+1F600 -> F0 9F 98 80
+  t.assert_eq(inp.key_char_count, 1.to_usize, "ASCII pushed to legacy key_chars")
+  t.assert_eq(inp.text_len, 10.to_usize, "UTF-8 total byte len (1+2+3+4)")
+  t.assert_eq(inp.text_utf8[0], 65.to_u8, "UTF-8 byte 0 = A")
+  t.assert_eq(inp.text_utf8[1], 0xC3.to_u8, "UTF-8 2-byte lead")
+  t.assert_eq(inp.text_utf8[2], 0xA9.to_u8, "UTF-8 2-byte cont")
+  t.assert_eq(inp.text_utf8[3], 0xE2.to_u8, "UTF-8 3-byte lead")
+  t.assert_eq(inp.text_utf8[6], 0xF0.to_u8, "UTF-8 4-byte lead")
+
+  # Shifted symbols & keymap helpers
+  t.assert_eq(win_evdev_to_ascii(41, false), 96.to_u8, "evdev grave")
+  t.assert_eq(win_evdev_to_ascii(41, true), 126.to_u8, "evdev tilde")
+  t.assert_eq(win_evdev_to_ascii(43, false), 92.to_u8, "evdev backslash")
+  t.assert_eq(win_evdev_to_ascii(43, true), 124.to_u8, "evdev pipe")
+  t.assert(win_evdev_to_edit_key(111) == EditKey.delete_key, "evdev delete")
+  t.assert(win_evdev_to_edit_key(102) == EditKey.home, "evdev home")
+  t.assert(win_evdev_to_edit_key(107) == EditKey.end_key, "evdev end")
+  t.assert(win_evdev_to_edit_key(105) == EditKey.left, "evdev left")
+  t.assert(win_evdev_to_edit_key(106) == EditKey.right, "evdev right")
+  t.assert(win_x11_keysym_to_edit_key(0xFFFF) == EditKey.delete_key, "x11 delete")
+  t.assert(win_x11_keysym_to_edit_key(0xFF50) == EditKey.home, "x11 home")
+  t.assert(win_vk_to_edit_key(0x2E) == EditKey.delete_key, "vk delete")
+  t.assert(win_vk_to_edit_key(0x23) == EditKey.end_key, "vk end")
+
+  # Wayland keyboard dispatch: super_down, editing keys, and Ctrl+C shortcut
+  w = wl_window_empty()
+  w.keyboard_id = 12
+  kpl = StaticArray[U8, 16].zero()
+
+  # Press Left Super (evdev 125)
+  wl_put_u32(&kpl[0], 8, 125)
+  wl_put_u32(&kpl[0], 12, 1)
+  wl_handle_event(&w, 12, 3, &kpl[0], 16)
+  t.assert(w.input.super_down, "evdev 125 sets super_down")
+
+  # Press Delete (111), Left (105), Right (106), Up (103), Down (108), Home (102), End (107)
+  wl_put_u32(&kpl[0], 8, 111)
+  wl_handle_event(&w, 12, 3, &kpl[0], 16)
+  wl_put_u32(&kpl[0], 8, 105)
+  wl_handle_event(&w, 12, 3, &kpl[0], 16)
+  wl_put_u32(&kpl[0], 8, 106)
+  wl_handle_event(&w, 12, 3, &kpl[0], 16)
+  wl_put_u32(&kpl[0], 8, 103)
+  wl_handle_event(&w, 12, 3, &kpl[0], 16)
+  wl_put_u32(&kpl[0], 8, 108)
+  wl_handle_event(&w, 12, 3, &kpl[0], 16)
+  wl_put_u32(&kpl[0], 8, 102)
+  wl_handle_event(&w, 12, 3, &kpl[0], 16)
+  wl_put_u32(&kpl[0], 8, 107)
+  wl_handle_event(&w, 12, 3, &kpl[0], 16)
+  t.assert(w.input.key_delete and w.input.key_left and w.input.key_right, "delete/left/right set")
+  t.assert(w.input.key_up and w.input.key_down and w.input.key_home and w.input.key_end, "up/down/home/end set")
+
+  # Ctrl+C sets shortcut without polluting text_utf8
+  w.input.ctrl_down = true
+  wl_put_u32(&kpl[0], 8, 46) # 'c'
+  wl_handle_event(&w, 12, 3, &kpl[0], 16)
+  t.assert(win_input_ctrl_shortcut(&w.input, 99), "ctrl+c shortcut detected")
+  t.assert_eq(w.input.text_len, 0.to_usize, "ctrl+c does not insert 'c' into text_utf8")
+
+  win_input_clear_edges(&w.input)
+  t.assert(!w.input.key_delete and !w.input.key_left and !w.input.key_home and !w.input.key_end, "clear_edges resets editing keys")
+  t.assert(!win_input_ctrl_shortcut(&w.input, 99), "clear_edges resets ctrl_key")
+  t.assert(w.input.super_down and w.input.ctrl_down, "clear_edges preserves held modifiers")
+end
+
+def test_win32_backend_probe_and_dispatch() -> Void
+  t.assert(parse_backend_name("win32") == DisplayBackend.win32, "parse win32")
+  t.assert(parse_backend_name("windows") == DisplayBackend.win32, "parse windows")
+  t.assert(choose_display_backend(DisplayBackend.win32, true, true) == DisplayBackend.win32, "explicit win32")
+
+  # On Linux, Win32 DLLs are unavailable and probe/open return false cleanly
+  t.assert(!win32_is_available(), "win32_is_available is false on Linux")
+  uw = window_empty()
+  t.assert(!window_open(&uw, "win32-probe", 320, 240, DisplayBackend.win32), "win32 open returns false on Linux")
+  uw.active_backend = DisplayBackend.win32
+  t.assert_eq(window_backend_label(&uw), "Win32", "win32 backend label")
+
+  # Deterministic Win32 message dispatch checks
+  w = win32_window_empty()
+  w.width = 400
+  w.height = 300
+  _ = win32_dispatch_message(&w, 0x0200, 0, (120 << 16) | 80) # WM_MOUSEMOVE
+  t.assert(w.input.mouse_inside and w.input.mouse_x == 80 and w.input.mouse_y == 120, "win32 mouse move")
+
+  # Locked-pointer relative motion relative to center (200, 150)
+  win_input_clear_edges(&w.input)
+  w.pointer_locked = true
+  _ = win32_dispatch_message(&w, 0x0200, 0, (165 << 16) | 210) # WM_MOUSEMOVE
+  t.assert_eq(w.input.mouse_dx, 10, "win32 locked mouse_dx")
+  t.assert_eq(w.input.mouse_dy, 15, "win32 locked mouse_dy")
+  w.pointer_locked = false
+
+  _ = win32_dispatch_message(&w, 0x0201, 0, 0) # WM_LBUTTONDOWN
+  t.assert(w.input.mouse_down and w.input.mouse_pressed, "win32 left button down")
+  _ = win32_dispatch_message(&w, 0x020A, (120 << 16).to_u64, 0) # WM_MOUSEWHEEL
+  t.assert_eq(w.input.scroll_y, -1, "win32 wheel up")
+
+  # Keyboard modifiers, editing key, Ctrl+V shortcut, and Unicode WM_CHAR
+  _ = win32_dispatch_message(&w, 0x0100, 0x11, 0) # WM_KEYDOWN VK_CONTROL
+  _ = win32_dispatch_message(&w, 0x0100, 86, 0) # WM_KEYDOWN 'V'
+  t.assert(win_input_ctrl_shortcut(&w.input, 118), "win32 ctrl+v shortcut")
+  _ = win32_dispatch_message(&w, 0x0101, 0x11, 0) # WM_KEYUP VK_CONTROL
+  _ = win32_dispatch_message(&w, 0x0100, 0x2E, 0) # WM_KEYDOWN VK_DELETE
+  t.assert(w.input.key_delete, "win32 VK_DELETE")
+  _ = win32_dispatch_message(&w, 0x0102, 0x00E9, 0) # WM_CHAR 'é'
+  t.assert_eq(w.input.text_len, 2.to_usize, "win32 WM_CHAR UTF-8 len")
+  t.assert_eq(w.input.text_utf8[0], 0xC3.to_u8, "win32 WM_CHAR UTF-8 lead")
+  t.assert_eq(w.input.text_utf8[1], 0xA9.to_u8, "win32 WM_CHAR UTF-8 cont")
+
+  # Clipboard fallback buffer
+  ws = "win32-clip"
+  t.assert(win32_window_set_clipboard(&w, ws.cstr, ws.len), "win32 set clipboard fallback")
+  wout = StaticArray[U8, 32].zero()
+  wn = win32_window_get_clipboard(&w, &wout[0], 32)
+  t.assert_eq(wn, 10.to_usize, "win32 get clipboard len")
+  t.assert(wl_bytes_eq_cstr(&wout[0], 10, "win32-clip"), "win32 get clipboard bytes")
+
+  _ = win32_dispatch_message(&w, 0x0010, 0, 0) # WM_CLOSE
+  t.assert(w.closed, "win32 wm_close sets closed")
+end
+
+def test_wayland_retired_source_fd_fifo_and_mime_priority() -> Void
+  base_fd = next_unused_fd()
+  sv = StaticArray[I32, 2].zero()
+  t.assert_eq(t_socketpair(1, 1, 0, &sv[0]), 0, "socketpair for retired source test")
+
+  w = wl_window_empty()
+  w.fd = sv[0]
+  w.connected = true
+  w.data_device_mgr_id = 20
+  w.data_device_id = 21
+  w.last_input_serial = 1
+
+  # First clipboard set allocates old_src, second replaces it (retiring old_src).
+  s_old = "old-clip"
+  t.assert(wl_window_set_clipboard(&w, s_old.cstr, s_old.len), "set old clipboard")
+  old_src = w.data_source_id
+  s_new = "new-clip"
+  t.assert(wl_window_set_clipboard(&w, s_new.cstr, s_new.len), "set new clipboard")
+  new_src = w.data_source_id
+  t.assert(old_src != 0 and new_src != old_src, "distinct old and new source ids")
+  t.assert(wl_is_retired_data_source(&w, old_src), "old source id recorded as retired")
+
+  drain = StaticArray[U8, 512].zero()
+  _ = t_recv(sv[1], &drain[0], 512, 0x40)
+
+  # Compositor sends late send(old_src, fd1) followed by send(new_src, fd2).
+  p1 = StaticArray[I32, 2].zero()
+  p2 = StaticArray[I32, 2].zero()
+  t.assert_eq(wl_pipe(&p1[0]), 0, "pipe 1")
+  t.assert_eq(wl_pipe(&p2[0]), 0, "pipe 2")
+
+  m1 = wl_msg_init()
+  b1 = wl_msg_begin(&m1, old_src, 1)
+  wl_msg_str(&m1, "text/plain;charset=utf-8")
+  wl_msg_end(&m1, b1, 1)
+  t.assert(wl_send_msg(sv[1], &m1, p1[1]), "send late old_src.send")
+  _ = wl_close(p1[1])
+
+  m2 = wl_msg_init()
+  b2 = wl_msg_begin(&m2, new_src, 1)
+  wl_msg_str(&m2, "text/plain;charset=utf-8")
+  wl_msg_end(&m2, b2, 1)
+  t.assert(wl_send_msg(sv[1], &m2, p2[1]), "send active new_src.send")
+  _ = wl_close(p2[1])
+
+  t.assert(wl_pump_events(&w, 50), "pump handles late + active send")
+  t.assert(wl_pump_events(&w, 10), "pump drains second message if split")
+
+  buf1 = StaticArray[U8, 32].zero()
+  r1 = wl_read(p1[0], &buf1[0], 32)
+  _ = wl_close(p1[0])
+  t.assert_eq(r1, 0.to_isize, "late retired source fd closed with 0 bytes")
+
+  buf2 = StaticArray[U8, 32].zero()
+  r2 = wl_read(p2[0], &buf2[0], 32)
+  _ = wl_close(p2[0])
+  t.assert_eq(r2, 8.to_isize, "active source received exact 8 bytes without FIFO desync")
+  t.assert(wl_bytes_eq_cstr(&buf2[0], 8, "new-clip"), "active source got new-clip")
+
+  # MIME priority: text/plain (1) < UTF8_STRING (2) < text/plain;charset=utf-8 (3)
+  offer1: U32 = 901
+  opl = StaticArray[U8, 8].zero()
+  wl_put_u32(&opl[0], 0, offer1)
+  wl_handle_event(&w, w.data_device_id, 0, &opl[0], 4)
+  om1 = wl_msg_init()
+  ob1 = wl_msg_begin(&om1, offer1, 0)
+  wl_msg_str(&om1, "text/plain")
+  wl_msg_end(&om1, ob1, 0)
+  wl_handle_event(&w, offer1, 0, &om1.data[8], om1.len - 8)
+  wl_handle_event(&w, w.data_device_id, 5, &opl[0], 4)
+  t.assert_eq(w.sel_offer_mime, 1.to_u8, "text/plain priority 1")
+  t.assert(wl_bytes_eq_cstr(wl_mime_for_priority(w.sel_offer_mime), 10, "text/plain"), "mime for prio 1")
+
+  # Higher priority UTF8_STRING beats text/plain; text/plain;charset=utf-8 beats both.
+  offer2: U32 = 902
+  wl_put_u32(&opl[0], 0, offer2)
+  wl_handle_event(&w, w.data_device_id, 0, &opl[0], 4)
+  om2 = wl_msg_init()
+  ob2 = wl_msg_begin(&om2, offer2, 0)
+  wl_msg_str(&om2, "text/plain")
+  wl_msg_end(&om2, ob2, 0)
+  wl_handle_event(&w, offer2, 0, &om2.data[8], om2.len - 8)
+  om3 = wl_msg_init()
+  ob3 = wl_msg_begin(&om3, offer2, 0)
+  wl_msg_str(&om3, "UTF8_STRING")
+  wl_msg_end(&om3, ob3, 0)
+  wl_handle_event(&w, offer2, 0, &om3.data[8], om3.len - 8)
+  t.assert_eq(w.pending_offer_mime, 2.to_u8, "UTF8_STRING upgrades priority to 2")
+  om4 = wl_msg_init()
+  ob4 = wl_msg_begin(&om4, offer2, 0)
+  wl_msg_str(&om4, "text/plain;charset=utf-8")
+  wl_msg_end(&om4, ob4, 0)
+  wl_handle_event(&w, offer2, 0, &om4.data[8], om4.len - 8)
+  t.assert_eq(w.pending_offer_mime, 3.to_u8, "text/plain;charset=utf-8 upgrades priority to 3")
+  # Lower priority offer after highest must not downgrade
+  wl_handle_event(&w, offer2, 0, &om3.data[8], om3.len - 8)
+  t.assert_eq(w.pending_offer_mime, 3.to_u8, "lower priority does not downgrade")
+
+  # Empty selection: peer receives wl_data_offer.receive(text/plain, fd) and closes fd with 0 bytes.
+  # Must clear stale clipboard_len instead of returning stale "new-clip".
+  w.data_source_id = 0
+  w.sel_offer_id = offer1
+  w.sel_offer_mime = 1
+  w.sel_offer_has_utf8 = true
+  _ = t_recv(sv[1], &drain[0], 512, 0x40)
+
+  peer_th = thread.spawn(fn() -> Void do
+      rbuf = StaticArray[U8, 128].zero()
+      iov = Iovec.new(&rbuf[0], 128)
+      ctrl = StaticArray[U8, 64].zero()
+      rmsg = Msghdr.zero()
+      rmsg.msg_iov = &iov
+      rmsg.msg_iovlen = 1
+      rmsg.msg_control = &ctrl[0]
+      rmsg.msg_controllen = 64
+      pfd = Pollfd.new(sv[1], 1, 0)
+      if wl_poll(&pfd, 1, 200) > 0
+        _ = wl_recvmsg(sv[1], &rmsg, 0)
+        if rmsg.msg_controllen >= 20
+          rfd = bitcast[I32](wl_get_u32(&ctrl[0], 16))
+          if rfd >= 0
+            _ = wl_close(rfd)
+          end
+        end
+      end
+    end)
+
+  out_empty = StaticArray[U8, 32].zero()
+  got_empty = wl_window_get_clipboard(&w, &out_empty[0], 32)
+  t.assert(peer_th.join(), "empty clipboard peer joined")
+  t.assert_eq(got_empty, 0.to_usize, "empty selection returns 0 bytes (not stale clipboard)")
+  t.assert_eq(w.clipboard_len, 0.to_usize, "empty selection clears clipboard_len")
+
+  _ = wl_close(sv[1])
+  wl_window_close(&w)
+  t.assert_eq(next_unused_fd(), base_fd, "zero fd leak after retired source + empty clipboard test")
+end
+
+def test_events_surrogate_control_and_x11_latin1() -> Void
+  inp = win_input_empty()
+  # Reject UTF-16 surrogates
+  win_input_push_codepoint(&inp, 0xD800)
+  win_input_push_codepoint(&inp, 0xDBFF)
+  win_input_push_codepoint(&inp, 0xDC00)
+  win_input_push_codepoint(&inp, 0xDFFF)
+  t.assert_eq(inp.text_len, 0.to_usize, "surrogates rejected in push_codepoint")
+
+  # Reject control bytes anywhere in multi-byte push_utf8
+  bad1 = StaticArray[U8, 2].zero()
+  bad1[0] = 65
+  bad1[1] = 7
+  win_input_push_utf8(&inp, &bad1[0], 2)
+  bad2 = StaticArray[U8, 2].zero()
+  bad2[0] = 65
+  bad2[1] = 127
+  win_input_push_utf8(&inp, &bad2[0], 2)
+  t.assert_eq(inp.text_len, 0.to_usize, "control bytes at index > 0 rejected in push_utf8")
+
+  # X11 Latin-1 bytes >= 0x80 convert to UTF-8 via win_input_push_codepoint
+  lat = StaticArray[U8, 2].zero()
+  lat[0] = 65     # 'A'
+  lat[1] = 0xE9   # Latin-1 'é' -> C3 A9
+  x11_push_lookup_bytes(&inp, &lat[0], 2)
+  t.assert_eq(inp.text_len, 3.to_usize, "x11 latin-1 converted to UTF-8")
+  t.assert_eq(inp.text_utf8[0], 65.to_u8, "x11 ascii A")
+  t.assert_eq(inp.text_utf8[1], 0xC3.to_u8, "x11 latin-1 e-acute lead")
+  t.assert_eq(inp.text_utf8[2], 0xA9.to_u8, "x11 latin-1 e-acute cont")
+end
+
+g_mock_open_ok: I32 = 1
+g_mock_lock_fail: Bool = false
+g_mock_set_fail: Bool = false
+g_mock_free_count: I32 = 0
+g_mock_alloc_buf: StaticArray[U8, 128] = StaticArray[U8, 128].zero()
+g_mock_userdata_w: Ptr[Win32Window]? = nil
+
+@[nogc]
+def mock_open_cb(hwnd: Ptr[U8]?) -> I32
+  _ = hwnd
+  g_mock_open_ok
+end
+
+@[nogc]
+def mock_close_cb() -> I32
+  1
+end
+
+@[nogc]
+def mock_empty_cb() -> I32
+  1
+end
+
+@[nogc]
+def mock_galloc(flags: U32, bytes: Usize) -> Ptr[U8]?
+  _ = flags
+  _ = bytes
+  &g_mock_alloc_buf[0]
+end
+
+@[nogc]
+def mock_glock(hmem: Ptr[U8]) -> Ptr[U8]?
+  if g_mock_lock_fail
+    return nil
+  end
+  hmem
+end
+
+@[nogc]
+def mock_gunlock(hmem: Ptr[U8]) -> I32
+  _ = hmem
+  1
+end
+
+@[nogc]
+def mock_gfree(hmem: Ptr[U8]) -> Ptr[U8]?
+  _ = hmem
+  g_mock_free_count = g_mock_free_count + 1
+  nil
+end
+
+@[nogc]
+def mock_set_cb(fmt: U32, hmem: Ptr[U8]?) -> Ptr[U8]?
+  if g_mock_set_fail or fmt != 13.to_u32
+    return nil
+  end
+  hmem
+end
+
+@[nogc]
+def mock_get_wlp(hwnd: Ptr[U8], idx: I32) -> I64
+  _ = hwnd
+  ud = g_mock_userdata_w
+  if idx == -21 and ud != nil
+    w: Ptr[Win32Window] = ud
+    return bitcast[I64](w)
+  end
+  0
+end
+
+def test_win32_utf16_clipboard_and_gwlp_userdata() -> Void
+  # UTF-8 <-> UTF-16LE round-trip including 2-byte, 3-byte, and 4-byte surrogate pair
+  src = StaticArray[U8, 16].zero()
+  # "A" + "é" (C3 A9) + "€" (E2 82 AC) + U+1F600 (F0 9F 98 80) = 10 bytes
+  src[0] = 65
+  src[1] = 0xC3
+  src[2] = 0xA9
+  src[3] = 0xE2
+  src[4] = 0x82
+  src[5] = 0xAC
+  src[6] = 0xF0
+  src[7] = 0x9F
+  src[8] = 0x98
+  src[9] = 0x80
+
+  u16 = StaticArray[U16, 16].zero()
+  u16_len = win32_utf8_to_utf16(&src[0], 10, &u16[0], 15)
+  u16[u16_len] = 0
+  t.assert_eq(u16_len, 5.to_usize, "UTF-16 unit count (1+1+1+2)")
+  t.assert_eq(u16[0], 0x0041.to_u16, "UTF-16 'A'")
+  t.assert_eq(u16[1], 0x00E9.to_u16, "UTF-16 e-acute")
+  t.assert_eq(u16[2], 0x20AC.to_u16, "UTF-16 euro")
+  t.assert_eq(u16[3], 0xD83D.to_u16, "UTF-16 high surrogate")
+  t.assert_eq(u16[4], 0xDE00.to_u16, "UTF-16 low surrogate")
+
+  back = StaticArray[U8, 16].zero()
+  back_len = win32_utf16_to_utf8(&u16[0], &back[0], 16)
+  t.assert_eq(back_len, 10.to_usize, "UTF-16 -> UTF-8 round-trip length")
+  i: Usize = 0
+  while i < 10
+    t.assert_eq(back[i], src[i], "UTF-8 round-trip byte matches")
+    i += 1
+  end
+
+  # Verify GlobalFree called on GlobalLock failure and SetClipboardData failure
+  w = win32_window_empty()
+  w.connected = true
+  w.hwnd = &g_mock_alloc_buf[0]
+  w.fn_open_clipboard = bitcast[Ptr[Void]](&mock_open_cb)
+  w.fn_close_clipboard = bitcast[Ptr[Void]](&mock_close_cb)
+  w.fn_empty_clipboard = bitcast[Ptr[Void]](&mock_empty_cb)
+  w.fn_global_alloc = bitcast[Ptr[Void]](&mock_galloc)
+  w.fn_global_lock = bitcast[Ptr[Void]](&mock_glock)
+  w.fn_global_unlock = bitcast[Ptr[Void]](&mock_gunlock)
+  w.fn_global_free = bitcast[Ptr[Void]](&mock_gfree)
+  w.fn_set_clipboard_data = bitcast[Ptr[Void]](&mock_set_cb)
+
+  g_mock_free_count = 0
+  g_mock_lock_fail = true
+  g_mock_set_fail = false
+  s = "hi"
+  _ = win32_window_set_clipboard(&w, s.cstr, s.len)
+  t.assert_eq(g_mock_free_count, 1, "GlobalFree called when GlobalLock fails")
+
+  g_mock_lock_fail = false
+  g_mock_set_fail = true
+  _ = win32_window_set_clipboard(&w, s.cstr, s.len)
+  t.assert_eq(g_mock_free_count, 2, "GlobalFree called when SetClipboardData fails")
+
+  # Verify GWLP_USERDATA routes win32_wnd_proc to the window stored on hwnd instead of g_win32_active
+  w1 = win32_window_empty()
+  w2 = win32_window_empty()
+  g_mock_userdata_w = &w2
+  win32_set_wnd_proc_hooks(&w1, bitcast[Ptr[Void]](&mock_get_wlp), nil)
+  _ = win32_wnd_proc(&g_mock_alloc_buf[0], 0x0010, 0, 0) # WM_CLOSE
+  win32_set_wnd_proc_hooks(nil, nil, nil)
+  g_mock_userdata_w = nil
+  t.assert(w2.closed, "GWLP_USERDATA routed WM_CLOSE to w2")
+  t.assert(!w1.closed, "g_win32_active w1 was not closed")
 end

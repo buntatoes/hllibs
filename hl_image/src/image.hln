@@ -227,6 +227,109 @@ class Image
     Result[Image, String].ok(dst)
   end
 
+  def resize_bicubic(new_w: U32, new_h: U32) -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    dst = create_image(new_w, new_h)?
+    src_px = @pixels
+    dst_px = dst.pixels
+    resize_bicubic_rows(src_px.as_slice.ptr, @width, @height, dst_px.as_slice.ptr, new_w, new_h, 0, new_h.to_usize)
+    Result[Image, String].ok(dst)
+  end
+
+  def resize_bicubic_parallel(new_w: U32, new_h: U32, threads: Usize = 0) -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    dst = create_image(new_w, new_h)?
+    src_px = @pixels
+    dst_px = dst.pixels
+    src_ptr = src_px.as_slice.ptr
+    dst_ptr = dst_px.as_slice.ptr
+    sw = @width
+    sh = @height
+    image_dispatch_rows(new_h, new_w, threads, fn(rs: Usize, re: Usize) -> Void do
+        resize_bicubic_rows(src_ptr, sw, sh, dst_ptr, new_w, new_h, rs, re)
+      end)
+    Result[Image, String].ok(dst)
+  end
+
+  def premultiply_alpha() -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    dst = create_image(@width, @height)?
+    npx = @width.to_usize * @height.to_usize
+    i: Usize = 0
+    while i < npx
+      off = i * 4
+      a = @pixels[off + 3].to_u32
+      if a == 255
+        dst.pixels[off] = @pixels[off]
+        dst.pixels[off + 1] = @pixels[off + 1]
+        dst.pixels[off + 2] = @pixels[off + 2]
+        dst.pixels[off + 3] = 255
+      elsif a == 0
+        dst.pixels[off] = 0
+        dst.pixels[off + 1] = 0
+        dst.pixels[off + 2] = 0
+        dst.pixels[off + 3] = 0
+      else
+        dst.pixels[off] = ((@pixels[off].to_u32 * a + 127) / 255).to_u8
+        dst.pixels[off + 1] = ((@pixels[off + 1].to_u32 * a + 127) / 255).to_u8
+        dst.pixels[off + 2] = ((@pixels[off + 2].to_u32 * a + 127) / 255).to_u8
+        dst.pixels[off + 3] = a.to_u8
+      end
+      i += 1
+    end
+    Result[Image, String].ok(dst)
+  end
+
+  def unpremultiply_alpha() -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    dst = create_image(@width, @height)?
+    npx = @width.to_usize * @height.to_usize
+    i: Usize = 0
+    while i < npx
+      off = i * 4
+      a = @pixels[off + 3].to_u32
+      if a == 0
+        dst.pixels[off] = 0
+        dst.pixels[off + 1] = 0
+        dst.pixels[off + 2] = 0
+        dst.pixels[off + 3] = 0
+      elsif a == 255
+        dst.pixels[off] = @pixels[off]
+        dst.pixels[off + 1] = @pixels[off + 1]
+        dst.pixels[off + 2] = @pixels[off + 2]
+        dst.pixels[off + 3] = 255
+      else
+        half = a / 2
+        r = (@pixels[off].to_u32 * 255 + half) / a
+        g = (@pixels[off + 1].to_u32 * 255 + half) / a
+        b = (@pixels[off + 2].to_u32 * 255 + half) / a
+        if r > 255
+          r = 255
+        end
+        if g > 255
+          g = 255
+        end
+        if b > 255
+          b = 255
+        end
+        dst.pixels[off] = r.to_u8
+        dst.pixels[off + 1] = g.to_u8
+        dst.pixels[off + 2] = b.to_u8
+        dst.pixels[off + 3] = a.to_u8
+      end
+      i += 1
+    end
+    Result[Image, String].ok(dst)
+  end
+
   def box_blur(radius: U32) -> Result[Image, String]
     if !self.is_valid()
       return Result[Image, String].err("invalid source image")
@@ -698,6 +801,111 @@ def resize_bilinear_rows(
       dst[doff + 1] = clamp_u8_f64(gf)
       dst[doff + 2] = clamp_u8_f64(bf)
       dst[doff + 3] = clamp_u8_f64(af)
+      dx += 1
+    end
+    dy += 1
+  end
+end
+
+@[nogc]
+def catmull_rom_weight(x: F64) -> F64
+  t = x.fabs()
+  if t < 1.0
+    return (1.5 * t - 2.5) * t * t + 1.0
+  end
+  if t < 2.0
+    return ((-0.5 * t + 2.5) * t - 4.0) * t + 2.0
+  end
+  0.0
+end
+
+@[nogc]
+def resize_bicubic_rows(
+    src: Ptr[U8],
+    sw: U32,
+    sh: U32,
+    dst: Ptr[U8],
+    dw: U32,
+    dh: U32,
+    y_start: Usize,
+    y_end: Usize
+  ) -> Void
+  sw_f = sw.to_f64
+  sh_f = sh.to_f64
+  dw_f = dw.to_f64
+  dh_f = dh.to_f64
+  max_x = (sw - 1).to_i64
+  max_y = (sh - 1).to_i64
+  sw_u = sw.to_usize
+  dw_u = dw.to_usize
+
+  dy = y_start
+  while dy < y_end
+    sy_f = 0.0
+    if dh > 1
+      sy_f = (dy.to_f64 + 0.5) * (sh_f / dh_f) - 0.5
+    end
+    y0 = sy_f.floor().to_i64
+    fy = sy_f - y0.to_f64
+    wy = StaticArray[F64, 4].zero()
+    wy[0] = catmull_rom_weight(fy + 1.0)
+    wy[1] = catmull_rom_weight(fy)
+    wy[2] = catmull_rom_weight(fy - 1.0)
+    wy[3] = catmull_rom_weight(fy - 2.0)
+
+    ys = StaticArray[Usize, 4].zero()
+    ys[0] = clamp_i64(y0 - 1, 0, max_y).to_usize * sw_u
+    ys[1] = clamp_i64(y0, 0, max_y).to_usize * sw_u
+    ys[2] = clamp_i64(y0 + 1, 0, max_y).to_usize * sw_u
+    ys[3] = clamp_i64(y0 + 2, 0, max_y).to_usize * sw_u
+
+    dst_row = dy * dw_u
+    dx: U32 = 0
+    while dx < dw
+      sx_f = 0.0
+      if dw > 1
+        sx_f = (dx.to_f64 + 0.5) * (sw_f / dw_f) - 0.5
+      end
+      x0 = sx_f.floor().to_i64
+      fx = sx_f - x0.to_f64
+      wx = StaticArray[F64, 4].zero()
+      wx[0] = catmull_rom_weight(fx + 1.0)
+      wx[1] = catmull_rom_weight(fx)
+      wx[2] = catmull_rom_weight(fx - 1.0)
+      wx[3] = catmull_rom_weight(fx - 2.0)
+
+      xs = StaticArray[Usize, 4].zero()
+      xs[0] = clamp_i64(x0 - 1, 0, max_x).to_usize
+      xs[1] = clamp_i64(x0, 0, max_x).to_usize
+      xs[2] = clamp_i64(x0 + 1, 0, max_x).to_usize
+      xs[3] = clamp_i64(x0 + 2, 0, max_x).to_usize
+
+      ar: F64 = 0.0
+      ag: F64 = 0.0
+      ab: F64 = 0.0
+      aa: F64 = 0.0
+      ky: Usize = 0
+      while ky < 4
+        wky = wy[ky]
+        row_base = ys[ky]
+        kx: Usize = 0
+        while kx < 4
+          w = wky * wx[kx]
+          off = (row_base + xs[kx]) * 4
+          ar += src[off].to_f64 * w
+          ag += src[off + 1].to_f64 * w
+          ab += src[off + 2].to_f64 * w
+          aa += src[off + 3].to_f64 * w
+          kx += 1
+        end
+        ky += 1
+      end
+
+      doff = (dst_row + dx.to_usize) * 4
+      dst[doff] = clamp_u8_f64(ar)
+      dst[doff + 1] = clamp_u8_f64(ag)
+      dst[doff + 2] = clamp_u8_f64(ab)
+      dst[doff + 3] = clamp_u8_f64(aa)
       dx += 1
     end
     dy += 1

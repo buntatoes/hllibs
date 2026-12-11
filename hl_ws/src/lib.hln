@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 buntatoes
 #
-# RFC 6455 WebSocket library: @[nogc] frame pack/unpack and XOR masking,
-# SHA-1 + Base64 key derivation, HTTP/1.1 Upgrade handshake, subprotocol
-# negotiation, UTF-8 / close-code validation, and WsConn over TcpStream or TlsStream (wss://).
+# RFC 6455 / RFC 7692 WebSocket library: @[nogc] frame pack/unpack and XOR masking,
+# SHA-1 + Base64 key derivation, HTTP/1.1 Upgrade handshake, subprotocol and
+# permessage-deflate negotiation, streaming fragments, heartbeat keepalive,
+# UTF-8 / close-code validation, and WsConn over TcpStream or TlsStream (wss://).
 
 import "std/result"
 import "std/binary" as binary
@@ -12,10 +13,14 @@ import "std/map" as map
 import "std/net" as net
 import "std/tls" as tls
 import "std/rand" as rand
+import "std/time" as time
+import "std/compress/flate" as flate
 import "std/hash/sha1" as sha1
 
 const ws_guid: String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 const ws_default_max_frame: Usize = 16777216
+const ws_deflate_ext: String = "permessage-deflate; client_no_context_takeover; server_no_context_takeover"
+const ws_rsv1: U8 = 4
 
 @[repr(U8)]
 enum WsOpcode
@@ -315,14 +320,21 @@ def header_size_for(payload_len: U64, masked: Bool) -> Usize
 end
 
 @[nogc]
-def pack_frame_header(
+def pack_frame_header_rsv(
   fin: Bool,
+  rsv: U8,
   opcode: WsOpcode,
   masked: Bool,
   mask_key: StaticArray[U8, 4],
   payload_len: U64,
   out: Slice[U8]
 ) -> I64
+  if rsv > 7
+    return -2
+  end
+  if rsv != 0 and (is_control_opcode(opcode) or opcode == WsOpcode.cont)
+    return -2
+  end
   if is_control_opcode(opcode) and (!fin or payload_len > 125)
     return -2
   end
@@ -337,7 +349,7 @@ def pack_frame_header(
     return -1
   end
 
-  b0: U8 = opcode.to_u8 & 0x0F
+  b0: U8 = (opcode.to_u8 & 0x0F) | ((rsv & 0x07) << 4)
   if fin
     b0 = b0 | 0x80
   end
@@ -371,21 +383,42 @@ def pack_frame_header(
 end
 
 @[nogc]
-def unpack_frame_header(buf: Slice[U8], out: Ptr[WsFrameHeader]) -> I64
+def pack_frame_header(
+  fin: Bool,
+  opcode: WsOpcode,
+  masked: Bool,
+  mask_key: StaticArray[U8, 4],
+  payload_len: U64,
+  out: Slice[U8]
+) -> I64
+  pack_frame_header_rsv(fin, 0, opcode, masked, mask_key, payload_len, out)
+end
+
+@[nogc]
+def unpack_frame_header_ext(buf: Slice[U8], out: Ptr[WsFrameHeader], allow_rsv1: Bool) -> I64
   if buf.len < 2
     return 0
   end
   b0 = buf[0]
   b1 = buf[1]
   rsv = (b0 >> 4) & 0x07
-  if rsv != 0
-    return -1
+  if allow_rsv1
+    if (rsv & 0x03) != 0
+      return -1
+    end
+  else
+    if rsv != 0
+      return -1
+    end
   end
   op_raw = b0 & 0x0F
   if !is_valid_ws_opcode(op_raw)
     return -2
   end
   op = WsOpcode.from_raw(op_raw)
+  if rsv != 0 and (is_control_opcode(op) or op == WsOpcode.cont)
+    return -1
+  end
   fin = (b0 & 0x80) != 0
   masked = (b1 & 0x80) != 0
   len7 = b1 & 0x7F
@@ -440,6 +473,11 @@ def unpack_frame_header(buf: Slice[U8], out: Ptr[WsFrameHeader]) -> I64
 end
 
 @[nogc]
+def unpack_frame_header(buf: Slice[U8], out: Ptr[WsFrameHeader]) -> I64
+  unpack_frame_header_ext(buf, out, false)
+end
+
+@[nogc]
 def apply_mask(data: Slice[U8], mask_key: StaticArray[U8, 4], start_offset: Usize = 0) -> Void
   i: Usize = 0
   while i < data.len
@@ -453,8 +491,13 @@ class WsFrame
   opcode: WsOpcode
   masked: Bool
   payload: Array[U8]
+  rsv: U8
 
-  def initialize(@fin: Bool, @opcode: WsOpcode, @masked: Bool, @payload: Array[U8])
+  def initialize(@fin: Bool, @opcode: WsOpcode, @masked: Bool, @payload: Array[U8], @rsv: U8 = 0)
+  end
+
+  def is_compressed() -> Bool
+    (@rsv & ws_rsv1) != 0
   end
 
   def as_text() -> String
@@ -476,15 +519,51 @@ class WsFrame
   end
 end
 
-def encode_frame(
+def deflate_compress_message(data: Slice[U8]) -> Array[U8]
+  raw = flate.compress_fixed(data)
+  if raw.len > 0
+    # Clear BFINAL (bit 0 of byte 0) for RFC 7692 Section 7.2.1 sync-flush framing.
+    raw[0] = raw[0] & 0xFE
+    limit = data.len + 1
+    if limit < 64
+      limit = 64
+    end
+    if deflate_decompress_message(raw.as_slice, limit).is_err
+      raw.push(0x00.to_u8)
+    end
+  end
+  raw
+end
+
+def deflate_decompress_message(data: Slice[U8], max_bytes: Usize = ws_default_max_frame) -> Result[Array[U8], String]
+  # RFC 7692 Section 7.2.2: append 0x00 0x00 0xFF 0xFF sync-flush tail,
+  # plus empty BFINAL=1 fixed block (0x03 0x00) so raw DEFLATE terminates cleanly
+  # for BFINAL=0 peer streams while BFINAL=1 streams stop before the trailer.
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < data.len
+    buf.push(data[i])
+    i += 1
+  end
+  buf.push(0x00.to_u8)
+  buf.push(0x00.to_u8)
+  buf.push(0xFF.to_u8)
+  buf.push(0xFF.to_u8)
+  buf.push(0x03.to_u8)
+  buf.push(0x00.to_u8)
+  flate.decompress_slice(buf.as_slice, max_bytes)
+end
+
+def encode_frame_rsv(
   fin: Bool,
+  rsv: U8,
   opcode: WsOpcode,
   payload: Slice[U8],
   masked: Bool,
   mask_key: StaticArray[U8, 4]
 ) -> Result[Array[U8], String]
   hdr = StaticArray[U8, 14].zero()
-  hlen = pack_frame_header(fin, opcode, masked, mask_key, payload.len.to_u64, hdr.as_slice)
+  hlen = pack_frame_header_rsv(fin, rsv, opcode, masked, mask_key, payload.len.to_u64, hdr.as_slice)
   if hlen < 0
     return Result[Array[U8], String].err("invalid WebSocket frame parameters")
   end
@@ -510,9 +589,19 @@ def encode_frame(
   Result[Array[U8], String].ok(out)
 end
 
-def decode_frame(buf: Slice[U8]) -> Result[WsFrame, String]
+def encode_frame(
+  fin: Bool,
+  opcode: WsOpcode,
+  payload: Slice[U8],
+  masked: Bool,
+  mask_key: StaticArray[U8, 4]
+) -> Result[Array[U8], String]
+  encode_frame_rsv(fin, 0, opcode, payload, masked, mask_key)
+end
+
+def decode_frame_ext(buf: Slice[U8], allow_rsv1: Bool) -> Result[WsFrame, String]
   hdr = WsFrameHeader.zero()
-  hlen = unpack_frame_header(buf, &hdr)
+  hlen = unpack_frame_header_ext(buf, &hdr, allow_rsv1)
   if hlen == 0
     return Result[WsFrame, String].err("truncated WebSocket frame header")
   end
@@ -538,7 +627,11 @@ def decode_frame(buf: Slice[U8]) -> Result[WsFrame, String]
       i += 1
     end
   end
-  Result[WsFrame, String].ok(WsFrame.new(hdr.fin, hdr.opcode, hdr.masked, payload))
+  Result[WsFrame, String].ok(WsFrame.new(hdr.fin, hdr.opcode, hdr.masked, payload, hdr.rsv))
+end
+
+def decode_frame(buf: Slice[U8]) -> Result[WsFrame, String]
+  decode_frame_ext(buf, false)
 end
 
 class WsHandshakeRequest
@@ -547,15 +640,46 @@ class WsHandshakeRequest
   sec_key: String
   protocol: String
   headers: StrMap
+  extensions: String
 
   def initialize(
     @path: String,
     @host: String,
     @sec_key: String,
     @protocol: String,
-    @headers: StrMap
+    @headers: StrMap,
+    @extensions: String = ""
   )
   end
+end
+
+def offer_has_permessage_deflate(ext_header: String) -> Bool
+  if ext_header.len == 0
+    return false
+  end
+  offers = str.split(ext_header, ',')
+  i: Usize = 0
+  while i < offers.len
+    item = str.trim(offers[i])
+    if item.len > 0
+      params = str.split(item, ';')
+      if params.len > 0
+        ext_name = str.to_lower(str.trim(params[0]))
+        if ext_name == "permessage-deflate"
+          return true
+        end
+      end
+    end
+    i += 1
+  end
+  false
+end
+
+def negotiate_deflate_extension(offered_header: String) -> String
+  if offer_has_permessage_deflate(offered_header)
+    return ws_deflate_ext
+  end
+  ""
 end
 
 def header_has_token_ci(val: String, target_low: String) -> Bool
@@ -588,9 +712,10 @@ def format_upgrade_request_with(
   path: String,
   client_key: String,
   protocol: String = "",
-  extra_headers: String = ""
+  extra_headers: String = "",
+  enable_deflate: Bool = false
 ) -> Result[String, String]
-  if has_crlf_or_nul(host_header) or has_crlf_or_nul(path) or has_crlf_or_nul(protocol)
+  if has_crlf_or_nul(host_header) or has_crlf_or_nul(path) or has_crlf_or_nul(client_key) or has_crlf_or_nul(protocol)
     return Result[String, String].err("invalid control character in WebSocket upgrade request parameter")
   end
   target = path
@@ -601,12 +726,18 @@ def format_upgrade_request_with(
   if protocol.len > 0
     req = req + "Sec-WebSocket-Protocol: #{protocol}\r\n"
   end
+  if enable_deflate
+    req = req + "Sec-WebSocket-Extensions: #{ws_deflate_ext}\r\n"
+  end
   if extra_headers.len > 0
     lines = str.split(extra_headers, '\n')
     li: Usize = 0
     while li < lines.len
       hl = str.trim(lines[li])
       if hl.len > 0
+        if has_crlf_or_nul(hl)
+          return Result[String, String].err("invalid control character in extra header line")
+        end
         cpos = str.index_of(hl, ":")
         if cpos == nil or cpos == 0
           return Result[String, String].err("malformed extra header line: '#{hl}'")
@@ -658,10 +789,13 @@ def negotiate_protocol(offered_csv: String, supported: Array[String]) -> String
   ""
 end
 
-def format_upgrade_response(accept_key: String, protocol: String = "") -> String
+def format_upgrade_response(accept_key: String, protocol: String = "", extensions: String = "") -> String
   resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: #{accept_key}\r\n"
   if protocol.len > 0
     resp = resp + "Sec-WebSocket-Protocol: #{protocol}\r\n"
+  end
+  if extensions.len > 0
+    resp = resp + "Sec-WebSocket-Extensions: #{extensions}\r\n"
   end
   resp + "\r\n"
 end
@@ -723,18 +857,25 @@ def parse_upgrade_request(raw_http: String) -> Result[WsHandshakeRequest, String
 
   host = hdrs.get("host") ?? ""
   proto = hdrs.get("sec-websocket-protocol") ?? ""
-  Result[WsHandshakeRequest, String].ok(WsHandshakeRequest.new(target, host, skey, proto, hdrs))
+  ext = hdrs.get("sec-websocket-extensions") ?? ""
+  Result[WsHandshakeRequest, String].ok(WsHandshakeRequest.new(target, host, skey, proto, hdrs, ext))
 end
 
-def parse_upgrade_response_inner(
+struct WsUpgradeResponse
+  protocol: String
+  deflate_enabled: Bool
+end
+
+def parse_upgrade_response_details(
   raw_http: String,
   expected_client_key: String,
   requested_protocol: String,
-  enforce_protocol: Bool
-) -> Result[String, String]
+  enforce_protocol: Bool,
+  offered_deflate: Bool
+) -> Result[WsUpgradeResponse, String]
   lines = str.split(raw_http, '\n')
   if lines.len == 0
-    return Result[String, String].err("empty WebSocket upgrade response")
+    return Result[WsUpgradeResponse, String].err("empty WebSocket upgrade response")
   end
   status_line = str.trim(lines[0])
   valid_101 = false
@@ -744,7 +885,7 @@ def parse_upgrade_response_inner(
     end
   end
   if !valid_101
-    return Result[String, String].err("expected HTTP 101 Switching Protocols, got '#{status_line}'")
+    return Result[WsUpgradeResponse, String].err("expected HTTP 101 Switching Protocols, got '#{status_line}'")
   end
 
   hdrs = StrMap.new()
@@ -765,22 +906,22 @@ def parse_upgrade_response_inner(
 
   upg = hdrs.get("upgrade") ?? ""
   if str.to_lower(str.trim(upg)) != "websocket"
-    return Result[String, String].err("invalid Upgrade response header")
+    return Result[WsUpgradeResponse, String].err("invalid Upgrade response header")
   end
   conn = hdrs.get("connection") ?? ""
   if !header_has_token_ci(conn, "upgrade")
-    return Result[String, String].err("invalid Connection response header")
+    return Result[WsUpgradeResponse, String].err("invalid Connection response header")
   end
   got_accept = str.trim(hdrs.get("sec-websocket-accept") ?? "")
   want_accept = compute_accept_key(expected_client_key)
   if got_accept != want_accept
-    return Result[String, String].err("Sec-WebSocket-Accept mismatch")
+    return Result[WsUpgradeResponse, String].err("Sec-WebSocket-Accept mismatch")
   end
 
   srv_proto = str.trim(hdrs.get("sec-websocket-protocol") ?? "")
   if enforce_protocol and srv_proto.len > 0
     if requested_protocol.len == 0
-      return Result[String, String].err("server sent unsolicited Sec-WebSocket-Protocol '#{srv_proto}'")
+      return Result[WsUpgradeResponse, String].err("server sent unsolicited Sec-WebSocket-Protocol '#{srv_proto}'")
     end
     req_parts = str.split(requested_protocol, ',')
     matched = false
@@ -793,10 +934,60 @@ def parse_upgrade_response_inner(
       pi += 1
     end
     if !matched
-      return Result[String, String].err("server selected unoffered Sec-WebSocket-Protocol '#{srv_proto}'")
+      return Result[WsUpgradeResponse, String].err("server selected unoffered Sec-WebSocket-Protocol '#{srv_proto}'")
     end
   end
-  Result[String, String].ok(srv_proto)
+
+  srv_ext = str.trim(hdrs.get("sec-websocket-extensions") ?? "")
+  deflate_on = false
+  if srv_ext.len > 0
+    if !offered_deflate
+      return Result[WsUpgradeResponse, String].err("server sent unsolicited Sec-WebSocket-Extensions header")
+    end
+    ext_items = str.split(srv_ext, ',')
+    saw_deflate = false
+    has_server_no_ctx = false
+    ei: Usize = 0
+    while ei < ext_items.len
+      item = str.trim(ext_items[ei])
+      if item.len > 0
+        params = str.split(item, ';')
+        ext_name = str.to_lower(str.trim(params[0]))
+        if ext_name != "permessage-deflate"
+          return Result[WsUpgradeResponse, String].err("server sent unsolicited WebSocket extension '#{ext_name}'")
+        end
+        saw_deflate = true
+        pi: Usize = 1
+        while pi < params.len
+          p_tok = str.to_lower(str.trim(params[pi]))
+          if p_tok == "server_no_context_takeover"
+            has_server_no_ctx = true
+          end
+          pi += 1
+        end
+      end
+      ei += 1
+    end
+    if !saw_deflate
+      return Result[WsUpgradeResponse, String].err("server sent invalid Sec-WebSocket-Extensions header")
+    end
+    if !has_server_no_ctx
+      return Result[WsUpgradeResponse, String].err("permessage-deflate response missing required server_no_context_takeover")
+    end
+    deflate_on = true
+  end
+
+  Result[WsUpgradeResponse, String].ok(WsUpgradeResponse.new(srv_proto, deflate_on))
+end
+
+def parse_upgrade_response_inner(
+  raw_http: String,
+  expected_client_key: String,
+  requested_protocol: String,
+  enforce_protocol: Bool
+) -> Result[String, String]
+  det = parse_upgrade_response_details(raw_http, expected_client_key, requested_protocol, enforce_protocol, false)?
+  Result[String, String].ok(det.protocol)
 end
 
 def parse_upgrade_response_proto(
@@ -948,6 +1139,15 @@ def parse_ws_url(raw: String) -> Result[WsUrl, String]
   Result[WsUrl, String].ok(WsUrl.new(host, port, path, query, use_tls))
 end
 
+struct HeartbeatConfig
+  interval_ms: I64
+  timeout_ms: I64
+end
+
+def default_heartbeat_config() -> HeartbeatConfig
+  HeartbeatConfig.new(30000, 10000)
+end
+
 class WsConn
   stream: TcpStream?
   tls_stream: tls.TlsStream?
@@ -956,24 +1156,44 @@ class WsConn
   close_sent: Bool
   close_received: Bool
   protocol: String
+  deflate_enabled: Bool
+  tx_in_fragment: Bool
   rx_buf: Array[U8]
   rx_pos: Usize
   max_frame_size: Usize
+  max_message_size: Usize
+  heartbeat: HeartbeatConfig
+  last_ping_ms: I64
+  last_pong_ms: I64
+  awaiting_pong: Bool
+  last_pong_payload: Array[U8]
+  pending_frames: Array[WsFrame]
+  pending_head: Usize
 
   def initialize(
     stream: TcpStream,
     @is_client: Bool,
     initial_rx: Slice[U8],
-    @protocol: String = ""
+    @protocol: String = "",
+    @deflate_enabled: Bool = false
   )
     @stream = stream
     @tls_stream = nil
     @closed = false
     @close_sent = false
     @close_received = false
+    @tx_in_fragment = false
     @rx_buf = Array[U8].new()
     @rx_pos = 0
     @max_frame_size = ws_default_max_frame
+    @max_message_size = ws_default_max_frame
+    @heartbeat = HeartbeatConfig.new(0, 0)
+    @last_ping_ms = 0
+    @last_pong_ms = time.monotonic_ms()
+    @awaiting_pong = false
+    @last_pong_payload = Array[U8].new()
+    @pending_frames = Array[WsFrame].new()
+    @pending_head = 0
     i: Usize = 0
     while i < initial_rx.len
       @rx_buf.push(initial_rx[i])
@@ -989,8 +1209,73 @@ class WsConn
     @protocol
   end
 
+  def is_deflate_enabled() -> Bool
+    @deflate_enabled
+  end
+
+  def set_deflate_enabled(enabled: Bool) -> Void
+    @deflate_enabled = enabled
+  end
+
   def set_max_frame_size(limit: Usize) -> Void
     @max_frame_size = limit
+  end
+
+  def set_max_message_size(limit: Usize) -> Void
+    @max_message_size = limit
+  end
+
+  def get_max_message_size() -> Usize
+    @max_message_size
+  end
+
+  def set_heartbeat(cfg: HeartbeatConfig) -> Void
+    @heartbeat = cfg
+  end
+
+  def last_pong_time_ms() -> I64
+    @last_pong_ms
+  end
+
+  def record_pong(payload: Array[U8]) -> Void
+    @last_pong_ms = time.monotonic_ms()
+    @awaiting_pong = false
+    @last_pong_payload = payload
+  end
+
+  def check_alive(now_ms: I64 = -1) -> Bool
+    if @closed
+      return false
+    end
+    if @heartbeat.timeout_ms <= 0
+      return true
+    end
+    now = now_ms
+    if now < 0
+      now = time.monotonic_ms()
+    end
+    if @awaiting_pong and @last_ping_ms > 0
+      return (now - @last_ping_ms) <= @heartbeat.timeout_ms
+    end
+    if @heartbeat.interval_ms > 0
+      return (now - @last_pong_ms) <= (@heartbeat.interval_ms + @heartbeat.timeout_ms)
+    end
+    (now - @last_pong_ms) <= @heartbeat.timeout_ms
+  end
+
+  def needs_ping(now_ms: I64 = -1) -> Bool
+    if @closed or @heartbeat.interval_ms <= 0
+      return false
+    end
+    now = now_ms
+    if now < 0
+      now = time.monotonic_ms()
+    end
+    ref_ms = @last_pong_ms
+    if @last_ping_ms > ref_ms
+      ref_ms = @last_ping_ms
+    end
+    (now - ref_ms) >= @heartbeat.interval_ms
   end
 
   def set_timeout_ms(timeout_ms: I64) -> Bool
@@ -1097,7 +1382,7 @@ class WsConn
     Result[Bool, String].ok(true)
   end
 
-  def recv_raw_frame() -> Result[WsFrame, String]
+  priv def recv_wire_frame_limited(max_bytes: Usize) -> Result[WsFrame, String]
     if @closed
       return Result[WsFrame, String].err("WebSocket connection is closed")
     end
@@ -1106,7 +1391,7 @@ class WsConn
     hlen: I64 = 0
     while true
       avail = @rx_buf.as_slice.slice(@rx_pos, @rx_buf.len)
-      hlen = unpack_frame_header(avail, &hdr)
+      hlen = unpack_frame_header_ext(avail, &hdr, @deflate_enabled)
       if hlen > 0
         break
       end
@@ -1122,7 +1407,11 @@ class WsConn
     if !@is_client and !hdr.masked
       return Result[WsFrame, String].err("RFC 6455 violation: client sent unmasked frame")
     end
-    if hdr.payload_len > @max_frame_size.to_u64
+    eff_limit = @max_frame_size
+    if max_bytes < eff_limit
+      eff_limit = max_bytes
+    end
+    if hdr.payload_len > eff_limit.to_u64
       return Result[WsFrame, String].err("WebSocket frame exceeds max_frame_size")
     end
 
@@ -1146,10 +1435,37 @@ class WsConn
     end
     @rx_pos += total_need
     self.compact_rx()
-    Result[WsFrame, String].ok(WsFrame.new(hdr.fin, hdr.opcode, hdr.masked, payload))
+    Result[WsFrame, String].ok(WsFrame.new(hdr.fin, hdr.opcode, hdr.masked, payload, hdr.rsv))
   end
 
-  def send_frame(opcode: WsOpcode, payload: Slice[U8], fin: Bool = true) -> Result[Bool, String]
+  def recv_raw_frame_limited(max_bytes: Usize) -> Result[WsFrame, String]
+    if @closed
+      return Result[WsFrame, String].err("WebSocket connection is closed")
+    end
+    if @pending_head < @pending_frames.len
+      f = @pending_frames[@pending_head]
+      @pending_head += 1
+      if @pending_head >= @pending_frames.len
+        @pending_frames = Array[WsFrame].new()
+        @pending_head = 0
+      end
+      eff_limit = @max_frame_size
+      if max_bytes < eff_limit
+        eff_limit = max_bytes
+      end
+      if f.payload.len > eff_limit
+        return Result[WsFrame, String].err("WebSocket frame exceeds max_frame_size")
+      end
+      return Result[WsFrame, String].ok(f)
+    end
+    self.recv_wire_frame_limited(max_bytes)
+  end
+
+  def recv_raw_frame() -> Result[WsFrame, String]
+    self.recv_raw_frame_limited(@max_frame_size)
+  end
+
+  def send_frame_rsv(opcode: WsOpcode, payload: Slice[U8], fin: Bool = true, rsv: U8 = 0) -> Result[Bool, String]
     if @closed
       return Result[Bool, String].err("WebSocket connection is closed")
     end
@@ -1159,7 +1475,7 @@ class WsConn
         return Result[Bool, String].err("failed to generate WebSocket mask key")
       end
     end
-    wire = encode_frame(fin, opcode, payload, @is_client, mk)?
+    wire = encode_frame_rsv(fin, rsv, opcode, payload, @is_client, mk)?
     _ = self.raw_write_bytes(wire.as_slice)?
     if opcode == WsOpcode.close
       @close_sent = true
@@ -1167,26 +1483,112 @@ class WsConn
     Result[Bool, String].ok(true)
   end
 
+  def send_frame(opcode: WsOpcode, payload: Slice[U8], fin: Bool = true) -> Result[Bool, String]
+    self.send_frame_rsv(opcode, payload, fin, 0)
+  end
+
   def send_text(text: String) -> Result[Bool, String]
-    self.send_frame(WsOpcode.text, text.slice(0, text.len), true)
+    if @tx_in_fragment
+      return Result[Bool, String].err("cannot send_text while a fragmented message is in progress")
+    end
+    raw = text.slice(0, text.len)
+    if @deflate_enabled
+      comp = deflate_compress_message(raw)
+      return self.send_frame_rsv(WsOpcode.text, comp.as_slice, true, ws_rsv1)
+    end
+    self.send_frame_rsv(WsOpcode.text, raw, true, 0)
   end
 
   def send_binary(data: Slice[U8]) -> Result[Bool, String]
-    self.send_frame(WsOpcode.bin, data, true)
+    if @tx_in_fragment
+      return Result[Bool, String].err("cannot send_binary while a fragmented message is in progress")
+    end
+    if @deflate_enabled
+      comp = deflate_compress_message(data)
+      return self.send_frame_rsv(WsOpcode.bin, comp.as_slice, true, ws_rsv1)
+    end
+    self.send_frame_rsv(WsOpcode.bin, data, true, 0)
+  end
+
+  def send_fragment_start(opcode: WsOpcode, payload: Slice[U8]) -> Result[Bool, String]
+    if @tx_in_fragment
+      return Result[Bool, String].err("fragmented message already in progress")
+    end
+    if opcode != WsOpcode.text and opcode != WsOpcode.bin
+      return Result[Bool, String].err("fragment start opcode must be text or binary")
+    end
+    _ = self.send_frame_rsv(opcode, payload, false, 0)?
+    @tx_in_fragment = true
+    Result[Bool, String].ok(true)
+  end
+
+  def send_fragment_cont(payload: Slice[U8]) -> Result[Bool, String]
+    if !@tx_in_fragment
+      return Result[Bool, String].err("no fragmented message in progress")
+    end
+    self.send_frame_rsv(WsOpcode.cont, payload, false, 0)
+  end
+
+  def send_fragment_end(payload: Slice[U8]) -> Result[Bool, String]
+    if !@tx_in_fragment
+      return Result[Bool, String].err("no fragmented message in progress")
+    end
+    _ = self.send_frame_rsv(WsOpcode.cont, payload, true, 0)?
+    @tx_in_fragment = false
+    Result[Bool, String].ok(true)
   end
 
   def send_ping(data: Slice[U8]) -> Result[Bool, String]
     if data.len > 125
       return Result[Bool, String].err("ping payload must be <= 125 bytes")
     end
-    self.send_frame(WsOpcode.ping, data, true)
+    _ = self.send_frame_rsv(WsOpcode.ping, data, true, 0)?
+    @last_ping_ms = time.monotonic_ms()
+    @awaiting_pong = true
+    Result[Bool, String].ok(true)
+  end
+
+  def send_ping_with_id(id: U64) -> Result[Bool, String]
+    buf = StaticArray[U8, 8].zero()
+    binary.put_u64_be(buf.as_slice, 0, id)
+    self.send_ping(buf.as_slice)
+  end
+
+  def ping_roundtrip(id: U64) -> Result[I64, String]
+    t0 = time.monotonic_ms()
+    _ = self.send_ping_with_id(id)?
+    while true
+      f = self.recv_wire_frame_limited(@max_frame_size)?
+      if f.opcode == WsOpcode.pong
+        self.record_pong(f.payload)
+        if f.payload.len == 8 and binary.get_u64_be(f.payload.as_slice, 0) == id
+          elapsed = @last_pong_ms - t0
+          if elapsed < 0
+            elapsed = 0
+          end
+          return Result[I64, String].ok(elapsed)
+        end
+        next
+      elsif f.opcode == WsOpcode.ping
+        if !@close_sent
+          _ = self.send_pong(f.payload.as_slice)?
+        end
+        next
+      elsif f.opcode == WsOpcode.close
+        @close_received = true
+        return Result[I64, String].err("connection closed during ping_roundtrip")
+      else
+        @pending_frames.push(f)
+      end
+    end
+    Result[I64, String].err("unreachable")
   end
 
   def send_pong(data: Slice[U8]) -> Result[Bool, String]
     if data.len > 125
       return Result[Bool, String].err("pong payload must be <= 125 bytes")
     end
-    self.send_frame(WsOpcode.pong, data, true)
+    self.send_frame_rsv(WsOpcode.pong, data, true, 0)
   end
 
   def send_close(code: U16 = 1000, reason: String = "") -> Result[Bool, String]
@@ -1201,33 +1603,67 @@ class WsConn
       payload.push(reason[i])
       i += 1
     end
-    self.send_frame(WsOpcode.close, payload.as_slice, true)
+    self.send_frame_rsv(WsOpcode.close, payload.as_slice, true, 0)
   end
 
-  def recv_frame() -> Result[WsFrame, String]
-    first = self.recv_raw_frame()?
+  # Reads the next non-Ping/Pong wire frame without reassembling fragments.
+  # Auto-replies Pong to Ping frames and tracks Pong timestamps for heartbeats.
+  def recv_stream_frame(max_bytes: Usize = ws_default_max_frame) -> Result[WsFrame, String]
+    while true
+      f = self.recv_raw_frame_limited(max_bytes)?
+      if f.opcode == WsOpcode.ping
+        if !@close_sent
+          _ = self.send_pong(f.payload.as_slice)?
+        end
+        next
+      elsif f.opcode == WsOpcode.pong
+        self.record_pong(f.payload)
+        next
+      end
+      return Result[WsFrame, String].ok(f)
+    end
+    Result[WsFrame, String].err("unreachable")
+  end
+
+  def recv_frame_limited(max_bytes: Usize) -> Result[WsFrame, String]
+    first = self.recv_raw_frame_limited(max_bytes)?
     if first.opcode == WsOpcode.cont
       return Result[WsFrame, String].err("unexpected WebSocket continuation frame")
     end
+    if first.opcode == WsOpcode.pong
+      self.record_pong(first.payload)
+      return Result[WsFrame, String].ok(first)
+    end
     if first.fin or is_control_opcode(first.opcode)
+      if first.is_compressed()
+        if !@deflate_enabled
+          return Result[WsFrame, String].err("unexpected RSV1 bit when permessage-deflate is not negotiated")
+        end
+        dec = deflate_decompress_message(first.payload.as_slice, max_bytes)?
+        return Result[WsFrame, String].ok(WsFrame.new(first.fin, first.opcode, first.masked, dec, first.rsv))
+      end
       return Result[WsFrame, String].ok(first)
     end
 
     # Reassemble fragmented message; auto-answer interleaved ping control frames.
     acc = first.payload
     init_op = first.opcode
+    init_rsv = first.rsv
     while true
-      nxt = self.recv_raw_frame()?
+      nxt = self.recv_raw_frame_limited(max_bytes)?
       if nxt.opcode == WsOpcode.ping
-        _ = self.send_pong(nxt.payload.as_slice)?
+        if !@close_sent
+          _ = self.send_pong(nxt.payload.as_slice)?
+        end
         next
       elsif nxt.opcode == WsOpcode.pong
+        self.record_pong(nxt.payload)
         next
       elsif nxt.opcode == WsOpcode.close
         return Result[WsFrame, String].ok(nxt)
       elsif nxt.opcode == WsOpcode.cont
-        if acc.len + nxt.payload.len > @max_frame_size
-          return Result[WsFrame, String].err("reassembled WebSocket message exceeds max_frame_size")
+        if nxt.payload.len > max_bytes or acc.len > max_bytes - nxt.payload.len
+          return Result[WsFrame, String].err("reassembled WebSocket message exceeds max_message_size")
         end
         i: Usize = 0
         while i < nxt.payload.len
@@ -1235,13 +1671,24 @@ class WsConn
           i += 1
         end
         if nxt.fin
-          return Result[WsFrame, String].ok(WsFrame.new(true, init_op, first.masked, acc))
+          if (init_rsv & ws_rsv1) != 0
+            if !@deflate_enabled
+              return Result[WsFrame, String].err("unexpected RSV1 bit when permessage-deflate is not negotiated")
+            end
+            dec = deflate_decompress_message(acc.as_slice, max_bytes)?
+            return Result[WsFrame, String].ok(WsFrame.new(true, init_op, first.masked, dec, init_rsv))
+          end
+          return Result[WsFrame, String].ok(WsFrame.new(true, init_op, first.masked, acc, init_rsv))
         end
       else
         return Result[WsFrame, String].err("unexpected non-continuation frame inside fragmented message")
       end
     end
     Result[WsFrame, String].err("unreachable")
+  end
+
+  def recv_frame() -> Result[WsFrame, String]
+    self.recv_frame_limited(@max_message_size)
   end
 
   def validate_data_frame(f: WsFrame) -> Result[WsFrame, String]
@@ -1263,17 +1710,19 @@ class WsConn
     Result[WsFrame, String].ok(f)
   end
 
-  # Receives the next non-Ping/Pong application message (text, binary, or close),
-  # automatically replying Pong to Ping frames and validating UTF-8 + close codes.
-  def recv_message() -> Result[WsFrame, String]
+  # Receives the next non-Ping/Pong application message (text, binary, or close)
+  # bounded to max_bytes, automatically replying Pong to Ping frames, tracking
+  # Pong timestamps, decompressing permessage-deflate payloads, and validating UTF-8 + close codes.
+  def recv_message_limited(max_bytes: Usize) -> Result[WsFrame, String]
     while true
-      f = self.recv_frame()?
+      f = self.recv_frame_limited(max_bytes)?
       if f.opcode == WsOpcode.ping
         if !@close_sent
           _ = self.send_pong(f.payload.as_slice)?
         end
         next
       elsif f.opcode == WsOpcode.pong
+        self.record_pong(f.payload)
         next
       end
       return self.validate_data_frame(f)
@@ -1281,10 +1730,17 @@ class WsConn
     Result[WsFrame, String].err("unreachable")
   end
 
+  # Receives the next non-Ping/Pong application message (text, binary, or close),
+  # automatically replying Pong to Ping frames and validating UTF-8 + close codes.
+  def recv_message() -> Result[WsFrame, String]
+    self.recv_message_limited(@max_message_size)
+  end
+
   def close_handshake(code: U16 = 1000, reason: String = "") -> Result[Bool, String]
     if @closed
       return Result[Bool, String].ok(true)
     end
+    defer self.close()
     if !@close_sent
       _ = self.send_close(code, reason)?
     end
@@ -1304,7 +1760,6 @@ class WsConn
         end
       end
     end
-    self.close()
     Result[Bool, String].ok(true)
   end
 
@@ -1325,9 +1780,15 @@ class WsConn
   end
 end
 
-def ws_conn_tls(stream: tls.TlsStream, is_client: Bool, initial_rx: Slice[U8], protocol: String = "") -> WsConn
+def ws_conn_tls(
+  stream: tls.TlsStream,
+  is_client: Bool,
+  initial_rx: Slice[U8],
+  protocol: String = "",
+  deflate_enabled: Bool = false
+) -> WsConn
   dummy = net.TcpStream.new(-1)
-  c = WsConn.new(dummy, is_client, initial_rx, protocol)
+  c = WsConn.new(dummy, is_client, initial_rx, protocol, deflate_enabled)
   c.stream = nil
   c.tls_stream = stream
   c
@@ -1404,15 +1865,16 @@ def handshake_with(
   host_header: String,
   path: String = "/",
   protocol: String = "",
-  extra_headers: String = ""
+  extra_headers: String = "",
+  enable_deflate: Bool = false
 ) -> Result[WsConn, String]
   key = generate_ws_key()?
-  req = format_upgrade_request_with(host_header, path, key, protocol, extra_headers)?
+  req = format_upgrade_request_with(host_header, path, key, protocol, extra_headers, enable_deflate)?
   _ = stream.write_str(req)?
   extra = Array[U8].new()
   raw_resp = read_http_header_block(stream, extra)?
-  chosen = parse_upgrade_response_proto(raw_resp, key, protocol)?
-  Result[WsConn, String].ok(WsConn.new(stream, true, extra.as_slice, chosen))
+  det = parse_upgrade_response_details(raw_resp, key, protocol, true, enable_deflate)?
+  Result[WsConn, String].ok(WsConn.new(stream, true, extra.as_slice, det.protocol, det.deflate_enabled))
 end
 
 def handshake(
@@ -1421,7 +1883,7 @@ def handshake(
   path: String = "/",
   protocol: String = ""
 ) -> Result[WsConn, String]
-  handshake_with(stream, host_header, path, protocol, "")
+  handshake_with(stream, host_header, path, protocol, "", false)
 end
 
 def handshake_tls(
@@ -1429,15 +1891,16 @@ def handshake_tls(
   host_header: String,
   path: String = "/",
   protocol: String = "",
-  extra_headers: String = ""
+  extra_headers: String = "",
+  enable_deflate: Bool = false
 ) -> Result[WsConn, String]
   key = generate_ws_key()?
-  req = format_upgrade_request_with(host_header, path, key, protocol, extra_headers)?
+  req = format_upgrade_request_with(host_header, path, key, protocol, extra_headers, enable_deflate)?
   _ = stream.write_str(req)?
   extra = Array[U8].new()
   raw_resp = read_http_header_block_tls(stream, extra)?
-  chosen = parse_upgrade_response_proto(raw_resp, key, protocol)?
-  Result[WsConn, String].ok(ws_conn_tls(stream, true, extra.as_slice, chosen))
+  det = parse_upgrade_response_details(raw_resp, key, protocol, true, enable_deflate)?
+  Result[WsConn, String].ok(ws_conn_tls(stream, true, extra.as_slice, det.protocol, det.deflate_enabled))
 end
 
 def connect_with(
@@ -1445,14 +1908,15 @@ def connect_with(
   protocol: String = "",
   extra_headers: String = "",
   timeout_ms: I64 = 5000,
-  insecure_skip_verify: Bool = false
+  insecure_skip_verify: Bool = false,
+  enable_deflate: Bool = false
 ) -> Result[WsConn, String]
   u = parse_ws_url(url_str)?
   tcp = net.tcp_connect_timeout(u.host, u.port, timeout_ms)?
   _ = tcp.set_timeout_ms(timeout_ms)
   if u.use_tls
     ts = tls.wrap_client(tcp, u.host, insecure_skip_verify)?
-    hr_tls = handshake_tls(ts, u.host_header(), u.request_target(), protocol, extra_headers)
+    hr_tls = handshake_tls(ts, u.host_header(), u.request_target(), protocol, extra_headers, enable_deflate)
     match hr_tls
     when .ok(conn)
       return Result[WsConn, String].ok(conn)
@@ -1461,7 +1925,7 @@ def connect_with(
       return Result[WsConn, String].err(e)
     end
   else
-    hr = handshake_with(tcp, u.host_header(), u.request_target(), protocol, extra_headers)
+    hr = handshake_with(tcp, u.host_header(), u.request_target(), protocol, extra_headers, enable_deflate)
     match hr
     when .ok(conn)
       return Result[WsConn, String].ok(conn)
@@ -1474,33 +1938,45 @@ def connect_with(
 end
 
 def connect_url(url_str: String, timeout_ms: I64 = 5000) -> Result[WsConn, String]
-  connect_with(url_str, "", "", timeout_ms, false)
+  connect_with(url_str, "", "", timeout_ms, false, false)
 end
 
-def accept_conn_with_protocols(stream: TcpStream, supported_protocols: Array[String]) -> Result[WsAccepted, String]
+def connect_deflate(url_str: String, timeout_ms: I64 = 5000) -> Result[WsConn, String]
+  connect_with(url_str, "", "", timeout_ms, false, true)
+end
+
+def accept_conn_with_protocols(
+  stream: TcpStream,
+  supported_protocols: Array[String],
+  enable_deflate: Bool = false
+) -> Result[WsAccepted, String]
   extra = Array[U8].new()
   raw_req = read_http_header_block(stream, extra)?
   req = parse_upgrade_request(raw_req)?
   chosen = negotiate_protocol(req.protocol, supported_protocols)
+  ext_resp = ""
+  deflate_on = false
+  if enable_deflate
+    ext_resp = negotiate_deflate_extension(req.extensions)
+    deflate_on = ext_resp.len > 0
+  end
   accept_key = compute_accept_key(req.sec_key)
-  resp = format_upgrade_response(accept_key, chosen)
+  resp = format_upgrade_response(accept_key, chosen, ext_resp)
   _ = stream.write_str(resp)?
-  conn = WsConn.new(stream, false, extra.as_slice, chosen)
+  conn = WsConn.new(stream, false, extra.as_slice, chosen, deflate_on)
   Result[WsAccepted, String].ok(WsAccepted.new(conn, req))
 end
 
-def accept_conn_with_request(stream: TcpStream) -> Result[WsAccepted, String]
-  extra = Array[U8].new()
-  raw_req = read_http_header_block(stream, extra)?
-  req = parse_upgrade_request(raw_req)?
-  accept_key = compute_accept_key(req.sec_key)
-  resp = format_upgrade_response(accept_key, "")
-  _ = stream.write_str(resp)?
-  conn = WsConn.new(stream, false, extra.as_slice)
-  Result[WsAccepted, String].ok(WsAccepted.new(conn, req))
+def accept_conn_with_request(stream: TcpStream, enable_deflate: Bool = false) -> Result[WsAccepted, String]
+  accept_conn_with_protocols(stream, Array[String].new(), enable_deflate)
 end
 
 def accept_conn(stream: TcpStream) -> Result[WsConn, String]
-  acc = accept_conn_with_request(stream)?
+  acc = accept_conn_with_request(stream, false)?
+  Result[WsConn, String].ok(acc.conn)
+end
+
+def accept_conn_deflate(stream: TcpStream) -> Result[WsConn, String]
+  acc = accept_conn_with_request(stream, true)?
   Result[WsConn, String].ok(acc.conn)
 end

@@ -1,0 +1,578 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Audio DSP effects and 3D spatial audio helpers for hl_audio:
+#   - @[nogc] BiquadFilter (Audio EQ Cookbook: lowpass, highpass, bandpass, notch, peaking_eq)
+#   - DelayLine (circular float buffer with integer/fractional delay, feedback, wet/dry mix)
+#   - SimpleReverb (Schroeder reverb: 4 parallel damped comb filters + 2 series allpass filters)
+#   - @[nogc] 3D spatial audio (SpatialListener, SpatialSource, compute_spatial_gain_pan)
+
+import "std/math" as math
+import "sample" as sample
+
+# --- @[nogc] Biquad IIR Filter (Direct Form II Transposed) ---
+
+struct BiquadFilter
+  b0: F32
+  b1: F32
+  b2: F32
+  a1: F32
+  a2: F32
+  z1: F32
+  z2: F32
+
+  @[nogc]
+  mut def reset() -> Void
+    @z1 = 0.0.to_f32
+    @z2 = 0.0.to_f32
+  end
+
+  @[nogc]
+  mut def process_sample(x: F32) -> F32
+    s = sample.sanitize_f32(x)
+    y = @b0 * s + @z1
+    @z1 = @b1 * s - @a1 * y + @z2
+    @z2 = @b2 * s - @a2 * y
+    y
+  end
+
+  @[nogc]
+  mut def process_inplace(samples: Slice[F32]) -> Void
+    i: Usize = 0
+    while i < samples.len
+      samples[i] = self.process_sample(samples[i])
+      i += 1
+    end
+  end
+end
+
+@[nogc]
+def biquad_identity() -> BiquadFilter
+  BiquadFilter.new(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+end
+
+@[nogc]
+def biquad_from_raw(b0: F64, b1: F64, b2: F64, a0: F64, a1: F64, a2: F64) -> BiquadFilter
+  if !math.is_finite_f64(a0) or a0.fabs() < 0.000000000001
+    return biquad_identity()
+  end
+  inv = 1.0 / a0
+  BiquadFilter.new(
+    (b0 * inv).to_f32,
+    (b1 * inv).to_f32,
+    (b2 * inv).to_f32,
+    (a1 * inv).to_f32,
+    (a2 * inv).to_f32,
+    0.0.to_f32,
+    0.0.to_f32
+  )
+end
+
+@[nogc]
+def biquad_lowpass(sample_rate: F32, cutoff_hz: F32, q: F32 = 0.70710678.to_f32) -> BiquadFilter
+  sr = sample_rate.to_f64
+  fc = cutoff_hz.to_f64
+  qv = q.to_f64
+  if !math.is_finite_f64(sr) or sr <= 0.0 or !math.is_finite_f64(fc) or !math.is_finite_f64(qv)
+    return biquad_identity()
+  end
+  fc = math.clamp_f64(fc, 1.0, sr * 0.499)
+  qv = math.max_f64(qv, 0.001)
+  w0 = math.tau * fc / sr
+  cos_w0 = math.cos_f64(w0)
+  sin_w0 = math.sin_f64(w0)
+  alpha = sin_w0 / (2.0 * qv)
+  b0 = (1.0 - cos_w0) * 0.5
+  b1 = 1.0 - cos_w0
+  b2 = b0
+  a0 = 1.0 + alpha
+  a1 = -2.0 * cos_w0
+  a2 = 1.0 - alpha
+  biquad_from_raw(b0, b1, b2, a0, a1, a2)
+end
+
+@[nogc]
+def biquad_highpass(sample_rate: F32, cutoff_hz: F32, q: F32 = 0.70710678.to_f32) -> BiquadFilter
+  sr = sample_rate.to_f64
+  fc = cutoff_hz.to_f64
+  qv = q.to_f64
+  if !math.is_finite_f64(sr) or sr <= 0.0 or !math.is_finite_f64(fc) or !math.is_finite_f64(qv)
+    return biquad_identity()
+  end
+  fc = math.clamp_f64(fc, 1.0, sr * 0.499)
+  qv = math.max_f64(qv, 0.001)
+  w0 = math.tau * fc / sr
+  cos_w0 = math.cos_f64(w0)
+  sin_w0 = math.sin_f64(w0)
+  alpha = sin_w0 / (2.0 * qv)
+  b0 = (1.0 + cos_w0) * 0.5
+  b1 = -(1.0 + cos_w0)
+  b2 = b0
+  a0 = 1.0 + alpha
+  a1 = -2.0 * cos_w0
+  a2 = 1.0 - alpha
+  biquad_from_raw(b0, b1, b2, a0, a1, a2)
+end
+
+@[nogc]
+def biquad_bandpass(sample_rate: F32, center_hz: F32, q: F32 = 1.0.to_f32) -> BiquadFilter
+  sr = sample_rate.to_f64
+  fc = center_hz.to_f64
+  qv = q.to_f64
+  if !math.is_finite_f64(sr) or sr <= 0.0 or !math.is_finite_f64(fc) or !math.is_finite_f64(qv)
+    return biquad_identity()
+  end
+  fc = math.clamp_f64(fc, 1.0, sr * 0.499)
+  qv = math.max_f64(qv, 0.001)
+  w0 = math.tau * fc / sr
+  cos_w0 = math.cos_f64(w0)
+  sin_w0 = math.sin_f64(w0)
+  alpha = sin_w0 / (2.0 * qv)
+  b0 = alpha
+  b1 = 0.0
+  b2 = -alpha
+  a0 = 1.0 + alpha
+  a1 = -2.0 * cos_w0
+  a2 = 1.0 - alpha
+  biquad_from_raw(b0, b1, b2, a0, a1, a2)
+end
+
+@[nogc]
+def biquad_notch(sample_rate: F32, center_hz: F32, q: F32 = 1.0.to_f32) -> BiquadFilter
+  sr = sample_rate.to_f64
+  fc = center_hz.to_f64
+  qv = q.to_f64
+  if !math.is_finite_f64(sr) or sr <= 0.0 or !math.is_finite_f64(fc) or !math.is_finite_f64(qv)
+    return biquad_identity()
+  end
+  fc = math.clamp_f64(fc, 1.0, sr * 0.499)
+  qv = math.max_f64(qv, 0.001)
+  w0 = math.tau * fc / sr
+  cos_w0 = math.cos_f64(w0)
+  sin_w0 = math.sin_f64(w0)
+  alpha = sin_w0 / (2.0 * qv)
+  b0 = 1.0
+  b1 = -2.0 * cos_w0
+  b2 = 1.0
+  a0 = 1.0 + alpha
+  a1 = -2.0 * cos_w0
+  a2 = 1.0 - alpha
+  biquad_from_raw(b0, b1, b2, a0, a1, a2)
+end
+
+@[nogc]
+def biquad_peaking_eq(sample_rate: F32, center_hz: F32, q: F32, gain_db: F32) -> BiquadFilter
+  sr = sample_rate.to_f64
+  fc = center_hz.to_f64
+  qv = q.to_f64
+  gdb = gain_db.to_f64
+  if !math.is_finite_f64(sr) or sr <= 0.0 or !math.is_finite_f64(fc) or !math.is_finite_f64(qv) or !math.is_finite_f64(gdb)
+    return biquad_identity()
+  end
+  fc = math.clamp_f64(fc, 1.0, sr * 0.499)
+  qv = math.max_f64(qv, 0.001)
+  gdb = math.clamp_f64(gdb, -48.0, 48.0)
+  amp = math.pow_f64(10.0, gdb / 40.0)
+  w0 = math.tau * fc / sr
+  cos_w0 = math.cos_f64(w0)
+  sin_w0 = math.sin_f64(w0)
+  alpha = sin_w0 / (2.0 * qv)
+  b0 = 1.0 + alpha * amp
+  b1 = -2.0 * cos_w0
+  b2 = 1.0 - alpha * amp
+  a0 = 1.0 + alpha / amp
+  a1 = -2.0 * cos_w0
+  a2 = 1.0 - alpha / amp
+  biquad_from_raw(b0, b1, b2, a0, a1, a2)
+end
+
+# --- Circular Delay Line ---
+
+class DelayLine
+  buf: Array[F32]
+  write_pos: Usize
+  max_delay: Usize
+  delay_samples: F32
+  feedback: F32
+  wet: F32
+  dry: F32
+
+  def initialize(max_delay_samples: Usize, delay_samples: F32 = 0.0.to_f32, feedback: F32 = 0.0.to_f32, wet: F32 = 0.5.to_f32, dry: F32 = 1.0.to_f32)
+    md = max_delay_samples
+    if md == 0
+      md = 1
+    end
+    @max_delay = md
+    @buf = Array[F32].new()
+    # Buffer size is max_delay + 2 to safely support fractional interpolation up to max_delay
+    buf_len = md + 2
+    i: Usize = 0
+    while i < buf_len
+      @buf.push(0.0.to_f32)
+      i += 1
+    end
+    @write_pos = 0
+    @delay_samples = sample.clamp_f32(delay_samples, 0.0.to_f32, md.to_f32)
+    @feedback = sample.clamp_f32(feedback, -0.99.to_f32, 0.99.to_f32)
+    @wet = sample.clamp_f32(wet, 0.0.to_f32, 1.0.to_f32)
+    @dry = sample.clamp_f32(dry, 0.0.to_f32, 1.0.to_f32)
+  end
+
+  def set_delay(samples: F32) -> Void
+    @delay_samples = sample.clamp_f32(samples, 0.0.to_f32, @max_delay.to_f32)
+  end
+
+  def set_feedback(fb: F32) -> Void
+    @feedback = sample.clamp_f32(fb, -0.99.to_f32, 0.99.to_f32)
+  end
+
+  def set_mix(wet: F32, dry: F32) -> Void
+    @wet = sample.clamp_f32(wet, 0.0.to_f32, 1.0.to_f32)
+    @dry = sample.clamp_f32(dry, 0.0.to_f32, 1.0.to_f32)
+  end
+
+  def reset() -> Void
+    i: Usize = 0
+    while i < @buf.len
+      @buf[i] = 0.0.to_f32
+      i += 1
+    end
+    @write_pos = 0
+  end
+
+  def read_delayed(delay_samps: F32) -> F32
+    d = sample.clamp_f32(delay_samps, 0.0.to_f32, @max_delay.to_f32)
+    n = @buf.len
+    int_d = d.floor().to_usize
+    frac = d - int_d.to_f32
+    idx0 = (@write_pos + n - int_d) % n
+    if frac == 0.0.to_f32
+      return @buf[idx0]
+    end
+    idx1 = (@write_pos + n - int_d - 1) % n
+    s0 = @buf[idx0]
+    s1 = @buf[idx1]
+    s0 + (s1 - s0) * frac
+  end
+
+  def process_sample(x: F32) -> F32
+    inp = sample.sanitize_f32(x)
+    delayed: F32 = 0.0.to_f32
+    if @delay_samples == 0.0.to_f32
+      delayed = inp
+    elsif @delay_samples < 1.0.to_f32
+      n = @buf.len
+      s0 = inp
+      s1 = @buf[(@write_pos + n - 1) % n]
+      delayed = s0 + (s1 - s0) * @delay_samples
+    else
+      delayed = self.read_delayed(@delay_samples)
+    end
+    @buf[@write_pos] = inp + delayed * @feedback
+    @write_pos += 1
+    if @write_pos >= @buf.len
+      @write_pos = 0
+    end
+    inp * @dry + delayed * @wet
+  end
+
+  def process_inplace(samples: Slice[F32]) -> Void
+    i: Usize = 0
+    while i < samples.len
+      samples[i] = self.process_sample(samples[i])
+      i += 1
+    end
+  end
+end
+
+# --- Schroeder SimpleReverb (4 Parallel Comb + 2 Series Allpass) ---
+
+class CombFilter
+  buf: Array[F32]
+  idx: Usize
+  filter_store: F32
+
+  def initialize(delay_len: Usize)
+    n = delay_len
+    if n == 0
+      n = 1
+    end
+    @buf = Array[F32].new()
+    i: Usize = 0
+    while i < n
+      @buf.push(0.0.to_f32)
+      i += 1
+    end
+    @idx = 0
+    @filter_store = 0.0.to_f32
+  end
+
+  def reset() -> Void
+    i: Usize = 0
+    while i < @buf.len
+      @buf[i] = 0.0.to_f32
+      i += 1
+    end
+    @idx = 0
+    @filter_store = 0.0.to_f32
+  end
+
+  def process(x: F32, feedback: F32, damp1: F32, damp2: F32) -> F32
+    out = @buf[@idx]
+    @filter_store = out * damp2 + @filter_store * damp1
+    @buf[@idx] = x + @filter_store * feedback
+    @idx += 1
+    if @idx >= @buf.len
+      @idx = 0
+    end
+    out
+  end
+end
+
+class AllpassFilter
+  buf: Array[F32]
+  idx: Usize
+
+  def initialize(delay_len: Usize)
+    n = delay_len
+    if n == 0
+      n = 1
+    end
+    @buf = Array[F32].new()
+    i: Usize = 0
+    while i < n
+      @buf.push(0.0.to_f32)
+      i += 1
+    end
+    @idx = 0
+  end
+
+  def reset() -> Void
+    i: Usize = 0
+    while i < @buf.len
+      @buf[i] = 0.0.to_f32
+      i += 1
+    end
+    @idx = 0
+  end
+
+  def process(x: F32, gain: F32) -> F32
+    buf_out = @buf[@idx]
+    out = buf_out - x
+    @buf[@idx] = x + buf_out * gain
+    @idx += 1
+    if @idx >= @buf.len
+      @idx = 0
+    end
+    out
+  end
+end
+
+def scale_delay_len(base_at_44100: Usize, sample_rate: U32) -> Usize
+  scaled = (base_at_44100.to_f64 * sample_rate.to_f64 / 44100.0).round().to_usize
+  if scaled < 1
+    return 1
+  end
+  scaled
+end
+
+class SimpleReverb
+  comb0: CombFilter
+  comb1: CombFilter
+  comb2: CombFilter
+  comb3: CombFilter
+  ap0: AllpassFilter
+  ap1: AllpassFilter
+  room_size: F32
+  damping: F32
+  wet: F32
+  dry: F32
+
+  def initialize(sample_rate: U32 = 48000, room_size: F32 = 0.6.to_f32, damping: F32 = 0.3.to_f32, wet: F32 = 0.35.to_f32, dry: F32 = 0.65.to_f32)
+    sr = sample_rate
+    if sr == 0
+      sr = 48000
+    end
+    @comb0 = CombFilter.new(scale_delay_len(1557, sr))
+    @comb1 = CombFilter.new(scale_delay_len(1617, sr))
+    @comb2 = CombFilter.new(scale_delay_len(1491, sr))
+    @comb3 = CombFilter.new(scale_delay_len(1422, sr))
+    @ap0 = AllpassFilter.new(scale_delay_len(556, sr))
+    @ap1 = AllpassFilter.new(scale_delay_len(225, sr))
+    @room_size = sample.clamp_f32(room_size, 0.0.to_f32, 1.0.to_f32)
+    @damping = sample.clamp_f32(damping, 0.0.to_f32, 1.0.to_f32)
+    @wet = sample.clamp_f32(wet, 0.0.to_f32, 1.0.to_f32)
+    @dry = sample.clamp_f32(dry, 0.0.to_f32, 1.0.to_f32)
+  end
+
+  def set_room_size(r: F32) -> Void
+    @room_size = sample.clamp_f32(r, 0.0.to_f32, 1.0.to_f32)
+  end
+
+  def set_damping(d: F32) -> Void
+    @damping = sample.clamp_f32(d, 0.0.to_f32, 1.0.to_f32)
+  end
+
+  def set_mix(wet: F32, dry: F32) -> Void
+    @wet = sample.clamp_f32(wet, 0.0.to_f32, 1.0.to_f32)
+    @dry = sample.clamp_f32(dry, 0.0.to_f32, 1.0.to_f32)
+  end
+
+  def reset() -> Void
+    @comb0.reset()
+    @comb1.reset()
+    @comb2.reset()
+    @comb3.reset()
+    @ap0.reset()
+    @ap1.reset()
+  end
+
+  def process_sample(x: F32) -> F32
+    inp = sample.sanitize_f32(x)
+    fb = 0.70.to_f32 + @room_size * 0.28.to_f32
+    damp1 = @damping * 0.5.to_f32
+    damp2 = 1.0.to_f32 - damp1
+
+    scaled_in = inp * 0.25.to_f32
+    acc = @comb0.process(scaled_in, fb, damp1, damp2)
+    acc = acc + @comb1.process(scaled_in, fb, damp1, damp2)
+    acc = acc + @comb2.process(scaled_in, fb, damp1, damp2)
+    acc = acc + @comb3.process(scaled_in, fb, damp1, damp2)
+
+    ap_gain = 0.5.to_f32
+    rev = @ap0.process(acc, ap_gain)
+    rev = @ap1.process(rev, ap_gain)
+
+    inp * @dry + rev * @wet
+  end
+
+  def process_inplace(samples: Slice[F32]) -> Void
+    i: Usize = 0
+    while i < samples.len
+      samples[i] = self.process_sample(samples[i])
+      i += 1
+    end
+  end
+end
+
+# --- @[nogc] 3D Spatial Audio ---
+
+struct Vec3
+  x: F32
+  y: F32
+  z: F32
+end
+
+enum DistanceModel
+  inverse_clamped
+  linear_clamped
+end
+
+struct SpatialListener
+  pos: Vec3
+  forward: Vec3
+  up: Vec3
+end
+
+@[nogc]
+def spatial_listener_default() -> SpatialListener
+  SpatialListener.new(
+    Vec3.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    Vec3.new(0.0.to_f32, 0.0.to_f32, -1.0.to_f32),
+    Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  )
+end
+
+struct SpatialSource
+  pos: Vec3
+  min_distance: F32
+  max_distance: F32
+  rolloff: F32
+  distance_model: DistanceModel
+end
+
+@[nogc]
+def spatial_source_at(x: F32, y: F32, z: F32, min_distance: F32 = 1.0.to_f32, max_distance: F32 = 100.0.to_f32, rolloff: F32 = 1.0.to_f32, distance_model: DistanceModel = DistanceModel.inverse_clamped) -> SpatialSource
+  SpatialSource.new(Vec3.new(x, y, z), min_distance, max_distance, rolloff, distance_model)
+end
+
+struct SpatialMix
+  gain: F32
+  pan: F32
+  left_gain: F32
+  right_gain: F32
+  distance: F32
+end
+
+@[nogc]
+def vec3_dot(a: Vec3, b: Vec3) -> F32
+  a.x * b.x + a.y * b.y + a.z * b.z
+end
+
+@[nogc]
+def vec3_cross(a: Vec3, b: Vec3) -> Vec3
+  Vec3.new(
+    a.y * b.z - a.z * b.y,
+    a.z * b.x - a.x * b.z,
+    a.x * b.y - a.y * b.x
+  )
+end
+
+@[nogc]
+def vec3_len(v: Vec3) -> F32
+  (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+end
+
+@[nogc]
+def vec3_normalize_or(v: Vec3, fallback: Vec3) -> Vec3
+  l = vec3_len(v)
+  if !math.is_finite_f32(l) or l < 0.000001.to_f32
+    return fallback
+  end
+  inv = 1.0.to_f32 / l
+  Vec3.new(v.x * inv, v.y * inv, v.z * inv)
+end
+
+@[nogc]
+def compute_spatial_gain_pan(listener: SpatialListener, source: SpatialSource) -> SpatialMix
+  dx = sample.sanitize_f32(source.pos.x) - sample.sanitize_f32(listener.pos.x)
+  dy = sample.sanitize_f32(source.pos.y) - sample.sanitize_f32(listener.pos.y)
+  dz = sample.sanitize_f32(source.pos.z) - sample.sanitize_f32(listener.pos.z)
+  diff = Vec3.new(dx, dy, dz)
+  dist = vec3_len(diff)
+  if !math.is_finite_f32(dist)
+    dist = 0.0.to_f32
+  end
+
+  min_d = sample.sanitize_f32(source.min_distance).max(0.0001.to_f32)
+  max_d = sample.sanitize_f32(source.max_distance).max(min_d)
+  rolloff = sample.sanitize_f32(source.rolloff).max(0.0.to_f32)
+  clamped_d = sample.clamp_f32(dist, min_d, max_d)
+
+  gain: F32 = 1.0.to_f32
+  match source.distance_model
+  when .inverse_clamped
+    denom = min_d + rolloff * (clamped_d - min_d)
+    if denom > 0.0.to_f32
+      gain = sample.clamp_f32(min_d / denom, 0.0.to_f32, 1.0.to_f32)
+    end
+  when .linear_clamped
+    span = max_d - min_d
+    if span > 0.0.to_f32
+      gain = sample.clamp_f32(1.0.to_f32 - rolloff * (clamped_d - min_d) / span, 0.0.to_f32, 1.0.to_f32)
+    end
+  end
+
+  pan: F32 = 0.0.to_f32
+  if dist >= 0.000001.to_f32
+    fwd = vec3_normalize_or(listener.forward, Vec3.new(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+    up = vec3_normalize_or(listener.up, Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+    right = vec3_normalize_or(vec3_cross(fwd, up), Vec3.new(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+    inv_d = 1.0.to_f32 / dist
+    dir = Vec3.new(dx * inv_d, dy * inv_d, dz * inv_d)
+    pan = sample.clamp_f32(vec3_dot(dir, right), -1.0.to_f32, 1.0.to_f32)
+  end
+
+  cp = sample.pan_gains_constant_power(pan)
+  SpatialMix.new(gain, pan, gain * cp.left, gain * cp.right, dist)
+end

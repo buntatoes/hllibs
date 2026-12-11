@@ -1,0 +1,962 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H FLAC stream decoder (and verbatim encoder helper) implementing RFC 9639:
+# fLaC magic, STREAMINFO metadata, fixed/variable blocksize frames, UTF-8 coded
+# frame/sample numbers, independent/left-side/right-side/mid-side channels,
+# CONSTANT/VERBATIM/FIXED(0..4)/LPC(1..32) subframes with Rice/Rice2 residuals,
+# and CRC-8/CRC-16 frame integrity checks.
+
+import "std/binary" as binary
+import "std/result"
+import "sample" as sample
+
+const flac_max_channels: U16 = 8
+const flac_max_block_size: Usize = 65535
+
+@[nogc]
+def flac_crc8(data: Slice[U8], start: Usize, len: Usize) -> U8
+  crc: U8 = 0
+  i: Usize = 0
+  while i < len
+    crc = crc ^ data[start + i]
+    b: U32 = 0
+    while b < 8
+      if (crc & 0x80) != 0
+        crc = ((crc << 1) ^ 0x07).to_u8
+      else
+        crc = (crc << 1).to_u8
+      end
+      b += 1
+    end
+    i += 1
+  end
+  crc
+end
+
+@[nogc]
+def flac_crc16(data: Slice[U8], start: Usize, len: Usize) -> U16
+  crc: U16 = 0
+  i: Usize = 0
+  while i < len
+    crc = crc ^ (data[start + i].to_u16 << 8)
+    b: U32 = 0
+    while b < 8
+      if (crc & 0x8000) != 0
+        crc = ((crc << 1) ^ 0x8005).to_u16
+      else
+        crc = (crc << 1).to_u16
+      end
+      b += 1
+    end
+    i += 1
+  end
+  crc
+end
+
+@[nogc]
+def flac_sign_extend_i64(val: U64, bits: U32) -> I64
+  if bits == 0
+    return 0
+  end
+  if bits >= 64
+    return val.to_i64
+  end
+  shift = (64 - bits).to_u64
+  ((val << shift).to_i64) >> shift
+end
+
+struct FlacBitReader
+  data: Slice[U8]
+  byte_pos: Usize
+  bit_pos: U32
+
+  @[nogc]
+  def is_eof() -> Bool
+    @byte_pos >= @data.len
+  end
+
+  @[nogc]
+  def bits_remaining() -> U64
+    if @byte_pos >= @data.len
+      return 0
+    end
+    (@data.len - @byte_pos).to_u64 * 8 - @bit_pos.to_u64
+  end
+
+  mut def read_bits_u64(n: U32) -> Result[U64, String]
+    if n == 0
+      return Result[U64, String].ok(0)
+    end
+    if n > 64
+      return Result[U64, String].err("FLAC bit read width exceeds 64")
+    end
+    if self.bits_remaining() < n.to_u64
+      return Result[U64, String].err("unexpected EOF in FLAC bitstream")
+    end
+    acc: U64 = 0
+    rem = n
+    while rem > 0
+      avail = 8 - @bit_pos
+      take = rem
+      if avail < take
+        take = avail
+      end
+      cur = @data[@byte_pos].to_u64
+      shift = (avail - take).to_u64
+      mask: U64 = (1.to_u64 << take.to_u64) - 1
+      bits = (cur >> shift) & mask
+      acc = (acc << take.to_u64) | bits
+      @bit_pos += take
+      if @bit_pos == 8
+        @bit_pos = 0
+        @byte_pos += 1
+      end
+      rem -= take
+    end
+    Result[U64, String].ok(acc)
+  end
+
+  mut def read_bits_u32(n: U32) -> Result[U32, String]
+    v = self.read_bits_u64(n)?
+    Result[U32, String].ok(v.to_u32)
+  end
+
+  mut def read_bits_i64(n: U32) -> Result[I64, String]
+    if n == 0 or n > 64
+      return Result[I64, String].err("invalid signed bit width in FLAC")
+    end
+    u = self.read_bits_u64(n)?
+    Result[I64, String].ok(flac_sign_extend_i64(u, n))
+  end
+
+  mut def read_unary_zeros() -> Result[U32, String]
+    count: U32 = 0
+    while true
+      if @byte_pos >= @data.len
+        return Result[U32, String].err("unexpected EOF while reading FLAC unary code")
+      end
+      cur = @data[@byte_pos]
+      bit = (cur >> (7 - @bit_pos).to_u8) & 1
+      @bit_pos += 1
+      if @bit_pos == 8
+        @bit_pos = 0
+        @byte_pos += 1
+      end
+      if bit != 0
+        return Result[U32, String].ok(count)
+      end
+      count += 1
+      if count > 0x1000000
+        return Result[U32, String].err("FLAC unary quotient overflow")
+      end
+    end
+    Result[U32, String].ok(count)
+  end
+
+  mut def align_to_byte() -> Result[Bool, String]
+    if @bit_pos != 0
+      rem = 8 - @bit_pos
+      pad = self.read_bits_u32(rem)?
+      if pad != 0
+        return Result[Bool, String].err("non-zero padding bits at FLAC frame end")
+      end
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  mut def read_utf8_u64() -> Result[U64, String]
+    b0 = self.read_bits_u32(8)?
+    if (b0 & 0x80) == 0
+      return Result[U64, String].ok(b0.to_u64)
+    end
+    val: U64 = 0
+    extra: U32 = 0
+    if (b0 & 0xE0) == 0xC0
+      val = (b0 & 0x1F).to_u64
+      extra = 1
+    elsif (b0 & 0xF0) == 0xE0
+      val = (b0 & 0x0F).to_u64
+      extra = 2
+    elsif (b0 & 0xF8) == 0xF0
+      val = (b0 & 0x07).to_u64
+      extra = 3
+    elsif (b0 & 0xFC) == 0xF8
+      val = (b0 & 0x03).to_u64
+      extra = 4
+    elsif (b0 & 0xFE) == 0xFC
+      val = (b0 & 0x01).to_u64
+      extra = 5
+    elsif b0 == 0xFE
+      val = 0
+      extra = 6
+    else
+      return Result[U64, String].err("invalid FLAC UTF-8 coded integer prefix")
+    end
+
+    i: U32 = 0
+    while i < extra
+      c = self.read_bits_u32(8)?
+      if (c & 0xC0) != 0x80
+        return Result[U64, String].err("invalid FLAC UTF-8 continuation byte")
+      end
+      val = (val << 6) | (c & 0x3F).to_u64
+      i += 1
+    end
+    Result[U64, String].ok(val)
+  end
+end
+
+class FlacData
+  sample_rate: U32
+  channels: U16
+  bits_per_sample: U16
+  total_samples: U64
+  samples: Array[F32]
+
+  def initialize(@sample_rate: U32, @channels: U16, @bits_per_sample: U16, @total_samples: U64, @samples: Array[F32])
+  end
+
+  def frame_count() -> Usize
+    if @channels == 0
+      return 0
+    end
+    @samples.len / @channels.to_usize
+  end
+
+  def duration_sec() -> F64
+    if @sample_rate == 0 or @channels == 0
+      return 0.0
+    end
+    self.frame_count().to_f64 / @sample_rate.to_f64
+  end
+end
+
+class FlacI32Data
+  sample_rate: U32
+  channels: U16
+  bits_per_sample: U16
+  total_samples: U64
+  samples: Array[I32]
+
+  def initialize(@sample_rate: U32, @channels: U16, @bits_per_sample: U16, @total_samples: U64, @samples: Array[I32])
+  end
+
+  def frame_count() -> Usize
+    if @channels == 0
+      return 0
+    end
+    @samples.len / @channels.to_usize
+  end
+end
+
+def flac_decode_residuals(br: Ptr[FlacBitReader], block_size: Usize, pred_order: Usize, out: Array[I64]) -> Result[Bool, String]
+  coding_method = br.read_bits_u32(2)?
+  param_bits: U32 = 0
+  escape_code: U32 = 0
+  if coding_method == 0
+    param_bits = 4
+    escape_code = 15
+  elsif coding_method == 1
+    param_bits = 5
+    escape_code = 31
+  else
+    return Result[Bool, String].err("unsupported FLAC residual coding method")
+  end
+
+  porder = br.read_bits_u32(4)?
+  partitions: Usize = (1.to_u64 << porder.to_u64).to_usize
+  if partitions == 0 or (block_size % partitions) != 0
+    return Result[Bool, String].err("FLAC block size not divisible by residual partition count")
+  end
+  part_base_samples = block_size / partitions
+  if part_base_samples < pred_order
+    return Result[Bool, String].err("FLAC residual partition smaller than predictor order")
+  end
+
+  sample_idx = pred_order
+  p: Usize = 0
+  while p < partitions
+    n_samps = part_base_samples
+    if p == 0
+      n_samps = part_base_samples - pred_order
+    end
+    rice_param = br.read_bits_u32(param_bits)?
+    if rice_param == escape_code
+      raw_bits = br.read_bits_u32(5)?
+      if raw_bits > 33
+        return Result[Bool, String].err("FLAC escaped residual bit width too large")
+      end
+      k: Usize = 0
+      while k < n_samps
+        if raw_bits == 0
+          out[sample_idx] = 0
+        else
+          out[sample_idx] = br.read_bits_i64(raw_bits)?
+        end
+        sample_idx += 1
+        k += 1
+      end
+    else
+      k: Usize = 0
+      while k < n_samps
+        q = br.read_unary_zeros()?
+        r: U32 = 0
+        if rice_param > 0
+          r = br.read_bits_u32(rice_param)?
+        end
+        u = (q.to_u64 << rice_param.to_u64) | r.to_u64
+        res: I64 = 0
+        if (u & 1) != 0
+          res = -((u >> 1).to_i64 + 1)
+        else
+          res = (u >> 1).to_i64
+        end
+        out[sample_idx] = res
+        sample_idx += 1
+        k += 1
+      end
+    end
+    p += 1
+  end
+
+  Result[Bool, String].ok(true)
+end
+
+def flac_decode_subframe(br: Ptr[FlacBitReader], block_size: Usize, bps: U32, out: Array[I64]) -> Result[Bool, String]
+  pad = br.read_bits_u32(1)?
+  if pad != 0
+    return Result[Bool, String].err("FLAC subframe header padding bit must be zero")
+  end
+  sub_type = br.read_bits_u32(6)?
+  wasted_flag = br.read_bits_u32(1)?
+  wasted_bits: U32 = 0
+  if wasted_flag != 0
+    k = br.read_unary_zeros()?
+    wasted_bits = k + 1
+    if wasted_bits >= bps
+      return Result[Bool, String].err("FLAC wasted bits exceed subframe bit depth")
+    end
+  end
+  eff_bps = bps - wasted_bits
+
+  if sub_type == 0
+    # CONSTANT
+    val = br.read_bits_i64(eff_bps)?
+    i: Usize = 0
+    while i < block_size
+      out[i] = val
+      i += 1
+    end
+  elsif sub_type == 1
+    # VERBATIM
+    i: Usize = 0
+    while i < block_size
+      out[i] = br.read_bits_i64(eff_bps)?
+      i += 1
+    end
+  elsif sub_type >= 8 and sub_type <= 12
+    # FIXED (order 0..4)
+    order = (sub_type - 8).to_usize
+    if order > block_size
+      return Result[Bool, String].err("FLAC FIXED order exceeds block size")
+    end
+    wi: Usize = 0
+    while wi < order
+      out[wi] = br.read_bits_i64(eff_bps)?
+      wi += 1
+    end
+    _ = flac_decode_residuals(br, block_size, order, out)?
+    i = order
+    if order == 1
+      while i < block_size
+        out[i] = out[i] + out[i - 1]
+        i += 1
+      end
+    elsif order == 2
+      while i < block_size
+        out[i] = out[i] + 2 * out[i - 1] - out[i - 2]
+        i += 1
+      end
+    elsif order == 3
+      while i < block_size
+        out[i] = out[i] + 3 * out[i - 1] - 3 * out[i - 2] + out[i - 3]
+        i += 1
+      end
+    elsif order == 4
+      while i < block_size
+        out[i] = out[i] + 4 * out[i - 1] - 6 * out[i - 2] + 4 * out[i - 3] - out[i - 4]
+        i += 1
+      end
+    end
+  elsif sub_type >= 32 and sub_type <= 63
+    # LPC (order 1..32)
+    order = (sub_type - 31).to_usize
+    if order > block_size
+      return Result[Bool, String].err("FLAC LPC order exceeds block size")
+    end
+    wi: Usize = 0
+    while wi < order
+      out[wi] = br.read_bits_i64(eff_bps)?
+      wi += 1
+    end
+    qlp_prec_raw = br.read_bits_u32(4)?
+    if qlp_prec_raw == 15
+      return Result[Bool, String].err("invalid FLAC LPC coefficient precision (15)")
+    end
+    coeff_bits = qlp_prec_raw + 1
+    qlp_shift = br.read_bits_i64(5)?
+    if qlp_shift < 0
+      return Result[Bool, String].err("negative FLAC LPC quantization shift")
+    end
+    coeffs = StaticArray[I64, 32].zero()
+    ci: Usize = 0
+    while ci < order
+      coeffs[ci] = br.read_bits_i64(coeff_bits)?
+      ci += 1
+    end
+    _ = flac_decode_residuals(br, block_size, order, out)?
+    shift_u = qlp_shift.to_u64
+    i = order
+    while i < block_size
+      sum: I64 = 0
+      j: Usize = 0
+      while j < order
+        sum += coeffs[j] * out[i - 1 - j]
+        j += 1
+      end
+      out[i] = out[i] + (sum >> shift_u)
+      i += 1
+    end
+  else
+    return Result[Bool, String].err("reserved FLAC subframe type")
+  end
+
+  if wasted_bits > 0
+    sh = wasted_bits.to_u64
+    i: Usize = 0
+    while i < block_size
+      out[i] = out[i] << sh
+      i += 1
+    end
+  end
+
+  Result[Bool, String].ok(true)
+end
+
+priv def flac_decode_internal(data: Slice[U8], f32_out: Array[F32]?) -> Result[FlacI32Data, String]
+  if data.len < 42
+    return Result[FlacI32Data, String].err("truncated FLAC stream")
+  end
+  if data[0] != 'f' or data[1] != 'L' or data[2] != 'a' or data[3] != 'C'
+    return Result[FlacI32Data, String].err("missing FLAC 'fLaC' magic")
+  end
+
+  pos: Usize = 4
+  has_streaminfo = false
+  si_sample_rate: U32 = 0
+  si_channels: U16 = 0
+  si_bps: U16 = 0
+  si_total_samples: U64 = 0
+
+  is_last = false
+  while !is_last
+    if data.len - pos < 4
+      return Result[FlacI32Data, String].err("truncated FLAC metadata block header")
+    end
+    hdr0 = data[pos]
+    is_last = (hdr0 & 0x80) != 0
+    btype = hdr0 & 0x7F
+    blen = (data[pos + 1].to_usize << 16) | (data[pos + 2].to_usize << 8) | data[pos + 3].to_usize
+    pos += 4
+    if btype == 127
+      return Result[FlacI32Data, String].err("invalid FLAC metadata block type 127")
+    end
+    if data.len - pos < blen
+      return Result[FlacI32Data, String].err("truncated FLAC metadata block payload")
+    end
+
+    if !has_streaminfo
+      if btype != 0 or blen != 34
+        return Result[FlacI32Data, String].err("first FLAC metadata block must be 34-byte STREAMINFO")
+      end
+      packed = binary.get_u64_be(data, pos + 10)
+      si_sample_rate = ((packed >> 44) & 0xFFFFF).to_u32
+      si_channels = (((packed >> 41) & 0x7) + 1).to_u16
+      si_bps = (((packed >> 36) & 0x1F) + 1).to_u16
+      si_total_samples = packed & 0xFFFFFFFFF.to_u64
+      if si_sample_rate == 0 or si_channels == 0 or si_channels > flac_max_channels
+        return Result[FlacI32Data, String].err("invalid FLAC STREAMINFO parameters")
+      end
+      if si_bps < 4 or si_bps > 32
+        return Result[FlacI32Data, String].err("unsupported FLAC bits per sample")
+      end
+      has_streaminfo = true
+    end
+    pos += blen
+  end
+
+  if !has_streaminfo
+    return Result[FlacI32Data, String].err("missing FLAC STREAMINFO block")
+  end
+
+  out = Array[I32].new()
+  ch_bufs = Array[Array[I64]].new()
+  ci: Usize = 0
+  while ci < 8
+    ch_bufs.push(Array[I64].new())
+    ci += 1
+  end
+
+  br = FlacBitReader.new(data, pos, 0)
+  decoded_frames: U64 = 0
+
+  while !br.is_eof()
+    frame_start = br.byte_pos
+    sync_code = br.read_bits_u32(14)?
+    if sync_code != 0x3FFE
+      return Result[FlacI32Data, String].err("invalid FLAC frame sync code")
+    end
+    res0 = br.read_bits_u32(1)?
+    if res0 != 0
+      return Result[FlacI32Data, String].err("non-zero FLAC frame header reserved bit")
+    end
+    _blocking_strategy = br.read_bits_u32(1)?
+    bs_code = br.read_bits_u32(4)?
+    sr_code = br.read_bits_u32(4)?
+    ch_assign = br.read_bits_u32(4)?
+    ss_code = br.read_bits_u32(3)?
+    res1 = br.read_bits_u32(1)?
+    if res1 != 0
+      return Result[FlacI32Data, String].err("non-zero FLAC frame header trailing reserved bit")
+    end
+
+    # UTF-8 coded frame/sample number
+    _coded_num = br.read_utf8_u64()?
+
+    # Block size
+    block_size: Usize = 0
+    if bs_code == 0
+      return Result[FlacI32Data, String].err("reserved FLAC block size code 0")
+    elsif bs_code == 1
+      block_size = 192
+    elsif bs_code >= 2 and bs_code <= 5
+      block_size = (576 << (bs_code - 2)).to_usize
+    elsif bs_code == 6
+      block_size = (br.read_bits_u32(8)? + 1).to_usize
+    elsif bs_code == 7
+      block_size = (br.read_bits_u32(16)? + 1).to_usize
+    else
+      block_size = (256 << (bs_code - 8)).to_usize
+    end
+    if block_size == 0 or block_size > flac_max_block_size
+      return Result[FlacI32Data, String].err("invalid FLAC block size")
+    end
+
+    # Sample rate
+    frame_sr: U32 = si_sample_rate
+    if sr_code == 0
+      frame_sr = si_sample_rate
+    elsif sr_code == 1
+      frame_sr = 88200
+    elsif sr_code == 2
+      frame_sr = 176400
+    elsif sr_code == 3
+      frame_sr = 192000
+    elsif sr_code == 4
+      frame_sr = 8000
+    elsif sr_code == 5
+      frame_sr = 16000
+    elsif sr_code == 6
+      frame_sr = 22050
+    elsif sr_code == 7
+      frame_sr = 24000
+    elsif sr_code == 8
+      frame_sr = 32000
+    elsif sr_code == 9
+      frame_sr = 44100
+    elsif sr_code == 10
+      frame_sr = 48000
+    elsif sr_code == 11
+      frame_sr = 96000
+    elsif sr_code == 12
+      frame_sr = br.read_bits_u32(8)? * 1000
+    elsif sr_code == 13
+      frame_sr = br.read_bits_u32(16)?
+    elsif sr_code == 14
+      frame_sr = br.read_bits_u32(16)? * 10
+    else
+      return Result[FlacI32Data, String].err("invalid FLAC sample rate code 15")
+    end
+    if frame_sr == 0
+      return Result[FlacI32Data, String].err("zero FLAC frame sample rate")
+    end
+
+    # Channel assignment
+    frame_ch: U16 = 0
+    if ch_assign <= 7
+      frame_ch = (ch_assign + 1).to_u16
+    elsif ch_assign <= 10
+      frame_ch = 2
+    else
+      return Result[FlacI32Data, String].err("reserved FLAC channel assignment")
+    end
+    if frame_ch != si_channels
+      return Result[FlacI32Data, String].err("FLAC frame channel count mismatch with STREAMINFO")
+    end
+
+    # Sample size
+    frame_bps: U32 = si_bps.to_u32
+    if ss_code == 0
+      frame_bps = si_bps.to_u32
+    elsif ss_code == 1
+      frame_bps = 8
+    elsif ss_code == 2
+      frame_bps = 12
+    elsif ss_code == 3
+      return Result[FlacI32Data, String].err("reserved FLAC sample size code 3")
+    elsif ss_code == 4
+      frame_bps = 16
+    elsif ss_code == 5
+      frame_bps = 20
+    elsif ss_code == 6
+      frame_bps = 24
+    else
+      frame_bps = 32
+    end
+
+    # Header CRC-8
+    hdr_end = br.byte_pos
+    expected_crc8 = flac_crc8(data, frame_start, hdr_end - frame_start)
+    actual_crc8 = br.read_bits_u32(8)?.to_u8
+    if actual_crc8 != expected_crc8
+      return Result[FlacI32Data, String].err("FLAC frame header CRC-8 mismatch")
+    end
+
+    # Ensure channel buffers have space
+    c: Usize = 0
+    while c < frame_ch.to_usize
+      cb = ch_bufs[c]
+      while cb.len < block_size
+        cb.push(0)
+      end
+      sub_bps = frame_bps
+      if ch_assign == 8 and c == 1
+        sub_bps = frame_bps + 1
+      elsif ch_assign == 9 and c == 0
+        sub_bps = frame_bps + 1
+      elsif ch_assign == 10 and c == 1
+        sub_bps = frame_bps + 1
+      end
+      _ = flac_decode_subframe(&br, block_size, sub_bps, cb)?
+      c += 1
+    end
+
+    # Channel decorrelation
+    if ch_assign == 8
+      # left-side: right = left - side
+      left_buf = ch_bufs[0]
+      side_buf = ch_bufs[1]
+      i: Usize = 0
+      while i < block_size
+        side_buf[i] = left_buf[i] - side_buf[i]
+        i += 1
+      end
+    elsif ch_assign == 9
+      # right-side: left = side + right
+      side_buf = ch_bufs[0]
+      right_buf = ch_bufs[1]
+      i: Usize = 0
+      while i < block_size
+        side_buf[i] = side_buf[i] + right_buf[i]
+        i += 1
+      end
+    elsif ch_assign == 10
+      # mid-side
+      mid_buf = ch_bufs[0]
+      side_buf = ch_bufs[1]
+      i: Usize = 0
+      while i < block_size
+        side = side_buf[i]
+        mid = (mid_buf[i] << 1) | (side & 1)
+        mid_buf[i] = (mid + side) >> 1
+        side_buf[i] = (mid - side) >> 1
+        i += 1
+      end
+    end
+
+    # Align and verify frame CRC-16
+    _ = br.align_to_byte()?
+    footer_start = br.byte_pos
+    expected_crc16 = flac_crc16(data, frame_start, footer_start - frame_start)
+    actual_crc16 = br.read_bits_u32(16)?.to_u16
+    if actual_crc16 != expected_crc16
+      return Result[FlacI32Data, String].err("FLAC frame CRC-16 mismatch")
+    end
+
+    # Interleave decoded frame into output (normalizing per-frame using frame_bps when decoding to F32)
+    if f32_out != nil
+      denom = (1.to_u64 << (frame_bps - 1).to_u64).to_f64
+      fi: Usize = 0
+      while fi < block_size
+        c = 0
+        while c < frame_ch.to_usize
+          s_i32 = ch_bufs[c][fi].to_i32
+          if frame_bps == 16
+            f32_out.push(sample.s16_to_f32(s_i32.to_i16))
+          else
+            v = (s_i32.to_f64 / denom).to_f32
+            f32_out.push(sample.clamp_sample(v))
+          end
+          c += 1
+        end
+        fi += 1
+      end
+    else
+      fi: Usize = 0
+      while fi < block_size
+        c = 0
+        while c < frame_ch.to_usize
+          out.push(ch_bufs[c][fi].to_i32)
+          c += 1
+        end
+        fi += 1
+      end
+    end
+    decoded_frames += block_size.to_u64
+
+    if si_total_samples > 0 and decoded_frames >= si_total_samples
+      break
+    end
+  end
+
+  if si_total_samples > 0 and decoded_frames != si_total_samples
+    return Result[FlacI32Data, String].err("FLAC decoded sample count does not match STREAMINFO")
+  end
+
+  Result[FlacI32Data, String].ok(FlacI32Data.new(si_sample_rate, si_channels, si_bps, decoded_frames, out))
+end
+
+def flac_decode_i32(data: Slice[U8]) -> Result[FlacI32Data, String]
+  flac_decode_internal(data, nil)
+end
+
+def flac_decode(data: Slice[U8]) -> Result[FlacData, String]
+  f32_out = Array[F32].new()
+  dec = flac_decode_internal(data, f32_out)?
+  Result[FlacData, String].ok(FlacData.new(dec.sample_rate, dec.channels, dec.bits_per_sample, dec.total_samples, f32_out))
+end
+
+# --- Minimal Bit Writer & Verbatim FLAC Encoder Helper ---
+
+class FlacBitWriter
+  out: Array[U8]
+  cur_byte: U8
+  bit_count: U32
+
+  def initialize()
+    @out = Array[U8].new()
+    @cur_byte = 0
+    @bit_count = 0
+  end
+
+  def write_bits(val: U64, n: U32) -> Void
+    if n == 0
+      return
+    end
+    rem = n
+    while rem > 0
+      rem -= 1
+      bit = ((val >> rem.to_u64) & 1).to_u8
+      @cur_byte = ((@cur_byte << 1) | bit).to_u8
+      @bit_count += 1
+      if @bit_count == 8
+        @out.push(@cur_byte)
+        @cur_byte = 0
+        @bit_count = 0
+      end
+    end
+  end
+
+  def write_signed(val: I64, n: U32) -> Void
+    if n == 0
+      return
+    end
+    mask: U64 = 0xFFFFFFFFFFFFFFFF.to_u64
+    if n < 64
+      mask = (1.to_u64 << n.to_u64) - 1
+    end
+    self.write_bits(val.to_u64 & mask, n)
+  end
+
+  def write_unary(zeros: U32) -> Void
+    i: U32 = 0
+    while i < zeros
+      self.write_bits(0, 1)
+      i += 1
+    end
+    self.write_bits(1, 1)
+  end
+
+  def align_zero() -> Void
+    if @bit_count != 0
+      self.write_bits(0, 8 - @bit_count)
+    end
+  end
+
+  def write_utf8_u64(v: U64) -> Void
+    if v <= 0x7F
+      self.write_bits(v, 8)
+    elsif v <= 0x7FF
+      self.write_bits(0xC0 | ((v >> 6) & 0x1F), 8)
+      self.write_bits(0x80 | (v & 0x3F), 8)
+    elsif v <= 0xFFFF
+      self.write_bits(0xE0 | ((v >> 12) & 0x0F), 8)
+      self.write_bits(0x80 | ((v >> 6) & 0x3F), 8)
+      self.write_bits(0x80 | (v & 0x3F), 8)
+    elsif v <= 0x1FFFFF
+      self.write_bits(0xF0 | ((v >> 18) & 0x07), 8)
+      self.write_bits(0x80 | ((v >> 12) & 0x3F), 8)
+      self.write_bits(0x80 | ((v >> 6) & 0x3F), 8)
+      self.write_bits(0x80 | (v & 0x3F), 8)
+    elsif v <= 0x3FFFFFF
+      self.write_bits(0xF8 | ((v >> 24) & 0x03), 8)
+      self.write_bits(0x80 | ((v >> 18) & 0x3F), 8)
+      self.write_bits(0x80 | ((v >> 12) & 0x3F), 8)
+      self.write_bits(0x80 | ((v >> 6) & 0x3F), 8)
+      self.write_bits(0x80 | (v & 0x3F), 8)
+    elsif v <= 0x7FFFFFFF
+      self.write_bits(0xFC | ((v >> 30) & 0x01), 8)
+      self.write_bits(0x80 | ((v >> 24) & 0x3F), 8)
+      self.write_bits(0x80 | ((v >> 18) & 0x3F), 8)
+      self.write_bits(0x80 | ((v >> 12) & 0x3F), 8)
+      self.write_bits(0x80 | ((v >> 6) & 0x3F), 8)
+      self.write_bits(0x80 | (v & 0x3F), 8)
+    else
+      self.write_bits(0xFE, 8)
+      self.write_bits(0x80 | ((v >> 30) & 0x3F), 8)
+      self.write_bits(0x80 | ((v >> 24) & 0x3F), 8)
+      self.write_bits(0x80 | ((v >> 18) & 0x3F), 8)
+      self.write_bits(0x80 | ((v >> 12) & 0x3F), 8)
+      self.write_bits(0x80 | ((v >> 6) & 0x3F), 8)
+      self.write_bits(0x80 | (v & 0x3F), 8)
+    end
+  end
+end
+
+def flac_encode_verbatim(samples: Slice[I32], sample_rate: U32, channels: U16, bits_per_sample: U16 = 16) -> Result[Array[U8], String]
+  if channels == 0 or channels > flac_max_channels
+    return Result[Array[U8], String].err("FLAC channels must be in 1..8")
+  end
+  if sample_rate == 0 or sample_rate > 655350
+    return Result[Array[U8], String].err("FLAC sample rate must be in 1..655350")
+  end
+  if bits_per_sample < 4 or bits_per_sample > 32
+    return Result[Array[U8], String].err("FLAC bits per sample must be in 4..32")
+  end
+  ch = channels.to_usize
+  if (samples.len % ch) != 0
+    return Result[Array[U8], String].err("FLAC sample count must be a multiple of channels")
+  end
+  total_frames = samples.len / ch
+  if total_frames == 0
+    return Result[Array[U8], String].err("FLAC requires at least one sample frame")
+  end
+
+  bw = FlacBitWriter.new()
+  # Stream marker "fLaC"
+  bw.write_bits('f'.to_u64, 8)
+  bw.write_bits('L'.to_u64, 8)
+  bw.write_bits('a'.to_u64, 8)
+  bw.write_bits('C'.to_u64, 8)
+
+  # STREAMINFO metadata block (last=1, type=0, len=34)
+  bw.write_bits(0x80, 8)
+  bw.write_bits(34, 24)
+  max_bs: Usize = 4096
+  min_bs = total_frames
+  if min_bs < 16
+    min_bs = 16
+  end
+  if min_bs > max_bs
+    min_bs = max_bs
+  end
+  bw.write_bits(min_bs.to_u64, 16)
+  bw.write_bits(max_bs.to_u64, 16)
+  bw.write_bits(0, 24)
+  bw.write_bits(0, 24)
+  bw.write_bits(sample_rate.to_u64, 20)
+  bw.write_bits((channels - 1).to_u64, 3)
+  bw.write_bits((bits_per_sample - 1).to_u64, 5)
+  bw.write_bits(total_frames.to_u64, 36)
+  # MD5 signature (16 zero bytes = unset)
+  mi: Usize = 0
+  while mi < 16
+    bw.write_bits(0, 8)
+    mi += 1
+  end
+
+  frame_offset: Usize = 0
+  frame_num: U64 = 0
+  while frame_offset < total_frames
+    bs = total_frames - frame_offset
+    if bs > max_bs
+      bs = max_bs
+    end
+    frame_start = bw.out.len
+    # Sync code 0x3FFE (14b) + reserved 0 (1b) + fixed strategy 0 (1b)
+    bw.write_bits(0x3FFE, 14)
+    bw.write_bits(0, 1)
+    bw.write_bits(0, 1)
+    # Block size code: 6 (8-bit bs-1) or 7 (16-bit bs-1)
+    if bs <= 256
+      bw.write_bits(6, 4)
+    else
+      bw.write_bits(7, 4)
+    end
+    # Sample rate code: 0 (from STREAMINFO)
+    bw.write_bits(0, 4)
+    # Channel assignment: independent (channels - 1)
+    bw.write_bits((channels - 1).to_u64, 4)
+    # Sample size code: 0 (from STREAMINFO)
+    bw.write_bits(0, 3)
+    # Trailing reserved 0
+    bw.write_bits(0, 1)
+    # UTF-8 frame number
+    bw.write_utf8_u64(frame_num)
+    # Extended block size
+    if bs <= 256
+      bw.write_bits((bs - 1).to_u64, 8)
+    else
+      bw.write_bits((bs - 1).to_u64, 16)
+    end
+    # CRC-8 of header
+    hdr_crc8 = flac_crc8(bw.out.as_slice, frame_start, bw.out.len - frame_start)
+    bw.write_bits(hdr_crc8.to_u64, 8)
+
+    # VERBATIM subframes
+    c: Usize = 0
+    while c < ch
+      # 0 pad + type 1 (VERBATIM, 6 bits) + 0 wasted flag
+      bw.write_bits(0, 1)
+      bw.write_bits(1, 6)
+      bw.write_bits(0, 1)
+      si: Usize = 0
+      while si < bs
+        samp = samples[(frame_offset + si) * ch + c].to_i64
+        bw.write_signed(samp, bits_per_sample.to_u32)
+        si += 1
+      end
+      c += 1
+    end
+
+    bw.align_zero()
+    frame_crc16 = flac_crc16(bw.out.as_slice, frame_start, bw.out.len - frame_start)
+    bw.write_bits(frame_crc16.to_u64, 16)
+
+    frame_offset += bs
+    frame_num += 1
+  end
+
+  Result[Array[U8], String].ok(bw.out)
+end

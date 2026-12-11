@@ -1,6 +1,6 @@
 .TH HL_AUDIO 3 "December 2026" "H 0.1.0" "H Library Manual"
 .SH NAME
-hl_audio \- audio DSP, RIFF/WAVE codecs, ring buffer, mixer, and dynamic OS sinks for H
+hl_audio \- audio DSP, RIFF/WAVE, QOA, and FLAC codecs, effects, 3D spatial audio, ring buffer, mixer, and dynamic OS sinks for H
 .SH SYNOPSIS
 .B hlpkg pin
 \fIhl_audio\fR | \fIhllibs\fR
@@ -10,15 +10,15 @@ hl_audio \- audio DSP, RIFF/WAVE codecs, ring buffer, mixer, and dynamic OS sink
 \fBimport "hllibs/hl_audio" as audio\fR
 .SH DESCRIPTION
 .B hl_audio
-provides audio sample conversions, RIFF/WAVE encoding and decoding, a thread-safe ring buffer, a multi-voice software mixer, and dynamic OS playback sinks loaded at runtime via \fIstd/ffi\fR (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR).
+provides audio sample conversions, RIFF/WAVE, QOA, and FLAC codecs, biquad/delay/reverb effects, 3D spatial audio helpers, a thread-safe ring buffer, a multi-voice software mixer, and dynamic OS playback sinks loaded at runtime via \fIstd/ffi\fR (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR).
 .PP
-RIFF/WAVE decoding supports uncompressed PCM (8, 16, 24, and 32-bit), IEEE float (32 and 64-bit), and \fBWAVE_FORMAT_EXTENSIBLE\fR PCM/float subformats up to 32 channels and 768 kHz with strict chunk bounds checks; compressed WAV formats are rejected.
+RIFF/WAVE decoding supports uncompressed PCM (8, 16, 24, and 32-bit), IEEE float (32 and 64-bit), and \fBWAVE_FORMAT_EXTENSIBLE\fR PCM/float subformats up to 32 channels and 768 kHz with strict chunk bounds checks; compressed WAV formats are rejected. QOA encoding and decoding support 1..8 channels with 4-tap LMS prediction and 20-sample slices. FLAC decoding supports \fBSTREAMINFO\fR, independent/left-side/right-side/mid-side stereo channels, \fBCONSTANT\fR/\fBVERBATIM\fR/\fBFIXED\fR(0..4)/\fBLPC\fR(1..32) subframes with Rice/Rice2 residuals, and CRC-8/CRC-16 validation.
 .PP
-Dynamic sinks load \fIlibpulse-simple.so.0\fR and \fIlibasound.so.2\fR on Linux, \fIwinmm.dll\fR (plus \fIole32.dll\fR/\fImmdevapi.dll\fR probe) on Windows, and probe \fIAudioToolbox.framework/AudioToolbox\fR on macOS. Missing libraries or inactive audio daemons return \fBResult.err\fR cleanly without crashing. WASAPI COM streaming and macOS \fBAudioQueue\fR runloop callbacks are not implemented; \fBNullAudioDevice\fR provides a deterministic headless sink for testing and offline mixing.
+Dynamic sinks load \fIlibpulse-simple.so.0\fR and \fIlibasound.so.2\fR on Linux (plus a \fIlibpipewire-0.3.so.0\fR library probe), \fIwinmm.dll\fR (plus \fIole32.dll\fR/\fImmdevapi.dll\fR probe) on Windows, and probe \fIAudioToolbox.framework/AudioToolbox\fR on macOS. Missing libraries or inactive audio daemons return \fBResult.err\fR cleanly without crashing. Native PipeWire stream loops, WASAPI COM streaming, and macOS \fBAudioQueue\fR runloop callbacks are not implemented; \fBNullAudioDevice\fR provides a deterministic headless sink for testing and offline mixing.
 .SH MODULES
 .TP
 .B hl_audio
-Package root (\fIsrc/lib.hln\fR) exporting \fBf32_to_s16\fR, \fBs16_to_f32\fR, \fBclamp_sample\fR, \fBclip_f32_inplace\fR, \fBclip_f32_copy\fR, \fBpan_mono_to_stereo\fR, \fBpan_stereo\fR, \fBresample_linear_f32\fR, \fBLinearResampler\fR, \fBWavData\fR, \fBwav_encode_pcm16\fR, \fBwav_encode_f32\fR, \fBwav_decode\fR, \fBAudioRing\fR, \fBAudioClip\fR, \fBAudioVoice\fR, \fBAudioMixer\fR, \fBNullAudioDevice\fR (\fBopen_null\fR, \fBwrite_frames\fR, \fBframes_written\fR), \fBAudioSink\fR, and backend probes.
+Package root (\fIsrc/lib.hln\fR) exporting \fBf32_to_s16\fR, \fBs16_to_f32\fR, \fBclamp_sample\fR, \fBclip_f32_inplace\fR, \fBclip_f32_copy\fR, \fBpan_mono_to_stereo\fR, \fBpan_stereo\fR, \fBresample_linear_f32\fR, \fBLinearResampler\fR, \fBWavData\fR, \fBwav_encode_pcm16\fR, \fBwav_encode_f32\fR, \fBwav_decode\fR, \fBQoaData\fR, \fBqoa_encode\fR, \fBqoa_decode\fR, \fBFlacData\fR, \fBflac_decode\fR, \fBflac_encode_verbatim\fR, \fBBiquadFilter\fR, \fBDelayLine\fR, \fBSimpleReverb\fR, \fBSpatialListener\fR, \fBSpatialSource\fR, \fBcompute_spatial_gain_pan\fR, \fBAudioRing\fR, \fBAudioClip\fR, \fBAudioVoice\fR, \fBAudioMixer\fR, \fBNullAudioDevice\fR, \fBAudioSink\fR, and backend probes.
 .TP
 .B hl_audio/sample
 \fB@[nogc]\fR scalar and slice/in-place sample conversion, clipping, and panning helpers, plus \fBArray\fR-returning wrappers and linear interpolation resampling.
@@ -26,8 +26,17 @@ Package root (\fIsrc/lib.hln\fR) exporting \fBf32_to_s16\fR, \fBs16_to_f32\fR, \
 .B hl_audio/wav
 RIFF/WAVE header/subchunk parser and writer.
 .TP
+.B hl_audio/qoa
+Pure-H QOA (Quite OK Audio) encoder and decoder.
+.TP
+.B hl_audio/flac
+Pure-H FLAC stream decoder and verbatim encoder helper.
+.TP
+.B hl_audio/dsp
+\fB@[nogc]\fR \fBBiquadFilter\fR, \fBDelayLine\fR, \fBSimpleReverb\fR, and \fB@[nogc]\fR 3D spatial audio helpers.
+.TP
 .B hl_audio/sink
-Dynamic \fIstd/ffi\fR sink loaders (\fBPulseSink\fR, \fBAlsaSink\fR, \fBWinmmSink\fR) and availability probes (\fBprobe_pulse\fR, \fBprobe_alsa\fR, \fBprobe_winmm\fR, \fBprobe_wasapi\fR, \fBprobe_audiotoolbox\fR).
+Dynamic \fIstd/ffi\fR sink loaders (\fBPulseSink\fR, \fBAlsaSink\fR, \fBWinmmSink\fR) and availability probes (\fBprobe_pipewire\fR, \fBhas_pipewire\fR, \fBprobe_pulse\fR, \fBprobe_alsa\fR, \fBprobe_winmm\fR, \fBprobe_wasapi\fR, \fBprobe_audiotoolbox\fR).
 .SH INSTALL
 Pin as a dependency inside an H project (accepts \fBhl_audio\fR or \fBhl\-audio\fR):
 .PP

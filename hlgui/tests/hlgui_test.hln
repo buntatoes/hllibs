@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 buntatoes
 #
-# Deterministic unit and pixel-readback tests for hlgui + hlgraphics + hlwin.
+# Deterministic headless unit and pixel-readback tests for hlgui + hlgraphics + hlwin.
 
 import "std/test" as t
 import "hlgraphics/color"
@@ -18,6 +18,31 @@ import "ui"
 
 extern "C" def t_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
 extern "C" def t_free(ptr: Ptr[U8]?) -> Void = "free"
+
+def count_diff_pixels(a: Ptr[U32], b: Ptr[U32], w: I32, x0: I32, y0: I32, rw: I32, rh: I32) -> Usize
+  diff: Usize = 0
+  y = y0
+  while y < y0 + rh
+    x = x0
+    while x < x0 + rw
+      idx = (y * w + x).to_usize
+      if a[idx] != b[idx]
+        diff += 1
+      end
+      x += 1
+    end
+    y += 1
+  end
+  diff
+end
+
+def copy_fb(dst: Ptr[U32], src: Ptr[U32], total: Usize) -> Void
+  i: Usize = 0
+  while i < total
+    dst[i] = src[i]
+    i += 1
+  end
+end
 
 def test_ui_tabs_toggles_buttons_and_text_input() -> Void
   w: I32 = 800
@@ -112,6 +137,630 @@ def test_ui_tabs_toggles_buttons_and_text_input() -> Void
   t.assert(non_top > 100000, "rendered UI visible across framebuffer")
 end
 
+def test_win_input_sync_and_clipboard_hooks() -> Void
+  ev = win_input_empty()
+  win_input_set_pos(&ev, 140, 220)
+  win_input_add_rel_motion(&ev, 5, -3)
+  win_input_set_button(&ev, MouseButton.right, true)
+  win_input_set_button(&ev, MouseButton.middle, true)
+  ev.scroll_x = -2
+  ev.scroll_y = 4
+  ev.ctrl_down = true
+  ev.alt_down = true
+  ev.shift_down = true
+  win_input_push_codepoint(&ev, 0x00E9) # UTF-8 'é' (0xC3 0xA9)
+  win_input_press_key(&ev, EditKey.delete_key)
+  win_input_press_key(&ev, EditKey.left)
+  win_input_press_key(&ev, EditKey.right)
+  win_input_press_key(&ev, EditKey.home)
+  win_input_press_key(&ev, EditKey.end_key)
+  win_input_press_key(&ev, EditKey.up)
+  win_input_press_key(&ev, EditKey.down)
+  win_input_press_key(&ev, EditKey.tab)
+  win_input_press_key(&ev, EditKey.escape)
+  win_input_record_ctrl_key(&ev, 67) # 'C' -> 'c' (99)
+
+  inp = InputState.new()
+  inp.sync_from_win(ev)
+  t.assert_eq(inp.mouse_x, 140, "sync mouse_x")
+  t.assert_eq(inp.mouse_y, 220, "sync mouse_y")
+  t.assert(inp.right_down and inp.right_pressed, "sync right button")
+  t.assert(inp.middle_down and inp.middle_pressed, "sync middle button")
+  t.assert_eq(inp.scroll_x, -2, "sync scroll_x")
+  t.assert_eq(inp.scroll_y, 4, "sync scroll_y")
+  t.assert(inp.ctrl_down and inp.alt_down and inp.shift_down, "sync modifiers")
+  t.assert_eq(inp.typed_chars.len, 2.to_usize, "sync utf8 2-byte char")
+  t.assert_eq(inp.typed_chars[0], 0xC3.to_u8, "sync utf8 byte 0")
+  t.assert_eq(inp.typed_chars[1], 0xA9.to_u8, "sync utf8 byte 1")
+  t.assert(inp.key_delete and inp.key_left and inp.key_right, "sync edit nav keys 1")
+  t.assert(inp.key_home and inp.key_end and inp.key_up and inp.key_down, "sync edit nav keys 2")
+  t.assert(inp.key_tab and inp.key_escape, "sync tab and escape")
+  t.assert_eq(inp.ctrl_key, 99.to_u8, "sync ctrl_key lowercase")
+
+  # Test clipboard fallback + custom hook override
+  w: I32 = 200
+  h: I32 = 120
+  raw = t_calloc((w * h).to_usize, 4)
+  t.assert(raw != nil, "alloc fb")
+  defer t_free(raw)
+  c = canvas_init(bitcast[Ptr[U32]](raw), w, h)
+  u = Ui.new(c, theme_dark(), inp)
+
+  u.set_clipboard("headless-clip")
+  t.assert_eq_str(u.get_clipboard(), "headless-clip", "in-memory clipboard fallback")
+
+  ext_store = Array[String].new()
+  ext_store.push("initial-ext")
+  u.set_clipboard_hooks(
+    fn(s: String) -> Void do
+      ext_store[0] = s
+    end,
+    fn() -> String do
+      ext_store[0]
+    end
+  )
+  t.assert_eq_str(u.get_clipboard(), "initial-ext", "custom clipboard getter hook")
+  u.set_clipboard("updated-ext")
+  t.assert_eq_str(ext_store[0], "updated-ext", "custom clipboard setter hook")
+  u.clear_clipboard_hooks()
+  t.assert_eq_str(u.get_clipboard(), "updated-ext", "fallback synced after clearing hooks")
+end
+
+def test_scroll_area_wheel_clamping_and_clipping() -> Void
+  w: I32 = 600
+  h: I32 = 400
+  raw = t_calloc((w * h).to_usize, 4)
+  t.assert(raw != nil, "alloc scroll fb")
+  defer t_free(raw)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  c = canvas_init(bitcast[Ptr[U32]](raw), w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  # Frame 1: baseline render with 12 tall items inside a 320x120 scroll_area
+  u.begin_frame(c, theme_dark(), inp)
+  u.scroll_area("items", 320, 120) do |sa|
+    i: I32 = 0
+    while i < 12
+      sa.gradient_preview("Row #{i}", rgb(255, 0, 128), rgb(0, 200, 255), 32)
+      i += 1
+    end
+  end
+  u.end_frame()
+
+  t.assert_eq(u.get_scroll_y("items"), 0, "initial scroll_y is 0")
+
+  # Verify clipping: viewport is at (22, 22, 320, 120) -> bottom is y=142.
+  # Pixels at y=160..220 inside x=30..300 must NOT contain the bright pink/cyan child rows.
+  px_ptr = bitcast[Ptr[U32]](raw)
+  pink_or_cyan_leaks: Usize = 0
+  ly: I32 = 160
+  while ly < 220
+    lx: I32 = 30
+    while lx < 300
+      col = argb_to_color(px_ptr[(ly * w + lx).to_usize])
+      if col.r > 180 or col.b > 180
+        pink_or_cyan_leaks += 1
+      end
+      lx += 1
+    end
+    ly += 1
+  end
+  t.assert_eq(pink_or_cyan_leaks, 0.to_usize, "scroll_area clips overflow children cleanly")
+
+  # Verify scrollbar thumb rendered along right edge of viewport (x = 22 + 320 - 10 = 332)
+  sb_px = px_ptr[(40 * w + 334).to_usize]
+  bg_px = px_ptr[(40 * w + 420).to_usize]
+  t.assert(sb_px != bg_px, "scrollbar thumb renders distinct pixel")
+
+  # Frame 2: wheel scroll down while hovered inside viewport (x=100, y=80)
+  inp.clear_frame_edges()
+  inp.mouse_x = 100
+  inp.mouse_y = 80
+  inp.scroll_y = 3
+  u.begin_frame(c, theme_dark(), inp)
+  u.scroll_area("items", 320, 120) do |sa|
+    i: I32 = 0
+    while i < 12
+      sa.gradient_preview("Row #{i}", rgb(255, 0, 128), rgb(0, 200, 255), 32)
+      i += 1
+    end
+  end
+  u.end_frame()
+  t.assert_eq(u.get_scroll_y("items"), 72, "wheel scroll_y advances by 3*24=72")
+
+  # Frame 3: wheel scroll outside viewport (x=450, y=80) should not move scroll_y
+  inp.clear_frame_edges()
+  inp.mouse_x = 450
+  inp.mouse_y = 80
+  inp.scroll_y = 5
+  u.begin_frame(c, theme_dark(), inp)
+  u.scroll_area("items", 320, 120) do |sa|
+    i: I32 = 0
+    while i < 12
+      sa.gradient_preview("Row #{i}", rgb(255, 0, 128), rgb(0, 200, 255), 32)
+      i += 1
+    end
+  end
+  u.end_frame()
+  t.assert_eq(u.get_scroll_y("items"), 72, "wheel outside viewport ignored")
+
+  # Frame 4: over-scroll down clamps to max_y (12*32 + 11*8 - 108 = 472 - 108 = 364)
+  inp.clear_frame_edges()
+  inp.mouse_x = 100
+  inp.mouse_y = 80
+  inp.scroll_y = 500
+  u.begin_frame(c, theme_dark(), inp)
+  u.scroll_area("items", 320, 120) do |sa|
+    i: I32 = 0
+    while i < 12
+      sa.gradient_preview("Row #{i}", rgb(255, 0, 128), rgb(0, 200, 255), 32)
+      i += 1
+    end
+  end
+  u.end_frame()
+  t.assert_eq(u.get_scroll_y("items"), 364, "scroll_y clamps to max content offset")
+
+  # Frame 5: over-scroll up clamps to 0
+  inp.clear_frame_edges()
+  inp.mouse_x = 100
+  inp.mouse_y = 80
+  inp.scroll_y = -500
+  u.begin_frame(c, theme_dark(), inp)
+  u.scroll_area("items", 320, 120) do |sa|
+    i: I32 = 0
+    while i < 12
+      sa.gradient_preview("Row #{i}", rgb(255, 0, 128), rgb(0, 200, 255), 32)
+      i += 1
+    end
+  end
+  u.end_frame()
+  t.assert_eq(u.get_scroll_y("items"), 0, "scroll_y clamps to 0")
+end
+
+def test_combo_box_open_select_and_overlay_pixels() -> Void
+  w: I32 = 600
+  h: I32 = 400
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc combo fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  items = Array[String].new()
+  items.push("Alpha")
+  items.push("Beta")
+  items.push("Gamma")
+  sel: I32 = 0
+
+  # Frame 1: closed combo box (box at x=22, y=40, h=34 -> bottom y=74)
+  u.begin_frame(c, theme_dark(), inp)
+  sel = u.combo_box("mode", "Mode", items, sel)
+  _ = u.button("Below")
+  u.end_frame()
+  t.assert_eq(sel, 0, "initial combo selection")
+  copy_fb(snap_px, px, total)
+
+  # Frame 2: click combo box at (100, 56) -> opens deferred overlay menu at y=78..170
+  inp.clear_frame_edges()
+  inp.mouse_x = 100
+  inp.mouse_y = 56
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  sel = u.combo_box("mode", "Mode", items, sel)
+  _ = u.button("Below")
+  u.end_frame()
+  t.assert_eq(sel, 0, "opening combo keeps selection")
+  t.assert_eq_str(u.open_combo_id, "mode", "combo is open")
+
+  # Verify deferred overlay rendered distinct pixels over the region below the combo box
+  diff_overlay = count_diff_pixels(px, snap_px, w, 24, 80, 300, 88)
+  t.assert(diff_overlay > 1000, "combo dropdown overlay renders distinct pixels on top")
+
+  # Frame 3: click 3rd item ("Gamma") at y = 78 + 4 + 2*28 + 10 = 148
+  inp.clear_frame_edges()
+  inp.mouse_x = 100
+  inp.mouse_y = 148
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  sel = u.combo_box("mode", "Mode", items, sel)
+  _ = u.button("Below")
+  u.end_frame()
+  t.assert_eq(sel, 2, "clicking 3rd combo item selects index 2")
+  t.assert_eq_str(u.open_combo_id, "", "combo closes after selection")
+
+  # Frame 4: reopen combo, then press Escape on Frame 5
+  inp.clear_frame_edges()
+  inp.mouse_x = 100
+  inp.mouse_y = 56
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  sel = u.combo_box("mode", "Mode", items, sel)
+  u.end_frame()
+  t.assert_eq_str(u.open_combo_id, "mode", "combo reopened")
+
+  inp.clear_frame_edges()
+  inp.key_escape = true
+  u.begin_frame(c, theme_dark(), inp)
+  sel = u.combo_box("mode", "Mode", items, sel)
+  u.end_frame()
+  t.assert_eq_str(u.open_combo_id, "", "escape closes combo")
+  t.assert_eq(sel, 2, "escape preserves selection")
+end
+
+def test_modal_open_backdrop_and_escape_close() -> Void
+  w: I32 = 640
+  h: I32 = 420
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc modal fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_light(), inp)
+
+  # Frame 1: modal closed (light theme so dimmed backdrop clearly darkens corner pixel)
+  open = false
+  body_ran = Array[Bool].new()
+  body_ran.push(false)
+  u.begin_frame(c, theme_light(), inp)
+  u.label("Background content")
+  open = u.modal("confirm", "Confirm Action", open, fn() -> Void do
+    body_ran[0] = true
+    u.label("Are you sure?")
+  end)
+  u.end_frame()
+  t.assert(!open, "closed modal returns false")
+  t.assert(!body_ran[0], "closed modal does not run body")
+  corner_before = argb_to_color(px[(8 * w + 8).to_usize])
+  copy_fb(snap_px, px, total)
+
+  # Frame 2: modal open
+  open = true
+  u.begin_frame(c, theme_light(), inp)
+  u.label("Background content")
+  open = u.modal("confirm", "Confirm Action", open, fn() -> Void do
+    body_ran[0] = true
+    u.label("Are you sure?")
+  end)
+  u.end_frame()
+  t.assert(open, "open modal remains open")
+  t.assert(body_ran[0], "open modal executes body closure")
+
+  corner_after = argb_to_color(px[(8 * w + 8).to_usize])
+  t.assert(corner_after.r < corner_before.r, "modal dimmed backdrop darkens background")
+  diff_center = count_diff_pixels(px, snap_px, w, 140, 100, 360, 220)
+  t.assert(diff_center > 5000, "modal dialog renders distinct pixels in center")
+
+  # Frame 3: press Escape -> closes modal
+  inp.clear_frame_edges()
+  inp.key_escape = true
+  u.begin_frame(c, theme_light(), inp)
+  u.label("Background content")
+  open = u.modal("confirm", "Confirm Action", open, fn() -> Void do
+    u.label("Are you sure?")
+  end)
+  u.end_frame()
+  t.assert(!open, "Escape key dismisses modal")
+
+  # Frame 4: reopen and click close button 'X'
+  # dlg_w=460, dlg_h=280 -> dlg_x=(640-460)/2=90, dlg_y=(420-280)/2=70
+  # close_r = (90+460-16-26, 70+10, 26, 26) = (508, 80, 26, 26)
+  open = true
+  inp.clear_frame_edges()
+  inp.mouse_x = 520
+  inp.mouse_y = 92
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_light(), inp)
+  open = u.modal("confirm", "Confirm Action", open, fn() -> Void do
+    u.label("Are you sure?")
+  end)
+  u.end_frame()
+  t.assert(!open, "close button click dismisses modal")
+end
+
+def test_context_menu_right_click_and_select() -> Void
+  w: I32 = 600
+  h: I32 = 400
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc ctx fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  items = Array[String].new()
+  items.push("Copy")
+  items.push("Rename")
+  items.push("Delete")
+
+  # Frame 1: baseline without context menu
+  u.begin_frame(c, theme_dark(), inp)
+  picked = u.context_menu("file_ctx", items)
+  u.end_frame()
+  t.assert_eq(picked, -1, "closed context menu returns -1")
+  copy_fb(snap_px, px, total)
+
+  # Frame 2: right-click at (180, 120) opens context menu
+  inp.clear_frame_edges()
+  inp.mouse_x = 180
+  inp.mouse_y = 120
+  inp.right_down = true
+  inp.right_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  picked = u.context_menu("file_ctx", items)
+  u.end_frame()
+  t.assert_eq(picked, -1, "opening right-click returns -1")
+  t.assert_eq_str(u.open_ctx_id, "file_ctx", "context menu open after right-click")
+
+  diff_ctx = count_diff_pixels(px, snap_px, w, 180, 120, 140, 92)
+  t.assert(diff_ctx > 1000, "context menu renders distinct popup pixels")
+
+  # Frame 3: left-click second item ("Rename") at y = 120 + 4 + 28 + 10 = 162
+  inp.clear_frame_edges()
+  inp.right_down = false
+  inp.mouse_x = 220
+  inp.mouse_y = 162
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  picked = u.context_menu("file_ctx", items)
+  u.end_frame()
+  t.assert_eq(picked, 1, "clicking 2nd context item returns 1")
+  t.assert_eq_str(u.open_ctx_id, "", "context menu closes after selection")
+
+  # Frame 4: right-click again, then Escape dismisses
+  inp.clear_frame_edges()
+  inp.mouse_x = 180
+  inp.mouse_y = 120
+  inp.right_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  _ = u.context_menu("file_ctx", items)
+  u.end_frame()
+  t.assert_eq_str(u.open_ctx_id, "file_ctx", "context menu reopened")
+
+  inp.clear_frame_edges()
+  inp.key_escape = true
+  u.begin_frame(c, theme_dark(), inp)
+  picked = u.context_menu("file_ctx", items)
+  u.end_frame()
+  t.assert_eq(picked, -1, "escape returns -1")
+  t.assert_eq_str(u.open_ctx_id, "", "escape closes context menu")
+end
+
+def test_text_input_utf8_selection_clipboard_and_tab_focus() -> Void
+  w: I32 = 640
+  h: I32 = 360
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc text fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  first = "ab"
+  second = "hi"
+
+  # Frame 1: click first text_input (box at x=22, y=40, h=36) and insert UTF-8 'é'
+  inp.mouse_x = 200
+  inp.mouse_y = 56
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  inp.push_text("é")
+  u.begin_frame(c, theme_dark(), inp)
+  first = u.text_input("First", first)
+  second = u.text_input("Second", second)
+  _ = u.button("Submit")
+  u.end_frame()
+  t.assert_eq_str(first, "abé", "UTF-8 text inserted")
+  t.assert_eq(u.focused_text_cursor(), 4.to_usize, "cursor at byte 4 after 2-byte UTF-8 char")
+  copy_fb(snap_px, px, total)
+
+  # Frame 2: Left arrow moves across full 2-byte UTF-8 codepoint (4 -> 2)
+  inp.clear_frame_edges()
+  inp.mouse_down = false
+  inp.key_left = true
+  u.begin_frame(c, theme_dark(), inp)
+  first = u.text_input("First", first)
+  second = u.text_input("Second", second)
+  _ = u.button("Submit")
+  u.end_frame()
+  t.assert_eq(u.focused_text_cursor(), 2.to_usize, "Left steps over 2-byte UTF-8 char")
+
+  # Frame 3: Delete removes full 2-byte UTF-8 codepoint -> "ab"
+  inp.clear_frame_edges()
+  inp.key_delete = true
+  u.begin_frame(c, theme_dark(), inp)
+  first = u.text_input("First", first)
+  second = u.text_input("Second", second)
+  _ = u.button("Submit")
+  u.end_frame()
+  t.assert_eq_str(first, "ab", "Delete removes full UTF-8 char")
+
+  # Frame 4: Type "cd" -> "abcd"
+  inp.clear_frame_edges()
+  inp.push_text("cd")
+  u.begin_frame(c, theme_dark(), inp)
+  first = u.text_input("First", first)
+  second = u.text_input("Second", second)
+  _ = u.button("Submit")
+  u.end_frame()
+  t.assert_eq_str(first, "abcd", "typed cd")
+
+  # Frame 5: Home moves cursor to 0
+  inp.clear_frame_edges()
+  inp.key_home = true
+  u.begin_frame(c, theme_dark(), inp)
+  first = u.text_input("First", first)
+  second = u.text_input("Second", second)
+  _ = u.button("Submit")
+  u.end_frame()
+  t.assert_eq(u.focused_text_cursor(), 0.to_usize, "Home sets cursor to 0")
+
+  # Frame 6 & 7: Shift+Right twice selects "ab" (0..2)
+  inp.clear_frame_edges()
+  inp.shift_down = true
+  inp.key_right = true
+  u.begin_frame(c, theme_dark(), inp)
+  first = u.text_input("First", first)
+  second = u.text_input("Second", second)
+  _ = u.button("Submit")
+  u.end_frame()
+
+  inp.clear_frame_edges()
+  inp.shift_down = true
+  inp.key_right = true
+  u.begin_frame(c, theme_dark(), inp)
+  first = u.text_input("First", first)
+  second = u.text_input("Second", second)
+  _ = u.button("Submit")
+  u.end_frame()
+  t.assert_eq(u.focused_text_sel_start(), 0.to_usize, "selection start 0")
+  t.assert_eq(u.focused_text_sel_end(), 2.to_usize, "selection end 2")
+
+  # Verify selection highlight rendered distinct pixels inside the first text box
+  diff_sel = count_diff_pixels(px, snap_px, w, 24, 42, 120, 32)
+  t.assert(diff_sel > 30, "text selection highlight renders distinct pixels")
+
+  # Frame 8: Ctrl+C copies "ab"
+  inp.clear_frame_edges()
+  inp.shift_down = false
+  inp.ctrl_down = true
+  inp.ctrl_key = 99
+  u.begin_frame(c, theme_dark(), inp)
+  first = u.text_input("First", first)
+  second = u.text_input("Second", second)
+  _ = u.button("Submit")
+  u.end_frame()
+  t.assert_eq_str(u.get_clipboard(), "ab", "Ctrl+C copies selection")
+
+  # Frame 9: End moves cursor to 4, clears selection
+  inp.clear_frame_edges()
+  inp.ctrl_down = false
+  inp.key_end = true
+  u.begin_frame(c, theme_dark(), inp)
+  first = u.text_input("First", first)
+  second = u.text_input("Second", second)
+  _ = u.button("Submit")
+  u.end_frame()
+  t.assert_eq(u.focused_text_cursor(), 4.to_usize, "End moves cursor to 4")
+
+  # Frame 10: Ctrl+V pastes "ab" -> "abcdab"
+  inp.clear_frame_edges()
+  inp.ctrl_down = true
+  inp.ctrl_key = 118
+  u.begin_frame(c, theme_dark(), inp)
+  first = u.text_input("First", first)
+  second = u.text_input("Second", second)
+  _ = u.button("Submit")
+  u.end_frame()
+  t.assert_eq_str(first, "abcdab", "Ctrl+V pastes clipboard")
+
+  # Frame 11: Ctrl+A selects all (0..6)
+  inp.clear_frame_edges()
+  inp.ctrl_down = true
+  inp.ctrl_key = 97
+  u.begin_frame(c, theme_dark(), inp)
+  first = u.text_input("First", first)
+  second = u.text_input("Second", second)
+  _ = u.button("Submit")
+  u.end_frame()
+  t.assert_eq(u.focused_text_sel_start(), 0.to_usize, "Ctrl+A sel_start 0")
+  t.assert_eq(u.focused_text_sel_end(), 6.to_usize, "Ctrl+A sel_end 6")
+
+  # Frame 12: Ctrl+X cuts all -> "" and clipboard == "abcdab"
+  inp.clear_frame_edges()
+  inp.ctrl_down = true
+  inp.ctrl_key = 120
+  u.begin_frame(c, theme_dark(), inp)
+  first = u.text_input("First", first)
+  second = u.text_input("Second", second)
+  _ = u.button("Submit")
+  u.end_frame()
+  t.assert_eq_str(first, "", "Ctrl+X clears selected text")
+  t.assert_eq_str(u.get_clipboard(), "abcdab", "Ctrl+X stores cut text in clipboard")
+
+  # Frame 13: Tab cycles focus to "Second", then type "!"
+  inp.clear_frame_edges()
+  inp.ctrl_down = false
+  inp.key_tab = true
+  inp.push_text("!")
+  u.begin_frame(c, theme_dark(), inp)
+  first = u.text_input("First", first)
+  second = u.text_input("Second", second)
+  _ = u.button("Submit")
+  u.end_frame()
+  t.assert_eq_str(first, "", "Tab leaves First unfocused")
+  t.assert_eq_str(second, "hi!", "Tab focuses Second and accepts typed text")
+
+  # Frame 14: Shift+Tab cycles focus back to "First", then Ctrl+V restores "abcdab"
+  inp.clear_frame_edges()
+  inp.shift_down = true
+  inp.key_tab = true
+  inp.ctrl_down = true
+  inp.ctrl_key = 118
+  u.begin_frame(c, theme_dark(), inp)
+  first = u.text_input("First", first)
+  second = u.text_input("Second", second)
+  _ = u.button("Submit")
+  u.end_frame()
+  t.assert_eq_str(first, "abcdab", "Shift+Tab returns focus to First and pastes")
+  t.assert_eq_str(second, "hi!", "Second remains unchanged")
+end
+
 def test_hlwin_and_hlgraphics_integration() -> Void
   # Verify hlwin, hlgraphics, and hlshaders cooperate cleanly via hlpkg
   b = choose_display_backend(DisplayBackend.auto, false, true)
@@ -129,4 +778,141 @@ def test_hlwin_and_hlgraphics_integration() -> Void
   cloth_init(&sim)
   cloth_step(&sim, 0.016.to_f32, 4.0.to_f32, 3.0.to_f32)
   t.assert(sim.pinned[0], "hlshaders cloth pin preserved")
+end
+
+def test_modal_preserves_outer_clip_stack() -> Void
+  w: I32 = 640
+  h: I32 = 420
+  raw = t_calloc((w * h).to_usize, 4)
+  t.assert(raw != nil, "alloc modal clip fb")
+  defer t_free(raw)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  c = canvas_init(bitcast[Ptr[U32]](raw), w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  saved_before = Array[Rect].new()
+  saved_after = Array[Rect].new()
+  depth_before = Array[Usize].new()
+  depth_after = Array[Usize].new()
+
+  u.begin_frame(c, theme_dark(), inp)
+  u.panel("Outer", 200) do |p|
+    depth_before.push(p.canvas.clip_depth)
+    saved_before.push(p.canvas.clip_stack[1])
+    _ = p.modal("nested", "Nested Modal", true, fn() -> Void do
+      p.label("Inside modal")
+    end)
+    depth_after.push(p.canvas.clip_depth)
+    saved_after.push(p.canvas.clip_stack[1])
+  end
+  u.end_frame()
+
+  t.assert_eq(depth_before[0], 2.to_usize, "outer panel clip_depth is 2")
+  t.assert_eq(depth_after[0], 2.to_usize, "clip_depth restored to 2 after modal")
+  t.assert_eq(saved_after[0].x, saved_before[0].x, "clip_stack[1].x preserved after modal")
+  t.assert_eq(saved_after[0].y, saved_before[0].y, "clip_stack[1].y preserved after modal")
+  t.assert_eq(saved_after[0].w, saved_before[0].w, "clip_stack[1].w preserved after modal")
+  t.assert_eq(saved_after[0].h, saved_before[0].h, "clip_stack[1].h preserved after modal")
+end
+
+def test_utf8_replace_range_truncation_and_snap_boundary() -> Void
+  # "aé€" = [0x61] [0xC3, 0xA9] [0xE2, 0x82, 0xAC] (len 6)
+  s = "aé€"
+  t.assert_eq(ui_utf8_snap_boundary(s, 0), 0.to_usize, "snap 0")
+  t.assert_eq(ui_utf8_snap_boundary(s, 1), 1.to_usize, "snap 1 (lead of é)")
+  t.assert_eq(ui_utf8_snap_boundary(s, 2), 1.to_usize, "snap 2 (cont of é -> 1)")
+  t.assert_eq(ui_utf8_snap_boundary(s, 3), 3.to_usize, "snap 3 (lead of €)")
+  t.assert_eq(ui_utf8_snap_boundary(s, 4), 3.to_usize, "snap 4 (cont of € -> 3)")
+  t.assert_eq(ui_utf8_snap_boundary(s, 5), 3.to_usize, "snap 5 (cont of € -> 3)")
+  t.assert_eq(ui_utf8_snap_boundary(s, 6), 6.to_usize, "snap end")
+  t.assert_eq(ui_utf8_snap_boundary(s, 99), 6.to_usize, "snap past end")
+
+  # Truncating insert_bytes at avail must never split a multi-byte UTF-8 sequence
+  ins_e = Array[U8].new()
+  ins_e.push(0x61) # 'a'
+  ins_e.push(0xC3) # 'é' lead
+  ins_e.push(0xA9) # 'é' cont
+  r1 = ui_str_replace_range("x", 1, 1, ins_e, 3) # avail = 2 -> only 'a' fits, not half of 'é'
+  t.assert_eq_str(r1, "xa", "replace_range drops incomplete 2-byte UTF-8 tail")
+
+  ins_euro = Array[U8].new()
+  ins_euro.push(0xE2)
+  ins_euro.push(0x82)
+  ins_euro.push(0xAC)
+  r2 = ui_str_replace_range("x", 1, 1, ins_euro, 3) # avail = 2 -> 0 bytes of 3-byte € fit
+  t.assert_eq_str(r2, "x", "replace_range drops incomplete 3-byte UTF-8 tail")
+
+  r3 = ui_str_replace_range("x", 1, 1, ins_euro, 4) # avail = 3 -> full € fits
+  t.assert_eq_str(r3, "x€", "replace_range keeps complete 3-byte UTF-8 char")
+
+  ins_emoji = Array[U8].new()
+  ins_emoji.push(0xF0)
+  ins_emoji.push(0x9F)
+  ins_emoji.push(0x98)
+  ins_emoji.push(0x80)
+  r4 = ui_str_replace_range("x", 1, 1, ins_emoji, 4) # avail = 3 -> 0 bytes of 4-byte emoji fit
+  t.assert_eq_str(r4, "x", "replace_range drops incomplete 4-byte UTF-8 tail")
+end
+
+def test_modal_blocks_background_combo_and_context_menu() -> Void
+  w: I32 = 640
+  h: I32 = 420
+  raw = t_calloc((w * h).to_usize, 4)
+  t.assert(raw != nil, "alloc modal block fb")
+  defer t_free(raw)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  c = canvas_init(bitcast[Ptr[U32]](raw), w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  items = Array[String].new()
+  items.push("Alpha")
+  items.push("Beta")
+  items.push("Gamma")
+  sel: I32 = 0
+
+  # Frame 1: open combo box and also open modal -> sets @prev_modal_open = true for Frame 2
+  inp.mouse_x = 100
+  inp.mouse_y = 56
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  sel = u.combo_box("bg_combo", "Mode", items, sel)
+  _ = u.modal("blk", "Blocking Modal", true, fn() -> Void do
+    u.label("Modal active")
+  end)
+  u.end_frame()
+  t.assert_eq_str(u.open_combo_id, "bg_combo", "combo opened before modal took over")
+
+  # Frame 2: click where Gamma (index 2) is in background combo popup AND right-click for context menu.
+  # Both must be blocked because @prev_modal_open is true.
+  inp.clear_frame_edges()
+  inp.mouse_x = 100
+  inp.mouse_y = 148
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  inp.right_down = true
+  inp.right_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  sel = u.combo_box("bg_combo", "Mode", items, sel)
+  ctx_pick = u.context_menu("bg_ctx", items)
+  _ = u.modal("blk", "Blocking Modal", true, fn() -> Void do
+    u.label("Modal active")
+  end)
+  u.end_frame()
+
+  t.assert_eq(sel, 0, "modal blocks click on background open combo_box popup")
+  t.assert_eq(ctx_pick, -1, "modal blocks context_menu pick")
+  t.assert_eq_str(u.open_ctx_id, "", "modal blocks right-click opening background context_menu")
 end

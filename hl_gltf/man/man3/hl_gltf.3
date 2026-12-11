@@ -1,0 +1,38 @@
+.TH HL_GLTF 3 "December 2026" "H 0.1.0" "H Library Manual"
+.SH NAME
+hl_gltf \- pure-H glTF 2.0 and GLB binary asset loader for H
+.SH SYNOPSIS
+.B hlpkg pin
+\fIhl_gltf\fR | \fIhllibs\fR
+.PP
+\fBimport "hl_gltf" as gltf\fR
+.br
+\fBimport "hllibs/hl_gltf" as gltf\fR
+.SH DESCRIPTION
+.B hl_gltf
+provides a pure-H glTF 2.0 and GLB (version 2) binary asset loader built on \fBstd/json\fR, \fBstd/base64\fR, \fBhl_linalg\fR, and \fBhl_image\fR (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR).
+.PP
+It parses GLB containers (\fBparse_glb\fR, \fBglb_pack\fR) and glTF 2.0 JSON documents (\fBload_gltf_json\fR, \fBload_gltf_file\fR, \fBparse_gltf\fR, \fBload_glb\fR, \fBload_glb_file\fR), resolves base64 data URIs, GLB BIN chunks, and external files, decodes interleaved and normalized accessors into \fBhl_linalg\fR types, decodes embedded or external PNG/JPEG/BMP/QOI images via \fBhl_image\fR, and computes hierarchical node world transforms.
+.PP
+Sparse accessors, Draco compression, KTX2 textures, morph targets, and skinning evaluation are not implemented.
+.SH MODULES
+.TP
+.B hl_gltf
+Package module (\fIsrc/lib.hln\fR, \fIsrc/glb.hln\fR) exporting \fBGlbContainer\fR, \fBGltfDocument\fR, \fBGltfAsset\fR, \fBGltfBuffer\fR, \fBGltfBufferView\fR, \fBGltfAccessor\fR, \fBGltfMesh\fR, \fBGltfPrimitive\fR, \fBGltfMaterial\fR, \fBGltfPbrMetallicRoughness\fR, \fBGltfTextureInfo\fR, \fBGltfTexture\fR, \fBGltfSampler\fR, \fBGltfImage\fR, \fBGltfNode\fR, \fBGltfScene\fR, \fBGltfAnimation\fR, \fBGltfAnimChannel\fR, \fBGltfAnimSampler\fR, \fBAccessorType\fR, \fBAlphaMode\fR, \fBAnimInterpolation\fR; container helpers (\fBparse_glb\fR, \fBglb_pack\fR); loaders (\fBparse_gltf\fR, \fBload_gltf_json\fR, \fBload_gltf_file\fR, \fBload_glb\fR, \fBload_glb_file\fR); typed accessor readers (\fBread_positions\fR, \fBread_normals\fR, \fBread_uvs\fR, \fBread_vec4s\fR, \fBread_scalars_f32\fR, \fBread_indices\fR); image decoding (\fBdecode_image\fR); and scene graph evaluation (\fBcompute_world_transforms\fR).
+.SH INSTALL
+Pin as a dependency inside an H project (accepts \fBhl_gltf\fR or \fBhl\-gltf\fR):
+.PP
+.RS
+hlpkg pin hl_gltf
+.br
+hlpkg sync \-\-locked
+.RE
+.PP
+Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hllibs/hl_gltf"\fR, or pin a local checkout (\fBhlpkg pin ../hllibs/hl_gltf\fR).
+.SH SEE ALSO
+.BR hllibs (3),
+.BR hl_linalg (3),
+.BR hl_image (3),
+.BR hlpkg (1)
+.SH BUGS
+For bugs, please email hlangdev@pm.me
