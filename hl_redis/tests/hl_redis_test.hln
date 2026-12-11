@@ -1,0 +1,1319 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit and TCP loopback integration tests for hl_redis (RESP2/RESP3 codec and client).
+
+import "std/test" as t
+import "std/result" as result
+import "std/str" as str
+import "std/net" as net
+import "std/thread" as thread
+import "lib" as redis
+import "resp" as resp
+
+# --- Helper assertions ---
+
+def expect_decode_complete(wire: Array[U8], msg: String) -> resp.RespValue
+  r = redis.decode_value(wire.as_slice, 0)
+  t.assert(result.is_ok(r), "#{msg}: decode_value ok")
+  match r
+  when .ok(dr)
+    match dr
+    when .complete(val, next_off)
+      t.assert_eq(next_off.to_i64, wire.len.to_i64, "#{msg}: consumed full buffer")
+      return val
+    when .incomplete
+      t.fail("#{msg}: unexpected incomplete")
+    end
+  when .err(e)
+    t.fail("#{msg}: decode err #{e}")
+  end
+  resp.RespValue.null_val
+end
+
+def expect_decode_err(raw: String, msg: String) -> Void
+  wire = redis.string_to_bytes(raw)
+  r = redis.decode_value(wire.as_slice, 0)
+  t.assert(result.is_err(r), "#{msg}: expected decode error")
+end
+
+# --- RESP2 & RESP3 Codec Unit Tests ---
+
+def test_encode_command_and_bytes() -> Void
+  args: Array[String] = ["SET", "mykey", "hello world"]
+  wire = redis.encode_command(args)
+  got = redis.bytes_to_string(wire)
+  t.assert_eq_str(got, "*3\r\n$3\r\nSET\r\n$5\r\nmykey\r\n$11\r\nhello world\r\n", "encode_command wire format")
+
+  # Binary payload with NUL and CRLF
+  b_cmd = redis.string_to_bytes("SET")
+  b_key = redis.string_to_bytes("bin")
+  b_val: Array[U8] = [0x00, 0x0D, 0x0A, 0xFF, 0x42]
+  b_args: Array[Array[U8]] = [b_cmd, b_key, b_val]
+  b_wire = redis.encode_command_bytes(b_args)
+  dec = expect_decode_complete(b_wire, "encode_command_bytes roundtrip")
+  match dec
+  when .array(items)
+    t.assert_eq(items.len.to_i64, 3, "decoded command array len")
+    match items[2]
+    when .bulk_str(bs)
+      t.assert_eq(bs.len.to_i64, 5, "binary arg len")
+      t.assert_eq(bs[0].to_i64, 0x00, "binary byte 0 NUL")
+      t.assert_eq(bs[1].to_i64, 0x0D, "binary byte 1 CR")
+      t.assert_eq(bs[2].to_i64, 0x0A, "binary byte 2 LF")
+      t.assert_eq(bs[3].to_i64, 0xFF, "binary byte 3 0xFF")
+      t.assert_eq(bs[4].to_i64, 0x42, "binary byte 4 0x42")
+    else
+      t.fail("expected bulk_str for binary arg")
+    end
+  else
+    t.fail("expected array for decoded command")
+  end
+end
+
+def test_resp2_scalars_and_nulls() -> Void
+  # Simple string
+  v1 = expect_decode_complete(redis.encode_value(resp.RespValue.simple_str("PONG")), "simple_str")
+  match v1
+  when .simple_str(s)
+    t.assert_eq_str(s, "PONG", "simple_str value")
+  else
+    t.fail("expected simple_str")
+  end
+
+  # Simple error
+  v2 = expect_decode_complete(redis.encode_value(resp.RespValue.simple_err("ERR syntax error")), "simple_err")
+  t.assert(redis.is_err(v2), "is_err true")
+  em = redis.err_message(v2)
+  t.assert(em != nil, "err_message non-nil")
+  if em != nil
+    t.assert_eq_str(em, "ERR syntax error", "simple_err message")
+  end
+
+  # Integers including extremes
+  v3 = expect_decode_complete(redis.encode_value(resp.RespValue.integer(0)), "int 0")
+  t.assert_eq(redis.as_i64(v3) ?? -1, 0, "int 0 value")
+
+  v4 = expect_decode_complete(redis.encode_value(resp.RespValue.integer(-9223372036854775808)), "int min")
+  t.assert_eq(redis.as_i64(v4) ?? 0, -9223372036854775808, "int min value")
+
+  v5 = expect_decode_complete(redis.encode_value(resp.RespValue.integer(9223372036854775807)), "int max")
+  t.assert_eq(redis.as_i64(v5) ?? 0, 9223372036854775807, "int max value")
+
+  # Empty bulk string
+  empty_b = Array[U8].new()
+  v6 = expect_decode_complete(redis.encode_value(resp.RespValue.bulk_str(empty_b)), "empty bulk_str")
+  match v6
+  when .bulk_str(b)
+    t.assert_eq(b.len.to_i64, 0, "empty bulk_str len")
+  else
+    t.fail("expected empty bulk_str")
+  end
+
+  # Nulls: $-1\r\n, *-1\r\n, _\r\n
+  vn1 = expect_decode_complete(redis.encode_value(resp.RespValue.null_val), "null_val roundtrip")
+  t.assert(redis.is_null(vn1), "null_val is_null")
+
+  vn2 = expect_decode_complete(redis.string_to_bytes("*-1\r\n"), "null array")
+  t.assert(redis.is_null(vn2), "*-1 is_null")
+
+  vn3 = expect_decode_complete(redis.string_to_bytes("_\r\n"), "RESP3 null")
+  t.assert(redis.is_null(vn3), "RESP3 _ is_null")
+end
+
+def test_resp3_types_roundtrip() -> Void
+  # Booleans
+  bt = expect_decode_complete(redis.encode_value(resp.RespValue.boolean(true)), "bool true")
+  match bt
+  when .boolean(b)
+    t.assert(b, "bool true value")
+  else
+    t.fail("expected boolean true")
+  end
+
+  bf = expect_decode_complete(redis.encode_value(resp.RespValue.boolean(false)), "bool false")
+  match bf
+  when .boolean(b)
+    t.assert(!b, "bool false value")
+  else
+    t.fail("expected boolean false")
+  end
+
+  # Doubles (normal, negative, scientific, inf, -inf, nan)
+  d1 = expect_decode_complete(redis.encode_value(resp.RespValue.double_val(3.14159)), "double pi")
+  match d1
+  when .double_val(dv)
+    diff = (dv - 3.14159).fabs()
+    t.assert(diff < 0.0001, "double pi value")
+  else
+    t.fail("expected double_val")
+  end
+
+  d_sci = expect_decode_complete(redis.string_to_bytes(",-1.25e2\r\n"), "double scientific")
+  match d_sci
+  when .double_val(dv)
+    t.assert((dv - (-125.0)).fabs() < 0.0001, "double -1.25e2 value")
+  else
+    t.fail("expected double_val sci")
+  end
+
+  inf_bits: U64 = 0x7FF0000000000000
+  ninf_bits: U64 = 0xFFF0000000000000
+  nan_bits: U64 = 0x7FF8000000000000
+
+  d_inf = expect_decode_complete(redis.encode_value(resp.RespValue.double_val(bitcast[F64](inf_bits))), "double inf")
+  match d_inf
+  when .double_val(dv)
+    t.assert_eq(bitcast[U64](dv), inf_bits, "double +inf bits")
+  else
+    t.fail("expected +inf")
+  end
+
+  d_ninf = expect_decode_complete(redis.encode_value(resp.RespValue.double_val(bitcast[F64](ninf_bits))), "double -inf")
+  match d_ninf
+  when .double_val(dv)
+    t.assert_eq(bitcast[U64](dv), ninf_bits, "double -inf bits")
+  else
+    t.fail("expected -inf")
+  end
+
+  d_nan = expect_decode_complete(redis.encode_value(resp.RespValue.double_val(bitcast[F64](nan_bits))), "double nan")
+  match d_nan
+  when .double_val(dv)
+    t.assert(dv != dv, "double nan is NaN")
+  else
+    t.fail("expected nan")
+  end
+
+  # Big number
+  bn = expect_decode_complete(redis.encode_value(resp.RespValue.big_num("3492890328409238509324850943850943825024385")), "big_num")
+  match bn
+  when .big_num(s)
+    t.assert_eq_str(s, "3492890328409238509324850943850943825024385", "big_num digits")
+  else
+    t.fail("expected big_num")
+  end
+
+  # Verbatim string
+  vs = expect_decode_complete(redis.encode_value(resp.RespValue.verbatim_str("txt", "Some\r\nverbatim")), "verbatim_str")
+  match vs
+  when .verbatim_str(fmt, text)
+    t.assert_eq_str(fmt, "txt", "verbatim format")
+    t.assert_eq_str(text, "Some\r\nverbatim", "verbatim text")
+  else
+    t.fail("expected verbatim_str")
+  end
+
+  # Map
+  pairs = Array[resp.RespPair].new()
+  pairs.push(resp.RespPair { key: resp.RespValue.simple_str("proto"), val: resp.RespValue.integer(3) })
+  pairs.push(resp.RespPair { key: resp.RespValue.simple_str("ok"), val: resp.RespValue.boolean(true) })
+  mv = expect_decode_complete(redis.encode_value(resp.RespValue.map_val(pairs)), "map_val")
+  match mv
+  when .map_val(ps)
+    t.assert_eq(ps.len.to_i64, 2, "map_val pair count")
+    t.assert_eq_str(redis.as_string(ps[0].key) ?? "", "proto", "map key 0")
+    t.assert_eq(redis.as_i64(ps[0].val) ?? 0, 3, "map val 0")
+    t.assert_eq_str(redis.as_string(ps[1].key) ?? "", "ok", "map key 1")
+  else
+    t.fail("expected map_val")
+  end
+
+  # Set
+  set_items = Array[resp.RespValue].new()
+  set_items.push(resp.RespValue.simple_str("orange"))
+  set_items.push(resp.RespValue.simple_str("apple"))
+  sv = expect_decode_complete(redis.encode_value(resp.RespValue.set_val(set_items)), "set_val")
+  match sv
+  when .set_val(items)
+    t.assert_eq(items.len.to_i64, 2, "set_val count")
+    t.assert_eq_str(redis.as_string(items[0]) ?? "", "orange", "set item 0")
+    t.assert_eq_str(redis.as_string(items[1]) ?? "", "apple", "set item 1")
+  else
+    t.fail("expected set_val")
+  end
+
+  # Push
+  push_items = Array[resp.RespValue].new()
+  push_items.push(resp.RespValue.simple_str("pubsub"))
+  push_items.push(resp.RespValue.simple_str("message"))
+  pv = expect_decode_complete(redis.encode_value(resp.RespValue.push_val(push_items)), "push_val")
+  match pv
+  when .push_val(items)
+    t.assert_eq(items.len.to_i64, 2, "push_val count")
+    t.assert_eq_str(redis.as_string(items[0]) ?? "", "pubsub", "push item 0")
+  else
+    t.fail("expected push_val")
+  end
+
+  # Blob error (!len\r\n...\r\n)
+  be = expect_decode_complete(redis.string_to_bytes("!21\r\nSYNTAX invalid syntax\r\n"), "blob error")
+  t.assert_eq_str(redis.err_message(be) ?? "", "SYNTAX invalid syntax", "blob error text")
+end
+
+def test_incremental_streaming_decode() -> Void
+  # Two consecutive frames in one buffer
+  stream = redis.string_to_bytes("*2\r\n$3\r\nfoo\r\n:99\r\n+OK\r\n")
+  first_end: Usize = 18
+
+  # Every prefix shorter than first_end must return .incomplete
+  len: Usize = 0
+  while len < first_end
+    sub = stream.as_slice.slice(0, len)
+    r = redis.decode_value(sub, 0)
+    t.assert(result.is_ok(r), "partial prefix #{len} ok")
+    match r
+    when .ok(dr)
+      match dr
+      when .incomplete
+        # expected
+      when .complete(_, _)
+        t.fail("partial prefix #{len} unexpectedly complete")
+      end
+    when .err(e)
+      t.fail("partial prefix #{len} err: #{e}")
+    end
+    len += 1
+  end
+
+  # Full buffer decodes first frame then second frame at offset
+  r1 = redis.decode_value(stream.as_slice, 0)
+  t.assert(result.is_ok(r1), "first frame ok")
+  next_off: Usize = 0
+  match r1
+  when .ok(dr1)
+    match dr1
+    when .complete(v1, off1)
+      next_off = off1
+      t.assert_eq(off1.to_i64, first_end.to_i64, "first frame end offset")
+      match v1
+      when .array(items)
+        t.assert_eq(items.len.to_i64, 2, "first frame array len")
+        t.assert_eq_str(redis.as_string(items[0]) ?? "", "foo", "first frame elem 0")
+        t.assert_eq(redis.as_i64(items[1]) ?? 0, 99, "first frame elem 1")
+      else
+        t.fail("expected array")
+      end
+    when .incomplete
+      t.fail("first frame incomplete")
+    end
+  when .err(e)
+    t.fail("first frame err: #{e}")
+  end
+
+  r2 = redis.decode_value(stream.as_slice, next_off)
+  t.assert(result.is_ok(r2), "second frame ok")
+  match r2
+  when .ok(dr2)
+    match dr2
+    when .complete(v2, off2)
+      t.assert_eq(off2.to_i64, stream.len.to_i64, "second frame end offset")
+      t.assert_eq_str(redis.as_string(v2) ?? "", "OK", "second frame value")
+    when .incomplete
+      t.fail("second frame incomplete")
+    end
+  when .err(e)
+    t.fail("second frame err: #{e}")
+  end
+end
+
+def test_malformed_and_depth_limit() -> Void
+  expect_decode_err("+OK\n", "bare LF")
+  expect_decode_err("+OK\rX", "CR without LF")
+  expect_decode_err("$3\r\nabcXX", "bulk string missing trailing CRLF")
+  expect_decode_err("$-2\r\n", "negative bulk length < -1")
+  expect_decode_err(":notanint\r\n", "invalid integer")
+  expect_decode_err("#x\r\n", "invalid boolean")
+  expect_decode_err("_junk\r\n", "invalid RESP3 null")
+  expect_decode_err("(12a3\r\n", "invalid big number")
+  expect_decode_err("=3\r\nabc\r\n", "verbatim too short")
+  expect_decode_err("=5\r\ntxtX1\r\n", "verbatim missing colon")
+  expect_decode_err(",notfloat\r\n", "invalid double")
+  expect_decode_err("@unknown\r\n", "unknown prefix byte")
+
+  # Exceed max_depth (64) with 66 nested arrays
+  deep = Array[U8].new()
+  i: Usize = 0
+  while i < 66
+    deep.push('*')
+    deep.push('1')
+    deep.push(13)
+    deep.push(10)
+    i += 1
+  end
+  deep.push('+')
+  deep.push('O')
+  deep.push('K')
+  deep.push(13)
+  deep.push(10)
+  r = redis.decode_value(deep.as_slice, 0)
+  t.assert(result.is_err(r), "recursion depth > 64 rejected")
+end
+
+# --- Loopback TCP Mock Redis Server ---
+
+class MockStore
+  kv_keys: Array[String]
+  kv_vals: Array[Array[U8]]
+  kv_ttls: Array[I64]
+  hash_keys: Array[String]
+  hash_vals: Array[String]
+  list_keys: Array[String]
+  list_items: Array[Array[String]]
+
+  def initialize()
+    @kv_keys = Array[String].new()
+    @kv_vals = Array[Array[U8]].new()
+    @kv_ttls = Array[I64].new()
+    @hash_keys = Array[String].new()
+    @hash_vals = Array[String].new()
+    @list_keys = Array[String].new()
+    @list_items = Array[Array[String]].new()
+  end
+
+  def kv_find(k: String) -> I64
+    i: Usize = 0
+    while i < @kv_keys.len
+      if @kv_keys[i] == k
+        return i.to_i64
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def kv_set(k: String, v: Array[U8], ttl_secs: I64) -> Void
+    idx = self.kv_find(k)
+    if idx >= 0
+      @kv_vals[idx.to_usize] = v
+      @kv_ttls[idx.to_usize] = ttl_secs
+      return
+    end
+    @kv_keys.push(k)
+    @kv_vals.push(v)
+    @kv_ttls.push(ttl_secs)
+  end
+
+  def kv_del(k: String) -> Bool
+    idx = self.kv_find(k)
+    if idx < 0
+      return false
+    end
+    last = @kv_keys.len - 1
+    ui = idx.to_usize
+    if ui != last
+      @kv_keys[ui] = @kv_keys[last]
+      @kv_vals[ui] = @kv_vals[last]
+      @kv_ttls[ui] = @kv_ttls[last]
+    end
+    _ = @kv_keys.pop()
+    _ = @kv_vals.pop()
+    _ = @kv_ttls.pop()
+    true
+  end
+
+  def hash_find(kf: String) -> I64
+    i: Usize = 0
+    while i < @hash_keys.len
+      if @hash_keys[i] == kf
+        return i.to_i64
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def hash_set(key: String, field: String, val: String) -> I64
+    kf = "#{key}\0#{field}"
+    idx = self.hash_find(kf)
+    if idx >= 0
+      @hash_vals[idx.to_usize] = val
+      return 0
+    end
+    @hash_keys.push(kf)
+    @hash_vals.push(val)
+    1
+  end
+
+  def hash_get(key: String, field: String) -> String?
+    kf = "#{key}\0#{field}"
+    idx = self.hash_find(kf)
+    if idx < 0
+      return nil
+    end
+    @hash_vals[idx.to_usize]
+  end
+
+  def hash_del(key: String, field: String) -> I64
+    kf = "#{key}\0#{field}"
+    idx = self.hash_find(kf)
+    if idx < 0
+      return 0
+    end
+    last = @hash_keys.len - 1
+    ui = idx.to_usize
+    if ui != last
+      @hash_keys[ui] = @hash_keys[last]
+      @hash_vals[ui] = @hash_vals[last]
+    end
+    _ = @hash_keys.pop()
+    _ = @hash_vals.pop()
+    1
+  end
+
+  def list_find(k: String) -> I64
+    i: Usize = 0
+    while i < @list_keys.len
+      if @list_keys[i] == k
+        return i.to_i64
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def list_get_or_create(k: String) -> Array[String]
+    idx = self.list_find(k)
+    if idx >= 0
+      return @list_items[idx.to_usize]
+    end
+    arr = Array[String].new()
+    @list_keys.push(k)
+    @list_items.push(arr)
+    arr
+  end
+end
+
+def mock_exec_one(store: MockStore, args: Array[Array[U8]]) -> resp.RespValue
+  if args.len == 0
+    return resp.RespValue.simple_err("ERR empty command")
+  end
+  cmd = str.to_upper(redis.bytes_to_string(args[0]))
+
+  if cmd == "PING"
+    return resp.RespValue.simple_str("PONG")
+  end
+
+  if cmd == "AUTH"
+    pass = ""
+    if args.len == 2
+      pass = redis.bytes_to_string(args[1])
+    elsif args.len == 3
+      pass = redis.bytes_to_string(args[2])
+    end
+    if pass == "secret"
+      return resp.RespValue.simple_str("OK")
+    end
+    return resp.RespValue.simple_err("WRONGPASS invalid username-password pair")
+  end
+
+  if cmd == "HELLO"
+    pairs = Array[resp.RespPair].new()
+    pairs.push(resp.RespPair { key: resp.RespValue.bulk_str(redis.string_to_bytes("server")), val: resp.RespValue.bulk_str(redis.string_to_bytes("mock-redis")) })
+    pairs.push(resp.RespPair { key: resp.RespValue.bulk_str(redis.string_to_bytes("proto")), val: resp.RespValue.integer(3) })
+    return resp.RespValue.map_val(pairs)
+  end
+
+  if cmd == "SELECT"
+    return resp.RespValue.simple_str("OK")
+  end
+
+  if cmd == "SET" and args.len >= 3
+    k = redis.bytes_to_string(args[1])
+    ttl_s: I64 = -1
+    if args.len >= 5 and str.to_upper(redis.bytes_to_string(args[3])) == "EX"
+      ttl_s = str.parse_i64(redis.bytes_to_string(args[4])) ?? -1
+    end
+    store.kv_set(k, args[2], ttl_s)
+    return resp.RespValue.simple_str("OK")
+  end
+
+  if cmd == "GET" and args.len >= 2
+    k = redis.bytes_to_string(args[1])
+    idx = store.kv_find(k)
+    if idx < 0
+      return resp.RespValue.null_val
+    end
+    return resp.RespValue.bulk_str(store.kv_vals[idx.to_usize])
+  end
+
+  if cmd == "DEL"
+    deleted: I64 = 0
+    i: Usize = 1
+    while i < args.len
+      if store.kv_del(redis.bytes_to_string(args[i]))
+        deleted += 1
+      end
+      i += 1
+    end
+    return resp.RespValue.integer(deleted)
+  end
+
+  if cmd == "EXISTS" and args.len >= 2
+    if store.kv_find(redis.bytes_to_string(args[1])) >= 0
+      return resp.RespValue.integer(1)
+    end
+    return resp.RespValue.integer(0)
+  end
+
+  if cmd == "EXPIRE" and args.len >= 3
+    k = redis.bytes_to_string(args[1])
+    idx = store.kv_find(k)
+    if idx < 0
+      return resp.RespValue.integer(0)
+    end
+    store.kv_ttls[idx.to_usize] = str.parse_i64(redis.bytes_to_string(args[2])) ?? -1
+    return resp.RespValue.integer(1)
+  end
+
+  if cmd == "TTL" and args.len >= 2
+    k = redis.bytes_to_string(args[1])
+    idx = store.kv_find(k)
+    if idx < 0
+      return resp.RespValue.integer(-2)
+    end
+    return resp.RespValue.integer(store.kv_ttls[idx.to_usize])
+  end
+
+  if (cmd == "INCR" or cmd == "DECR") and args.len >= 2
+    k = redis.bytes_to_string(args[1])
+    cur: I64 = 0
+    idx = store.kv_find(k)
+    if idx >= 0
+      cur = str.parse_i64(redis.bytes_to_string(store.kv_vals[idx.to_usize])) ?? 0
+    end
+    if cmd == "INCR"
+      cur += 1
+    else
+      cur -= 1
+    end
+    store.kv_set(k, redis.string_to_bytes("#{cur}"), -1)
+    return resp.RespValue.integer(cur)
+  end
+
+  if cmd == "HSET" and args.len >= 4
+    n = store.hash_set(redis.bytes_to_string(args[1]), redis.bytes_to_string(args[2]), redis.bytes_to_string(args[3]))
+    return resp.RespValue.integer(n)
+  end
+
+  if cmd == "HGET" and args.len >= 3
+    v = store.hash_get(redis.bytes_to_string(args[1]), redis.bytes_to_string(args[2]))
+    if v == nil
+      return resp.RespValue.null_val
+    end
+    return resp.RespValue.bulk_str(redis.string_to_bytes(v))
+  end
+
+  if cmd == "HDEL" and args.len >= 3
+    n = store.hash_del(redis.bytes_to_string(args[1]), redis.bytes_to_string(args[2]))
+    return resp.RespValue.integer(n)
+  end
+
+  if cmd == "LPUSH" and args.len >= 3
+    k = redis.bytes_to_string(args[1])
+    v = redis.bytes_to_string(args[2])
+    arr = store.list_get_or_create(k)
+    next_arr = Array[String].new()
+    next_arr.push(v)
+    i: Usize = 0
+    while i < arr.len
+      next_arr.push(arr[i])
+      i += 1
+    end
+    idx = store.list_find(k)
+    store.list_items[idx.to_usize] = next_arr
+    return resp.RespValue.integer(next_arr.len.to_i64)
+  end
+
+  if cmd == "RPUSH" and args.len >= 3
+    k = redis.bytes_to_string(args[1])
+    v = redis.bytes_to_string(args[2])
+    arr = store.list_get_or_create(k)
+    arr.push(v)
+    return resp.RespValue.integer(arr.len.to_i64)
+  end
+
+  if cmd == "LPOP" and args.len >= 2
+    k = redis.bytes_to_string(args[1])
+    idx = store.list_find(k)
+    if idx < 0
+      return resp.RespValue.null_val
+    end
+    arr = store.list_items[idx.to_usize]
+    if arr.len == 0
+      return resp.RespValue.null_val
+    end
+    head = arr[0]
+    rem = Array[String].new()
+    i: Usize = 1
+    while i < arr.len
+      rem.push(arr[i])
+      i += 1
+    end
+    store.list_items[idx.to_usize] = rem
+    return resp.RespValue.bulk_str(redis.string_to_bytes(head))
+  end
+
+  if cmd == "RPOP" and args.len >= 2
+    k = redis.bytes_to_string(args[1])
+    idx = store.list_find(k)
+    if idx < 0
+      return resp.RespValue.null_val
+    end
+    arr = store.list_items[idx.to_usize]
+    if arr.len == 0
+      return resp.RespValue.null_val
+    end
+    tail = arr.pop() ?? ""
+    return resp.RespValue.bulk_str(redis.string_to_bytes(tail))
+  end
+
+  if cmd == "LRANGE" and args.len >= 4
+    k = redis.bytes_to_string(args[1])
+    idx = store.list_find(k)
+    out = Array[resp.RespValue].new()
+    if idx < 0
+      return resp.RespValue.array(out)
+    end
+    arr = store.list_items[idx.to_usize]
+    n = arr.len.to_i64
+    s = str.parse_i64(redis.bytes_to_string(args[2])) ?? 0
+    e = str.parse_i64(redis.bytes_to_string(args[3])) ?? -1
+    if s < 0
+      s = n + s
+    end
+    if e < 0
+      e = n + e
+    end
+    if s < 0
+      s = 0
+    end
+    if e >= n
+      e = n - 1
+    end
+    i = s
+    while i <= e and i < n
+      out.push(resp.RespValue.bulk_str(redis.string_to_bytes(arr[i.to_usize])))
+      i += 1
+    end
+    return resp.RespValue.array(out)
+  end
+
+  if cmd == "PUBLISH" and args.len >= 3
+    return resp.RespValue.integer(1)
+  end
+
+  resp.RespValue.simple_err("ERR unknown command '#{cmd}'")
+end
+
+def run_mock_server_conn(stream: net.TcpStream) -> Void
+  server = redis.from_tcp(stream)
+  store = MockStore.new()
+  in_tx = false
+  tx_queue = Array[Array[Array[U8]]].new()
+
+  while true
+    req_r = server.read_value()
+    if result.is_err(req_r)
+      break
+    end
+    req = resp.RespValue.null_val
+    match req_r
+    when .ok(v)
+      req = v
+    when .err(_)
+      break
+    end
+
+    args = Array[Array[U8]].new()
+    match req
+    when .array(items)
+      i: Usize = 0
+      while i < items.len
+        b = redis.as_bytes(items[i])
+        if b != nil
+          args.push(b)
+        end
+        i += 1
+      end
+    else
+      break
+    end
+
+    if args.len == 0
+      break
+    end
+
+    cmd = str.to_upper(redis.bytes_to_string(args[0]))
+
+    if cmd == "QUIT"
+      _ = server.write_all(redis.encode_value(resp.RespValue.simple_str("OK")).as_slice)
+      break
+    end
+
+    if cmd == "MULTI"
+      in_tx = true
+      tx_queue = Array[Array[Array[U8]]].new()
+      _ = server.write_all(redis.encode_value(resp.RespValue.simple_str("OK")).as_slice)
+      next
+    end
+
+    if cmd == "DISCARD"
+      in_tx = false
+      tx_queue = Array[Array[Array[U8]]].new()
+      _ = server.write_all(redis.encode_value(resp.RespValue.simple_str("OK")).as_slice)
+      next
+    end
+
+    if cmd == "EXEC"
+      if !in_tx
+        _ = server.write_all(redis.encode_value(resp.RespValue.simple_err("ERR EXEC without MULTI")).as_slice)
+        next
+      end
+      in_tx = false
+      replies = Array[resp.RespValue].new()
+      qi: Usize = 0
+      while qi < tx_queue.len
+        replies.push(mock_exec_one(store, tx_queue[qi]))
+        qi += 1
+      end
+      tx_queue = Array[Array[Array[U8]]].new()
+      _ = server.write_all(redis.encode_value(resp.RespValue.array(replies)).as_slice)
+      next
+    end
+
+    if in_tx
+      tx_queue.push(args)
+      _ = server.write_all(redis.encode_value(resp.RespValue.simple_str("QUEUED")).as_slice)
+      next
+    end
+
+    if cmd == "SUBSCRIBE" and args.len >= 2
+      ch = redis.bytes_to_string(args[1])
+      ack_items = Array[resp.RespValue].new()
+      ack_items.push(resp.RespValue.bulk_str(redis.string_to_bytes("subscribe")))
+      ack_items.push(resp.RespValue.bulk_str(redis.string_to_bytes(ch)))
+      ack_items.push(resp.RespValue.integer(1))
+      _ = server.write_all(redis.encode_value(resp.RespValue.array(ack_items)).as_slice)
+
+      # Push a follow-up pub/sub message on the same channel
+      msg_items = Array[resp.RespValue].new()
+      msg_items.push(resp.RespValue.bulk_str(redis.string_to_bytes("message")))
+      msg_items.push(resp.RespValue.bulk_str(redis.string_to_bytes(ch)))
+      msg_items.push(resp.RespValue.bulk_str(redis.string_to_bytes("hello-pubsub")))
+      _ = server.write_all(redis.encode_value(resp.RespValue.array(msg_items)).as_slice)
+      next
+    end
+
+    reply = mock_exec_one(store, args)
+    wr = server.write_all(redis.encode_value(reply).as_slice)
+    if result.is_err(wr)
+      break
+    end
+  end
+  server.close()
+end
+
+def test_loopback_client_commands_pipeline_tx_pubsub() -> Void
+  lr = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(lr), "tcp_listen on 127.0.0.1:0")
+  listener = net.TcpListener.new(-1)
+  match lr
+  when .ok(l)
+    listener = l
+  when .err(e)
+    t.fail("tcp_listen failed: #{e}")
+    return
+  end
+  port = listener.local_port()
+  t.assert(port > 0, "ephemeral port > 0")
+
+  srv_thread = thread.spawn(fn() -> Void do
+    ar = listener.accept()
+    match ar
+    when .ok(conn)
+      run_mock_server_conn(conn)
+    when .err(_)
+    end
+    listener.close()
+  end)
+
+  cr = redis.connect_timeout("127.0.0.1", port, 5000)
+  t.assert(result.is_ok(cr), "redis.connect_timeout ok")
+  client = redis.RedisClient.new(nil, nil, false)
+  match cr
+  when .ok(c)
+    client = c
+  when .err(e)
+    t.fail("connect failed: #{e}")
+    _ = srv_thread.join()
+    return
+  end
+
+  # 1. PING, AUTH, HELLO, SELECT
+  pr = client.ping()
+  t.assert(result.is_ok(pr), "ping ok")
+  match pr
+  when .ok(p)
+    t.assert_eq_str(p, "PONG", "ping reply is PONG")
+  when .err(e)
+    t.fail("ping err: #{e}")
+  end
+
+  t.assert(result.is_err(client.auth("wrong")), "bad auth fails")
+  t.assert(result.is_ok(client.auth("secret")), "good auth succeeds")
+  t.assert(result.is_ok(client.auth_user("default", "secret")), "auth_user succeeds")
+  t.assert(result.is_ok(client.select_db(0)), "select_db succeeds")
+
+  hr = client.hello(3)
+  t.assert(result.is_ok(hr), "hello(3) ok")
+  match hr
+  when .ok(hv)
+    match hv
+    when .map_val(ps)
+      t.assert_eq(ps.len.to_i64, 2, "hello(3) returned RESP3 map")
+    else
+      t.fail("expected map_val from hello(3)")
+    end
+  when .err(e)
+    t.fail("hello err: #{e}")
+  end
+
+  # 2. SET, GET, SET_EX, EXISTS, EXPIRE, TTL, INCR, DECR, DEL
+  t.assert(result.is_ok(client.set("greeting", "hello")), "set ok")
+  gr = client.get("greeting")
+  match gr
+  when .ok(opt)
+    t.assert_eq_str(opt ?? "", "hello", "get greeting")
+  when .err(e)
+    t.fail("get err: #{e}")
+  end
+
+  mr = client.get("missing")
+  match mr
+  when .ok(opt)
+    t.assert(opt == nil, "get missing is nil")
+  when .err(e)
+    t.fail("get missing err: #{e}")
+  end
+
+  t.assert(result.is_ok(client.set_ex("temp", "val", 60)), "set_ex ok")
+  match client.exists("temp")
+  when .ok(ex)
+    t.assert(ex, "exists temp true")
+  when .err(e)
+    t.fail("exists err: #{e}")
+  end
+  match client.ttl("temp")
+  when .ok(tv)
+    t.assert_eq(tv, 60, "ttl temp == 60")
+  when .err(e)
+    t.fail("ttl err: #{e}")
+  end
+  match client.expire("temp", 120)
+  when .ok(ex)
+    t.assert(ex, "expire temp true")
+  when .err(e)
+    t.fail("expire err: #{e}")
+  end
+  match client.ttl("temp")
+  when .ok(tv)
+    t.assert_eq(tv, 120, "ttl temp updated to 120")
+  when .err(e)
+    t.fail("ttl2 err: #{e}")
+  end
+
+  # Binary command_bytes + get_bytes
+  bin_payload: Array[U8] = [0x01, 0x00, 0x0D, 0x0A, 0xFE]
+  cb_args: Array[Array[U8]] = [redis.string_to_bytes("SET"), redis.string_to_bytes("binkey"), bin_payload]
+  t.assert(result.is_ok(client.command_bytes(cb_args)), "command_bytes SET ok")
+  match client.get_bytes("binkey")
+  when .ok(opt)
+    t.assert(opt != nil, "get_bytes non-nil")
+    if opt != nil
+      t.assert_eq(opt.len.to_i64, 5, "get_bytes len")
+      t.assert_eq(opt[1].to_i64, 0x00, "get_bytes NUL")
+      t.assert_eq(opt[4].to_i64, 0xFE, "get_bytes 0xFE")
+    end
+  when .err(e)
+    t.fail("get_bytes err: #{e}")
+  end
+
+  # INCR / DECR / DEL
+  match client.incr("counter")
+  when .ok(n)
+    t.assert_eq(n, 1, "incr 1")
+  when .err(e)
+    t.fail("incr err: #{e}")
+  end
+  match client.incr("counter")
+  when .ok(n)
+    t.assert_eq(n, 2, "incr 2")
+  when .err(e)
+    t.fail("incr2 err: #{e}")
+  end
+  match client.decr("counter")
+  when .ok(n)
+    t.assert_eq(n, 1, "decr 1")
+  when .err(e)
+    t.fail("decr err: #{e}")
+  end
+  del_keys: Array[String] = ["temp", "binkey"]
+  match client.del(del_keys)
+  when .ok(n)
+    t.assert_eq(n, 2, "del removed 2 keys")
+  when .err(e)
+    t.fail("del err: #{e}")
+  end
+
+  # 3. Hashes
+  match client.hset("user:1", "name", "alice")
+  when .ok(n)
+    t.assert_eq(n, 1, "hset inserted 1")
+  when .err(e)
+    t.fail("hset err: #{e}")
+  end
+  match client.hget("user:1", "name")
+  when .ok(opt)
+    t.assert_eq_str(opt ?? "", "alice", "hget name")
+  when .err(e)
+    t.fail("hget err: #{e}")
+  end
+  match client.hdel("user:1", "name")
+  when .ok(n)
+    t.assert_eq(n, 1, "hdel removed 1")
+  when .err(e)
+    t.fail("hdel err: #{e}")
+  end
+
+  # 4. Lists
+  _ = client.rpush("jobs", "b")
+  _ = client.lpush("jobs", "a")
+  _ = client.rpush("jobs", "c")
+  match client.lrange("jobs", 0, -1)
+  when .ok(items)
+    t.assert_eq(items.len.to_i64, 3, "lrange len 3")
+    t.assert_eq_str(items[0], "a", "lrange[0]")
+    t.assert_eq_str(items[1], "b", "lrange[1]")
+    t.assert_eq_str(items[2], "c", "lrange[2]")
+  when .err(e)
+    t.fail("lrange err: #{e}")
+  end
+  match client.lpop("jobs")
+  when .ok(opt)
+    t.assert_eq_str(opt ?? "", "a", "lpop a")
+  when .err(e)
+    t.fail("lpop err: #{e}")
+  end
+  match client.rpop("jobs")
+  when .ok(opt)
+    t.assert_eq_str(opt ?? "", "c", "rpop c")
+  when .err(e)
+    t.fail("rpop err: #{e}")
+  end
+
+  # 5. Pipelining (single write, ordered replies)
+  pipe = redis.RedisPipeline.new()
+  pipe.set("p1", "v1")
+  pipe.incr("pcnt")
+  pipe.incr("pcnt")
+  pipe.get("p1")
+  t.assert_eq(pipe.len().to_i64, 4, "pipeline queued 4 commands")
+  match pipe.exec(client)
+  when .ok(replies)
+    t.assert_eq(replies.len.to_i64, 4, "pipeline got 4 replies")
+    t.assert_eq_str(redis.as_string(replies[0]) ?? "", "OK", "pipe reply 0 OK")
+    t.assert_eq(redis.as_i64(replies[1]) ?? 0, 1, "pipe reply 1 == 1")
+    t.assert_eq(redis.as_i64(replies[2]) ?? 0, 2, "pipe reply 2 == 2")
+    t.assert_eq_str(redis.as_string(replies[3]) ?? "", "v1", "pipe reply 3 == v1")
+  when .err(e)
+    t.fail("pipeline exec err: #{e}")
+  end
+  t.assert_eq(pipe.len().to_i64, 0, "pipeline cleared after exec")
+
+  # 6. Transactions (MULTI / EXEC and DISCARD)
+  t.assert(result.is_ok(client.multi()), "multi ok")
+  t.assert(result.is_ok(client.set("txk", "txv")), "tx set queued")
+  t.assert(result.is_ok(client.discard()), "discard ok")
+  match client.get("txk")
+  when .ok(opt)
+    t.assert(opt == nil, "discarded tx did not set txk")
+  when .err(e)
+    t.fail("get txk err: #{e}")
+  end
+
+  t.assert(result.is_ok(client.multi()), "multi 2 ok")
+  t.assert(result.is_ok(client.set("txk", "committed")), "tx2 set queued")
+  t.assert(result.is_ok(client.command(["GET", "txk"])), "tx2 get queued")
+  match client.exec_tx()
+  when .ok(opt_arr)
+    t.assert(opt_arr != nil, "exec_tx non-nil")
+    if opt_arr != nil
+      t.assert_eq(opt_arr.len.to_i64, 2, "exec_tx 2 replies")
+      t.assert_eq_str(redis.as_string(opt_arr[0]) ?? "", "OK", "tx reply 0")
+      t.assert_eq_str(redis.as_string(opt_arr[1]) ?? "", "committed", "tx reply 1")
+    end
+  when .err(e)
+    t.fail("exec_tx err: #{e}")
+  end
+
+  # 7. Pub/Sub (PUBLISH, SUBSCRIBE, read_message)
+  match client.publish("news", "hi")
+  when .ok(n)
+    t.assert_eq(n, 1, "publish returned 1")
+  when .err(e)
+    t.fail("publish err: #{e}")
+  end
+
+  match client.subscribe("news")
+  when .ok(ack)
+    match ack
+    when .array(items)
+      t.assert_eq(items.len.to_i64, 3, "subscribe ack len 3")
+      t.assert_eq_str(redis.as_string(items[0]) ?? "", "subscribe", "subscribe ack kind")
+      t.assert_eq_str(redis.as_string(items[1]) ?? "", "news", "subscribe ack channel")
+    else
+      t.fail("expected array for subscribe ack")
+    end
+  when .err(e)
+    t.fail("subscribe err: #{e}")
+  end
+
+  match client.read_message()
+  when .ok(msg)
+    match msg
+    when .array(items)
+      t.assert_eq(items.len.to_i64, 3, "pubsub message len 3")
+      t.assert_eq_str(redis.as_string(items[0]) ?? "", "message", "pubsub kind")
+      t.assert_eq_str(redis.as_string(items[1]) ?? "", "news", "pubsub channel")
+      t.assert_eq_str(redis.as_string(items[2]) ?? "", "hello-pubsub", "pubsub payload")
+    else
+      t.fail("expected array for pubsub message")
+    end
+  when .err(e)
+    t.fail("read_message err: #{e}")
+  end
+
+  _ = client.command(["QUIT"])
+  client.close()
+  _ = srv_thread.join()
+end
+
+def test_encode_crlf_sanitization_verbatim_fmt_and_depth() -> Void
+  # CRLF stripped in simple_str, simple_err, big_num
+  s_wire = redis.bytes_to_string(redis.encode_value(resp.RespValue.simple_str("OK\r\n+INJECTED")))
+  t.assert_eq_str(s_wire, "+OK+INJECTED\r\n", "simple_str strips CRLF")
+
+  e_wire = redis.bytes_to_string(redis.encode_value(resp.RespValue.simple_err("ERR bad\r\n-FAKE")))
+  t.assert_eq_str(e_wire, "-ERR bad-FAKE\r\n", "simple_err strips CRLF")
+
+  b_wire = redis.bytes_to_string(redis.encode_value(resp.RespValue.big_num("123\r\n456")))
+  t.assert_eq_str(b_wire, "(123456\r\n", "big_num strips CRLF")
+
+  # verbatim_str enforces 3-byte fmt (pad short, truncate long, sanitize ':')
+  v_short = expect_decode_complete(redis.encode_value(resp.RespValue.verbatim_str("t", "hi")), "verbatim short fmt")
+  match v_short
+  when .verbatim_str(fmt, text)
+    t.assert_eq_str(fmt, "t  ", "short fmt padded to 3 bytes")
+    t.assert_eq_str(text, "hi", "short fmt text intact")
+  else
+    t.fail("expected verbatim_str")
+  end
+
+  v_long = expect_decode_complete(redis.encode_value(resp.RespValue.verbatim_str("markdown", "hi")), "verbatim long fmt")
+  match v_long
+  when .verbatim_str(fmt, text)
+    t.assert_eq_str(fmt, "mar", "long fmt truncated to 3 bytes")
+    t.assert_eq_str(text, "hi", "long fmt text intact")
+  else
+    t.fail("expected verbatim_str")
+  end
+
+  # max_depth guard in encode_value prevents unbounded recursion
+  nested = resp.RespValue.simple_str("leaf")
+  d: Usize = 0
+  while d < 70
+    arr = Array[resp.RespValue].new()
+    arr.push(nested)
+    nested = resp.RespValue.array(arr)
+    d += 1
+  end
+  deep_wire = redis.encode_value(nested)
+  t.assert(deep_wire.len > 0, "deep encode terminates safely")
+  t.assert(str.ends_with(redis.bytes_to_string(deep_wire), "$-1\r\n"), "deep encode replaces over-depth leaf with null")
+end
+
+def test_decode_limits_overflow_negative_collections_and_huge_exponent() -> Void
+  # max_bulk_len exceeded (512 MiB + 1 = 536870913)
+  expect_decode_err("$536870913\r\n", "bulk string exceeds max_bulk_len")
+  expect_decode_err("!536870913\r\n", "blob error exceeds max_bulk_len")
+  expect_decode_err("=536870913\r\n", "verbatim exceeds max_bulk_len")
+
+  # Integer overflow in bulk/collection lengths and integers
+  expect_decode_err("$99999999999999999999999\r\n", "bulk length i64 overflow")
+  expect_decode_err("*99999999999999999999999\r\n", "array length i64 overflow")
+  expect_decode_err(":99999999999999999999999\r\n", "integer i64 overflow")
+
+  # Negative collection lengths
+  expect_decode_err("*-2\r\n", "negative array length < -1")
+  expect_decode_err("~-1\r\n", "negative set length")
+  expect_decode_err(">-1\r\n", "negative push length")
+  expect_decode_err("%-1\r\n", "negative map length")
+
+  # Collection exceeding max_collection_len (1048576 + 1)
+  expect_decode_err("*1048577\r\n", "array exceeds max_collection_len")
+  expect_decode_err("%1048577\r\n", "map exceeds max_collection_len")
+
+  # Line exceeding max_line_len (65536)
+  long_line = Array[U8].new()
+  long_line.push('+')
+  li: Usize = 0
+  while li < 65540
+    long_line.push('a')
+    li += 1
+  end
+  long_line.push(13)
+  long_line.push(10)
+  t.assert(result.is_err(redis.decode_value(long_line.as_slice, 0)), "line > 64 KiB rejected")
+
+  # Huge exponents in RESP3 doubles do not hang and return +/-inf or 0.0
+  inf_bits: U64 = 0x7FF0000000000000
+  ninf_bits: U64 = 0xFFF0000000000000
+  d_big = expect_decode_complete(redis.string_to_bytes(",1e99999\r\n"), "double 1e99999")
+  match d_big
+  when .double_val(dv)
+    t.assert_eq(bitcast[U64](dv), inf_bits, "1e99999 -> +inf")
+  else
+    t.fail("expected double_val for 1e99999")
+  end
+
+  d_nbig = expect_decode_complete(redis.string_to_bytes(",-1e99999\r\n"), "double -1e99999")
+  match d_nbig
+  when .double_val(dv)
+    t.assert_eq(bitcast[U64](dv), ninf_bits, "-1e99999 -> -inf")
+  else
+    t.fail("expected double_val for -1e99999")
+  end
+
+  d_tiny = expect_decode_complete(redis.string_to_bytes(",1e-99999\r\n"), "double 1e-99999")
+  match d_tiny
+  when .double_val(dv)
+    t.assert(dv == 0.0, "1e-99999 -> 0.0")
+  else
+    t.fail("expected double_val for 1e-99999")
+  end
+end
+
+def test_del_empty_expect_ok_fragmented_reads_and_read_buf_cap() -> Void
+  # 1. del([]) returns Ok(0) directly without touching socket
+  dummy = redis.RedisClient.new(nil, nil, false)
+  empty_keys = Array[String].new()
+  match dummy.del(empty_keys)
+  when .ok(n)
+    t.assert_eq(n, 0, "del([]) returns Ok(0)")
+  when .err(e)
+    t.fail("del([]) unexpected err: #{e}")
+  end
+
+  # 2. Fragmented 1-byte TCP reads + connect_timeout stores timeout_ms + expect_ok rejects non-OK/QUEUED
+  lr = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(lr), "tcp_listen for fragmented test")
+  match lr
+  when .err(e)
+    t.fail("tcp_listen failed: #{e}")
+  when .ok(ln)
+    port = ln.local_port()
+    srv = thread.spawn(fn() -> Void do
+      ar = ln.accept()
+      match ar
+      when .ok(conn)
+        # Drain client commands and send two replies 1 byte at a time:
+        # Reply 1: "*2\r\n$5\r\nhello\r\n:42\r\n"
+        # Reply 2: "+BOGUS\r\n" (should fail expect_ok)
+        # Reply 3: malformed frame "+BAD\n" (should close client)
+        scli = redis.from_tcp(conn)
+        _ = scli.read_value()
+        r1 = "*2\r\n$5\r\nhello\r\n:42\r\n"
+        i: Usize = 0
+        while i < r1.len
+          _ = conn.write_str(r1.slice(i, i + 1).to_string)
+          i += 1
+        end
+
+        _ = scli.read_value()
+        _ = conn.write_str("+BOGUS\r\n")
+
+        _ = scli.read_value()
+        _ = conn.write_str("+BAD\n")
+        scli.close()
+      when .err(_)
+      end
+      ln.close()
+    end)
+
+    cr = redis.connect_timeout("127.0.0.1", port, 4321)
+    t.assert(result.is_ok(cr), "connect_timeout ok")
+    match cr
+    when .ok(c)
+      defer c.close()
+      t.assert_eq(c.timeout_ms, 4321, "connect_timeout stores timeout_ms on RedisClient")
+
+      # Fragmented 1-byte read
+      match c.command(["PING"])
+      when .ok(v)
+        match v
+        when .array(items)
+          t.assert_eq(items.len.to_i64, 2, "fragmented array len")
+          t.assert_eq_str(redis.as_string(items[0]) ?? "", "hello", "fragmented elem 0")
+          t.assert_eq(redis.as_i64(items[1]) ?? 0, 42, "fragmented elem 1")
+        else
+          t.fail("expected array from fragmented read")
+        end
+      when .err(e)
+        t.fail("fragmented read err: #{e}")
+      end
+
+      # expect_ok rejects "+BOGUS\r\n"
+      t.assert(result.is_err(c.set("k", "v")), "expect_ok rejects unexpected simple string")
+
+      # Decode error closes connection so subsequent calls fail cleanly
+      t.assert(result.is_err(c.ping()), "malformed frame returns Err")
+      t.assert(c.tcp == nil, "decode error closes client connection")
+    when .err(e)
+      t.fail("connect_timeout err: #{e}")
+    end
+    _ = srv.join()
+  end
+
+  # 3. max_read_buf cap rejects oversized frame and closes connection
+  lr2 = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(lr2), "tcp_listen for max_read_buf test")
+  match lr2
+  when .err(e)
+    t.fail("tcp_listen2 failed: #{e}")
+  when .ok(ln2)
+    port2 = ln2.local_port()
+    srv2 = thread.spawn(fn() -> Void do
+      ar = ln2.accept()
+      match ar
+      when .ok(conn)
+        _ = conn.write_str("$100\r\n0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\r\n")
+        conn.close()
+      when .err(_)
+      end
+      ln2.close()
+    end)
+
+    cr2 = redis.connect_timeout("127.0.0.1", port2, 3000)
+    match cr2
+    when .ok(c2)
+      defer c2.close()
+      c2.set_max_read_buf(32)
+      t.assert(result.is_err(c2.read_value()), "read_value fails when exceeding max_read_buf")
+      t.assert(c2.tcp == nil, "exceeding max_read_buf closes connection")
+    when .err(e)
+      t.fail("connect2 err: #{e}")
+    end
+    _ = srv2.join()
+  end
+end

@@ -1,0 +1,590 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Core TUI widgets: box borders, wrapped paragraphs, selectable lists,
+# tables, progress bars, spinners, and single-line text input.
+
+import "std/io" as io
+import "std/unicode" as uni
+import "cell" as cell
+import "layout" as layout
+import "term" as term
+
+@[repr(U8)]
+enum BorderStyle
+  none = 0
+  single = 1
+  double = 2
+  rounded = 3
+  ascii = 4
+end
+
+priv struct BorderChars
+  tl: U32
+  tr: U32
+  bl: U32
+  br: U32
+  h: U32
+  v: U32
+end
+
+priv def border_chars_for(bs: BorderStyle) -> BorderChars
+  match bs
+  when .none
+    BorderChars { tl: 32, tr: 32, bl: 32, br: 32, h: 32, v: 32 }
+  when .single
+    BorderChars { tl: 0x250C, tr: 0x2510, bl: 0x2514, br: 0x2518, h: 0x2500, v: 0x2502 }
+  when .double
+    BorderChars { tl: 0x2554, tr: 0x2557, bl: 0x255A, br: 0x255D, h: 0x2550, v: 0x2551 }
+  when .rounded
+    BorderChars { tl: 0x256D, tr: 0x256E, bl: 0x2570, br: 0x256F, h: 0x2500, v: 0x2502 }
+  when .ascii
+    BorderChars { tl: 43, tr: 43, bl: 43, br: 43, h: 45, v: 124 }
+  end
+end
+
+# Draw a bordered box with an optional title on the top edge and return its inner Rect.
+def draw_box(buf: cell.Buffer, rect: layout.Rect, title: String, border_style: BorderStyle, style: cell.Style = cell.style_default()) -> layout.Rect
+  if rect.is_empty()
+    return rect
+  end
+  if border_style == BorderStyle.none
+    if title.len > 0 and rect.w > 0
+      _ = buf.put_str_clipped(rect.x, rect.y, rect.w, title, style)
+    end
+    return rect
+  end
+  if rect.w < 2 or rect.h < 2
+    return rect.inner(1)
+  end
+
+  bc = border_chars_for(border_style)
+  x0 = rect.x
+  y0 = rect.y
+  x1 = rect.x + rect.w - 1
+  y1 = rect.y + rect.h - 1
+
+  buf.put_char(x0, y0, bc.tl, style)
+  buf.put_char(x1, y0, bc.tr, style)
+  buf.put_char(x0, y1, bc.bl, style)
+  buf.put_char(x1, y1, bc.br, style)
+
+  x = x0 + 1
+  while x < x1
+    buf.put_char(x, y0, bc.h, style)
+    buf.put_char(x, y1, bc.h, style)
+    x += 1
+  end
+
+  y = y0 + 1
+  while y < y1
+    buf.put_char(x0, y, bc.v, style)
+    buf.put_char(x1, y, bc.v, style)
+    y += 1
+  end
+
+  if title.len > 0 and rect.w >= 4
+    max_title = rect.w - 4
+    title_str = " " + title + " "
+    _ = buf.put_str_clipped(x0 + 1, y0, max_title + 2, title_str, style)
+  end
+
+  rect.inner(1)
+end
+
+# Helper: split text into wrapped lines fitting `max_w` codepoints per line.
+priv def wrap_paragraph_lines(text: String, max_w: I32, wrap: Bool) -> Array[String]
+  lines = Array[String].new()
+  if max_w <= 0
+    return lines
+  end
+  # Split on explicit '\n' first.
+  raw_lines = Array[String].new()
+  start: Usize = 0
+  i: Usize = 0
+  while i < text.len
+    if text[i] == '\n'
+      stop = i
+      if stop > start and text[stop - 1] == '\r'
+        stop -= 1
+      end
+      raw_lines.push(text.slice(start, stop).to_string)
+      start = i + 1
+    end
+    i += 1
+  end
+  stop_last = text.len
+  if stop_last > start and text[stop_last - 1] == '\r'
+    stop_last -= 1
+  end
+  raw_lines.push(text.slice(start, stop_last).to_string)
+
+  if !wrap
+    return raw_lines
+  end
+
+  mw = max_w.to_usize
+  li: Usize = 0
+  while li < raw_lines.len
+    line = raw_lines[li]
+    if line.len == 0
+      lines.push("")
+      li += 1
+      next
+    end
+    # Word-wrap using spaces as break points; break long words hard at max_w.
+    words = Array[String].new()
+    ws: Usize = 0
+    k: Usize = 0
+    while k < line.len
+      if line[k] == ' '
+        if k > ws
+          words.push(line.slice(ws, k).to_string)
+        end
+        ws = k + 1
+      end
+      k += 1
+    end
+    if ws < line.len
+      words.push(line.slice(ws, line.len).to_string)
+    end
+
+    if words.len == 0
+      lines.push("")
+      li += 1
+      next
+    end
+
+    cur = io.ByteBuf.new()
+    cur_cols: Usize = 0
+    wi: Usize = 0
+    while wi < words.len
+      w = words[wi]
+      w_runes = uni.runes(w)
+      w_cols = w_runes.len
+      if cur_cols == 0
+        if w_cols <= mw
+          cur.write_str(w)
+          cur_cols = w_cols
+        else
+          # Hard-break oversized word into chunks of mw runes.
+          pos: Usize = 0
+          while pos < w_cols
+            end_pos = pos + mw
+            if end_pos > w_cols
+              end_pos = w_cols
+            end
+            chunk = uni.from_runes(w_runes.as_slice.slice(pos, end_pos))
+            if end_pos < w_cols
+              lines.push(chunk)
+            else
+              cur.write_str(chunk)
+              cur_cols = end_pos - pos
+            end
+            pos = end_pos
+          end
+        end
+      elsif cur_cols + 1 + w_cols <= mw
+        cur.write_byte(' ')
+        cur.write_str(w)
+        cur_cols += 1 + w_cols
+      else
+        lines.push(cur.to_string())
+        cur.clear()
+        cur_cols = 0
+        if w_cols <= mw
+          cur.write_str(w)
+          cur_cols = w_cols
+        else
+          pos: Usize = 0
+          while pos < w_cols
+            end_pos = pos + mw
+            if end_pos > w_cols
+              end_pos = w_cols
+            end
+            chunk = uni.from_runes(w_runes.as_slice.slice(pos, end_pos))
+            if end_pos < w_cols
+              lines.push(chunk)
+            else
+              cur.write_str(chunk)
+              cur_cols = end_pos - pos
+            end
+            pos = end_pos
+          end
+        end
+      end
+      wi += 1
+    end
+    if cur_cols > 0
+      lines.push(cur.to_string())
+    end
+    li += 1
+  end
+  lines
+end
+
+# Draw multi-line text inside `rect` with optional word wrapping. Returns lines rendered.
+def draw_paragraph(buf: cell.Buffer, rect: layout.Rect, text: String, style: cell.Style = cell.style_default(), wrap: Bool = true) -> I32
+  if rect.is_empty()
+    return 0
+  end
+  lines = wrap_paragraph_lines(text, rect.w, wrap)
+  rendered: I32 = 0
+  i: Usize = 0
+  while i < lines.len and rendered < rect.h
+    _ = buf.put_str_clipped(rect.x, rect.y + rendered, rect.w, lines[i], style)
+    rendered += 1
+    i += 1
+  end
+  rendered
+end
+
+# Draw a scrollable selectable list inside `rect`.
+def draw_list(buf: cell.Buffer, rect: layout.Rect, items: Array[String], selected_idx: I32, scroll_offset: I32, normal_style: cell.Style, selected_style: cell.Style) -> Void
+  if rect.is_empty()
+    return
+  end
+  off = scroll_offset
+  if off < 0
+    off = 0
+  end
+  row: I32 = 0
+  while row < rect.h
+    idx = off + row
+    y = rect.y + row
+    if idx >= 0 and idx.to_usize < items.len
+      is_sel = idx == selected_idx
+      st = normal_style
+      if is_sel
+        st = selected_style
+      end
+      buf.fill_rect(rect.x, y, rect.w, 1, cell.cell_blank(st))
+      _ = buf.put_str_clipped(rect.x, y, rect.w, items[idx.to_usize], st)
+    else
+      buf.fill_rect(rect.x, y, rect.w, 1, cell.cell_blank(normal_style))
+    end
+    row += 1
+  end
+end
+
+# Draw a table with headers, column widths, and optional selected row highlight.
+def draw_table(buf: cell.Buffer, rect: layout.Rect, headers: Array[String], rows: Array[Array[String]], col_widths: Array[I32], selected_row: I32, header_style: cell.Style, row_style: cell.Style, selected_style: cell.Style) -> Void
+  if rect.is_empty()
+    return
+  end
+  # Draw header row at rect.y
+  buf.fill_rect(rect.x, rect.y, rect.w, 1, cell.cell_blank(header_style))
+  cx = rect.x
+  ci: Usize = 0
+  while ci < headers.len and cx < rect.x + rect.w
+    cw: I32 = 10
+    if ci < col_widths.len
+      cw = col_widths[ci]
+    end
+    if cw < 0
+      cw = 0
+    end
+    rem = (rect.x + rect.w) - cx
+    draw_w = cw
+    if draw_w > rem
+      draw_w = rem
+    end
+    if draw_w > 0
+      _ = buf.put_str_clipped(cx, rect.y, draw_w, headers[ci], header_style)
+    end
+    cx += cw + 1
+    ci += 1
+  end
+
+  # Draw data rows starting at rect.y + 1
+  ri: I32 = 0
+  while ri + 1 < rect.h and ri.to_usize < rows.len
+    y = rect.y + 1 + ri
+    st = row_style
+    if ri == selected_row
+      st = selected_style
+    end
+    buf.fill_rect(rect.x, y, rect.w, 1, cell.cell_blank(st))
+    row_cells = rows[ri.to_usize]
+    cx = rect.x
+    ci = 0
+    while ci < row_cells.len and cx < rect.x + rect.w
+      cw: I32 = 10
+      if ci < col_widths.len
+        cw = col_widths[ci]
+      end
+      if cw < 0
+        cw = 0
+      end
+      rem = (rect.x + rect.w) - cx
+      draw_w = cw
+      if draw_w > rem
+        draw_w = rem
+      end
+      if draw_w > 0
+        _ = buf.put_str_clipped(cx, y, draw_w, row_cells[ci], st)
+      end
+      cx += cw + 1
+      ci += 1
+    end
+    ri += 1
+  end
+end
+
+# Draw a horizontal progress bar inside `rect` with ratio in [0.0, 1.0] and centered label.
+def draw_progress_bar(buf: cell.Buffer, rect: layout.Rect, ratio: F64, label: String, filled_style: cell.Style, empty_style: cell.Style) -> Void
+  if rect.is_empty()
+    return
+  end
+  r = ratio
+  if !(r >= 0.0)
+    r = 0.0
+  elsif r > 1.0
+    r = 1.0
+  end
+  filled_cols = (r * rect.w.to_f64 + 0.5).to_i32
+  if filled_cols < 0
+    filled_cols = 0
+  elsif filled_cols > rect.w
+    filled_cols = rect.w
+  end
+
+  y = rect.y
+  x: I32 = 0
+  while x < rect.w
+    if x < filled_cols
+      buf.put_char(rect.x + x, y, 0x2588, filled_style)
+    else
+      buf.put_char(rect.x + x, y, 0x2591, empty_style)
+    end
+    x += 1
+  end
+
+  if label.len > 0
+    lrunes = uni.runes(label)
+    llen = lrunes.len.to_i32
+    start_x: I32 = 0
+    if llen < rect.w
+      start_x = (rect.w - llen) / 2
+    end
+    i: I32 = 0
+    while i < llen and start_x + i < rect.w
+      col = start_x + i
+      st = empty_style
+      if col < filled_cols
+        st = filled_style
+      end
+      buf.put_char(rect.x + col, y, lrunes[i.to_usize], st)
+      i += 1
+    end
+  end
+end
+
+# Return a braille spinner frame for the given animation tick.
+def spinner_frame(tick: Usize) -> String
+  idx = tick % 10
+  if idx == 0
+    return "⠋"
+  elsif idx == 1
+    return "⠙"
+  elsif idx == 2
+    return "⠹"
+  elsif idx == 3
+    return "⠸"
+  elsif idx == 4
+    return "⠼"
+  elsif idx == 5
+    return "⠴"
+  elsif idx == 6
+    return "⠦"
+  elsif idx == 7
+    return "⠧"
+  elsif idx == 8
+    return "⠇"
+  end
+  "⠏"
+end
+
+# Return an ASCII spinner frame for the given animation tick.
+def spinner_frame_ascii(tick: Usize) -> String
+  idx = tick % 4
+  if idx == 0
+    return "|"
+  elsif idx == 1
+    return "/"
+  elsif idx == 2
+    return "-"
+  end
+  "\\"
+end
+
+# Single-line editable text input state (tracks Unicode codepoints and cursor index).
+class TextInputState
+  text: String
+  cursor: Usize
+  placeholder: String
+
+  def initialize(initial: String = "", placeholder: String = "")
+    @text = initial
+    @cursor = uni.runes(initial).len
+    @placeholder = placeholder
+  end
+
+  def set_text(s: String) -> Void
+    @text = s
+    @cursor = uni.runes(s).len
+  end
+
+  def handle_key(ev: term.KeyEvent) -> Bool
+    cps = uni.runes(@text)
+    if @cursor > cps.len
+      @cursor = cps.len
+    end
+    match ev.code
+    when .char_key
+      if ev.ctrl
+        if ev.ch == 'a'.to_u32
+          @cursor = 0
+          return true
+        elsif ev.ch == 'e'.to_u32
+          @cursor = cps.len
+          return true
+        elsif ev.ch == 'u'.to_u32
+          # Kill from start to cursor
+          rem = Array[U32].new()
+          i = @cursor
+          while i < cps.len
+            rem.push(cps[i])
+            i += 1
+          end
+          @text = uni.from_runes(rem.as_slice)
+          @cursor = 0
+          return true
+        elsif ev.ch == 'k'.to_u32
+          # Kill from cursor to end
+          rem = Array[U32].new()
+          i: Usize = 0
+          while i < @cursor
+            rem.push(cps[i])
+            i += 1
+          end
+          @text = uni.from_runes(rem.as_slice)
+          return true
+        end
+        return false
+      end
+      if ev.alt
+        return false
+      end
+      # Insert ev.ch at @cursor
+      out = Array[U32].new()
+      i: Usize = 0
+      while i < @cursor
+        out.push(cps[i])
+        i += 1
+      end
+      out.push(ev.ch)
+      while i < cps.len
+        out.push(cps[i])
+        i += 1
+      end
+      @text = uni.from_runes(out.as_slice)
+      @cursor += 1
+      true
+    when .backspace
+      if @cursor == 0
+        return false
+      end
+      out = Array[U32].new()
+      i: Usize = 0
+      while i < cps.len
+        if i + 1 != @cursor
+          out.push(cps[i])
+        end
+        i += 1
+      end
+      @cursor -= 1
+      @text = uni.from_runes(out.as_slice)
+      true
+    when .delete
+      if @cursor >= cps.len
+        return false
+      end
+      out = Array[U32].new()
+      i: Usize = 0
+      while i < cps.len
+        if i != @cursor
+          out.push(cps[i])
+        end
+        i += 1
+      end
+      @text = uni.from_runes(out.as_slice)
+      true
+    when .left
+      if @cursor > 0
+        @cursor -= 1
+        return true
+      end
+      false
+    when .right
+      if @cursor < cps.len
+        @cursor += 1
+        return true
+      end
+      false
+    when .home
+      if @cursor != 0
+        @cursor = 0
+        return true
+      end
+      false
+    when .end_key
+      if @cursor != cps.len
+        @cursor = cps.len
+        return true
+      end
+      false
+    else
+      false
+    end
+  end
+end
+
+# Draw a TextInputState inside `rect` with horizontal scrolling and focus cursor highlight.
+def draw_text_input(buf: cell.Buffer, rect: layout.Rect, state: TextInputState, style: cell.Style, cursor_style: cell.Style, focused: Bool = true) -> Void
+  if rect.is_empty()
+    return
+  end
+  buf.fill_rect(rect.x, rect.y, rect.w, 1, cell.cell_blank(style))
+
+  cps = uni.runes(state.text)
+  if cps.len == 0 and !focused and state.placeholder.len > 0
+    _ = buf.put_str_clipped(rect.x, rect.y, rect.w, state.placeholder, style.with_dim(true))
+    return
+  end
+
+  cur = state.cursor
+  if cur > cps.len
+    cur = cps.len
+  end
+  w = rect.w.to_usize
+  scroll: Usize = 0
+  if cur >= w
+    scroll = cur - w + 1
+  end
+
+  col: Usize = 0
+  while col < w
+    idx = scroll + col
+    ch: U32 = 32
+    if idx < cps.len
+      ch = cps[idx]
+    end
+    st = style
+    if focused and idx == cur
+      st = cursor_style
+    end
+    buf.put_char(rect.x + col.to_i32, rect.y, ch, st)
+    col += 1
+  end
+end

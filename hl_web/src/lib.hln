@@ -1,0 +1,1606 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# hl_web: HTTP/1.1 web framework and server utilities for H.
+
+import "std/str" as str
+import "std/map" as map
+import "std/result" as result
+import "std/fs" as fs
+import "std/path" as path
+import "std/net" as net
+import "std/http" as http
+
+# ---------------------------------------------------------------------------
+# Status Codes & Header Helpers
+# ---------------------------------------------------------------------------
+
+def status_reason(code: I32) -> String
+  if code == 200
+    return "OK"
+  elsif code == 201
+    return "Created"
+  elsif code == 202
+    return "Accepted"
+  elsif code == 204
+    return "No Content"
+  elsif code == 301
+    return "Moved Permanently"
+  elsif code == 302
+    return "Found"
+  elsif code == 303
+    return "See Other"
+  elsif code == 304
+    return "Not Modified"
+  elsif code == 307
+    return "Temporary Redirect"
+  elsif code == 308
+    return "Permanent Redirect"
+  elsif code == 400
+    return "Bad Request"
+  elsif code == 401
+    return "Unauthorized"
+  elsif code == 403
+    return "Forbidden"
+  elsif code == 404
+    return "Not Found"
+  elsif code == 405
+    return "Method Not Allowed"
+  elsif code == 409
+    return "Conflict"
+  elsif code == 413
+    return "Payload Too Large"
+  elsif code == 415
+    return "Unsupported Media Type"
+  elsif code == 422
+    return "Unprocessable Entity"
+  elsif code == 429
+    return "Too Many Requests"
+  elsif code == 500
+    return "Internal Server Error"
+  elsif code == 502
+    return "Bad Gateway"
+  elsif code == 503
+    return "Service Unavailable"
+  end
+  "OK"
+end
+
+priv def hex_val(b: U8) -> I32
+  if b >= '0' and b <= '9'
+    return (b - '0').to_i32
+  end
+  if b >= 'A' and b <= 'F'
+    return (b - 'A').to_i32 + 10
+  end
+  if b >= 'a' and b <= 'f'
+    return (b - 'a').to_i32 + 10
+  end
+  -1
+end
+
+def percent_decode(s: String, plus_as_space: Bool = true) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if plus_as_space and b == '+'
+      out.push(' ')
+      i += 1
+    elsif b == '%' and i + 2 < s.len
+      hi = hex_val(s[i + 1])
+      lo = hex_val(s[i + 2])
+      if hi >= 0 and lo >= 0
+        out.push(((hi << 4) | lo).to_u8)
+        i += 3
+      else
+        out.push(b)
+        i += 1
+      end
+    else
+      out.push(b)
+      i += 1
+    end
+  end
+  out.as_slice.to_string
+end
+
+priv def strip_crlf_nul(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c != '\r' and c != '\n' and c != 0
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+priv def valid_header_name(s: String) -> Bool
+  if s.len == 0
+    return false
+  end
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c <= 32 or c >= 127 or c == ':'
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def valid_cookie_name(s: String) -> Bool
+  if s.len == 0
+    return false
+  end
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c <= 32 or c >= 127 or c == ';' or c == '='
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def strip_cookie_val(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c >= 32 and c != 127 and c != ';'
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+priv def header_has_token(val: String, target_lower: String) -> Bool
+  if val.len == 0
+    return false
+  end
+  parts = str.split(val, ',')
+  i: Usize = 0
+  while i < parts.len
+    tok = str.to_lower(str.trim(parts[i]))
+    if tok == target_lower
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+# ---------------------------------------------------------------------------
+# Query String & Form URL-Encoded Parsing
+# ---------------------------------------------------------------------------
+
+priv def parse_urlencoded_pairs(src: String) -> map.StrMap
+  out = map.StrMap.new()
+  if src.len == 0
+    return out
+  end
+  parts = str.split(src, '&')
+  i: Usize = 0
+  while i < parts.len
+    part = parts[i]
+    if part.len > 0
+      eq = str.index_of(part, "=")
+      if eq != nil
+        k = percent_decode(part.slice(0, eq).to_string, true)
+        v = percent_decode(part.slice(eq + 1, part.len).to_string, true)
+        out.set(k, v)
+      else
+        k = percent_decode(part, true)
+        out.set(k, "")
+      end
+    end
+    i += 1
+  end
+  out
+end
+
+def parse_query(raw: String) -> map.StrMap
+  if raw.len == 0
+    return map.StrMap.new()
+  end
+  src = raw
+  if src[0] == '?'
+    src = src.slice(1, src.len).to_string
+  end
+  parse_urlencoded_pairs(src)
+end
+
+def parse_form_urlencoded(body: String) -> map.StrMap
+  parse_urlencoded_pairs(body)
+end
+
+# ---------------------------------------------------------------------------
+# Multipart / Form-Data Parsing
+# ---------------------------------------------------------------------------
+
+struct MultipartPart
+  name: String
+  filename: String
+  content_type: String
+  data: String
+end
+
+priv def split_header_params(s: String) -> Array[String]
+  out = Array[String].new()
+  in_quotes = false
+  escaped = false
+  seg_start: Usize = 0
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if escaped
+      escaped = false
+    elsif in_quotes
+      if c == '\\'
+        escaped = true
+      elsif c == '"'
+        in_quotes = false
+      end
+    else
+      if c == '"'
+        in_quotes = true
+      elsif c == ';'
+        out.push(s.slice(seg_start, i).to_string)
+        seg_start = i + 1
+      end
+    end
+    i += 1
+  end
+  out.push(s.slice(seg_start, s.len).to_string)
+  out
+end
+
+priv def unquote_param(raw: String) -> String
+  s = str.trim(raw)
+  if s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"'
+    out = Array[U8].new()
+    i: Usize = 1
+    end_i = s.len - 1
+    while i < end_i
+      if s[i] == '\\' and i + 1 < end_i
+        out.push(s[i + 1])
+        i += 2
+      else
+        out.push(s[i])
+        i += 1
+      end
+    end
+    return out.as_slice.to_string
+  end
+  s
+end
+
+def extract_multipart_boundary(content_type: String) -> String?
+  low = str.to_lower(content_type)
+  if !str.contains(low, "multipart/")
+    return nil
+  end
+  parts = split_header_params(content_type)
+  i: Usize = 1
+  while i < parts.len
+    seg = str.trim(parts[i])
+    eq = str.index_of(seg, "=")
+    if eq != nil
+      k = str.to_lower(str.trim(seg.slice(0, eq).to_string))
+      if k == "boundary"
+        val = unquote_param(seg.slice(eq + 1, seg.len).to_string)
+        if val.len > 0
+          return val
+        end
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+priv def parse_disposition_param(header_val: String, target_key: String) -> String
+  parts = split_header_params(header_val)
+  i: Usize = 1
+  while i < parts.len
+    seg = str.trim(parts[i])
+    eq = str.index_of(seg, "=")
+    if eq != nil
+      k = str.to_lower(str.trim(seg.slice(0, eq).to_string))
+      if k == target_key
+        return unquote_param(seg.slice(eq + 1, seg.len).to_string)
+      end
+    end
+    i += 1
+  end
+  ""
+end
+
+priv def find_bytes_from(haystack: String, needle: String, start: Usize) -> Usize?
+  if needle.len == 0
+    return start
+  end
+  if start >= haystack.len or needle.len > haystack.len - start
+    return nil
+  end
+  limit = haystack.len - needle.len
+  i = start
+  while i <= limit
+    j: Usize = 0
+    matched = true
+    while j < needle.len
+      if haystack[i + j] != needle[j]
+        matched = false
+        break
+      end
+      j += 1
+    end
+    if matched
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+priv def boundary_after_kind(body: String, after: Usize) -> I32
+  # 0 = invalid, 1 = next part boundary, 2 = closing boundary "--"
+  if after + 1 < body.len and body[after] == '-' and body[after + 1] == '-'
+    p = after + 2
+    while p < body.len and (body[p] == ' ' or body[p] == '\t')
+      p += 1
+    end
+    if p == body.len or body[p] == '\n' or (p + 1 < body.len and body[p] == '\r' and body[p + 1] == '\n')
+      return 2
+    end
+    return 0
+  end
+  p = after
+  while p < body.len and (body[p] == ' ' or body[p] == '\t')
+    p += 1
+  end
+  if p + 1 < body.len and body[p] == '\r' and body[p + 1] == '\n'
+    return 1
+  end
+  if p < body.len and body[p] == '\n'
+    return 1
+  end
+  0
+end
+
+priv def find_boundary_at_line(body: String, delim: String, start: Usize, allow_start_of_body: Bool) -> Usize?
+  search = start
+  while search < body.len
+    found = find_bytes_from(body, delim, search)
+    if found == nil
+      return nil
+    end
+    at_line_start = (allow_start_of_body and found == 0) or (found > 0 and body[found - 1] == '\n')
+    if at_line_start and boundary_after_kind(body, found + delim.len) != 0
+      return found
+    end
+    search = found + 1
+  end
+  nil
+end
+
+def parse_multipart(content_type: String, body: String) -> Result[Array[MultipartPart], String]
+  boundary_opt = extract_multipart_boundary(content_type)
+  if boundary_opt == nil
+    return Result[Array[MultipartPart], String].err("missing multipart boundary in Content-Type")
+  end
+  boundary = boundary_opt
+  delim = "--" + boundary
+  out = Array[MultipartPart].new()
+
+  first = find_boundary_at_line(body, delim, 0, true)
+  if first == nil
+    return Result[Array[MultipartPart], String].err("multipart boundary not found in body")
+  end
+
+  pos: Usize = first + delim.len
+  while pos < body.len
+    kind = boundary_after_kind(body, pos)
+    if kind == 2
+      return Result[Array[MultipartPart], String].ok(out)
+    end
+    if kind != 1
+      return Result[Array[MultipartPart], String].err("malformed multipart boundary terminator")
+    end
+
+    # Skip optional LWS and CRLF/LF immediately after boundary
+    while pos < body.len and (body[pos] == ' ' or body[pos] == '\t')
+      pos += 1
+    end
+    if pos + 1 < body.len and body[pos] == '\r' and body[pos + 1] == '\n'
+      pos += 2
+    elsif pos < body.len and body[pos] == '\n'
+      pos += 1
+    else
+      return Result[Array[MultipartPart], String].err("malformed multipart boundary terminator")
+    end
+
+    # Locate next boundary strictly at a line boundary
+    next_delim = find_boundary_at_line(body, delim, pos, false)
+    if next_delim == nil
+      return Result[Array[MultipartPart], String].err("unterminated multipart part")
+    end
+
+    part_end = next_delim
+    # Strip single trailing CRLF or LF preceding the next boundary
+    if part_end >= pos + 2 and body[part_end - 2] == '\r' and body[part_end - 1] == '\n'
+      part_end -= 2
+    elsif part_end >= pos + 1 and body[part_end - 1] == '\n'
+      part_end -= 1
+    end
+
+    part_raw = body.slice(pos, part_end).to_string
+
+    # Separate part headers and part body
+    h_sep = str.index_of(part_raw, "\r\n\r\n")
+    sep_len: Usize = 4
+    if h_sep == nil
+      h_sep = str.index_of(part_raw, "\n\n")
+      sep_len = 2
+    end
+    if h_sep == nil
+      return Result[Array[MultipartPart], String].err("malformed multipart part headers")
+    end
+
+    head_str = part_raw.slice(0, h_sep).to_string
+    data_str = part_raw.slice(h_sep + sep_len, part_raw.len).to_string
+
+    part_name = ""
+    part_filename = ""
+    part_ctype = "text/plain"
+
+    h_lines = str.split(head_str, '\n')
+    hi: Usize = 0
+    while hi < h_lines.len
+      ln = h_lines[hi]
+      if ln.len > 0 and ln[ln.len - 1] == '\r'
+        ln = ln.slice(0, ln.len - 1).to_string
+      end
+      cpos = str.index_of(ln, ":")
+      if cpos != nil
+        hk = str.to_lower(str.trim(ln.slice(0, cpos).to_string))
+        hv = str.trim(ln.slice(cpos + 1, ln.len).to_string)
+        if hk == "content-disposition"
+          part_name = parse_disposition_param(hv, "name")
+          part_filename = parse_disposition_param(hv, "filename")
+        elsif hk == "content-type"
+          part_ctype = hv
+        end
+      end
+      hi += 1
+    end
+
+    out.push(MultipartPart {
+      name: part_name,
+      filename: part_filename,
+      content_type: part_ctype,
+      data: data_str,
+    })
+
+    pos = next_delim + delim.len
+  end
+
+  Result[Array[MultipartPart], String].err("missing closing multipart boundary")
+end
+
+# ---------------------------------------------------------------------------
+# Request, Response, & Context
+# ---------------------------------------------------------------------------
+
+class WebRequest
+  method: String
+  path: String
+  raw_query: String
+  headers: map.StrMap
+  body: String
+  params: map.StrMap
+  query_params: map.StrMap
+
+  def initialize(
+      @method: String,
+      @path: String,
+      @raw_query: String,
+      @headers: map.StrMap,
+      @body: String
+    )
+    @method = str.to_upper(@method)
+    @params = map.StrMap.new()
+    @query_params = parse_query(@raw_query)
+  end
+
+  def header(name: String) -> String?
+    @headers.get(str.to_lower(name))
+  end
+
+  def set_header(name: String, val: String) -> Void
+    @headers.set(str.to_lower(name), val)
+  end
+
+  def param(name: String) -> String?
+    @params.get(name)
+  end
+
+  def query(name: String) -> String?
+    @query_params.get(name)
+  end
+
+  def form_params() -> map.StrMap
+    parse_form_urlencoded(@body)
+  end
+
+  def multipart_parts() -> Result[Array[MultipartPart], String]
+    ctype = self.header("content-type") ?? ""
+    parse_multipart(ctype, @body)
+  end
+end
+
+def make_request(
+    method: String,
+    target: String,
+    body: String = "",
+    content_type: String = ""
+  ) -> WebRequest
+  req_path = target
+  raw_q = ""
+  qpos = str.index_of(target, "?")
+  if qpos != nil
+    req_path = target.slice(0, qpos).to_string
+    raw_q = target.slice(qpos + 1, target.len).to_string
+  end
+  if req_path.len == 0
+    req_path = "/"
+  end
+  hdrs = map.StrMap.new()
+  if content_type.len > 0
+    hdrs.set("content-type", content_type)
+  end
+  WebRequest.new(method, req_path, raw_q, hdrs, body)
+end
+
+def from_http_request(req: http.HttpRequest) -> WebRequest
+  WebRequest.new(req.method, req.path, req.query, req.headers, req.body)
+end
+
+class WebResponse
+  status: I32
+  reason: String
+  header_names: Array[String]
+  header_vals: Array[String]
+  body: String
+
+  def initialize(@status: I32, @body: String = "")
+    @reason = status_reason(@status)
+    @header_names = Array[String].new()
+    @header_vals = Array[String].new()
+  end
+
+  def set_header(name: String, val: String) -> WebResponse
+    low = str.to_lower(name)
+    i: Usize = 0
+    while i < @header_names.len
+      if str.to_lower(@header_names[i]) == low
+        @header_names[i] = name
+        @header_vals[i] = val
+        return self
+      end
+      i += 1
+    end
+    @header_names.push(name)
+    @header_vals.push(val)
+    self
+  end
+
+  def add_header(name: String, val: String) -> WebResponse
+    @header_names.push(name)
+    @header_vals.push(val)
+    self
+  end
+
+  def header(name: String) -> String?
+    low = str.to_lower(name)
+    i: Usize = 0
+    while i < @header_names.len
+      if str.to_lower(@header_names[i]) == low
+        return @header_vals[i]
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def headers_all(name: String) -> Array[String]
+    low = str.to_lower(name)
+    out = Array[String].new()
+    i: Usize = 0
+    while i < @header_names.len
+      if str.to_lower(@header_names[i]) == low
+        out.push(@header_vals[i])
+      end
+      i += 1
+    end
+    out
+  end
+
+  def set_cookie(
+      name: String,
+      value: String,
+      cookie_path: String = "/",
+      http_only: Bool = true,
+      secure: Bool = false,
+      same_site: String = "Lax",
+      max_age: I64 = -1
+    ) -> WebResponse
+    if !valid_cookie_name(name)
+      return self
+    end
+    clean_val = strip_cookie_val(value)
+    v = "#{name}=#{clean_val}"
+    clean_path = strip_cookie_val(cookie_path)
+    if clean_path.len > 0
+      v = v + "; Path=#{clean_path}"
+    end
+    if max_age >= 0
+      v = v + "; Max-Age=#{max_age}"
+    end
+    if http_only
+      v = v + "; HttpOnly"
+    end
+    if secure
+      v = v + "; Secure"
+    end
+    clean_ss = strip_cookie_val(same_site)
+    if clean_ss.len > 0
+      v = v + "; SameSite=#{clean_ss}"
+    end
+    self.add_header("Set-Cookie", v)
+  end
+end
+
+def response(status: I32, content_type: String, body: String) -> WebResponse
+  resp = WebResponse.new(status, body)
+  if content_type.len > 0
+    _ = resp.set_header("Content-Type", content_type)
+  end
+  resp
+end
+
+def text(body: String, status: I32 = 200) -> WebResponse
+  response(status, "text/plain; charset=utf-8", body)
+end
+
+def html(body: String, status: I32 = 200) -> WebResponse
+  response(status, "text/html; charset=utf-8", body)
+end
+
+def json(body: String, status: I32 = 200) -> WebResponse
+  response(status, "application/json; charset=utf-8", body)
+end
+
+def bytes(content_type: String, data: Slice[U8], status: I32 = 200) -> WebResponse
+  response(status, content_type, String.from_bytes(data.ptr, data.len))
+end
+
+def redirect(location: String, status: I32 = 302) -> WebResponse
+  resp = WebResponse.new(status, "")
+  resp.set_header("Location", strip_crlf_nul(location))
+end
+
+def status_only(status: I32) -> WebResponse
+  WebResponse.new(status, "")
+end
+
+class Context
+  req: WebRequest
+  locals: map.StrMap
+
+  def initialize(@req: WebRequest)
+    @locals = map.StrMap.new()
+  end
+
+  def method() -> String
+    @req.method
+  end
+
+  def path() -> String
+    @req.path
+  end
+
+  def body() -> String
+    @req.body
+  end
+
+  def header(name: String) -> String?
+    @req.header(name)
+  end
+
+  def param(name: String) -> String?
+    @req.param(name)
+  end
+
+  def query(name: String) -> String?
+    @req.query(name)
+  end
+
+  def set_local(key: String, val: String) -> Void
+    @locals.set(key, val)
+  end
+
+  def get_local(key: String) -> String?
+    @locals.get(key)
+  end
+end
+
+type Handler = Fn(Context) -> WebResponse
+type Next = Fn(Context) -> WebResponse
+type Middleware = Fn(Context, Next) -> WebResponse
+
+# ---------------------------------------------------------------------------
+# Server-Sent Events (SSE)
+# ---------------------------------------------------------------------------
+
+struct SseEvent
+  event: String
+  id: String
+  data: String
+  retry_ms: I64
+end
+
+def format_sse_event(ev: SseEvent) -> String
+  out = ""
+  clean_id = strip_crlf_nul(ev.id)
+  if clean_id.len > 0
+    out = out + "id: #{clean_id}\n"
+  end
+  clean_ev = strip_crlf_nul(ev.event)
+  if clean_ev.len > 0
+    out = out + "event: #{clean_ev}\n"
+  end
+  if ev.retry_ms > 0
+    out = out + "retry: #{ev.retry_ms}\n"
+  end
+
+  pos: Usize = 0
+  line_start: Usize = 0
+  while pos < ev.data.len
+    ch = ev.data[pos]
+    if ch == '\r' or ch == '\n'
+      out = out + "data: #{ev.data.slice(line_start, pos).to_string}\n"
+      if ch == '\r' and pos + 1 < ev.data.len and ev.data[pos + 1] == '\n'
+        pos += 2
+      else
+        pos += 1
+      end
+      line_start = pos
+    else
+      pos += 1
+    end
+  end
+  out = out + "data: #{ev.data.slice(line_start, ev.data.len).to_string}\n\n"
+  out
+end
+
+def sse_response(events: Array[SseEvent]) -> WebResponse
+  body = ""
+  i: Usize = 0
+  while i < events.len
+    body = body + format_sse_event(events[i])
+    i += 1
+  end
+  resp = WebResponse.new(200, body)
+  _ = resp.set_header("Content-Type", "text/event-stream; charset=utf-8")
+  _ = resp.set_header("Cache-Control", "no-cache")
+  _ = resp.set_header("Connection", "keep-alive")
+  resp
+end
+
+# ---------------------------------------------------------------------------
+# Static File Serving & MIME Detection
+# ---------------------------------------------------------------------------
+
+def mime_type_for_path(file_path: String) -> String
+  low = str.to_lower(file_path)
+  if str.ends_with(low, ".html") or str.ends_with(low, ".htm")
+    return "text/html; charset=utf-8"
+  elsif str.ends_with(low, ".css")
+    return "text/css; charset=utf-8"
+  elsif str.ends_with(low, ".js") or str.ends_with(low, ".mjs")
+    return "application/javascript; charset=utf-8"
+  elsif str.ends_with(low, ".json")
+    return "application/json; charset=utf-8"
+  elsif str.ends_with(low, ".xml")
+    return "application/xml; charset=utf-8"
+  elsif str.ends_with(low, ".txt")
+    return "text/plain; charset=utf-8"
+  elsif str.ends_with(low, ".csv")
+    return "text/csv; charset=utf-8"
+  elsif str.ends_with(low, ".svg")
+    return "image/svg+xml"
+  elsif str.ends_with(low, ".png")
+    return "image/png"
+  elsif str.ends_with(low, ".jpg") or str.ends_with(low, ".jpeg")
+    return "image/jpeg"
+  elsif str.ends_with(low, ".gif")
+    return "image/gif"
+  elsif str.ends_with(low, ".webp")
+    return "image/webp"
+  elsif str.ends_with(low, ".ico")
+    return "image/x-icon"
+  elsif str.ends_with(low, ".wasm")
+    return "application/wasm"
+  elsif str.ends_with(low, ".pdf")
+    return "application/pdf"
+  elsif str.ends_with(low, ".woff")
+    return "font/woff"
+  elsif str.ends_with(low, ".woff2")
+    return "font/woff2"
+  elsif str.ends_with(low, ".ttf")
+    return "font/ttf"
+  elsif str.ends_with(low, ".mp3")
+    return "audio/mpeg"
+  elsif str.ends_with(low, ".mp4")
+    return "video/mp4"
+  end
+  "application/octet-stream"
+end
+
+priv def has_nul_or_backslash(s: String) -> Bool
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == 0 or c == '\\'
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def sanitize_static_rel_path(raw_rel: String) -> String?
+  if has_nul_or_backslash(raw_rel)
+    return nil
+  end
+  decoded = percent_decode(raw_rel, false)
+  if has_nul_or_backslash(decoded)
+    return nil
+  end
+  if decoded.len > 0 and decoded[0] == '/'
+    return nil
+  end
+  if decoded.len == 0
+    return ""
+  end
+  segs = str.split(decoded, '/')
+  clean = Array[String].new()
+  i: Usize = 0
+  while i < segs.len
+    seg = segs[i]
+    if seg == ".."
+      return nil
+    end
+    if seg.len > 0 and seg != "."
+      clean.push(seg)
+    end
+    i += 1
+  end
+  str.join(clean, "/")
+end
+
+priv def normalize_prefix(p: String) -> String
+  if p.len == 0 or p == "/"
+    return ""
+  end
+  out = p
+  if out[0] != '/'
+    out = "/" + out
+  end
+  while out.len > 1 and out[out.len - 1] == '/'
+    out = out.slice(0, out.len - 1).to_string
+  end
+  if out == "/"
+    return ""
+  end
+  out
+end
+
+def static_dir(prefix: String, root_dir: String) -> Handler
+  norm_prefix = normalize_prefix(prefix)
+  root = root_dir
+  fn(ctx: Context) -> WebResponse do
+    req_path = ctx.req.path
+    rel = ""
+    if norm_prefix.len > 0
+      if req_path == norm_prefix
+        rel = ""
+      elsif str.starts_with(req_path, norm_prefix + "/")
+        rel = req_path.slice(norm_prefix.len + 1, req_path.len).to_string
+      else
+        return text("not found", 404)
+      end
+    else
+      if req_path.len > 0 and req_path[0] == '/'
+        rel = req_path.slice(1, req_path.len).to_string
+      else
+        rel = req_path
+      end
+    end
+
+    safe_rel = sanitize_static_rel_path(rel)
+    if safe_rel == nil
+      return text("forbidden", 403)
+    end
+
+    target = root
+    if safe_rel.len > 0
+      target = path.join(root, safe_rel)
+    end
+    if fs.is_dir(target)
+      target = path.join(target, "index.html")
+    end
+    if !fs.is_file(target)
+      return text("not found", 404)
+    end
+
+    # Containment check via realpath to block symlink escapes
+    root_real_r = fs.realpath(root)
+    target_real_r = fs.realpath(target)
+    resolved_target = ""
+    match root_real_r
+    when .ok(root_real)
+      match target_real_r
+      when .ok(target_real)
+        in_root = false
+        if root_real == "/"
+          in_root = str.starts_with(target_real, "/")
+        else
+          in_root = (target_real == root_real) or str.starts_with(target_real, root_real + "/")
+        end
+        if !in_root
+          return text("forbidden", 403)
+        end
+        resolved_target = target_real
+      when .err(_)
+        return text("not found", 404)
+      end
+    when .err(_)
+      return text("not found", 404)
+    end
+
+    content = fs.read_file(resolved_target)
+    if content == nil
+      return text("not found", 404)
+    end
+    response(200, mime_type_for_path(resolved_target), content)
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Built-In Middlewares
+# ---------------------------------------------------------------------------
+
+struct CorsConfig
+  allow_origin: String
+  allow_methods: String
+  allow_headers: String
+  allow_credentials: Bool
+  max_age: I64
+end
+
+def default_cors_config() -> CorsConfig
+  CorsConfig {
+    allow_origin: "*",
+    allow_methods: "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    allow_headers: "Content-Type, Authorization",
+    allow_credentials: false,
+    max_age: 600,
+  }
+end
+
+def cors_middleware(cfg: CorsConfig = default_cors_config()) -> Middleware
+  fn(ctx: Context, call_next: Next) -> WebResponse do
+    if ctx.req.method == "OPTIONS"
+      resp = status_only(204)
+      _ = resp.set_header("Access-Control-Allow-Origin", cfg.allow_origin)
+      _ = resp.set_header("Access-Control-Allow-Methods", cfg.allow_methods)
+      _ = resp.set_header("Access-Control-Allow-Headers", cfg.allow_headers)
+      if cfg.allow_credentials and cfg.allow_origin != "*"
+        _ = resp.set_header("Access-Control-Allow-Credentials", "true")
+      end
+      if cfg.max_age > 0
+        _ = resp.set_header("Access-Control-Max-Age", "#{cfg.max_age}")
+      end
+      return resp
+    end
+    resp = call_next(ctx)
+    _ = resp.set_header("Access-Control-Allow-Origin", cfg.allow_origin)
+    _ = resp.set_header("Access-Control-Allow-Methods", cfg.allow_methods)
+    _ = resp.set_header("Access-Control-Allow-Headers", cfg.allow_headers)
+    if cfg.allow_credentials and cfg.allow_origin != "*"
+      _ = resp.set_header("Access-Control-Allow-Credentials", "true")
+    end
+    resp
+  end
+end
+
+def logger_middleware(sink: Fn(String) -> Void) -> Middleware
+  fn(ctx: Context, call_next: Next) -> WebResponse do
+    resp = call_next(ctx)
+    sink("#{ctx.req.method} #{ctx.req.path} -> #{resp.status}")
+    resp
+  end
+end
+
+def security_headers_middleware() -> Middleware
+  fn(ctx: Context, call_next: Next) -> WebResponse do
+    resp = call_next(ctx)
+    if resp.header("X-Content-Type-Options") == nil
+      _ = resp.set_header("X-Content-Type-Options", "nosniff")
+    end
+    if resp.header("X-Frame-Options") == nil
+      _ = resp.set_header("X-Frame-Options", "DENY")
+    end
+    if resp.header("Referrer-Policy") == nil
+      _ = resp.set_header("Referrer-Policy", "no-referrer")
+    end
+    if resp.header("X-XSS-Protection") == nil
+      _ = resp.set_header("X-XSS-Protection", "0")
+    end
+    resp
+  end
+end
+
+# ---------------------------------------------------------------------------
+# URL Pattern Router & App
+# ---------------------------------------------------------------------------
+
+priv enum SegKind
+  literal
+  param
+  wildcard
+end
+
+priv struct RouteSeg
+  kind: SegKind
+  text: String
+end
+
+priv class Route
+  method: String
+  pattern: String
+  segs: Array[RouteSeg]
+  handler: Handler
+
+  def initialize(@method: String, @pattern: String, @segs: Array[RouteSeg], @handler: Handler)
+  end
+end
+
+priv def split_path_segments(p: String) -> Array[String]
+  out = Array[String].new()
+  if p.len == 0 or p == "/"
+    return out
+  end
+  raw = str.split(p, '/')
+  i: Usize = 0
+  while i < raw.len
+    if raw[i].len > 0
+      out.push(raw[i])
+    end
+    i += 1
+  end
+  out
+end
+
+priv def compile_pattern(pattern: String) -> Array[RouteSeg]
+  parts = split_path_segments(pattern)
+  segs = Array[RouteSeg].new()
+  i: Usize = 0
+  while i < parts.len
+    tok = parts[i]
+    if tok.len > 1 and tok[0] == ':'
+      segs.push(RouteSeg { kind: SegKind.param, text: tok.slice(1, tok.len).to_string })
+    elsif tok.len > 1 and tok[0] == '*'
+      segs.push(RouteSeg { kind: SegKind.wildcard, text: tok.slice(1, tok.len).to_string })
+      break
+    else
+      segs.push(RouteSeg { kind: SegKind.literal, text: tok })
+    end
+    i += 1
+  end
+  segs
+end
+
+priv def join_route_paths(prefix: String, pattern: String) -> String
+  p = normalize_prefix(prefix)
+  if p.len == 0
+    if pattern.len == 0
+      return "/"
+    end
+    if pattern[0] != '/'
+      return "/" + pattern
+    end
+    return pattern
+  end
+  if pattern.len == 0 or pattern == "/"
+    return p
+  end
+  if pattern[0] == '/'
+    return p + pattern
+  end
+  p + "/" + pattern
+end
+
+priv def match_route_segments(segs: Array[RouteSeg], req_segs: Array[String], out_params: map.StrMap) -> Bool
+  i: Usize = 0
+  while i < segs.len
+    seg = segs[i]
+    match seg.kind
+    when .wildcard
+      rest = Array[String].new()
+      j = i
+      while j < req_segs.len
+        rest.push(req_segs[j])
+        j += 1
+      end
+      out_params.set(seg.text, str.join(rest, "/"))
+      return true
+    when .param
+      if i >= req_segs.len
+        return false
+      end
+      out_params.set(seg.text, percent_decode(req_segs[i], false))
+    when .literal
+      if i >= req_segs.len or req_segs[i] != seg.text
+        return false
+      end
+    end
+    i += 1
+  end
+  req_segs.len == segs.len
+end
+
+priv def array_contains_str(arr: Array[String], target: String) -> Bool
+  i: Usize = 0
+  while i < arr.len
+    if arr[i] == target
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+const default_max_header_bytes: Usize = 65536
+const default_max_body_bytes: Usize = 16777216
+const default_idle_timeout_ms: I64 = 30000
+
+def format_web_response(resp: WebResponse, keep_alive: Bool = false, suppress_body: Bool = false) -> String
+  safe_reason = strip_crlf_nul(resp.reason)
+  head = "HTTP/1.1 #{resp.status} #{safe_reason}\r\n"
+  is_1xx_or_204 = (resp.status >= 100 and resp.status < 200) or resp.status == 204
+  is_304 = resp.status == 304
+  omit_body = suppress_body or is_1xx_or_204 or is_304
+  has_ctype = false
+  has_conn = false
+  i: Usize = 0
+  while i < resp.header_names.len
+    hname = resp.header_names[i]
+    low = str.to_lower(hname)
+    if valid_header_name(hname) and low != "content-length" and low != "transfer-encoding"
+      if low == "connection"
+        if keep_alive
+          has_conn = true
+          hval = strip_crlf_nul(resp.header_vals[i])
+          head = head + "#{hname}: #{hval}\r\n"
+        end
+      else
+        if low == "content-type"
+          has_ctype = true
+        end
+        hval = strip_crlf_nul(resp.header_vals[i])
+        head = head + "#{hname}: #{hval}\r\n"
+      end
+    end
+    i += 1
+  end
+  if !has_ctype and resp.body.len > 0 and !is_1xx_or_204
+    head = head + "Content-Type: text/plain; charset=utf-8\r\n"
+  end
+  if !is_1xx_or_204
+    head = head + "Content-Length: #{resp.body.len}\r\n"
+  end
+  if !keep_alive
+    head = head + "Connection: close\r\n"
+  elsif !has_conn
+    head = head + "Connection: keep-alive\r\n"
+  end
+  if omit_body
+    return head + "\r\n"
+  end
+  head + "\r\n" + resp.body
+end
+
+priv class ConnReader
+  stream: net.TcpStream
+  buf: Array[U8]
+  pos: Usize
+  max_header_bytes: Usize
+  max_body_bytes: Usize
+
+  def initialize(@stream: net.TcpStream, @max_header_bytes: Usize, @max_body_bytes: Usize)
+    @buf = Array[U8].new()
+    @pos = 0
+  end
+
+  priv def compact(force: Bool = false) -> Void
+    if @pos == 0
+      return
+    end
+    if @pos >= @buf.len
+      @buf = Array[U8].new()
+      @pos = 0
+      return
+    end
+    if force or @pos >= 65536
+      rem = Array[U8].new()
+      i = @pos
+      while i < @buf.len
+        rem.push(@buf[i])
+        i += 1
+      end
+      @buf = rem
+      @pos = 0
+    end
+  end
+
+  priv def read_more() -> Result[Usize, String]
+    got: Usize = 0
+    with_arena(16384) do |a|
+      scratch = a.alloc_slice[U8](8192)
+      n = @stream.read_bytes(scratch)?
+      got = n
+      i: Usize = 0
+      while i < got
+        @buf.push(scratch[i])
+        i += 1
+      end
+    end
+    Result[Usize, String].ok(got)
+  end
+
+  def read_request() -> Result[String?, String]
+    self.compact()
+    scan_from = @pos
+    sep: Usize = 0
+    while true
+      search_at = @pos
+      if scan_from > @pos + 3
+        search_at = scan_from - 3
+      end
+      if search_at < @buf.len
+        rel = http.find_crlf_crlf_bytes(@buf.as_slice.slice(search_at, @buf.len))
+        if rel >= 0
+          sep = search_at + rel.to_usize
+          if sep - @pos > @max_header_bytes
+            return Result[String?, String].err("HTTP request headers exceed maximum size")
+          end
+          break
+        end
+      end
+      if @buf.len - @pos > @max_header_bytes
+        return Result[String?, String].err("HTTP request headers exceed maximum size")
+      end
+      scan_from = @buf.len
+      got = self.read_more()?
+      if got == 0
+        if @buf.len == @pos
+          return Result[String?, String].ok(nil)
+        end
+        return Result[String?, String].err("incomplete HTTP request headers")
+      end
+    end
+
+    head = @buf.as_slice.slice(@pos, sep).to_string
+    lines = http.http_split_crlf_lines(head)?
+    if lines.len == 0
+      return Result[String?, String].err("empty HTTP request")
+    end
+    _ = http.http_validate_request_line(lines[0])?
+    info = http.http_validate_header_lines(lines, 1, 0, false)
+    if info.err_msg.len > 0
+      return Result[String?, String].err(info.err_msg)
+    end
+
+    body_start = sep + 4
+    if info.is_chunked
+      chunk_pos: Usize = 0
+      while true
+        st = http.try_decode_chunked_ex(@buf.as_slice.slice(body_start, @buf.len), chunk_pos)
+        chunk_pos = st[1]
+        if st[0] == 2
+          return Result[String?, String].err("malformed chunked HTTP body")
+        elsif st[0] == 1
+          if chunk_pos > @max_body_bytes
+            return Result[String?, String].err("HTTP request body exceeds maximum size")
+          end
+          decoded = http.decode_chunked_bytes(@buf.as_slice.slice(body_start, body_start + chunk_pos))?
+          if decoded.len > @max_body_bytes
+            return Result[String?, String].err("HTTP request body exceeds maximum size")
+          end
+          @pos = body_start + chunk_pos
+          self.compact()
+          return Result[String?, String].ok(head + "\r\n\r\n" + decoded.as_slice.to_string)
+        end
+        if @buf.len - body_start > @max_body_bytes
+          return Result[String?, String].err("HTTP request body exceeds maximum size")
+        end
+        got = self.read_more()?
+        if got == 0
+          return Result[String?, String].err("truncated chunked HTTP body")
+        end
+      end
+    elsif info.has_clen
+      need = info.clen
+      if need > @max_body_bytes
+        return Result[String?, String].err("HTTP request body exceeds maximum size")
+      end
+      while @buf.len - body_start < need
+        got = self.read_more()?
+        if got == 0
+          return Result[String?, String].err("truncated HTTP request body")
+        end
+      end
+      raw = @buf.as_slice.slice(@pos, body_start + need).to_string
+      @pos = body_start + need
+      self.compact()
+      return Result[String?, String].ok(raw)
+    end
+
+    raw = @buf.as_slice.slice(@pos, body_start).to_string
+    @pos = body_start
+    self.compact()
+    Result[String?, String].ok(raw)
+  end
+end
+
+class RouteGroup
+  app: App
+  prefix: String
+
+  def initialize(@app: App, @prefix: String)
+  end
+
+  def route(method: String, pattern: String, handler: Handler) -> Void
+    @app.route(method, join_route_paths(@prefix, pattern), handler)
+  end
+
+  def get(pattern: String, handler: Handler) -> Void
+    self.route("GET", pattern, handler)
+  end
+
+  def post(pattern: String, handler: Handler) -> Void
+    self.route("POST", pattern, handler)
+  end
+
+  def put(pattern: String, handler: Handler) -> Void
+    self.route("PUT", pattern, handler)
+  end
+
+  def patch(pattern: String, handler: Handler) -> Void
+    self.route("PATCH", pattern, handler)
+  end
+
+  def delete(pattern: String, handler: Handler) -> Void
+    self.route("DELETE", pattern, handler)
+  end
+
+  def head(pattern: String, handler: Handler) -> Void
+    self.route("HEAD", pattern, handler)
+  end
+
+  def options(pattern: String, handler: Handler) -> Void
+    self.route("OPTIONS", pattern, handler)
+  end
+
+  def group(sub_prefix: String, configure: Fn(RouteGroup) -> Void) -> Void
+    sub = RouteGroup.new(@app, join_route_paths(@prefix, sub_prefix))
+    configure(sub)
+  end
+end
+
+class App
+  routes: Array[Route]
+  middlewares: Array[Middleware]
+
+  def initialize()
+    @routes = Array[Route].new()
+    @middlewares = Array[Middleware].new()
+  end
+
+  def use(mw: Middleware) -> Void
+    @middlewares.push(mw)
+  end
+
+  def route(method: String, pattern: String, handler: Handler) -> Void
+    m = str.to_upper(method)
+    segs = compile_pattern(pattern)
+    @routes.push(Route.new(m, pattern, segs, handler))
+  end
+
+  def get(pattern: String, handler: Handler) -> Void
+    self.route("GET", pattern, handler)
+  end
+
+  def post(pattern: String, handler: Handler) -> Void
+    self.route("POST", pattern, handler)
+  end
+
+  def put(pattern: String, handler: Handler) -> Void
+    self.route("PUT", pattern, handler)
+  end
+
+  def patch(pattern: String, handler: Handler) -> Void
+    self.route("PATCH", pattern, handler)
+  end
+
+  def delete(pattern: String, handler: Handler) -> Void
+    self.route("DELETE", pattern, handler)
+  end
+
+  def head(pattern: String, handler: Handler) -> Void
+    self.route("HEAD", pattern, handler)
+  end
+
+  def options(pattern: String, handler: Handler) -> Void
+    self.route("OPTIONS", pattern, handler)
+  end
+
+  def group(prefix: String, configure: Fn(RouteGroup) -> Void) -> Void
+    g = RouteGroup.new(self, normalize_prefix(prefix))
+    configure(g)
+  end
+
+  def mount_static(prefix: String, root_dir: String) -> Void
+    h = static_dir(prefix, root_dir)
+    norm = normalize_prefix(prefix)
+    if norm.len == 0
+      self.get("/", h)
+      self.get("/*path", h)
+    else
+      self.get(norm, h)
+      self.get(norm + "/*path", h)
+    end
+  end
+
+  priv def dispatch_route(ctx: Context) -> WebResponse
+    req_segs = split_path_segments(ctx.req.path)
+    allowed = Array[String].new()
+    i: Usize = 0
+    while i < @routes.len
+      r = @routes[i]
+      cand_params = map.StrMap.new()
+      if match_route_segments(r.segs, req_segs, cand_params)
+        if r.method == ctx.req.method
+          ctx.req.params = cand_params
+          return r.handler(ctx)
+        end
+        if !array_contains_str(allowed, r.method)
+          allowed.push(r.method)
+        end
+      end
+      i += 1
+    end
+    if allowed.len > 0
+      resp = text("method not allowed", 405)
+      return resp.set_header("Allow", str.join(allowed, ", "))
+    end
+    text("not found", 404)
+  end
+
+  priv def run_middleware_at(idx: Usize, ctx: Context) -> WebResponse
+    if idx >= @middlewares.len
+      return self.dispatch_route(ctx)
+    end
+    mw = @middlewares[idx]
+    next_fn = fn(next_ctx: Context) -> WebResponse do
+      self.run_middleware_at(idx + 1, next_ctx)
+    end
+    mw(ctx, next_fn)
+  end
+
+  def handle_request(req: WebRequest) -> WebResponse
+    ctx = Context.new(req)
+    self.run_middleware_at(0, ctx)
+  end
+
+  def serve_conn(
+      stream: net.TcpStream,
+      max_requests: Usize = 100,
+      idle_timeout_ms: I64 = default_idle_timeout_ms,
+      max_header_bytes: Usize = default_max_header_bytes,
+      max_body_bytes: Usize = default_max_body_bytes
+    ) -> Result[Usize, String]
+    if idle_timeout_ms > 0
+      _ = stream.set_timeout_ms(idle_timeout_ms)
+    end
+    reader = ConnReader.new(stream, max_header_bytes, max_body_bytes)
+    handled: Usize = 0
+    while handled < max_requests
+      raw_r = reader.read_request()
+      raw = ""
+      match raw_r
+      when .ok(raw_opt)
+        if raw_opt == nil
+          if handled > 0
+            return Result[Usize, String].ok(handled)
+          end
+          return Result[Usize, String].err("empty HTTP request")
+        end
+        raw = raw_opt
+      when .err(e)
+        if handled > 0
+          return Result[Usize, String].ok(handled)
+        end
+        return Result[Usize, String].err(e)
+      end
+
+      req = http.parse_request(raw)?
+      wreq = from_http_request(req)
+      req_conn = wreq.header("connection") ?? ""
+      keep_alive = (!header_has_token(req_conn, "close")) and (handled + 1 < max_requests)
+
+      wresp = self.handle_request(wreq)
+      resp_conns = wresp.headers_all("connection")
+      rci: Usize = 0
+      while rci < resp_conns.len
+        if header_has_token(resp_conns[rci], "close")
+          keep_alive = false
+          break
+        end
+        rci += 1
+      end
+
+      is_head = wreq.method == "HEAD"
+      wire = format_web_response(wresp, keep_alive, is_head)
+      _ = stream.write_str(wire)?
+      handled += 1
+
+      if !keep_alive
+        break
+      end
+    end
+    Result[Usize, String].ok(handled)
+  end
+
+  def serve_once(listener: net.TcpListener) -> Result[Bool, String]
+    conn = listener.accept()?
+    defer conn.close()
+    _ = self.serve_conn(conn)?
+    Result[Bool, String].ok(true)
+  end
+
+  def serve_listener(listener: net.TcpListener) -> Result[Bool, String]
+    while true
+      conn = listener.accept()?
+      _ = self.serve_conn(conn)
+      conn.close()
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def serve(host: String, port: U16) -> Result[Bool, String]
+    ln = net.tcp_listen(host, port)?
+    defer ln.close()
+    self.serve_listener(ln)
+  end
+end

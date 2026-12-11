@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# RFC 8032 pure Ed25519 test vectors and tamper-rejection checks.
+
+import "std/test" as t
+import "std/hex" as hex
+import "std/result" as result
+import "lib" as crypto
+import "ed25519" as ed25519
+
+def hex_to_arr(s: String) -> Array[U8]
+  match hex.decode(s)
+  when .ok(a)
+    a
+  when .err(_)
+    Array[U8].new()
+  end
+end
+
+def hex_to_seed32(s: String) -> StaticArray[U8, 32]
+  arr = hex_to_arr(s)
+  out = StaticArray[U8, 32].zero()
+  i: Usize = 0
+  while i < 32 and i < arr.len
+    out[i] = arr[i]
+    i += 1
+  end
+  out
+end
+
+def test_ed25519_rfc8032_vectors() -> Void
+  # RFC 8032 Section 7.1 TEST 1: empty message
+  seed1 = hex_to_seed32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+  pk1 = crypto.ed25519_public_key(seed1)
+  t.assert_eq_str(
+    hex.encode(pk1.as_slice),
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "Ed25519 RFC 8032 T1 public key"
+  )
+  sig1 = crypto.ed25519_sign(seed1, "".slice(0, 0))
+  t.assert_eq_str(
+    hex.encode(sig1.as_slice),
+    "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+    "Ed25519 RFC 8032 T1 signature"
+  )
+  t.assert(crypto.ed25519_verify(pk1.as_slice, "".slice(0, 0), sig1.as_slice), "Ed25519 RFC 8032 T1 verify")
+
+  # RFC 8032 Section 7.1 TEST 2: 1-byte message (0x72)
+  seed2 = hex_to_seed32("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+  msg2 = hex_to_arr("72")
+  pk2 = crypto.ed25519_public_key(seed2)
+  t.assert_eq_str(
+    hex.encode(pk2.as_slice),
+    "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+    "Ed25519 RFC 8032 T2 public key"
+  )
+  sig2 = crypto.ed25519_sign(seed2, msg2.as_slice)
+  t.assert_eq_str(
+    hex.encode(sig2.as_slice),
+    "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+    "Ed25519 RFC 8032 T2 signature"
+  )
+  t.assert(crypto.ed25519_verify(pk2.as_slice, msg2.as_slice, sig2.as_slice), "Ed25519 RFC 8032 T2 verify")
+
+  # RFC 8032 Section 7.1 TEST 3: 2-byte message (0xaf82)
+  seed3 = hex_to_seed32("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+  msg3 = hex_to_arr("af82")
+  kp3 = crypto.ed25519_keypair_from_seed(seed3)
+  t.assert_eq_str(
+    hex.encode(kp3.public_key.as_slice),
+    "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+    "Ed25519 RFC 8032 T3 public key"
+  )
+  sig3 = crypto.ed25519_sign(kp3.seed, msg3.as_slice)
+  t.assert_eq_str(
+    hex.encode(sig3.as_slice),
+    "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+    "Ed25519 RFC 8032 T3 signature"
+  )
+  t.assert(crypto.ed25519_verify(kp3.public_key.as_slice, msg3.as_slice, sig3.as_slice), "Ed25519 RFC 8032 T3 verify")
+
+  # 1023-byte message vector
+  seed4 = hex_to_seed32("f5e5767cf153319517630f226876b86c8160cc583bc013744c6bf255f5cc0ee5")
+  msg4 = Array[U8].new()
+  i: Usize = 0
+  while i < 1023
+    msg4.push(((i * 17 + 3) & 0xFF).to_u8)
+    i += 1
+  end
+  pk4 = crypto.ed25519_public_key(seed4)
+  t.assert_eq_str(
+    hex.encode(pk4.as_slice),
+    "278117fc144c72340f67d0f2316e8386ceffbf2b2428c9c51fef7c597f1d426e",
+    "Ed25519 1023-byte vector public key"
+  )
+  sig4 = crypto.ed25519_sign(seed4, msg4.as_slice)
+  t.assert_eq_str(
+    hex.encode(sig4.as_slice),
+    "a18138c6e39902a2f50efc8c75c2c4d57497e38306afe64f3d8943c1918e2c78dae03df2ef24e218b8921877aa9c087ab1fcd98e89a797f1e88b5b68ccd9ce0f",
+    "Ed25519 1023-byte vector signature"
+  )
+  t.assert(crypto.ed25519_verify(pk4.as_slice, msg4.as_slice, sig4.as_slice), "Ed25519 1023-byte vector verify")
+end
+
+def test_ed25519_tamper_and_random_keypair() -> Void
+  seed = hex_to_seed32("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+  pk = crypto.ed25519_public_key(seed)
+  msg = "hello ed25519"
+  sig = crypto.ed25519_sign(seed, msg.slice(0, msg.len))
+  t.assert(crypto.ed25519_verify(pk.as_slice, msg.slice(0, msg.len), sig.as_slice), "valid signature verifies")
+
+  # Tampered message
+  bad_msg = "hello ed25518"
+  t.assert(!crypto.ed25519_verify(pk.as_slice, bad_msg.slice(0, bad_msg.len), sig.as_slice), "tampered message rejected")
+
+  # Tampered R byte
+  bad_sig_r = sig
+  bad_sig_r[0] ^= 0x01
+  t.assert(!crypto.ed25519_verify(pk.as_slice, msg.slice(0, msg.len), bad_sig_r.as_slice), "tampered R rejected")
+
+  # Tampered S byte
+  bad_sig_s = sig
+  bad_sig_s[32] ^= 0x01
+  t.assert(!crypto.ed25519_verify(pk.as_slice, msg.slice(0, msg.len), bad_sig_s.as_slice), "tampered S rejected")
+
+  # Wrong public key
+  bad_pk = pk
+  bad_pk[0] ^= 0x01
+  t.assert(!crypto.ed25519_verify(bad_pk.as_slice, msg.slice(0, msg.len), sig.as_slice), "tampered pubkey rejected")
+
+  # Non-canonical S >= L (set top byte to 0x10 and all lower bytes to 0xFF)
+  non_canon_s = sig
+  non_canon_s[63] = 0x10
+  non_canon_s[32] = 0xFF
+  t.assert(!crypto.ed25519_verify(pk.as_slice, msg.slice(0, msg.len), non_canon_s.as_slice), "non-canonical S >= L rejected")
+
+  # Non-canonical y >= p in pubkey (0xEDFFFFFF...7F)
+  non_canon_pk = StaticArray[U8, 32].zero()
+  i: Usize = 0
+  while i < 32
+    non_canon_pk[i] = 0xFF
+    i += 1
+  end
+  non_canon_pk[0] = 0xED
+  non_canon_pk[31] = 0x7F
+  t.assert(!crypto.ed25519_verify(non_canon_pk.as_slice, msg.slice(0, msg.len), sig.as_slice), "non-canonical y >= p rejected")
+
+  # Wrong lengths
+  t.assert(!crypto.ed25519_verify(pk.as_slice.slice(0, 31), msg.slice(0, msg.len), sig.as_slice), "short pubkey rejected")
+  t.assert(!crypto.ed25519_verify(pk.as_slice, msg.slice(0, msg.len), sig.as_slice.slice(0, 63)), "short sig rejected")
+
+  # Non-canonical S == L exact boundary
+  s_eq_l = sig
+  l_bytes = hex_to_arr("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+  j: Usize = 0
+  while j < 32
+    s_eq_l[32 + j] = l_bytes[j]
+    j += 1
+  end
+  t.assert(!crypto.ed25519_verify(pk.as_slice, msg.slice(0, msg.len), s_eq_l.as_slice), "non-canonical S == L rejected")
+
+  # Non-canonical x == 0 with sign_bit == 1 (01 00...80)
+  non_canon_zero = StaticArray[U8, 32].zero()
+  non_canon_zero[0] = 0x01
+  non_canon_zero[31] = 0x80
+  t.assert(!crypto.ed25519_verify(non_canon_zero.as_slice, msg.slice(0, msg.len), sig.as_slice), "non-canonical x==0 sign_bit==1 pubkey rejected")
+  bad_r_zero = sig
+  j = 0
+  while j < 32
+    bad_r_zero[j] = non_canon_zero[j]
+    j += 1
+  end
+  t.assert(!crypto.ed25519_verify(pk.as_slice, msg.slice(0, msg.len), bad_r_zero.as_slice), "non-canonical x==0 sign_bit==1 R rejected")
+
+  # Slice wrapper re-exports in lib.hln
+  match crypto.ed25519_public_key_slice(seed.as_slice)
+  when .ok(pk_s)
+    t.assert_eq_str(hex.encode(pk_s.as_slice), hex.encode(pk.as_slice), "ed25519_public_key_slice matches")
+  when .err(e)
+    t.fail("ed25519_public_key_slice failed: #{e}")
+  end
+  t.assert(crypto.ed25519_public_key_slice(seed.as_slice.slice(0, 31)).is_err, "ed25519_public_key_slice rejects short seed")
+
+  match crypto.ed25519_sign_slice(seed.as_slice, msg.slice(0, msg.len))
+  when .ok(sig_s)
+    t.assert_eq_str(hex.encode(sig_s.as_slice), hex.encode(sig.as_slice), "ed25519_sign_slice matches")
+  when .err(e)
+    t.fail("ed25519_sign_slice failed: #{e}")
+  end
+  t.assert(crypto.ed25519_sign_slice(seed.as_slice.slice(0, 31), msg.slice(0, msg.len)).is_err, "ed25519_sign_slice rejects short seed")
+
+  # Random keypair round-trip
+  match crypto.ed25519_keypair()
+  when .ok(kp)
+    rsig = crypto.ed25519_sign(kp.seed, msg.slice(0, msg.len))
+    t.assert(crypto.ed25519_verify(kp.public_key.as_slice, msg.slice(0, msg.len), rsig.as_slice), "random keypair sign/verify")
+  when .err(e)
+    t.fail("ed25519_keypair failed: #{e}")
+  end
+end

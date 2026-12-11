@@ -1,15 +1,16 @@
 # hlgui
 
-An immediate-mode GUI prototype written from scratch in [H](https://github.com/buntatoes/h-lang), part of [`buntatoes/hllibs`](https://github.com/buntatoes/hllibs) and licensed under the Apache License, Version 2.0 (`Apache-2.0`).
+An immediate-mode GUI toolkit written in [H](https://github.com/buntatoes/h-lang), part of [`buntatoes/hllibs`](https://github.com/buntatoes/hllibs) and licensed under the Apache License, Version 2.0 (`Apache-2.0`).
 
-`hlgui` is meant to show what H can do at both the low level and the high level in the same codebase:
+`hlgui` builds on `hlwin`, `hlgraphics`, and `hlshaders` to provide a structured immediate-mode widget API over software 2D rendering and native desktop windows:
 
-- **Low level (`@[nogc]`):** Direct Linux Wayland wire protocol over Unix sockets (`xdg-shell`, `wl_shm` shared-memory buffers, `wl_seat` pointer and keyboard input), a zero-GC 2D software framebuffer with SDF rounded rectangles and alpha blending, and an embedded bitmap font.
-- **High level:** An ergonomic immediate-mode widget API using closures, classes, string interpolation, and structured layout containers (`panel`, `vstack`, `hstack`, `label`, `button`, `checkbox`, `slider`, `progress_bar`, `text_input`).
+- **Input & Clipboard:** Full `hlwin` `WinInput` integration covering left/right/middle mouse buttons, pointer deltas, horizontal and vertical scroll wheels, modifier keys (`Shift`, `Ctrl`, `Alt`, `Super`), UTF-8 text input, navigation/editing keys, `Tab` / `Shift+Tab` keyboard focus cycling, and clipboard hooks (`set_clipboard_hooks`) with an in-memory fallback for headless rendering.
+- **Containers & Clipping:** `vstack`, `hstack`, `columns`, `panel`, `panel_w`, `scroll_area` (with clip stack `push_clip`/`pop_clip`, wheel scrolling, clamping, and scrollbars), and `modal` (dimmed backdrop, centered dialog, close button, and `Escape` dismissal).
+- **Widgets & Overlays:** `header_bar`, `tabs`, `combo_box` (deferred overlay dropdown), `context_menu` / `context_menu_for` (right-click deferred popup menu), `button`, `compact_button`, `accent_button`, `toggle`, `checkbox`, `slider`, `progress_bar`, `label`, `muted_label`, `heading`, `subheading`, `kv_row`, `badge`, `separator`, `gradient_preview`, `viewport_box`, and `text_input` (UTF-8 cursor navigation, `Shift` selection, `Backspace`/`Delete`, `Home`/`End`, and `Ctrl+A`/`Ctrl+C`/`Ctrl+X`/`Ctrl+V`).
 
 ## How to Install
 
-Requires the [H toolchain](https://github.com/buntatoes/h-lang) (`hlc` and `hlpkg`, `v0.3.3+`) and a checkout of [`buntatoes/hllibs`](https://github.com/buntatoes/hllibs). `hlgui` depends on sibling packages `hlwin`, `hlgraphics`, and `hlshaders`.
+Requires the [H toolchain](https://github.com/buntatoes/h-lang) (`hlc` and `hlpkg`, `v0.4.0+`) and a checkout of [`buntatoes/hllibs`](https://github.com/buntatoes/hllibs). `hlgui` depends on sibling packages `hlwin`, `hlgraphics`, and `hlshaders`.
 
 Declare `hlgui` in `h.toml`:
 
@@ -34,13 +35,13 @@ Manual page: `man 3 hlgui` (`man/man3/hlgui.3`).
 
 ## Building & Running
 
-Requires `hlc` (`v0.3.3+`).
+Requires `hlc` (`v0.4.0+`).
 
 ```bash
-# Run unit and pixel-readback tests
+# Run headless unit and pixel-readback tests
 make test
 
-# Build and run the interactive Wayland demo
+# Build and run the interactive demo
 make demo
 ./build/hlgui-demo
 

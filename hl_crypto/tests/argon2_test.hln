@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# RFC 9106 Argon2id test vectors and parameter validation checks.
+
+import "std/test" as t
+import "std/hex" as hex
+import "std/result" as result
+import "lib" as crypto
+
+def a2_repeat(val: U8, count: Usize) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < count
+    out.push(val)
+    i += 1
+  end
+  out
+end
+
+def test_argon2id_rfc9106_vector() -> Void
+  # RFC 9106 Section 5.3 Argon2id test vector:
+  # p=4, T=32, m=32 KiB, t=3, v=0x13, y=2
+  # P = 0x01 * 32, S = 0x02 * 16, K = 0x03 * 8, X = 0x04 * 12
+  pw = a2_repeat(0x01, 32)
+  salt = a2_repeat(0x02, 16)
+  secret = a2_repeat(0x03, 8)
+  ad = a2_repeat(0x04, 12)
+
+  match crypto.argon2id_hash_with_ad(pw.as_slice, salt.as_slice, secret.as_slice, ad.as_slice, 3, 32, 4, 32)
+  when .ok(tag)
+    t.assert_eq_str(
+      hex.encode(tag.as_slice),
+      "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659",
+      "RFC 9106 Section 5.3 Argon2id vector"
+    )
+  when .err(e)
+    t.fail("RFC 9106 Argon2id failed: #{e}")
+  end
+end
+
+def test_argon2id_standard_and_long_output() -> Void
+  # Standard password + salt (t=2, m=64 KiB, p=1, out_len=32)
+  pw = "password"
+  salt = "somesalt"
+  match crypto.argon2id_hash(pw.slice(0, pw.len), salt.slice(0, salt.len), 2, 64, 1, 32)
+  when .ok(tag)
+    t.assert_eq_str(
+      hex.encode(tag.as_slice),
+      "16a1a498734609dd01456da406de9f3d9da93e6c86c300a12fc1465214ce4922",
+      "Argon2id standard password/salt vector"
+    )
+  when .err(e)
+    t.fail("Argon2id standard failed: #{e}")
+  end
+
+  # Multi-lane + long output (> 64 bytes to exercise H' multi-block path)
+  pw2 = "correct horse battery staple"
+  salt2 = "somesalt1234"
+  match crypto.argon2id_hash(pw2.slice(0, pw2.len), salt2.slice(0, salt2.len), 2, 64, 2, 80)
+  when .ok(tag)
+    t.assert_eq_str(
+      hex.encode(tag.as_slice),
+      "a4e68ad49da2cd0f133b0508b4264153372bf71852051a08ba389cd01875a494cabecbf08587e0c307348f993d59bd2d59533d55c77ec94c3ee634231e9737275cc7ae5c7937076cd6c3b6df138a97bf",
+      "Argon2id multi-lane 80-byte output vector"
+    )
+  when .err(e)
+    t.fail("Argon2id long output failed: #{e}")
+  end
+end
+
+def test_argon2id_param_validation() -> Void
+  pw = "pw"
+  salt = "12345678"
+  short_salt = "1234567"
+  t.assert(crypto.argon2id_hash(pw.slice(0, pw.len), salt.slice(0, salt.len), 0, 32, 1, 32).is_err, "time_cost=0 rejected")
+  t.assert(crypto.argon2id_hash(pw.slice(0, pw.len), salt.slice(0, salt.len), 1, 32, 0, 32).is_err, "parallelism=0 rejected")
+  t.assert(crypto.argon2id_hash(pw.slice(0, pw.len), salt.slice(0, salt.len), 1, 7, 1, 32).is_err, "mem_kib < 8*p rejected")
+  t.assert(crypto.argon2id_hash(pw.slice(0, pw.len), salt.slice(0, salt.len), 1, 32, 1, 3).is_err, "out_len < 4 rejected")
+  t.assert(crypto.argon2id_hash(pw.slice(0, pw.len), short_salt.slice(0, short_salt.len), 1, 32, 1, 32).is_err, "salt < 8 bytes rejected")
+  t.assert(crypto.argon2id_hash(pw.slice(0, pw.len), salt.slice(0, salt.len), 1, 32, 0x40000000, 32).is_err, "parallelism=0x40000000 rejected without SIGFPE")
+  t.assert(crypto.argon2id_hash(pw.slice(0, pw.len), salt.slice(0, salt.len), 1, 32, 0x20000001, 32).is_err, "parallelism=0x20000001 rejected without overflow")
+  t.assert(crypto.argon2id_hash(pw.slice(0, pw.len), salt.slice(0, salt.len), 1, 32, 16777216, 32).is_err, "parallelism > 0xFFFFFF rejected")
+end

@@ -2,6 +2,7 @@
 # Copyright (c) 2026 buntatoes
 #
 # Dynamic OS audio output sinks loaded at runtime via std/ffi:
+#   - Linux PipeWire probe (libpipewire-0.3.so.0)
 #   - Linux PulseAudio simple API (libpulse-simple.so.0)
 #   - Linux ALSA PCM (libasound.so.2)
 #   - Windows winmm waveOut + WASAPI probe (winmm.dll / mmdevapi.dll / ole32.dll)
@@ -28,6 +29,7 @@ const win_whdr_done: U32 = 1
 enum AudioBackend
   auto_backend
   null_dev
+  pipewire
   pulse
   alsa
   winmm
@@ -113,6 +115,29 @@ def alsa_err_msg(fn_strerror: Ptr[Void]?, err_code: I32) -> String
     end
   end
   "ALSA error code #{err_code}"
+end
+
+def probe_pipewire() -> SinkProbeInfo
+  if Target.os != "linux"
+    return SinkProbeInfo.new(AudioBackend.pipewire, "libpipewire-0.3.so.0", false, false, "PipeWire probe is Linux-only")
+  end
+  cands: Array[String] = ["libpipewire-0.3.so.0", "libpipewire-0.3.so"]
+  lib_opt = open_first_lib(cands.as_slice)
+  if lib_opt == nil
+    return SinkProbeInfo.new(AudioBackend.pipewire, "libpipewire-0.3.so.0", false, false, ffi.last_error())
+  end
+  lib = lib_opt
+  defer lib.close()
+
+  ok = lib.sym("pw_init") != nil and lib.sym("pw_main_loop_new") != nil and lib.sym("pw_stream_new_simple") != nil and lib.sym("pw_stream_connect") != nil and lib.sym("pw_stream_destroy") != nil
+  if !ok
+    return SinkProbeInfo.new(AudioBackend.pipewire, "libpipewire-0.3.so.0", true, false, "missing required pw_* symbols")
+  end
+  SinkProbeInfo.new(AudioBackend.pipewire, "libpipewire-0.3.so.0", true, true, "ok (PipeWire library probe)")
+end
+
+def has_pipewire() -> Bool
+  probe_pipewire().symbols_ok
 end
 
 def probe_pulse() -> SinkProbeInfo

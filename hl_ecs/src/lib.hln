@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 buntatoes
 #
-# Generational entity allocator, sparse-set component storage, multi-store
-# intersection queries, deferred CommandBuffer, tags, and resources for H.
+# Generational entity allocator, sparse-set component storage, change detection,
+# multi-store queries with exclusions, deferred CommandBuffer, staged Scheduler,
+# entity Hierarchy, tags, and resources for H.
 
 import "std/map" as map
 
@@ -150,16 +151,31 @@ class EntityAllocator
   end
 end
 
-# Generic O(1) sparse-set component storage with dense contiguous packing.
+# Generic O(1) sparse-set component storage with dense contiguous packing
+# and per-entity change-detection ticks.
 class Store[T]
   dense_entities: Array[Entity]
   dense_values: Array[T]
+  dense_added: Array[U64]
+  dense_changed: Array[U64]
   sparse: Array[U32]
+  cur_tick: U64
 
   def initialize()
     @dense_entities = Array[Entity].new()
     @dense_values = Array[T].new()
+    @dense_added = Array[U64].new()
+    @dense_changed = Array[U64].new()
     @sparse = Array[U32].new()
+    @cur_tick = 1
+  end
+
+  def set_tick(tick: U64) -> Void
+    @cur_tick = tick
+  end
+
+  def tick() -> U64
+    @cur_tick
   end
 
   def ensure_sparse(sid: Usize) -> Void
@@ -187,7 +203,7 @@ class Store[T]
     @dense_entities[du] == e
   end
 
-  def insert(e: Entity, val: T) -> Bool
+  def insert_at_tick(e: Entity, val: T, tick: U64) -> Bool
     if e.is_null()
       return false
     end
@@ -201,16 +217,26 @@ class Store[T]
         if !is_same_or_newer_gen(e.gen, cur.gen)
           return false
         end
+        if e.gen != cur.gen
+          @dense_added[du] = tick
+        end
         @dense_entities[du] = e
         @dense_values[du] = val
+        @dense_changed[du] = tick
         return true
       end
     end
     new_idx = @dense_entities.len.to_u32
     @dense_entities.push(e)
     @dense_values.push(val)
+    @dense_added.push(tick)
+    @dense_changed.push(tick)
     @sparse[sid] = new_idx
     true
+  end
+
+  def insert(e: Entity, val: T) -> Bool
+    self.insert_at_tick(e, val, @cur_tick)
   end
 
   def get(e: Entity) -> T?
@@ -220,12 +246,18 @@ class Store[T]
     @dense_values[@sparse[e.id.to_usize].to_usize]
   end
 
-  def set(e: Entity, val: T) -> Bool
+  def set_at_tick(e: Entity, val: T, tick: U64) -> Bool
     if !self.has(e)
       return false
     end
-    @dense_values[@sparse[e.id.to_usize].to_usize] = val
+    du = @sparse[e.id.to_usize].to_usize
+    @dense_values[du] = val
+    @dense_changed[du] = tick
     true
+  end
+
+  def set(e: Entity, val: T) -> Bool
+    self.set_at_tick(e, val, @cur_tick)
   end
 
   def remove(e: Entity) -> Bool
@@ -239,10 +271,14 @@ class Store[T]
       moved_e = @dense_entities[last]
       @dense_entities[du] = moved_e
       @dense_values[du] = @dense_values[last]
+      @dense_added[du] = @dense_added[last]
+      @dense_changed[du] = @dense_changed[last]
       @sparse[moved_e.id.to_usize] = du.to_u32
     end
     _ = @dense_entities.pop()
     _ = @dense_values.pop()
+    _ = @dense_added.pop()
+    _ = @dense_changed.pop()
     @sparse[sid] = sparse_empty
     true
   end
@@ -258,6 +294,8 @@ class Store[T]
     end
     @dense_entities = Array[Entity].new()
     @dense_values = Array[T].new()
+    @dense_added = Array[U64].new()
+    @dense_changed = Array[U64].new()
   end
 
   def len() -> Usize
@@ -286,6 +324,35 @@ class Store[T]
 
   def set_at(idx: Usize, val: T) -> Void
     @dense_values[idx] = val
+    @dense_changed[idx] = @cur_tick
+  end
+
+  def added_tick(e: Entity) -> U64?
+    if !self.has(e)
+      return nil
+    end
+    @dense_added[@sparse[e.id.to_usize].to_usize]
+  end
+
+  def changed_tick(e: Entity) -> U64?
+    if !self.has(e)
+      return nil
+    end
+    @dense_changed[@sparse[e.id.to_usize].to_usize]
+  end
+
+  def added_since(e: Entity, since_tick: U64) -> Bool
+    if !self.has(e)
+      return false
+    end
+    @dense_added[@sparse[e.id.to_usize].to_usize] > since_tick
+  end
+
+  def changed_since(e: Entity, since_tick: U64) -> Bool
+    if !self.has(e)
+      return false
+    end
+    @dense_changed[@sparse[e.id.to_usize].to_usize] > since_tick
   end
 
   def each(cb: Fn(Entity, T) -> Void) -> Void
@@ -300,6 +367,27 @@ class Store[T]
     i: Usize = 0
     while i < @dense_entities.len
       @dense_values[i] = cb(@dense_entities[i], @dense_values[i])
+      @dense_changed[i] = @cur_tick
+      i += 1
+    end
+  end
+
+  def each_added(since_tick: U64, cb: Fn(Entity, T) -> Void) -> Void
+    i: Usize = 0
+    while i < @dense_entities.len
+      if @dense_added[i] > since_tick
+        cb(@dense_entities[i], @dense_values[i])
+      end
+      i += 1
+    end
+  end
+
+  def each_changed(since_tick: U64, cb: Fn(Entity, T) -> Void) -> Void
+    i: Usize = 0
+    while i < @dense_entities.len
+      if @dense_changed[i] > since_tick
+        cb(@dense_entities[i], @dense_values[i])
+      end
       i += 1
     end
   end
@@ -438,6 +526,11 @@ end
 # ---------------------------------------------------------------------------
 # Multi-Store Query Helpers (Iterate Smallest Sparse Set First)
 # ---------------------------------------------------------------------------
+
+# Membership interface satisfied by both Store[T] and TagSet for exclusion filters.
+interface EntityFilter
+  def has(e: Entity) -> Bool
+end
 
 def intersect2[A, B](sa: Store[A], sb: Store[B]) -> Array[Entity]
   out = Array[Entity].new()
@@ -650,6 +743,395 @@ def query3[A, B, C](sa: Store[A], sb: Store[B], sc: Store[C], cb: Fn(Entity, A, 
   end
 end
 
+def intersect4[A, B, C, D](sa: Store[A], sb: Store[B], sc: Store[C], sd: Store[D]) -> Array[Entity]
+  out = Array[Entity].new()
+  la = sa.len()
+  lb = sb.len()
+  lc = sc.len()
+  ld = sd.len()
+  if la <= lb and la <= lc and la <= ld
+    ents = sa.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sb.has(e) and sc.has(e) and sd.has(e)
+        out.push(e)
+      end
+      i += 1
+    end
+  elsif lb <= la and lb <= lc and lb <= ld
+    ents = sb.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sa.has(e) and sc.has(e) and sd.has(e)
+        out.push(e)
+      end
+      i += 1
+    end
+  elsif lc <= la and lc <= lb and lc <= ld
+    ents = sc.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sa.has(e) and sb.has(e) and sd.has(e)
+        out.push(e)
+      end
+      i += 1
+    end
+  else
+    ents = sd.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sa.has(e) and sb.has(e) and sc.has(e)
+        out.push(e)
+      end
+      i += 1
+    end
+  end
+  out
+end
+
+def intersect4_into[A, B, C, D](sa: Store[A], sb: Store[B], sc: Store[C], sd: Store[D], out: Slice[Entity]) -> Usize
+  found: Usize = 0
+  la = sa.len()
+  lb = sb.len()
+  lc = sc.len()
+  ld = sd.len()
+  if la <= lb and la <= lc and la <= ld
+    ents = sa.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sb.has(e) and sc.has(e) and sd.has(e)
+        if found < out.len
+          out[found] = e
+        end
+        found += 1
+      end
+      i += 1
+    end
+  elsif lb <= la and lb <= lc and lb <= ld
+    ents = sb.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sa.has(e) and sc.has(e) and sd.has(e)
+        if found < out.len
+          out[found] = e
+        end
+        found += 1
+      end
+      i += 1
+    end
+  elsif lc <= la and lc <= lb and lc <= ld
+    ents = sc.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sa.has(e) and sb.has(e) and sd.has(e)
+        if found < out.len
+          out[found] = e
+        end
+        found += 1
+      end
+      i += 1
+    end
+  else
+    ents = sd.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if sa.has(e) and sb.has(e) and sc.has(e)
+        if found < out.len
+          out[found] = e
+        end
+        found += 1
+      end
+      i += 1
+    end
+  end
+  found
+end
+
+def query4[A, B, C, D](sa: Store[A], sb: Store[B], sc: Store[C], sd: Store[D], cb: Fn(Entity, A, B, C, D) -> Void) -> Void
+  la = sa.len()
+  lb = sb.len()
+  lc = sc.len()
+  ld = sd.len()
+  if la <= lb and la <= lc and la <= ld
+    i: Usize = 0
+    while i < la
+      e = sa.entity_at(i)
+      b_opt = sb.get(e)
+      c_opt = sc.get(e)
+      d_opt = sd.get(e)
+      if b_opt != nil and c_opt != nil and d_opt != nil
+        cb(e, sa.at(i), b_opt, c_opt, d_opt)
+      end
+      i += 1
+    end
+  elsif lb <= la and lb <= lc and lb <= ld
+    i: Usize = 0
+    while i < lb
+      e = sb.entity_at(i)
+      a_opt = sa.get(e)
+      c_opt = sc.get(e)
+      d_opt = sd.get(e)
+      if a_opt != nil and c_opt != nil and d_opt != nil
+        cb(e, a_opt, sb.at(i), c_opt, d_opt)
+      end
+      i += 1
+    end
+  elsif lc <= la and lc <= lb and lc <= ld
+    i: Usize = 0
+    while i < lc
+      e = sc.entity_at(i)
+      a_opt = sa.get(e)
+      b_opt = sb.get(e)
+      d_opt = sd.get(e)
+      if a_opt != nil and b_opt != nil and d_opt != nil
+        cb(e, a_opt, b_opt, sc.at(i), d_opt)
+      end
+      i += 1
+    end
+  else
+    i: Usize = 0
+    while i < ld
+      e = sd.entity_at(i)
+      a_opt = sa.get(e)
+      b_opt = sb.get(e)
+      c_opt = sc.get(e)
+      if a_opt != nil and b_opt != nil and c_opt != nil
+        cb(e, a_opt, b_opt, c_opt, sd.at(i))
+      end
+      i += 1
+    end
+  end
+end
+
+def intersect2_without[A, B](sa: Store[A], sb: Store[B], excl: EntityFilter) -> Array[Entity]
+  out = Array[Entity].new()
+  if sa.len() <= sb.len()
+    ents = sa.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if !excl.has(e) and sb.has(e)
+        out.push(e)
+      end
+      i += 1
+    end
+  else
+    ents = sb.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if !excl.has(e) and sa.has(e)
+        out.push(e)
+      end
+      i += 1
+    end
+  end
+  out
+end
+
+def intersect2_without_into[A, B](sa: Store[A], sb: Store[B], excl: EntityFilter, out: Slice[Entity]) -> Usize
+  found: Usize = 0
+  if sa.len() <= sb.len()
+    ents = sa.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if !excl.has(e) and sb.has(e)
+        if found < out.len
+          out[found] = e
+        end
+        found += 1
+      end
+      i += 1
+    end
+  else
+    ents = sb.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if !excl.has(e) and sa.has(e)
+        if found < out.len
+          out[found] = e
+        end
+        found += 1
+      end
+      i += 1
+    end
+  end
+  found
+end
+
+def intersect3_without[A, B, C](sa: Store[A], sb: Store[B], sc: Store[C], excl: EntityFilter) -> Array[Entity]
+  out = Array[Entity].new()
+  la = sa.len()
+  lb = sb.len()
+  lc = sc.len()
+  if la <= lb and la <= lc
+    ents = sa.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if !excl.has(e) and sb.has(e) and sc.has(e)
+        out.push(e)
+      end
+      i += 1
+    end
+  elsif lb <= la and lb <= lc
+    ents = sb.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if !excl.has(e) and sa.has(e) and sc.has(e)
+        out.push(e)
+      end
+      i += 1
+    end
+  else
+    ents = sc.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if !excl.has(e) and sa.has(e) and sb.has(e)
+        out.push(e)
+      end
+      i += 1
+    end
+  end
+  out
+end
+
+def intersect3_without_into[A, B, C](sa: Store[A], sb: Store[B], sc: Store[C], excl: EntityFilter, out: Slice[Entity]) -> Usize
+  found: Usize = 0
+  la = sa.len()
+  lb = sb.len()
+  lc = sc.len()
+  if la <= lb and la <= lc
+    ents = sa.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if !excl.has(e) and sb.has(e) and sc.has(e)
+        if found < out.len
+          out[found] = e
+        end
+        found += 1
+      end
+      i += 1
+    end
+  elsif lb <= la and lb <= lc
+    ents = sb.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if !excl.has(e) and sa.has(e) and sc.has(e)
+        if found < out.len
+          out[found] = e
+        end
+        found += 1
+      end
+      i += 1
+    end
+  else
+    ents = sc.entities()
+    i: Usize = 0
+    while i < ents.len
+      e = ents[i]
+      if !excl.has(e) and sa.has(e) and sb.has(e)
+        if found < out.len
+          out[found] = e
+        end
+        found += 1
+      end
+      i += 1
+    end
+  end
+  found
+end
+
+def query2_without[A, B](sa: Store[A], sb: Store[B], excl: EntityFilter, cb: Fn(Entity, A, B) -> Void) -> Void
+  if sa.len() <= sb.len()
+    i: Usize = 0
+    n = sa.len()
+    while i < n
+      e = sa.entity_at(i)
+      if !excl.has(e)
+        b_opt = sb.get(e)
+        if b_opt != nil
+          cb(e, sa.at(i), b_opt)
+        end
+      end
+      i += 1
+    end
+  else
+    i: Usize = 0
+    n = sb.len()
+    while i < n
+      e = sb.entity_at(i)
+      if !excl.has(e)
+        a_opt = sa.get(e)
+        if a_opt != nil
+          cb(e, a_opt, sb.at(i))
+        end
+      end
+      i += 1
+    end
+  end
+end
+
+def query3_without[A, B, C](sa: Store[A], sb: Store[B], sc: Store[C], excl: EntityFilter, cb: Fn(Entity, A, B, C) -> Void) -> Void
+  la = sa.len()
+  lb = sb.len()
+  lc = sc.len()
+  if la <= lb and la <= lc
+    i: Usize = 0
+    while i < la
+      e = sa.entity_at(i)
+      if !excl.has(e)
+        b_opt = sb.get(e)
+        c_opt = sc.get(e)
+        if b_opt != nil and c_opt != nil
+          cb(e, sa.at(i), b_opt, c_opt)
+        end
+      end
+      i += 1
+    end
+  elsif lb <= la and lb <= lc
+    i: Usize = 0
+    while i < lb
+      e = sb.entity_at(i)
+      if !excl.has(e)
+        a_opt = sa.get(e)
+        c_opt = sc.get(e)
+        if a_opt != nil and c_opt != nil
+          cb(e, a_opt, sb.at(i), c_opt)
+        end
+      end
+      i += 1
+    end
+  else
+    i: Usize = 0
+    while i < lc
+      e = sc.entity_at(i)
+      if !excl.has(e)
+        a_opt = sa.get(e)
+        b_opt = sb.get(e)
+        if a_opt != nil and b_opt != nil
+          cb(e, a_opt, b_opt, sc.at(i))
+        end
+      end
+      i += 1
+    end
+  end
+end
+
 # ---------------------------------------------------------------------------
 # Deferred CommandBuffer & EcsWorld
 # ---------------------------------------------------------------------------
@@ -767,6 +1249,8 @@ class EcsWorld
   commands: CommandBuffer
   cleanups: Array[Fn(Entity) -> Void]
   clears: Array[Fn() -> Void]
+  tick_hooks: Array[Fn(U64) -> Void]
+  cur_tick: U64
   tag_map: map.StrIntMap
   tag_sets: Array[TagSet]
   i64_map: map.StrIntMap
@@ -781,6 +1265,8 @@ class EcsWorld
     @commands = CommandBuffer.new()
     @cleanups = Array[Fn(Entity) -> Void].new()
     @clears = Array[Fn() -> Void].new()
+    @tick_hooks = Array[Fn(U64) -> Void].new()
+    @cur_tick = 1
     @tag_map = map.StrIntMap.new()
     @tag_sets = Array[TagSet].new()
     @i64_map = map.StrIntMap.new()
@@ -789,6 +1275,24 @@ class EcsWorld
     @f64_vals = Array[F64].new()
     @str_map = map.StrIntMap.new()
     @str_vals = Array[String].new()
+  end
+
+  def tick() -> U64
+    @cur_tick
+  end
+
+  def advance_tick() -> U64
+    @cur_tick += 1
+    i: Usize = 0
+    while i < @tick_hooks.len
+      @tick_hooks[i](@cur_tick)
+      i += 1
+    end
+    @cur_tick
+  end
+
+  def register_tick_hook(cb: Fn(U64) -> Void) -> Void
+    @tick_hooks.push(cb)
   end
 
   def spawn() -> Entity
@@ -1023,10 +1527,366 @@ class EcsWorld
 end
 
 def register_store[T](world: EcsWorld, s: Store[T]) -> Void
+  s.set_tick(world.tick())
   world.register_cleanup(fn(e: Entity) -> Void do
       _ = s.remove(e)
     end)
   world.register_clear(fn() -> Void do
       s.clear()
+    end)
+  world.register_tick_hook(fn(t: U64) -> Void do
+      s.set_tick(t)
+    end)
+end
+
+# ---------------------------------------------------------------------------
+# Staged System Scheduler
+# ---------------------------------------------------------------------------
+
+@[repr(U32)]
+enum SystemStage
+  startup = 0
+  pre_update = 1
+  update = 2
+  post_update = 3
+  render = 4
+end
+
+def stage_key(stage: SystemStage) -> String
+  match stage
+  when .startup
+    "startup"
+  when .pre_update
+    "pre_update"
+  when .update
+    "update"
+  when .post_update
+    "post_update"
+  when .render
+    "render"
+  end
+end
+
+struct SystemEntry
+  stage_name: String
+  name: String
+  cb: Fn(EcsWorld) -> Void
+  enabled: Bool
+end
+
+class Scheduler
+  systems: Array[SystemEntry]
+  startup_done: Bool
+
+  def initialize()
+    @systems = Array[SystemEntry].new()
+    @startup_done = false
+  end
+
+  def add_system(stage: SystemStage, name: String, cb: Fn(EcsWorld) -> Void) -> Void
+    @systems.push(SystemEntry.new(stage_key(stage), name, cb, true))
+  end
+
+  def add_named_system(stage_name: String, name: String, cb: Fn(EcsWorld) -> Void) -> Void
+    @systems.push(SystemEntry.new(stage_name, name, cb, true))
+  end
+
+  def run_named_stage(stage_name: String, world: EcsWorld) -> Void
+    i: Usize = 0
+    while i < @systems.len
+      entry = @systems[i]
+      if entry.enabled and entry.stage_name == stage_name
+        entry.cb(world)
+      end
+      i += 1
+    end
+  end
+
+  def run_stage(stage: SystemStage, world: EcsWorld) -> Void
+    self.run_named_stage(stage_key(stage), world)
+  end
+
+  def run_startup(world: EcsWorld) -> Void
+    if @startup_done
+      return
+    end
+    @startup_done = true
+    self.run_stage(SystemStage.startup, world)
+  end
+
+  def run_frame(world: EcsWorld) -> Void
+    self.run_stage(SystemStage.pre_update, world)
+    self.run_stage(SystemStage.update, world)
+    self.run_stage(SystemStage.post_update, world)
+    self.run_stage(SystemStage.render, world)
+    _ = world.advance_tick()
+  end
+
+  def set_enabled(name: String, enabled: Bool) -> Bool
+    found = false
+    i: Usize = 0
+    while i < @systems.len
+      entry = @systems[i]
+      if entry.name == name
+        @systems[i] = SystemEntry.new(entry.stage_name, entry.name, entry.cb, enabled)
+        found = true
+      end
+      i += 1
+    end
+    found
+  end
+
+  def is_enabled(name: String) -> Bool
+    i: Usize = 0
+    while i < @systems.len
+      entry = @systems[i]
+      if entry.name == name
+        return entry.enabled
+      end
+      i += 1
+    end
+    false
+  end
+
+  def system_count() -> Usize
+    @systems.len
+  end
+
+  def stage_system_count(stage: SystemStage) -> Usize
+    key = stage_key(stage)
+    cnt: Usize = 0
+    i: Usize = 0
+    while i < @systems.len
+      if @systems[i].stage_name == key
+        cnt += 1
+      end
+      i += 1
+    end
+    cnt
+  end
+
+  def has_run_startup() -> Bool
+    @startup_done
+  end
+
+  def reset_startup() -> Void
+    @startup_done = false
+  end
+
+  def clear() -> Void
+    @systems = Array[SystemEntry].new()
+    @startup_done = false
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Entity Hierarchy (Parent / Child Tree with Cycle Detection)
+# ---------------------------------------------------------------------------
+
+class Hierarchy
+  parents: Store[Entity]
+  children: Store[Array[Entity]]
+
+  def initialize()
+    @parents = Store[Entity].new()
+    @children = Store[Array[Entity]].new()
+  end
+
+  def parent_of(e: Entity) -> Entity?
+    @parents.get(e)
+  end
+
+  def children_of(e: Entity) -> Array[Entity]
+    out = Array[Entity].new()
+    kids_opt = @children.get(e)
+    if kids_opt == nil
+      return out
+    end
+    i: Usize = 0
+    while i < kids_opt.len
+      out.push(kids_opt[i])
+      i += 1
+    end
+    out
+  end
+
+  def has_children(e: Entity) -> Bool
+    kids_opt = @children.get(e)
+    if kids_opt == nil
+      return false
+    end
+    kids_opt.len > 0
+  end
+
+  def is_ancestor_of(anc: Entity, desc: Entity) -> Bool
+    if anc.is_null() or desc.is_null() or anc == desc
+      return false
+    end
+    cur = desc
+    steps: Usize = 0
+    limit = @parents.len()
+    while steps <= limit
+      p_opt = @parents.get(cur)
+      if p_opt == nil
+        return false
+      end
+      if p_opt == anc
+        return true
+      end
+      cur = p_opt
+      steps += 1
+    end
+    false
+  end
+
+  def remove_child_entry(parent: Entity, child: Entity) -> Void
+    kids_opt = @children.get(parent)
+    if kids_opt == nil
+      return
+    end
+    next_kids = Array[Entity].new()
+    i: Usize = 0
+    while i < kids_opt.len
+      if !(kids_opt[i] == child)
+        next_kids.push(kids_opt[i])
+      end
+      i += 1
+    end
+    if next_kids.len == 0
+      _ = @children.remove(parent)
+    else
+      _ = @children.set(parent, next_kids)
+    end
+  end
+
+  def set_parent(child: Entity, parent: Entity) -> Bool
+    if child.is_null() or parent.is_null() or child == parent
+      return false
+    end
+    if self.is_ancestor_of(child, parent)
+      return false
+    end
+    old_parent = @parents.get(child)
+    if old_parent != nil and old_parent == parent
+      return true
+    end
+    if !@parents.insert(child, parent)
+      return false
+    end
+    kids_ok = false
+    kids_opt = @children.get(parent)
+    if kids_opt != nil
+      kids_opt.push(child)
+      kids_ok = @children.set(parent, kids_opt)
+    else
+      kids = Array[Entity].new()
+      kids.push(child)
+      kids_ok = @children.insert(parent, kids)
+    end
+    if !kids_ok
+      if old_parent != nil
+        _ = @parents.insert(child, old_parent)
+      else
+        _ = @parents.remove(child)
+      end
+      return false
+    end
+    if old_parent != nil
+      self.remove_child_entry(old_parent, child)
+    end
+    true
+  end
+
+  def remove_parent(child: Entity) -> Bool
+    old_parent = @parents.get(child)
+    if old_parent == nil
+      return false
+    end
+    self.remove_child_entry(old_parent, child)
+    _ = @parents.remove(child)
+    true
+  end
+
+  def walk_descendants(root: Entity, cb: Fn(Entity) -> Void) -> Void
+    if root.is_null()
+      return
+    end
+    root_kids = @children.get(root)
+    if root_kids == nil
+      return
+    end
+    stack = Array[Entity].new()
+    k = root_kids.len
+    while k > 0
+      k -= 1
+      stack.push(root_kids[k])
+    end
+    while stack.len > 0
+      cur_opt = stack.pop()
+      if cur_opt == nil
+        break
+      end
+      cur = cur_opt
+      cb(cur)
+      kids = @children.get(cur)
+      if kids != nil
+        j = kids.len
+        while j > 0
+          j -= 1
+          stack.push(kids[j])
+        end
+      end
+    end
+  end
+
+  def detach_entity(e: Entity) -> Void
+    _ = self.remove_parent(e)
+    kids_opt = @children.get(e)
+    if kids_opt != nil
+      i: Usize = 0
+      while i < kids_opt.len
+        _ = @parents.remove(kids_opt[i])
+        i += 1
+      end
+      _ = @children.remove(e)
+    end
+  end
+
+  def despawn_recursive(world: EcsWorld, root: Entity) -> Usize
+    if !world.is_alive(root)
+      return 0
+    end
+    to_despawn = Array[Entity].new()
+    to_despawn.push(root)
+    self.walk_descendants(root, fn(d: Entity) -> Void do
+        to_despawn.push(d)
+      end)
+    _ = self.remove_parent(root)
+    count: Usize = 0
+    i = to_despawn.len
+    while i > 0
+      i -= 1
+      e = to_despawn[i]
+      _ = @parents.remove(e)
+      _ = @children.remove(e)
+      if world.despawn(e)
+        count += 1
+      end
+    end
+    count
+  end
+
+  def clear() -> Void
+    @parents.clear()
+    @children.clear()
+  end
+end
+
+def register_hierarchy(world: EcsWorld, h: Hierarchy) -> Void
+  world.register_cleanup(fn(e: Entity) -> Void do
+      h.detach_entity(e)
+    end)
+  world.register_clear(fn() -> Void do
+      h.clear()
     end)
 end

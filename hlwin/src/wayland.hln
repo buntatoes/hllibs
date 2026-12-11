@@ -20,6 +20,7 @@ const sol_socket: I32 = 1
 const scm_rights: I32 = 1
 const msg_nosignal: I32 = 0x4000
 const msg_dontwait: I32 = 0x40
+const msg_cmsg_cloexec: I32 = 0x40000000
 const wl_recv_buf_cap: Usize = 16384
 const prot_read_write: I32 = 3
 const map_shared: I32 = 1
@@ -63,9 +64,13 @@ end
 extern "C" def wl_socket(domain: I32, kind: I32, proto: I32) -> I32 = "socket"
 extern "C" def wl_connect(fd: I32, addr: Ptr[SockAddrUn], addrlen: U32) -> I32 = "connect"
 extern "C" def wl_sendmsg(fd: I32, msg: Ptr[Msghdr], flags: I32) -> Isize = "sendmsg"
+extern "C" def wl_recvmsg(fd: I32, msg: Ptr[Msghdr], flags: I32) -> Isize = "recvmsg"
 extern "C" def wl_recv(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize = "recv"
 extern "C" def wl_poll(fds: Ptr[Pollfd], nfds: Usize, timeout_ms: I32) -> I32 = "poll"
 extern "C" def wl_close(fd: I32) -> I32 = "close"
+extern "C" def wl_pipe(fds: Ptr[I32]) -> I32 = "pipe"
+extern "C" def wl_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
+extern "C" def wl_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
 extern "C" def wl_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
 extern "C" def wl_memfd_create(name: Ptr[U8], flags: U32) -> I32 = "memfd_create"
 extern "C" def wl_ftruncate(fd: I32, length: I64) -> I32 = "ftruncate"
@@ -258,7 +263,27 @@ struct WlWindow
   cursor_shape_dev_id: U32
   frac_scale_mgr_id: U32
   frac_scale_id: U32
+  rel_pointer_mgr_id: U32
+  rel_pointer_id: U32
+  pointer_constraints_id: U32
+  locked_pointer_id: U32
+  data_device_mgr_id: U32
+  data_device_id: U32
+  data_source_id: U32
+  retired_source_ids: StaticArray[U32, 16]
+  retired_source_idx: Usize
+  pending_offer_id: U32
+  pending_offer_has_utf8: Bool
+  pending_offer_mime: U8
+  sel_offer_id: U32
+  sel_offer_has_utf8: Bool
+  sel_offer_mime: U8
   has_explicit_sync: Bool
+  pointer_locked: Bool
+  pointer_lock_active: Bool
+  rel_frac_x: I32
+  rel_frac_y: I32
+  last_input_serial: U32
 
   surface_id: U32
   xdg_surface_id: U32
@@ -285,6 +310,10 @@ struct WlWindow
 
   recv_buf: Ptr[U8]?
   recv_len: Usize
+  recv_fds: StaticArray[I32, 16]
+  recv_fd_count: Usize
+  clipboard_buf: StaticArray[U8, 4096]
+  clipboard_len: Usize
   err_obj: U32
   err_code: U32
   err_msg: StaticArray[U8, 128]
@@ -310,237 +339,262 @@ end
 
 @[nogc]
 def wl_evdev_to_ascii(code: U32, shift: Bool) -> U8
-  match code
-  when 2
-    if shift
-      return 33
-    end
-    return 49
-  when 3
-    if shift
-      return 64
-    end
-    return 50
-  when 4
-    if shift
-      return 35
-    end
-    return 51
-  when 5
-    if shift
-      return 36
-    end
-    return 52
-  when 6
-    if shift
-      return 37
-    end
-    return 53
-  when 7
-    if shift
-      return 94
-    end
-    return 54
-  when 8
-    if shift
-      return 38
-    end
-    return 55
-  when 9
-    if shift
-      return 42
-    end
-    return 56
-  when 10
-    if shift
-      return 40
-    end
-    return 57
-  when 11
-    if shift
-      return 41
-    end
-    return 48
-  when 12
-    if shift
-      return 95
-    end
-    return 45
-  when 13
-    if shift
-      return 43
-    end
-    return 61
-  when 16
-    if shift
-      return 81
-    end
-    return 113
-  when 17
-    if shift
-      return 87
-    end
-    return 119
-  when 18
-    if shift
-      return 69
-    end
-    return 101
-  when 19
-    if shift
-      return 82
-    end
-    return 114
-  when 20
-    if shift
-      return 84
-    end
-    return 116
-  when 21
-    if shift
-      return 89
-    end
-    return 121
-  when 22
-    if shift
-      return 85
-    end
-    return 117
-  when 23
-    if shift
-      return 73
-    end
-    return 105
-  when 24
-    if shift
-      return 79
-    end
-    return 111
-  when 25
-    if shift
-      return 80
-    end
-    return 112
-  when 26
-    if shift
-      return 123
-    end
-    return 91
-  when 27
-    if shift
-      return 125
-    end
-    return 93
-  when 30
-    if shift
-      return 65
-    end
-    return 97
-  when 31
-    if shift
-      return 83
-    end
-    return 115
-  when 32
-    if shift
-      return 68
-    end
-    return 100
-  when 33
-    if shift
-      return 70
-    end
-    return 102
-  when 34
-    if shift
-      return 71
-    end
-    return 103
-  when 35
-    if shift
-      return 72
-    end
-    return 104
-  when 36
-    if shift
-      return 74
-    end
-    return 106
-  when 37
-    if shift
-      return 75
-    end
-    return 107
-  when 38
-    if shift
-      return 76
-    end
-    return 108
-  when 39
-    if shift
-      return 58
-    end
-    return 59
-  when 40
-    if shift
-      return 34
-    end
-    return 39
-  when 44
-    if shift
-      return 90
-    end
-    return 122
-  when 45
-    if shift
-      return 88
-    end
-    return 120
-  when 46
-    if shift
-      return 67
-    end
-    return 99
-  when 47
-    if shift
-      return 86
-    end
-    return 118
-  when 48
-    if shift
-      return 66
-    end
-    return 98
-  when 49
-    if shift
-      return 78
-    end
-    return 110
-  when 50
-    if shift
-      return 77
-    end
-    return 109
-  when 51
-    if shift
-      return 60
-    end
-    return 44
-  when 52
-    if shift
-      return 62
-    end
-    return 46
-  when 53
-    if shift
-      return 63
-    end
-    return 47
-  when 57
-    return 32
-  else
-    return 0
+  win_evdev_to_ascii(code, shift)
+end
+
+@[nogc]
+def wl_push_recv_fd(w: Ptr[WlWindow], fd: I32) -> Void
+  if fd < 0
+    return
   end
+  if w.recv_fd_count < 16
+    w.recv_fds[w.recv_fd_count] = fd
+    w.recv_fd_count = w.recv_fd_count + 1
+  else
+    _ = wl_close(fd)
+  end
+end
+
+@[nogc]
+def wl_pop_recv_fd(w: Ptr[WlWindow]) -> I32
+  if w.recv_fd_count == 0
+    return -1
+  end
+  fd = w.recv_fds[0]
+  i: Usize = 1
+  while i < w.recv_fd_count
+    w.recv_fds[i - 1] = w.recv_fds[i]
+    i += 1
+  end
+  w.recv_fd_count = w.recv_fd_count - 1
+  fd
+end
+
+@[nogc]
+def wl_close_recv_fds(w: Ptr[WlWindow]) -> Void
+  i: Usize = 0
+  while i < w.recv_fd_count
+    if w.recv_fds[i] >= 0
+      _ = wl_close(w.recv_fds[i])
+    end
+    i += 1
+  end
+  w.recv_fd_count = 0
+end
+
+@[nogc]
+def wl_retire_data_source(w: Ptr[WlWindow], id: U32) -> Void
+  if id == 0
+    return
+  end
+  w.retired_source_ids[w.retired_source_idx] = id
+  w.retired_source_idx = (w.retired_source_idx + 1) & 15
+end
+
+@[nogc]
+def wl_is_retired_data_source(w: Ptr[WlWindow], id: U32) -> Bool
+  if id == 0
+    return false
+  end
+  i: Usize = 0
+  while i < 16
+    if w.retired_source_ids[i] == id
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def wl_mime_for_priority(prio: U8) -> Ptr[U8]
+  if prio == 3
+    return "text/plain;charset=utf-8"
+  elsif prio == 2
+    return "UTF8_STRING"
+  end
+  "text/plain"
+end
+
+@[nogc]
+def wl_ensure_data_device(w: Ptr[WlWindow]) -> Void
+  if !w.connected or w.fd < 0 or w.data_device_mgr_id == 0 or w.seat_id == 0 or w.data_device_id != 0
+    return
+  end
+  w.data_device_id = wl_alloc_id(w)
+  m = wl_msg_init()
+  # wl_data_device_manager.get_data_device(id, seat) -> opcode 1
+  s = wl_msg_begin(&m, w.data_device_mgr_id, 1)
+  wl_msg_u32(&m, w.data_device_id)
+  wl_msg_u32(&m, w.seat_id)
+  wl_msg_end(&m, s, 1)
+  _ = wl_send_msg(w.fd, &m, -1)
+end
+
+@[nogc]
+def wl_window_set_pointer_lock(w: Ptr[WlWindow], locked: Bool) -> Bool
+  if locked
+    if w.pointer_locked
+      return true
+    end
+    if !w.connected or w.fd < 0 or w.surface_id == 0 or w.pointer_id == 0 or w.pointer_constraints_id == 0
+      return false
+    end
+    m = wl_msg_init()
+    # zwp_pointer_constraints_v1.lock_pointer(id, surface, pointer, region=0, lifetime=2 persistent) -> opcode 1
+    w.locked_pointer_id = wl_alloc_id(w)
+    s0 = wl_msg_begin(&m, w.pointer_constraints_id, 1)
+    wl_msg_u32(&m, w.locked_pointer_id)
+    wl_msg_u32(&m, w.surface_id)
+    wl_msg_u32(&m, w.pointer_id)
+    wl_msg_u32(&m, 0)
+    wl_msg_u32(&m, 2)
+    wl_msg_end(&m, s0, 1)
+
+    if w.rel_pointer_mgr_id != 0 and w.rel_pointer_id == 0
+      # zwp_relative_pointer_manager_v1.get_relative_pointer(id, pointer) -> opcode 1
+      w.rel_pointer_id = wl_alloc_id(w)
+      s1 = wl_msg_begin(&m, w.rel_pointer_mgr_id, 1)
+      wl_msg_u32(&m, w.rel_pointer_id)
+      wl_msg_u32(&m, w.pointer_id)
+      wl_msg_end(&m, s1, 1)
+    end
+
+    if !wl_send_msg(w.fd, &m, -1)
+      w.locked_pointer_id = 0
+      w.rel_pointer_id = 0
+      return false
+    end
+    w.pointer_locked = true
+    w.rel_frac_x = 0
+    w.rel_frac_y = 0
+    return true
+  end
+
+  # Unlock: destroy locked_pointer and relative_pointer objects if active
+  if w.connected and w.fd >= 0 and (w.locked_pointer_id != 0 or w.rel_pointer_id != 0)
+    m = wl_msg_init()
+    if w.locked_pointer_id != 0
+      s0 = wl_msg_begin(&m, w.locked_pointer_id, 0)
+      wl_msg_end(&m, s0, 0)
+    end
+    if w.rel_pointer_id != 0
+      s1 = wl_msg_begin(&m, w.rel_pointer_id, 0)
+      wl_msg_end(&m, s1, 0)
+    end
+    _ = wl_send_msg(w.fd, &m, -1)
+  end
+  w.locked_pointer_id = 0
+  w.rel_pointer_id = 0
+  w.pointer_locked = false
+  w.pointer_lock_active = false
+  w.rel_frac_x = 0
+  w.rel_frac_y = 0
+  true
+end
+
+@[nogc]
+def wl_window_is_pointer_locked(w: Ptr[WlWindow]) -> Bool
+  w.pointer_locked
+end
+
+@[nogc]
+def wl_window_set_clipboard(w: Ptr[WlWindow], data: Ptr[U8], len: Usize) -> Bool
+  n = len
+  if n > 4095
+    n = 4095
+  end
+  i: Usize = 0
+  while i < n
+    w.clipboard_buf[i] = data[i]
+    i += 1
+  end
+  w.clipboard_buf[n] = 0
+  w.clipboard_len = n
+
+  if w.connected and w.fd >= 0 and w.data_device_mgr_id != 0
+    wl_ensure_data_device(w)
+    if w.data_device_id != 0
+      m = wl_msg_init()
+      if w.data_source_id != 0
+        wl_retire_data_source(w, w.data_source_id)
+        sd = wl_msg_begin(&m, w.data_source_id, 1)
+        wl_msg_end(&m, sd, 1)
+      end
+      w.data_source_id = wl_alloc_id(w)
+      # wl_data_device_manager.create_data_source(id) -> opcode 0
+      s0 = wl_msg_begin(&m, w.data_device_mgr_id, 0)
+      wl_msg_u32(&m, w.data_source_id)
+      wl_msg_end(&m, s0, 0)
+      # wl_data_source.offer(mime_type) -> opcode 0
+      s1 = wl_msg_begin(&m, w.data_source_id, 0)
+      wl_msg_str(&m, "text/plain;charset=utf-8")
+      wl_msg_end(&m, s1, 0)
+      s2 = wl_msg_begin(&m, w.data_source_id, 0)
+      wl_msg_str(&m, "text/plain")
+      wl_msg_end(&m, s2, 0)
+      # wl_data_device.set_selection(source, serial) -> opcode 1
+      s3 = wl_msg_begin(&m, w.data_device_id, 1)
+      wl_msg_u32(&m, w.data_source_id)
+      wl_msg_u32(&m, w.last_input_serial)
+      wl_msg_end(&m, s3, 1)
+      _ = wl_send_msg(w.fd, &m, -1)
+    end
+  end
+  true
+end
+
+@[nogc]
+def wl_window_get_clipboard(w: Ptr[WlWindow], out: Ptr[U8], cap: Usize) -> Usize
+  if w.connected and w.fd >= 0 and w.sel_offer_id != 0 and w.sel_offer_has_utf8 and w.data_source_id == 0
+    pfds = StaticArray[I32, 2].zero()
+    if wl_pipe(&pfds[0]) == 0
+      m = wl_msg_init()
+      # wl_data_offer.receive(mime_type, fd) -> opcode 1
+      s = wl_msg_begin(&m, w.sel_offer_id, 1)
+      wl_msg_str(&m, wl_mime_for_priority(w.sel_offer_mime))
+      wl_msg_end(&m, s, 1)
+      sent = wl_send_msg(w.fd, &m, pfds[1])
+      _ = wl_close(pfds[1])
+      if sent
+        got: Usize = 0
+        polls: I32 = 0
+        eof = false
+        while got < 4095 and polls < 5
+          pfd = Pollfd.new(pfds[0], pollin, 0)
+          pr = wl_poll(&pfd, 1, 15)
+          if pr <= 0
+            break
+          end
+          nr = wl_read(pfds[0], &w.clipboard_buf[got], 4095 - got)
+          if nr == 0
+            eof = true
+            break
+          elsif nr < 0
+            break
+          end
+          got = got + nr.to_usize
+          polls += 1
+        end
+        if got > 0 or eof
+          w.clipboard_buf[got] = 0
+          w.clipboard_len = got
+        end
+      end
+      _ = wl_close(pfds[0])
+    end
+  end
+
+  copy_n = w.clipboard_len
+  if copy_n > cap
+    copy_n = cap
+  end
+  ci: Usize = 0
+  while ci < copy_n
+    out[ci] = w.clipboard_buf[ci]
+    ci += 1
+  end
+  copy_n
 end
 
 @[nogc]
@@ -752,6 +806,20 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
       bind_id = wl_alloc_id(w)
       w.frac_scale_mgr_id = bind_id
       bind_ver = 1
+    elsif wl_bytes_eq_cstr(iface_ptr, iface_len, "zwp_relative_pointer_manager_v1") and w.rel_pointer_mgr_id == 0
+      bind_id = wl_alloc_id(w)
+      w.rel_pointer_mgr_id = bind_id
+      bind_ver = 1
+    elsif wl_bytes_eq_cstr(iface_ptr, iface_len, "zwp_pointer_constraints_v1") and w.pointer_constraints_id == 0
+      bind_id = wl_alloc_id(w)
+      w.pointer_constraints_id = bind_id
+      bind_ver = 1
+    elsif wl_bytes_eq_cstr(iface_ptr, iface_len, "wl_data_device_manager") and w.data_device_mgr_id == 0
+      bind_id = wl_alloc_id(w)
+      w.data_device_mgr_id = bind_id
+      if bind_ver > 3
+        bind_ver = 3
+      end
     elsif wl_bytes_eq_cstr(iface_ptr, iface_len, "wp_linux_drm_syncobj_manager_v1")
       w.has_explicit_sync = true
     end
@@ -765,6 +833,9 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
       wl_msg_u32(&m, bind_id)
       wl_msg_end(&m, s, 0)
       _ = wl_send_msg(w.fd, &m, -1)
+      if w.data_device_mgr_id != 0 and w.seat_id != 0 and w.data_device_id == 0
+        wl_ensure_data_device(w)
+      end
     end
     return
   end
@@ -899,6 +970,7 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
   if obj_id == w.pointer_id and w.pointer_id != 0
     if opcode == 0 and plen >= 16
       w.pointer_enter_serial = wl_get_u32(payload, 0)
+      w.last_input_serial = w.pointer_enter_serial
       sx = bitcast[I32](wl_get_u32(payload, 8)) / 256
       sy = bitcast[I32](wl_get_u32(payload, 12)) / 256
       win_input_enter(&w.input, sx, sy)
@@ -910,9 +982,15 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
     elsif opcode == 2 and plen >= 12
       sx = bitcast[I32](wl_get_u32(payload, 4)) / 256
       sy = bitcast[I32](wl_get_u32(payload, 8)) / 256
-      win_input_set_pos(&w.input, sx, sy)
+      if w.pointer_locked and w.rel_pointer_id != 0
+        w.input.mouse_x = sx
+        w.input.mouse_y = sy
+      else
+        win_input_set_pos(&w.input, sx, sy)
+      end
       w.needs_redraw = true
     elsif opcode == 3 and plen >= 16
+      w.last_input_serial = wl_get_u32(payload, 0)
       btn = wl_get_u32(payload, 8)
       down = wl_get_u32(payload, 12) == 1
       if btn == 0x110
@@ -948,8 +1026,128 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
     return
   end
 
+  # zwp_relative_pointer_v1.relative_motion (opcode 0)
+  if w.rel_pointer_id != 0 and obj_id == w.rel_pointer_id and opcode == 0 and plen >= 24
+    raw_dx = bitcast[I32](wl_get_u32(payload, 8)) + w.rel_frac_x
+    raw_dy = bitcast[I32](wl_get_u32(payload, 12)) + w.rel_frac_y
+    ix = raw_dx / 256
+    iy = raw_dy / 256
+    w.rel_frac_x = raw_dx - ix * 256
+    w.rel_frac_y = raw_dy - iy * 256
+    if ix != 0 or iy != 0
+      win_input_add_rel_motion(&w.input, ix, iy)
+      w.needs_redraw = true
+    end
+    return
+  end
+
+  # zwp_locked_pointer_v1.locked (opcode 0) / unlocked (opcode 1)
+  if w.locked_pointer_id != 0 and obj_id == w.locked_pointer_id
+    if opcode == 0
+      w.pointer_lock_active = true
+    elsif opcode == 1
+      w.pointer_lock_active = false
+    end
+    return
+  end
+
+  # wl_data_device events: data_offer (0), selection (5)
+  if w.data_device_id != 0 and obj_id == w.data_device_id
+    if opcode == 0 and plen >= 4
+      w.pending_offer_id = wl_get_u32(payload, 0)
+      w.pending_offer_has_utf8 = false
+      w.pending_offer_mime = 0
+    elsif opcode == 5 and plen >= 4
+      offer_id = wl_get_u32(payload, 0)
+      if w.sel_offer_id != 0 and w.sel_offer_id != offer_id and w.connected and w.fd >= 0
+        md = wl_msg_init()
+        sd = wl_msg_begin(&md, w.sel_offer_id, 2)
+        wl_msg_end(&md, sd, 2)
+        _ = wl_send_msg(w.fd, &md, -1)
+      end
+      w.sel_offer_id = offer_id
+      if offer_id != 0 and offer_id == w.pending_offer_id and w.pending_offer_mime > 0
+        w.sel_offer_mime = w.pending_offer_mime
+        w.sel_offer_has_utf8 = true
+      else
+        w.sel_offer_mime = 0
+        w.sel_offer_has_utf8 = false
+      end
+    end
+    return
+  end
+
+  # wl_data_offer.offer (opcode 0)
+  if w.pending_offer_id != 0 and obj_id == w.pending_offer_id and opcode == 0 and plen >= 4
+    mlen = wl_get_u32(payload, 0).to_usize
+    if mlen > 0 and 4 + mlen <= plen
+      mp = &payload[4]
+      mn = mlen - 1
+      prio: U8 = 0
+      if wl_bytes_eq_cstr(mp, mn, "text/plain;charset=utf-8")
+        prio = 3
+      elsif wl_bytes_eq_cstr(mp, mn, "UTF8_STRING")
+        prio = 2
+      elsif wl_bytes_eq_cstr(mp, mn, "text/plain")
+        prio = 1
+      end
+      if prio > w.pending_offer_mime
+        w.pending_offer_mime = prio
+        w.pending_offer_has_utf8 = true
+      end
+    end
+    return
+  end
+
+  # wl_data_source.send (opcode 1) and cancelled (opcode 2)
+  if w.data_source_id != 0 and obj_id == w.data_source_id
+    if opcode == 1
+      send_fd = wl_pop_recv_fd(w)
+      if send_fd >= 0
+        written: Usize = 0
+        while written < w.clipboard_len
+          nw = wl_write(send_fd, &w.clipboard_buf[written], w.clipboard_len - written)
+          if nw <= 0
+            break
+          end
+          written = written + nw.to_usize
+        end
+        _ = wl_close(send_fd)
+      end
+    elsif opcode == 2
+      if w.connected and w.fd >= 0
+        md = wl_msg_init()
+        sd = wl_msg_begin(&md, w.data_source_id, 1)
+        wl_msg_end(&md, sd, 1)
+        _ = wl_send_msg(w.fd, &md, -1)
+      end
+      wl_retire_data_source(w, w.data_source_id)
+      w.data_source_id = 0
+    end
+    return
+  end
+
+  # Late wl_data_source.send (opcode 1) for a recently replaced/cancelled source:
+  # pop and close its fd so the recv_fds FIFO stays aligned and does not leak.
+  if opcode == 1 and wl_is_retired_data_source(w, obj_id)
+    late_fd = wl_pop_recv_fd(w)
+    if late_fd >= 0
+      _ = wl_close(late_fd)
+    end
+    return
+  end
+
   if obj_id == w.keyboard_id and w.keyboard_id != 0
-    if opcode == 3 and plen >= 16
+    if opcode == 0
+      # wl_keyboard.keymap carries an SCM_RIGHTS fd; close it so the fd queue stays aligned.
+      km_fd = wl_pop_recv_fd(w)
+      if km_fd >= 0
+        _ = wl_close(km_fd)
+      end
+    elsif opcode == 1 and plen >= 4
+      w.last_input_serial = wl_get_u32(payload, 0)
+    elsif opcode == 3 and plen >= 16
+      w.last_input_serial = wl_get_u32(payload, 0)
       code = wl_get_u32(payload, 8)
       st = wl_get_u32(payload, 12)
       if code == 42 or code == 54
@@ -958,20 +1156,19 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
         w.input.ctrl_down = (st != 0)
       elsif code == 56 or code == 100
         w.input.alt_down = (st != 0)
+      elsif code == 125 or code == 126
+        w.input.super_down = (st != 0)
       elsif st == 1
-        if code == 1
-          w.input.escape_pressed = true
-        elsif code == 14
-          w.input.backspace_count = w.input.backspace_count + 1
-        elsif code == 15
-          w.input.tab_pressed = true
-        elsif code == 28
-          w.input.enter_pressed = true
-        elsif code == 87
-          w.input.f11_pressed = true
+        ek = win_evdev_to_edit_key(code)
+        if ek != EditKey.none
+          win_input_press_key(&w.input, ek)
         else
-          ch = wl_evdev_to_ascii(code, w.input.shift_down)
-          win_input_push_char(&w.input, ch)
+          ch = win_evdev_to_ascii(code, w.input.shift_down)
+          if w.input.ctrl_down and ch != 0
+            win_input_record_ctrl_key(&w.input, ch)
+          else
+            win_input_push_char(&w.input, ch)
+          end
         end
         w.needs_redraw = true
       end
@@ -980,6 +1177,7 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
       w.input.shift_down = (depressed & 1) != 0
       w.input.ctrl_down = (depressed & 4) != 0
       w.input.alt_down = (depressed & 8) != 0
+      w.input.super_down = (depressed & 64) != 0
     end
     return
   end
@@ -1011,13 +1209,44 @@ def wl_pump_events(w: Ptr[WlWindow], timeout_ms: I32) -> Bool
   end
 
   if w.recv_len < wl_recv_buf_cap
-    n = wl_recv(w.fd, &rb[w.recv_len], wl_recv_buf_cap - w.recv_len, msg_dontwait)
+    iov = Iovec.new(&rb[w.recv_len], wl_recv_buf_cap - w.recv_len)
+    ctrl = StaticArray[U8, 256].zero()
+    rmsg = Msghdr.zero()
+    rmsg.msg_iov = &iov
+    rmsg.msg_iovlen = 1
+    rmsg.msg_control = &ctrl[0]
+    rmsg.msg_controllen = 256
+    n = wl_recvmsg(w.fd, &rmsg, msg_dontwait | msg_cmsg_cloexec)
     if n == 0 or (n < 0 and (pfd.revents & 0x0038) != 0)
       w.closed = true
       return false
     end
     if n > 0
       w.recv_len = w.recv_len + n.to_usize
+      if rmsg.msg_controllen >= 16
+        coff: Usize = 0
+        while coff + 16 <= rmsg.msg_controllen
+          cmsg_len = wl_get_u32(&ctrl[0], coff).to_usize
+          cmsg_level = bitcast[I32](wl_get_u32(&ctrl[0], coff + 8))
+          cmsg_type = bitcast[I32](wl_get_u32(&ctrl[0], coff + 12))
+          if cmsg_len < 16 or coff + cmsg_len > rmsg.msg_controllen
+            break
+          end
+          if cmsg_level == sol_socket and cmsg_type == scm_rights
+            foff = coff + 16
+            while foff + 4 <= coff + cmsg_len
+              rfd = bitcast[I32](wl_get_u32(&ctrl[0], foff))
+              wl_push_recv_fd(w, rfd)
+              foff += 4
+            end
+          end
+          step = (cmsg_len + 7) & (0xFFFFFFFFFFFFFFF8.to_usize)
+          if step == 0
+            break
+          end
+          coff = coff + step
+        end
+      end
     end
   end
 
@@ -1303,6 +1532,8 @@ end
 
 @[nogc]
 def wl_window_close(w: Ptr[WlWindow]) -> Void
+  _ = wl_window_set_pointer_lock(w, false)
+  wl_close_recv_fds(w)
   wl_destroy_shm(w)
   rb_opt = w.recv_buf
   if rb_opt != nil

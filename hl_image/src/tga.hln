@@ -1,0 +1,225 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Truevision TGA codec: uncompressed 24-bit BGR / 32-bit BGRA encode & decode,
+# plus RLE (type 10) decode and top-left / bottom-left origin handling.
+
+import "std/binary" as binary
+import "std/result" as result
+import "image" as img
+
+def encode_tga_bpp(im: Image, bpp: U8, top_left: Bool = true) -> Result[Array[U8], String]
+  if !im.is_valid()
+    return Result[Array[U8], String].err("tga encode: invalid image")
+  end
+  if bpp != 24 and bpp != 32
+    return Result[Array[U8], String].err("tga encode: bpp must be 24 or 32")
+  end
+  if im.width > 65535 or im.height > 65535
+    return Result[Array[U8], String].err("tga encode: image dimensions exceed 16-bit TGA limit")
+  end
+
+  out = Array[U8].new()
+  hdr = StaticArray[U8, 18].zero()
+  hdr[2] = 2 # uncompressed true-color
+  binary.put_u16_le(hdr.as_slice, 12, im.width.to_u16)
+  binary.put_u16_le(hdr.as_slice, 14, im.height.to_u16)
+  hdr[16] = bpp
+  desc: U8 = 0
+  if bpp == 32
+    desc = 8
+  end
+  if top_left
+    desc = desc | 0x20
+  end
+  hdr[17] = desc
+
+  hi: Usize = 0
+  while hi < 18
+    out.push(hdr[hi])
+    hi += 1
+  end
+
+  wu = im.width.to_usize
+  hu = im.height.to_usize
+  y: Usize = 0
+  while y < hu
+    src_y = y
+    if !top_left
+      src_y = (hu - 1) - y
+    end
+    x: Usize = 0
+    while x < wu
+      soff = (src_y * wu + x) * 4
+      out.push(im.pixels[soff + 2])
+      out.push(im.pixels[soff + 1])
+      out.push(im.pixels[soff])
+      if bpp == 32
+        out.push(im.pixels[soff + 3])
+      end
+      x += 1
+    end
+    y += 1
+  end
+
+  Result[Array[U8], String].ok(out)
+end
+
+def encode(im: Image) -> Result[Array[U8], String]
+  encode_tga_bpp(im, 32, true)
+end
+
+def encode_rgb24(im: Image) -> Result[Array[U8], String]
+  encode_tga_bpp(im, 24, true)
+end
+
+@[nogc]
+def write_tga_pixel(
+  dst: Slice[U8],
+  idx: Usize,
+  wu: Usize,
+  hu: Usize,
+  top_left: Bool,
+  right_to_left: Bool,
+  r: U8,
+  g: U8,
+  b: U8,
+  a: U8
+) -> Void
+  row = idx / wu
+  col = idx % wu
+  dy = row
+  if !top_left
+    dy = (hu - 1) - row
+  end
+  dx = col
+  if right_to_left
+    dx = (wu - 1) - col
+  end
+  doff = (dy * wu + dx) * 4
+  dst[doff] = r
+  dst[doff + 1] = g
+  dst[doff + 2] = b
+  dst[doff + 3] = a
+end
+
+def decode(data: Slice[U8]) -> Result[Image, String]
+  if data.len < 18
+    return Result[Image, String].err("tga decode: input shorter than 18-byte header")
+  end
+
+  id_len = data[0].to_usize
+  cmap_type = data[1]
+  image_type = data[2]
+  cmap_len = binary.get_u16_le(data, 5).to_usize
+  cmap_bits = data[7].to_usize
+  w = binary.get_u16_le(data, 12).to_u32
+  h = binary.get_u16_le(data, 14).to_u32
+  bpp = data[16]
+  desc = data[17]
+
+  if cmap_type > 1
+    return Result[Image, String].err("tga decode: invalid color map type")
+  end
+  if image_type != 2 and image_type != 10
+    return Result[Image, String].err("tga decode: only uncompressed (type 2) and RLE (type 10) true-color TGA supported")
+  end
+  if bpp != 24 and bpp != 32
+    return Result[Image, String].err("tga decode: only 24-bit BGR and 32-bit BGRA supported")
+  end
+  _ = img.check_image_dims(w, h)?
+
+  cmap_bytes: Usize = 0
+  if cmap_type == 1
+    cmap_bytes = cmap_len * ((cmap_bits + 7) / 8)
+  end
+  pos: Usize = 18 + id_len + cmap_bytes
+  if pos > data.len
+    return Result[Image, String].err("tga decode: truncated header ID or color map")
+  end
+
+  top_left = (desc & 0x20) != 0
+  right_to_left = (desc & 0x10) != 0
+  bytes_per_px = (bpp / 8).to_usize
+  wu = w.to_usize
+  hu = h.to_usize
+  total_px = wu * hu
+
+  out_im = img.create_image(w, h)?
+  dst = out_im.pixels.as_slice
+
+  if image_type == 2
+    need = total_px.to_u64 * bytes_per_px.to_u64
+    if pos.to_u64 + need > data.len.to_u64
+      return Result[Image, String].err("tga decode: truncated uncompressed pixel payload")
+    end
+    idx: Usize = 0
+    while idx < total_px
+      b = data[pos]
+      g = data[pos + 1]
+      r = data[pos + 2]
+      a: U8 = 255
+      if bpp == 32
+        a = data[pos + 3]
+      end
+      write_tga_pixel(dst, idx, wu, hu, top_left, right_to_left, r, g, b, a)
+      pos += bytes_per_px
+      idx += 1
+    end
+  else
+    # RLE true-color (type 10)
+    idx: Usize = 0
+    while idx < total_px
+      if pos >= data.len
+        return Result[Image, String].err("tga decode: truncated RLE packet header")
+      end
+      pkt = data[pos]
+      pos += 1
+      count = (pkt & 0x7F).to_usize + 1
+      if idx + count > total_px
+        return Result[Image, String].err("tga decode: RLE packet exceeds pixel count")
+      end
+      if (pkt & 0x80) != 0
+        # Run-length packet
+        if pos + bytes_per_px > data.len
+          return Result[Image, String].err("tga decode: truncated RLE run pixel")
+        end
+        b = data[pos]
+        g = data[pos + 1]
+        r = data[pos + 2]
+        a: U8 = 255
+        if bpp == 32
+          a = data[pos + 3]
+        end
+        pos += bytes_per_px
+        ri: Usize = 0
+        while ri < count
+          write_tga_pixel(dst, idx + ri, wu, hu, top_left, right_to_left, r, g, b, a)
+          ri += 1
+        end
+      else
+        # Raw packet
+        need_raw = count * bytes_per_px
+        if pos + need_raw > data.len
+          return Result[Image, String].err("tga decode: truncated RLE raw packet")
+        end
+        ri: Usize = 0
+        while ri < count
+          b = data[pos]
+          g = data[pos + 1]
+          r = data[pos + 2]
+          a: U8 = 255
+          if bpp == 32
+            a = data[pos + 3]
+          end
+          write_tga_pixel(dst, idx + ri, wu, hu, top_left, right_to_left, r, g, b, a)
+          pos += bytes_per_px
+          ri += 1
+        end
+      end
+      idx += count
+    end
+  end
+
+  Result[Image, String].ok(out_im)
+end

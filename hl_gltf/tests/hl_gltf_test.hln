@@ -1,0 +1,708 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit and round-trip tests for hl_gltf (glTF 2.0 JSON, GLB, accessors,
+# interleaved byteStride, materials, animations, node hierarchy, and images).
+
+import "std/base64" as base64
+import "std/fs" as fs
+import "std/math" as math
+import "std/result"
+import "std/test" as t
+import "hl_linalg" as la
+import "hl_image" as img
+import "hl_image/image"
+import "lib" as gltf
+
+def near_f32(a: F32, b: F32, eps: F32) -> Bool
+  (a - b).fabs() <= eps
+end
+
+def push_u16_le(out: Array[U8], val: U16) -> Void
+  out.push((val & 0xFF).to_u8)
+  out.push(((val >> 8) & 0xFF).to_u8)
+end
+
+def push_u32_le(out: Array[U8], val: U32) -> Void
+  out.push((val & 0xFF).to_u8)
+  out.push(((val >> 8) & 0xFF).to_u8)
+  out.push(((val >> 16) & 0xFF).to_u8)
+  out.push(((val >> 24) & 0xFF).to_u8)
+end
+
+def push_f32_le(out: Array[U8], val: F32) -> Void
+  push_u32_le(out, bitcast[U32](val))
+end
+
+def test_base64_interleaved_mesh_and_indices() -> Void
+  # Build a single binary buffer containing:
+  # - 4 interleaved vertices (stride = 36 bytes):
+  #   offset 0:  POSITION   (Vec3 F32, 12B)
+  #   offset 12: NORMAL     (Vec3 F32, 12B)
+  #   offset 24: TEXCOORD_0 (Vec2 F32, 8B)
+  #   offset 32: COLOR_0    (Vec4 U8 normalized, 4B)
+  #   Total vertex bytes: 4 * 36 = 144 bytes (offset 0..144)
+  # - 6 U16 indices (12 bytes, offset 144..156): [0, 1, 2, 0, 2, 3]
+  # - 3 U32 indices (12 bytes, offset 156..168): [0, 2, 3]
+  # - 3 U8 indices  (3 bytes, offset 168..171):  [1, 2, 0]
+  buf = Array[U8].new()
+
+  # Vertex 0
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  buf.push(255)
+  buf.push(0)
+  buf.push(0)
+  buf.push(255)
+
+  # Vertex 1
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  buf.push(0)
+  buf.push(255)
+  buf.push(0)
+  buf.push(255)
+
+  # Vertex 2
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  buf.push(0)
+  buf.push(0)
+  buf.push(255)
+  buf.push(255)
+
+  # Vertex 3
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  buf.push(255)
+  buf.push(255)
+  buf.push(255)
+  buf.push(128)
+
+  # U16 indices (offset 144, length 12)
+  push_u16_le(buf, 0)
+  push_u16_le(buf, 1)
+  push_u16_le(buf, 2)
+  push_u16_le(buf, 0)
+  push_u16_le(buf, 2)
+  push_u16_le(buf, 3)
+
+  # U32 indices (offset 156, length 12)
+  push_u32_le(buf, 0)
+  push_u32_le(buf, 2)
+  push_u32_le(buf, 3)
+
+  # U8 indices (offset 168, length 3)
+  buf.push(1)
+  buf.push(2)
+  buf.push(0)
+
+  t.assert_eq_i64(buf.len.to_i64, 171, "binary buffer length")
+  b64 = base64.encode(buf.as_slice)
+  uri = "data:application/octet-stream;base64," + b64
+
+  doc_json = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"hl_gltf_test\"}," + \
+    "\"buffers\":[{\"uri\":\"" + uri + "\",\"byteLength\":171}]," + \
+    "\"bufferViews\":[" + \
+      "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":144,\"byteStride\":36,\"target\":34962}," + \
+      "{\"buffer\":0,\"byteOffset\":144,\"byteLength\":12,\"target\":34963}," + \
+      "{\"buffer\":0,\"byteOffset\":156,\"byteLength\":12,\"target\":34963}," + \
+      "{\"buffer\":0,\"byteOffset\":168,\"byteLength\":3,\"target\":34963}" + \
+    "]," + \
+    "\"accessors\":[" + \
+      "{\"bufferView\":0,\"byteOffset\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]}," + \
+      "{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"}," + \
+      "{\"bufferView\":0,\"byteOffset\":24,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"}," + \
+      "{\"bufferView\":0,\"byteOffset\":32,\"componentType\":5121,\"normalized\":true,\"count\":4,\"type\":\"VEC4\"}," + \
+      "{\"bufferView\":1,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}," + \
+      "{\"bufferView\":2,\"componentType\":5125,\"count\":3,\"type\":\"SCALAR\"}," + \
+      "{\"bufferView\":3,\"componentType\":5121,\"count\":3,\"type\":\"SCALAR\"}" + \
+    "]," + \
+    "\"meshes\":[{\"name\":\"Quad\",\"primitives\":[{" + \
+      "\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"COLOR_0\":3}," + \
+      "\"indices\":4,\"mode\":4" + \
+    "}]}]}"
+
+  res = gltf.load_gltf_json(doc_json)
+  t.assert(res.is_ok(), "load_gltf_json succeeds")
+  if res.is_err()
+    return
+  end
+  doc = res.expect("ok")
+
+  t.assert(doc.asset.version == "2.0", "asset version")
+  t.assert(doc.asset.generator == "hl_gltf_test", "asset generator")
+  t.assert_eq_i64(doc.meshes.len.to_i64, 1, "mesh count")
+  t.assert(doc.meshes[0].name == "Quad", "mesh name")
+  prim = doc.meshes[0].primitives[0]
+  t.assert_eq_i64(prim.position, 0, "POSITION accessor")
+  t.assert_eq_i64(prim.normal, 1, "NORMAL accessor")
+  t.assert_eq_i64(prim.texcoord_0, 2, "TEXCOORD_0 accessor")
+  t.assert_eq_i64(prim.color_0, 3, "COLOR_0 accessor")
+  t.assert_eq_i64(prim.indices, 4, "indices accessor")
+  t.assert_eq_i64(prim.mode.to_i64, 4, "primitive mode triangles")
+
+  # Positions
+  pos_res = gltf.read_positions(doc, 0)
+  t.assert(pos_res.is_ok(), "read_positions ok")
+  if pos_res.is_ok()
+    pos = pos_res.expect("ok")
+    t.assert_eq_i64(pos.len.to_i64, 4, "4 positions")
+    t.assert(pos[0].approx_eq(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "pos[0]")
+    t.assert(pos[1].approx_eq(la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "pos[1]")
+    t.assert(pos[2].approx_eq(la.vec3(1.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "pos[2]")
+    t.assert(pos[3].approx_eq(la.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "pos[3]")
+  end
+
+  # Normals
+  norm_res = gltf.read_normals(doc, 1)
+  t.assert(norm_res.is_ok(), "read_normals ok")
+  if norm_res.is_ok()
+    norms = norm_res.expect("ok")
+    t.assert_eq_i64(norms.len.to_i64, 4, "4 normals")
+    t.assert(norms[2].approx_eq(la.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), 0.0001.to_f32), "norm[2]")
+  end
+
+  # UVs
+  uv_res = gltf.read_uvs(doc, 2)
+  t.assert(uv_res.is_ok(), "read_uvs ok")
+  if uv_res.is_ok()
+    uvs = uv_res.expect("ok")
+    t.assert_eq_i64(uvs.len.to_i64, 4, "4 uvs")
+    t.assert(uvs[2].approx_eq(la.vec2(1.0.to_f32, 1.0.to_f32), 0.0001.to_f32), "uv[2]")
+    t.assert(uvs[3].approx_eq(la.vec2(0.0.to_f32, 1.0.to_f32), 0.0001.to_f32), "uv[3]")
+  end
+
+  # Normalized U8 COLOR_0
+  col_res = gltf.read_vec4s(doc, 3)
+  t.assert(col_res.is_ok(), "read_vec4s ok")
+  if col_res.is_ok()
+    cols = col_res.expect("ok")
+    t.assert_eq_i64(cols.len.to_i64, 4, "4 colors")
+    t.assert(cols[0].approx_eq(la.vec4(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32), 0.005.to_f32), "color[0] red")
+    t.assert(cols[3].approx_eq(la.vec4(1.0.to_f32, 1.0.to_f32, 1.0.to_f32, (128.0 / 255.0).to_f32), 0.005.to_f32), "color[3] half alpha")
+  end
+
+  # U16 indices
+  idx16_res = gltf.read_indices(doc, 4)
+  t.assert(idx16_res.is_ok(), "read_indices U16 ok")
+  if idx16_res.is_ok()
+    idx = idx16_res.expect("ok")
+    t.assert_eq_i64(idx.len.to_i64, 6, "6 U16 indices")
+    t.assert_eq_i64(idx[0].to_i64, 0, "idx[0]")
+    t.assert_eq_i64(idx[2].to_i64, 2, "idx[2]")
+    t.assert_eq_i64(idx[5].to_i64, 3, "idx[5]")
+  end
+
+  # U32 indices
+  idx32_res = gltf.read_indices(doc, 5)
+  t.assert(idx32_res.is_ok(), "read_indices U32 ok")
+  if idx32_res.is_ok()
+    idx = idx32_res.expect("ok")
+    t.assert_eq_i64(idx.len.to_i64, 3, "3 U32 indices")
+    t.assert_eq_i64(idx[1].to_i64, 2, "idx32[1]")
+    t.assert_eq_i64(idx[2].to_i64, 3, "idx32[2]")
+  end
+
+  # U8 indices
+  idx8_res = gltf.read_indices(doc, 6)
+  t.assert(idx8_res.is_ok(), "read_indices U8 ok")
+  if idx8_res.is_ok()
+    idx = idx8_res.expect("ok")
+    t.assert_eq_i64(idx.len.to_i64, 3, "3 U8 indices")
+    t.assert_eq_i64(idx[0].to_i64, 1, "idx8[0]")
+    t.assert_eq_i64(idx[1].to_i64, 2, "idx8[1]")
+    t.assert_eq_i64(idx[2].to_i64, 0, "idx8[2]")
+  end
+end
+
+def test_glb_pack_roundtrip_and_embedded_png() -> Void
+  # Create a 2x2 PNG image via hl_image
+  im_res = img.filled_image(2, 2, 42, 128, 210, 255)
+  t.assert(im_res.is_ok(), "filled_image ok")
+  if im_res.is_err()
+    return
+  end
+  src_img = im_res.expect("ok")
+  _ = img.set_pixel(src_img, 1, 0, 250, 10, 20, 200)
+  png_res = img.encode_png(src_img)
+  t.assert(png_res.is_ok(), "encode_png ok")
+  if png_res.is_err()
+    return
+  end
+  png_bytes = png_res.expect("ok")
+
+  # Build BIN chunk: 3 Vec3 positions (36 bytes) + embedded PNG bytes
+  bin = Array[U8].new()
+  push_f32_le(bin, 0.0.to_f32)
+  push_f32_le(bin, 0.0.to_f32)
+  push_f32_le(bin, 0.0.to_f32)
+  push_f32_le(bin, 2.0.to_f32)
+  push_f32_le(bin, 0.0.to_f32)
+  push_f32_le(bin, 0.0.to_f32)
+  push_f32_le(bin, 0.0.to_f32)
+  push_f32_le(bin, 3.0.to_f32)
+  push_f32_le(bin, 0.0.to_f32)
+
+  png_off = bin.len
+  i: Usize = 0
+  while i < png_bytes.len
+    bin.push(png_bytes[i])
+    i += 1
+  end
+
+  total_bin = bin.len
+  json_str = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"byteLength\":#{total_bin}}]," + \
+    "\"bufferViews\":[" + \
+      "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}," + \
+      "{\"buffer\":0,\"byteOffset\":#{png_off},\"byteLength\":#{png_bytes.len}}" + \
+    "]," + \
+    "\"accessors\":[" + \
+      "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}" + \
+    "]," + \
+    "\"images\":[{\"name\":\"albedo\",\"bufferView\":1,\"mimeType\":\"image/png\"}]," + \
+    "\"textures\":[{\"source\":0}]}"
+
+  glb_bytes = gltf.glb_pack(json_str, bin.as_slice)
+  t.assert((glb_bytes.len & 3) == 0, "GLB packed length is 4-byte aligned")
+
+  doc_res = gltf.load_glb(glb_bytes.as_slice)
+  t.assert(doc_res.is_ok(), "load_glb round-trip ok")
+  if doc_res.is_err()
+    return
+  end
+  doc = doc_res.expect("ok")
+
+  pos_res = gltf.read_positions(doc, 0)
+  t.assert(pos_res.is_ok(), "GLB read_positions ok")
+  if pos_res.is_ok()
+    pos = pos_res.expect("ok")
+    t.assert_eq_i64(pos.len.to_i64, 3, "GLB 3 positions")
+    t.assert(pos[1].approx_eq(la.vec3(2.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "GLB pos[1]")
+    t.assert(pos[2].approx_eq(la.vec3(0.0.to_f32, 3.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "GLB pos[2]")
+  end
+
+  dec_res = gltf.decode_image(doc, 0)
+  t.assert(dec_res.is_ok(), "decode_image embedded PNG ok")
+  if dec_res.is_ok()
+    dec = dec_res.expect("ok")
+    t.assert_eq_i64(dec.width.to_i64, 2, "decoded image width")
+    t.assert_eq_i64(dec.height.to_i64, 2, "decoded image height")
+    p00 = img.get_pixel(dec, 0, 0)
+    t.assert(p00 != nil, "pixel (0,0) exists")
+    if p00 != nil
+      t.assert_eq_i64(p00.r.to_i64, 42, "pixel (0,0) r")
+      t.assert_eq_i64(p00.g.to_i64, 128, "pixel (0,0) g")
+      t.assert_eq_i64(p00.b.to_i64, 210, "pixel (0,0) b")
+      t.assert_eq_i64(p00.a.to_i64, 255, "pixel (0,0) a")
+    end
+    p10 = img.get_pixel(dec, 1, 0)
+    t.assert(p10 != nil, "pixel (1,0) exists")
+    if p10 != nil
+      t.assert_eq_i64(p10.r.to_i64, 250, "pixel (1,0) r")
+      t.assert_eq_i64(p10.g.to_i64, 10, "pixel (1,0) g")
+      t.assert_eq_i64(p10.b.to_i64, 20, "pixel (1,0) b")
+      t.assert_eq_i64(p10.a.to_i64, 200, "pixel (1,0) a")
+    end
+  end
+
+  # File round-trip via load_glb_file
+  tmp_path = "/tmp/hl_gltf_roundtrip_test.glb"
+  wrote = fs.write_file(tmp_path, glb_bytes.as_slice.to_string)
+  t.assert(wrote, "write temporary GLB file")
+  if wrote
+    fres = gltf.load_glb_file(tmp_path)
+    _ = fs.remove(tmp_path)
+    t.assert(fres.is_ok(), "load_glb_file ok")
+    if fres.is_ok()
+      fdoc = fres.expect("ok")
+      t.assert_eq_i64(fdoc.images.len.to_i64, 1, "load_glb_file image count")
+    end
+  end
+end
+
+def test_node_hierarchy_world_transforms() -> Void
+  # Node 0 (parent): translate (10, 0, 0), rotate +90 deg around Y, scale (2, 2, 2)
+  #   q = (0, sin(45 deg), 0, cos(45 deg)) = (0, 0.70710678, 0, 0.70710678)
+  # Node 1 (child of 0): translate (1, 0, 0)
+  #   Parent transforms (1, 0, 0):
+  #   scale -> (2, 0, 0), rotate +90 Y -> (0, 0, -2), translate -> (10, 0, -2)
+  # Node 2 (standalone): explicit column-major matrix translating by (5, 6, 7)
+  doc_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"scene\":0," + \
+    "\"scenes\":[{\"name\":\"Main\",\"nodes\":[0,2]}]," + \
+    "\"nodes\":[" + \
+      "{\"name\":\"Parent\",\"children\":[1],\"translation\":[10,0,0],\"rotation\":[0,0.70710678,0,0.70710678],\"scale\":[2,2,2]}," + \
+      "{\"name\":\"Child\",\"translation\":[1,0,0]}," + \
+      "{\"name\":\"MatrixNode\",\"matrix\":[1,0,0,0, 0,1,0,0, 0,0,1,0, 5,6,7,1]}" + \
+    "]}"
+
+  res = gltf.load_gltf_json(doc_json)
+  t.assert(res.is_ok(), "node hierarchy json ok")
+  if res.is_err()
+    return
+  end
+  doc = res.expect("ok")
+
+  t.assert_eq_i64(doc.default_scene, 0, "default_scene == 0")
+  t.assert_eq_i64(doc.scenes.len.to_i64, 1, "1 scene")
+  t.assert_eq_i64(doc.nodes.len.to_i64, 3, "3 nodes")
+
+  worlds = gltf.compute_world_transforms(doc)
+  t.assert_eq_i64(worlds.len.to_i64, 3, "3 world matrices")
+
+  origin = la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  parent_origin = worlds[0].transform_point(origin)
+  child_origin = worlds[1].transform_point(origin)
+  mat_origin = worlds[2].transform_point(origin)
+
+  t.assert(parent_origin.approx_eq(la.vec3(10.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "parent world origin")
+  t.assert(child_origin.approx_eq(la.vec3(10.0.to_f32, 0.0.to_f32, -2.0.to_f32), 0.001.to_f32), "child world origin")
+  t.assert(mat_origin.approx_eq(la.vec3(5.0.to_f32, 6.0.to_f32, 7.0.to_f32), 0.001.to_f32), "matrix node world origin")
+end
+
+def test_pbr_materials_and_animations() -> Void
+  # 2 keyframe timestamps (0.0, 1.5) packed as F32 scalars
+  buf = Array[U8].new()
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.5.to_f32)
+  b64 = base64.encode(buf.as_slice)
+  uri = "data:application/octet-stream;base64," + b64
+
+  doc_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"uri\":\"" + uri + "\",\"byteLength\":8}]," + \
+    "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":8}]," + \
+    "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"}]," + \
+    "\"samplers\":[{\"magFilter\":9729,\"minFilter\":9987,\"wrapS\":33071,\"wrapT\":10497}]," + \
+    "\"textures\":[{\"name\":\"Tex0\",\"sampler\":0,\"source\":0}]," + \
+    "\"materials\":[{" + \
+      "\"name\":\"GoldLeaf\"," + \
+      "\"pbrMetallicRoughness\":{" + \
+        "\"baseColorFactor\":[0.9,0.75,0.2,1.0]," + \
+        "\"baseColorTexture\":{\"index\":0,\"texCoord\":1}," + \
+        "\"metallicFactor\":0.85," + \
+        "\"roughnessFactor\":0.25" + \
+      "}," + \
+      "\"normalTexture\":{\"index\":0,\"scale\":0.5}," + \
+      "\"emissiveFactor\":[0.1,0.2,0.3]," + \
+      "\"alphaMode\":\"MASK\"," + \
+      "\"alphaCutoff\":0.35," + \
+      "\"doubleSided\":true" + \
+    "}]," + \
+    "\"animations\":[{" + \
+      "\"name\":\"Spin\"," + \
+      "\"samplers\":[" + \
+        "{\"input\":0,\"output\":0,\"interpolation\":\"LINEAR\"}," + \
+        "{\"input\":0,\"output\":0,\"interpolation\":\"STEP\"}," + \
+        "{\"input\":0,\"output\":0,\"interpolation\":\"CUBICSPLINE\"}" + \
+      "]," + \
+      "\"channels\":[" + \
+        "{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"rotation\"}}," + \
+        "{\"sampler\":1,\"target\":{\"node\":0,\"path\":\"translation\"}}" + \
+      "]" + \
+    "}]}"
+
+  res = gltf.load_gltf_json(doc_json)
+  t.assert(res.is_ok(), "materials & animations json ok")
+  if res.is_err()
+    return
+  end
+  doc = res.expect("ok")
+
+  # Samplers & textures
+  t.assert_eq_i64(doc.samplers.len.to_i64, 1, "1 sampler")
+  t.assert_eq_i64(doc.samplers[0].mag_filter, 9729, "sampler magFilter")
+  t.assert_eq_i64(doc.samplers[0].wrap_s.to_i64, 33071, "sampler wrapS")
+  t.assert_eq_i64(doc.textures.len.to_i64, 1, "1 texture")
+  t.assert_eq_i64(doc.textures[0].sampler, 0, "texture sampler")
+  t.assert_eq_i64(doc.textures[0].source, 0, "texture source")
+
+  # Material
+  t.assert_eq_i64(doc.materials.len.to_i64, 1, "1 material")
+  mat = doc.materials[0]
+  t.assert(mat.name == "GoldLeaf", "material name")
+  t.assert(mat.pbr.base_color_factor.approx_eq(la.vec4(0.9.to_f32, 0.75.to_f32, 0.2.to_f32, 1.0.to_f32), 0.001.to_f32), "baseColorFactor")
+  t.assert_eq_i64(mat.pbr.base_color_texture.index, 0, "baseColorTexture index")
+  t.assert_eq_i64(mat.pbr.base_color_texture.tex_coord.to_i64, 1, "baseColorTexture texCoord")
+  t.assert(near_f32(mat.pbr.metallic_factor, 0.85.to_f32, 0.001.to_f32), "metallicFactor")
+  t.assert(near_f32(mat.pbr.roughness_factor, 0.25.to_f32, 0.001.to_f32), "roughnessFactor")
+  t.assert(near_f32(mat.normal_texture.scale, 0.5.to_f32, 0.001.to_f32), "normalTexture scale")
+  t.assert(mat.emissive_factor.approx_eq(la.vec3(0.1.to_f32, 0.2.to_f32, 0.3.to_f32), 0.001.to_f32), "emissiveFactor")
+  t.assert(mat.alpha_mode == gltf.AlphaMode.mask, "alphaMode MASK")
+  t.assert(near_f32(mat.alpha_cutoff, 0.35.to_f32, 0.001.to_f32), "alphaCutoff")
+  t.assert(mat.double_sided, "doubleSided true")
+
+  # Animations
+  t.assert_eq_i64(doc.animations.len.to_i64, 1, "1 animation")
+  anim = doc.animations[0]
+  t.assert(anim.name == "Spin", "animation name")
+  t.assert_eq_i64(anim.samplers.len.to_i64, 3, "3 anim samplers")
+  t.assert(anim.samplers[0].interpolation == gltf.AnimInterpolation.linear, "sampler 0 LINEAR")
+  t.assert(anim.samplers[1].interpolation == gltf.AnimInterpolation.step, "sampler 1 STEP")
+  t.assert(anim.samplers[2].interpolation == gltf.AnimInterpolation.cubicspline, "sampler 2 CUBICSPLINE")
+  t.assert_eq_i64(anim.channels.len.to_i64, 2, "2 anim channels")
+  t.assert(anim.channels[0].target_path == "rotation", "channel 0 target path")
+  t.assert(anim.channels[1].target_path == "translation", "channel 1 target path")
+
+  # Read keyframe scalars
+  times_res = gltf.read_scalars_f32(doc, anim.samplers[0].input)
+  t.assert(times_res.is_ok(), "read_scalars_f32 ok")
+  if times_res.is_ok()
+    times = times_res.expect("ok")
+    t.assert_eq_i64(times.len.to_i64, 2, "2 timestamps")
+    t.assert(near_f32(times[0], 0.0.to_f32, 0.0001.to_f32), "time[0]")
+    t.assert(near_f32(times[1], 1.5.to_f32, 0.0001.to_f32), "time[1]")
+  end
+end
+
+def test_error_handling() -> Void
+  # Short GLB header
+  short_buf = Array[U8].new()
+  short_buf.push(1)
+  short_buf.push(2)
+  t.assert(gltf.load_glb(short_buf.as_slice).is_err(), "reject short GLB")
+
+  # Bad GLB magic
+  bad_magic = Array[U8].new()
+  push_u32_le(bad_magic, 0xDEADBEEF)
+  push_u32_le(bad_magic, 2)
+  push_u32_le(bad_magic, 12)
+  t.assert(gltf.load_glb(bad_magic.as_slice).is_err(), "reject bad GLB magic")
+
+  # Unsupported GLB version (1)
+  bad_ver = Array[U8].new()
+  push_u32_le(bad_ver, 0x46546C67)
+  push_u32_le(bad_ver, 1)
+  push_u32_le(bad_ver, 12)
+  t.assert(gltf.load_glb(bad_ver.as_slice).is_err(), "reject GLB version 1")
+
+  # Truncated GLB chunk payload
+  trunc_chunk = Array[U8].new()
+  push_u32_le(trunc_chunk, 0x46546C67)
+  push_u32_le(trunc_chunk, 2)
+  push_u32_le(trunc_chunk, 24)
+  push_u32_le(trunc_chunk, 100)
+  push_u32_le(trunc_chunk, 0x4E4F534A)
+  push_u32_le(trunc_chunk, 0x20202020)
+  t.assert(gltf.load_glb(trunc_chunk.as_slice).is_err(), "reject truncated GLB chunk")
+
+  # Missing asset object
+  t.assert(gltf.load_gltf_json("{}").is_err(), "reject glTF missing asset")
+
+  # Out-of-bounds bufferView / accessor checks
+  tiny = Array[U8].new()
+  push_f32_le(tiny, 1.0.to_f32)
+  b64 = base64.encode(tiny.as_slice)
+  uri = "data:application/octet-stream;base64," + b64
+  oob_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"uri\":\"" + uri + "\",\"byteLength\":4}]," + \
+    "\"bufferViews\":[" + \
+      "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":4}," + \
+      "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":100}" + \
+    "]," + \
+    "\"accessors\":[" + \
+      "{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}," + \
+      "{\"bufferView\":1,\"componentType\":5126,\"count\":1,\"type\":\"SCALAR\"}," + \
+      "{\"bufferView\":0,\"componentType\":5126,\"count\":1,\"type\":\"SCALAR\"}" + \
+    "]}"
+
+  res = gltf.load_gltf_json(oob_json)
+  t.assert(res.is_ok(), "oob test doc parses JSON")
+  if res.is_ok()
+    doc = res.expect("ok")
+    t.assert(gltf.read_positions(doc, 0).is_err(), "reject accessor exceeding bufferView")
+    t.assert(gltf.read_scalars_f32(doc, 1).is_err(), "reject bufferView exceeding buffer")
+    t.assert(gltf.read_positions(doc, 99).is_err(), "reject out-of-bounds accessor index")
+    t.assert(gltf.read_indices(doc, 2).is_err(), "reject F32 componentType in read_indices")
+    t.assert(gltf.decode_image(doc, 0).is_err(), "reject out-of-bounds image index")
+  end
+end
+
+def test_uri_traversal_and_empty_base_dir_rejection() -> Void
+  # Empty base_dir must reject external buffer URI in load_gltf_json
+  ext_buf_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"uri\":\"/etc/passwd\",\"byteLength\":4}]}"
+  t.assert(gltf.load_gltf_json(ext_buf_json).is_err(), "reject external buffer URI when base_dir is empty")
+
+  # Empty base_dir must reject external buffer URI in load_glb
+  glb_ext = gltf.glb_pack(ext_buf_json, "".slice(0, 0))
+  t.assert(gltf.load_glb(glb_ext.as_slice).is_err(), "reject external buffer URI in load_glb")
+
+  # Empty base_dir must reject external image URI in decode_image
+  ext_img_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"images\":[{\"uri\":\"secret.png\",\"mimeType\":\"image/png\"}]}"
+  img_doc_res = gltf.load_gltf_json(ext_img_json)
+  t.assert(img_doc_res.is_ok(), "image metadata parses")
+  if img_doc_res.is_ok()
+    t.assert(gltf.decode_image(img_doc_res.expect("ok"), 0).is_err(), "reject external image URI when base_dir is empty")
+  end
+
+  # Create temporary base_dir + sibling prefix dir to test traversal and boundary checks
+  root_dir = "/tmp/hl_gltf_safe_root"
+  sibling_dir = "/tmp/hl_gltf_safe_root2"
+  _ = fs.remove_all(root_dir)
+  _ = fs.remove_all(sibling_dir)
+  t.assert(fs.mkdir_all(root_dir), "create root_dir")
+  t.assert(fs.mkdir_all(sibling_dir), "create sibling_dir")
+  _ = fs.write_file(root_dir + "/ok.bin", "ABCD")
+  _ = fs.write_file(sibling_dir + "/secret.bin", "WXYZ")
+  _ = fs.symlink(sibling_dir + "/secret.bin", root_dir + "/escape_link.bin")
+
+  # Valid relative URI inside base_dir succeeds
+  ok_res = gltf.resolve_safe_uri(root_dir, "ok.bin")
+  t.assert(ok_res.is_ok(), "valid relative URI inside base_dir succeeds")
+
+  # Traversal and unsafe URI rejections
+  t.assert(gltf.resolve_safe_uri("", "ok.bin").is_err(), "reject empty base_dir")
+  t.assert(gltf.resolve_safe_uri(root_dir, "../hl_gltf_safe_root2/secret.bin").is_err(), "reject .. traversal")
+  t.assert(gltf.resolve_safe_uri(root_dir, "%2e%2e/hl_gltf_safe_root2/secret.bin").is_err(), "reject percent-encoded ..")
+  t.assert(gltf.resolve_safe_uri(root_dir, "/etc/passwd").is_err(), "reject absolute POSIX path")
+  t.assert(gltf.resolve_safe_uri(root_dir, "C:/Windows/win.ini").is_err(), "reject Windows drive path")
+  t.assert(gltf.resolve_safe_uri(root_dir, "sub\\file.bin").is_err(), "reject backslash path")
+  t.assert(gltf.resolve_safe_uri(root_dir, "ok%00.bin").is_err(), "reject percent-encoded NUL")
+  t.assert(gltf.resolve_safe_uri(root_dir, "escape_link.bin").is_err(), "reject symlink escaping base_dir to sibling prefix")
+
+  _ = fs.remove_all(root_dir)
+  _ = fs.remove_all(sibling_dir)
+end
+
+def test_deep_node_chain_iterative() -> Void
+  # Build a 4000-node linear chain programmatically so recursive traversal would risk stack overflow.
+  n: Usize = 4000
+  nodes = Array[gltf.GltfNode].new()
+  i: Usize = 0
+  while i < n
+    children = Array[Usize].new()
+    if i + 1 < n
+      children.push(i + 1)
+    end
+    nodes.push(gltf.GltfNode.new(
+      "n#{i}",
+      -1,
+      children,
+      false,
+      la.mat4_identity(),
+      la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+      la.quat_identity(),
+      la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+    ))
+    i += 1
+  end
+
+  root_nodes = Array[Usize].new()
+  root_nodes.push(0)
+  scenes = Array[gltf.GltfScene].new()
+  scenes.push(gltf.GltfScene.new("Deep", root_nodes))
+
+  doc = gltf.GltfDocument.new(
+    gltf.GltfAsset.new("2.0", "", "", ""),
+    "",
+    0,
+    scenes,
+    nodes,
+    Array[gltf.GltfMesh].new(),
+    Array[gltf.GltfMaterial].new(),
+    Array[gltf.GltfTexture].new(),
+    Array[gltf.GltfSampler].new(),
+    Array[gltf.GltfImage].new(),
+    Array[gltf.GltfAccessor].new(),
+    Array[gltf.GltfBufferView].new(),
+    Array[gltf.GltfBuffer].new(),
+    Array[gltf.GltfAnimation].new()
+  )
+
+  worlds = gltf.compute_world_transforms(doc)
+  t.assert_eq_i64(worlds.len.to_i64, n.to_i64, "deep chain world count")
+  leaf_pos = worlds[n - 1].transform_point(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  t.assert(near_f32(leaf_pos.x, 4000.0.to_f32, 0.1.to_f32), "deep chain leaf x == 4000")
+end
+
+def test_non_unit_and_zero_quaternion_normalization() -> Void
+  # Non-unit quaternion (0, 2, 0, 2) represents +90 deg around Y after normalization;
+  # zero quaternion (0, 0, 0, 0) must fall back to identity.
+  doc_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"nodes\":[" + \
+      "{\"name\":\"NonUnit\",\"rotation\":[0,2,0,2]}," + \
+      "{\"name\":\"ZeroQuat\",\"rotation\":[0,0,0,0]}" + \
+    "]}"
+
+  res = gltf.load_gltf_json(doc_json)
+  t.assert(res.is_ok(), "non-unit quat json parses")
+  if res.is_err()
+    return
+  end
+  doc = res.expect("ok")
+
+  # Check rotation matrix on (1, 0, 0) -> (0, 0, -1) with unit length (not scaled by 8)
+  m0 = doc.nodes[0].local_transform()
+  p0 = m0.transform_point(la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  t.assert(p0.approx_eq(la.vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32), 0.001.to_f32), "non-unit quat normalized before to_mat4")
+
+  # Zero quaternion falls back to identity
+  m1 = doc.nodes[1].local_transform()
+  p1 = m1.transform_point(la.vec3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32))
+  t.assert(p1.approx_eq(la.vec3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32), 0.001.to_f32), "zero quat falls back to identity")
+
+  # Also test direct GltfNode constructed with zero quaternion
+  direct_zero = gltf.GltfNode.new(
+    "DirectZero", -1, Array[Usize].new(), false, la.mat4_identity(),
+    la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    la.Quat.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+  )
+  p2 = direct_zero.local_transform().transform_point(la.vec3(3.0.to_f32, 4.0.to_f32, 5.0.to_f32))
+  t.assert(p2.approx_eq(la.vec3(3.0.to_f32, 4.0.to_f32, 5.0.to_f32), 0.001.to_f32), "direct zero quat falls back to identity")
+end
+
+def test_glb_unaligned_length_rejection() -> Void
+  # Unaligned total_len (22 bytes, not multiple of 4)
+  unaligned_total = Array[U8].new()
+  push_u32_le(unaligned_total, 0x46546C67)
+  push_u32_le(unaligned_total, 2)
+  push_u32_le(unaligned_total, 22)
+  push_u32_le(unaligned_total, 2)
+  push_u32_le(unaligned_total, 0x4E4F534A)
+  unaligned_total.push('{')
+  unaligned_total.push('}')
+  t.assert(gltf.parse_glb(unaligned_total.as_slice).is_err(), "reject unaligned GLB total_len")
+
+  # Aligned total_len (24) but unaligned chunk_len (2)
+  unaligned_chunk = Array[U8].new()
+  push_u32_le(unaligned_chunk, 0x46546C67)
+  push_u32_le(unaligned_chunk, 2)
+  push_u32_le(unaligned_chunk, 24)
+  push_u32_le(unaligned_chunk, 2)
+  push_u32_le(unaligned_chunk, 0x4E4F534A)
+  unaligned_chunk.push('{')
+  unaligned_chunk.push('}')
+  unaligned_chunk.push(0x20)
+  unaligned_chunk.push(0x20)
+  t.assert(gltf.parse_glb(unaligned_chunk.as_slice).is_err(), "reject unaligned GLB chunk_len")
+end
+
+

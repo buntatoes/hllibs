@@ -495,3 +495,500 @@ def test_physics_world_3d_fall_bounce_stack_and_raycast() -> Void
   cb = w_cap.get_body(cap_id)
   t.assert(near_f32(cb.pos.y, 1.0.to_f32, 0.025.to_f32) and cb.vel.length() < 0.05.to_f32, "3D capsule settles on floor")
 end
+
+def test_layers_masks_and_sensors_2d_3d() -> Void
+  dt = (1.0 / 60.0).to_f32
+
+  # 1. 2D collision layer/mask filtering: layer 1 (mask 1) passes through layer 2 (mask 2).
+  w2 = phys.PhysicsWorld2D.new(la.vec2(0.0.to_f32, -10.0.to_f32))
+  _ = w2.add_body(phys.rigid_body_2d_rect(
+    la.vec2(0.0.to_f32, 0.0.to_f32),
+    la.vec2(10.0.to_f32, 0.5.to_f32),
+    0.0.to_f32,
+    true,
+    0.0.to_f32,
+    0.5.to_f32,
+    0.0.to_f32,
+    1.to_u32,
+    1.to_u32,
+    false
+  ))
+  ghost2 = w2.add_body(phys.rigid_body_2d_circle(
+    la.vec2(0.0.to_f32, 2.0.to_f32),
+    0.5.to_f32,
+    1.0.to_f32,
+    false,
+    0.0.to_f32,
+    0.5.to_f32,
+    2.to_u32,
+    2.to_u32,
+    false
+  ))
+  solid2 = w2.add_body(phys.rigid_body_2d_circle(
+    la.vec2(3.0.to_f32, 2.0.to_f32),
+    0.5.to_f32,
+    1.0.to_f32,
+    false,
+    0.0.to_f32,
+    0.5.to_f32,
+    1.to_u32,
+    1.to_u32,
+    false
+  ))
+  step_i: Usize = 0
+  while step_i < 60
+    w2.step(dt)
+    step_i += 1
+  end
+  t.assert(w2.get_body(ghost2).pos.y < -1.0.to_f32, "2D non-matching layer passed through floor")
+  t.assert(near_f32(w2.get_body(solid2).pos.y, 1.0.to_f32, 0.02.to_f32), "2D matching layer rested on floor")
+
+  # 2. 2D sensor volume: detects overlap without deflecting moving circle.
+  w2s = phys.PhysicsWorld2D.new(la.vec2(0.0.to_f32, 0.0.to_f32))
+  sens2 = w2s.add_body(phys.rigid_body_2d_rect(
+    la.vec2(2.0.to_f32, 0.0.to_f32),
+    la.vec2(1.0.to_f32, 2.0.to_f32),
+    0.0.to_f32,
+    true,
+    0.0.to_f32,
+    0.0.to_f32,
+    0.0.to_f32,
+    1.to_u32,
+    0xFFFFFFFF.to_u32,
+    true
+  ))
+  mover2 = w2s.add_body(phys.rigid_body_2d_circle(la.vec2(0.0.to_f32, 0.0.to_f32), 0.4.to_f32, 1.0.to_f32))
+  w2s.apply_impulse(mover2, la.vec2(6.0.to_f32, 0.0.to_f32))
+  saw_overlap2 = false
+  step_i = 0
+  while step_i < 60
+    w2s.step(dt)
+    ovs = w2s.sensor_overlaps()
+    if ovs.len == 1 and ovs[0].body_a == sens2 and ovs[0].body_b == mover2
+      saw_overlap2 = true
+    end
+    step_i += 1
+  end
+  t.assert(saw_overlap2, "2D sensor recorded overlap event")
+  t.assert_eq_i64(w2s.sensor_overlaps().len.to_i64, 0, "2D sensor overlap cleared after exit")
+  t.assert(near_f32(w2s.get_body(mover2).vel.x, 6.0.to_f32, 0.01.to_f32), "2D sensor did not alter velocity")
+
+  # 3. 3D layers/masks and sensor volume
+  w3 = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, -10.0.to_f32, 0.0.to_f32))
+  w3.linear_damping = 0.0.to_f32
+  _ = w3.add_body(phys.rigid_body_3d_box(
+    la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    la.vec3(10.0.to_f32, 0.5.to_f32, 10.0.to_f32),
+    0.0.to_f32,
+    true,
+    0.0.to_f32,
+    0.5.to_f32,
+    la.quat_identity(),
+    1.to_u32,
+    1.to_u32,
+    false
+  ))
+  sens3 = w3.add_body(phys.rigid_body_3d_box(
+    la.vec3(0.0.to_f32, 1.5.to_f32, 0.0.to_f32),
+    la.vec3(2.0.to_f32, 0.5.to_f32, 2.0.to_f32),
+    0.0.to_f32,
+    true,
+    0.0.to_f32,
+    0.0.to_f32,
+    la.quat_identity(),
+    4.to_u32,
+    2.to_u32,
+    true
+  ))
+  ghost3 = w3.add_body(phys.rigid_body_3d_sphere(
+    la.vec3(0.0.to_f32, 3.0.to_f32, 0.0.to_f32),
+    0.5.to_f32,
+    1.0.to_f32,
+    false,
+    0.0.to_f32,
+    0.5.to_f32,
+    2.to_u32,
+    4.to_u32,
+    false
+  ))
+  saw_overlap3 = false
+  step_i = 0
+  while step_i < 60
+    w3.step(dt)
+    ovs3 = w3.sensor_overlaps()
+    if ovs3.len == 1 and ovs3[0].body_a == sens3 and ovs3[0].body_b == ghost3
+      saw_overlap3 = true
+    end
+    step_i += 1
+  end
+  t.assert(saw_overlap3, "3D sensor recorded overlap with matching mask")
+  t.assert(w3.get_body(ghost3).pos.y < -1.0.to_f32, "3D body passed through both sensor and mismatched floor")
+end
+
+def test_sleeping_and_waking_2d_3d() -> Void
+  dt = (1.0 / 60.0).to_f32
+
+  # 1. 2D sleeping and waking
+  w2 = phys.PhysicsWorld2D.new(la.vec2(0.0.to_f32, -9.81.to_f32))
+  _ = w2.add_body(phys.rigid_body_2d_rect(la.vec2(0.0.to_f32, -1.0.to_f32), la.vec2(10.0.to_f32, 1.0.to_f32), 0.0.to_f32, true))
+  b2 = w2.add_body(phys.rigid_body_2d_rect(la.vec2(0.0.to_f32, 0.5.to_f32), la.vec2(0.5.to_f32, 0.5.to_f32), 1.0.to_f32, false, 0.0.to_f32, 0.7.to_f32))
+  step_i: Usize = 0
+  while step_i < 90
+    w2.step(dt)
+    step_i += 1
+  end
+  t.assert(w2.get_body(b2).is_sleeping, "2D resting box automatically went to sleep")
+
+  # Wake via impulse
+  w2.apply_impulse(b2, la.vec2(2.0.to_f32, 0.0.to_f32))
+  t.assert(!w2.get_body(b2).is_sleeping, "2D apply_impulse wakes sleeping body")
+
+  # Manual set_sleeping + wake by collision with awake body
+  w2.set_body_sleeping(b2, true)
+  t.assert(w2.get_body(b2).is_sleeping, "2D set_body_sleeping puts body to sleep")
+  striker2 = w2.add_body(phys.rigid_body_2d_circle(la.vec2(w2.get_body(b2).pos.x - 1.5.to_f32, 0.5.to_f32), 0.4.to_f32, 2.0.to_f32))
+  w2.apply_impulse(striker2, la.vec2(12.0.to_f32, 0.0.to_f32))
+  step_i = 0
+  while step_i < 20
+    w2.step(dt)
+    step_i += 1
+  end
+  t.assert(!w2.get_body(b2).is_sleeping, "2D awake collision wakes sleeping body")
+
+  # 2. 3D sleeping and waking
+  w3 = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, -9.81.to_f32, 0.0.to_f32))
+  _ = w3.add_body(phys.rigid_body_3d_box(la.vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32), la.vec3(10.0.to_f32, 1.0.to_f32, 10.0.to_f32), 0.0.to_f32, true))
+  b3 = w3.add_body(phys.rigid_body_3d_box(la.vec3(0.0.to_f32, 0.5.to_f32, 0.0.to_f32), la.vec3(0.5.to_f32, 0.5.to_f32, 0.5.to_f32), 1.0.to_f32, false, 0.0.to_f32, 0.7.to_f32))
+  step_i = 0
+  while step_i < 90
+    w3.step(dt)
+    step_i += 1
+  end
+  t.assert(w3.get_body(b3).is_sleeping, "3D resting box automatically went to sleep")
+
+  # Wake by collision with awake falling sphere
+  dropper3 = w3.add_body(phys.rigid_body_3d_sphere(la.vec3(0.0.to_f32, 2.0.to_f32, 0.0.to_f32), 0.4.to_f32, 2.0.to_f32))
+  w3.apply_impulse(dropper3, la.vec3(0.0.to_f32, -6.0.to_f32, 0.0.to_f32))
+  woke_on_hit = false
+  step_i = 0
+  while step_i < 30
+    w3.step(dt)
+    if !w3.get_body(b3).is_sleeping
+      woke_on_hit = true
+    end
+    step_i += 1
+  end
+  t.assert(woke_on_hit, "3D sleeping box woke when struck by awake sphere")
+end
+
+def test_joints_3d_distance_spring_hinge() -> Void
+  dt = (1.0 / 60.0).to_f32
+
+  # 1. Fixed DistanceJoint3D pendulum
+  w_dist = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, -9.81.to_f32, 0.0.to_f32))
+  pivot = w_dist.add_body(phys.rigid_body_3d_sphere(la.vec3(0.0.to_f32, 5.0.to_f32, 0.0.to_f32), 0.1.to_f32, 0.0.to_f32, true))
+  bob = w_dist.add_body(phys.rigid_body_3d_sphere(la.vec3(2.0.to_f32, 5.0.to_f32, 0.0.to_f32), 0.25.to_f32, 1.0.to_f32))
+  _ = w_dist.add_distance_joint(phys.distance_joint_3d(pivot, bob, la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 2.0.to_f32))
+
+  max_err = 0.0.to_f32
+  step_i: Usize = 0
+  while step_i < 120
+    w_dist.step(dt)
+    d = (w_dist.get_body(bob).pos - w_dist.get_body(pivot).pos).length()
+    err = (d - 2.0.to_f32).fabs()
+    if err > max_err
+      max_err = err
+    end
+    step_i += 1
+  end
+  t.assert(max_err < 0.03.to_f32, "DistanceJoint3D pendulum maintains constant length")
+  t.assert(w_dist.get_body(bob).pos.y < 4.5.to_f32, "DistanceJoint3D pendulum swung under gravity")
+
+  # 2. Range DistanceJoint3D (min/max tether)
+  w_rng = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, -10.0.to_f32, 0.0.to_f32))
+  p_top = w_rng.add_body(phys.rigid_body_3d_sphere(la.vec3(0.0.to_f32, 5.0.to_f32, 0.0.to_f32), 0.1.to_f32, 0.0.to_f32, true))
+  p_bot = w_rng.add_body(phys.rigid_body_3d_sphere(la.vec3(0.0.to_f32, 3.5.to_f32, 0.0.to_f32), 0.2.to_f32, 1.0.to_f32))
+  _ = w_rng.add_distance_joint(phys.distance_joint_3d_range(p_top, p_bot, la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 1.0.to_f32, 3.0.to_f32))
+  step_i = 0
+  while step_i < 120
+    w_rng.step(dt)
+    step_i += 1
+  end
+  d_rng = (w_rng.get_body(p_bot).pos - w_rng.get_body(p_top).pos).length()
+  t.assert(d_rng <= 3.05.to_f32 and d_rng >= 2.8.to_f32, "DistanceJoint3D range clamps max extension")
+
+  # 3. SpringJoint3D: settles at equilibrium rest_length + m*g/k = 2.0 + 1*10/20 = 2.5
+  w_spr = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, -10.0.to_f32, 0.0.to_f32))
+  s_top = w_spr.add_body(phys.rigid_body_3d_sphere(la.vec3(0.0.to_f32, 6.0.to_f32, 0.0.to_f32), 0.1.to_f32, 0.0.to_f32, true))
+  s_bob = w_spr.add_body(phys.rigid_body_3d_sphere(la.vec3(0.0.to_f32, 4.0.to_f32, 0.0.to_f32), 0.2.to_f32, 1.0.to_f32))
+  _ = w_spr.add_spring_joint(phys.spring_joint_3d(s_top, s_bob, la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 2.0.to_f32, 20.0.to_f32, 6.0.to_f32))
+  step_i = 0
+  while step_i < 240
+    w_spr.step(dt)
+    step_i += 1
+  end
+  eq_dist = (w_spr.get_body(s_top).pos - w_spr.get_body(s_bob).pos).length()
+  t.assert(near_f32(eq_dist, 2.5.to_f32, 0.08.to_f32), "SpringJoint3D settles at Hooke equilibrium")
+
+  # 4. HingeJoint3D: door/arm pinned at origin rotating around Z axis
+  w_h = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, -9.81.to_f32, 0.0.to_f32))
+  frame = w_h.add_body(phys.rigid_body_3d_box(la.vec3(0.0.to_f32, 4.0.to_f32, -0.5.to_f32), la.vec3(0.2.to_f32, 0.2.to_f32, 0.2.to_f32), 0.0.to_f32, true))
+  arm = w_h.add_body(phys.rigid_body_3d_box(la.vec3(1.0.to_f32, 4.0.to_f32, 0.0.to_f32), la.vec3(1.0.to_f32, 0.2.to_f32, 0.2.to_f32), 1.0.to_f32))
+  z_axis = la.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+  _ = w_h.add_hinge_joint(phys.hinge_joint_3d(
+    frame,
+    arm,
+    la.vec3(0.0.to_f32, 0.0.to_f32, 0.5.to_f32),
+    la.vec3(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    z_axis,
+    z_axis
+  ))
+  # Apply slight off-axis torque to test alignment resistance
+  w_h.apply_torque(arm, la.vec3(2.0.to_f32, 2.0.to_f32, 0.0.to_f32))
+  min_arm_y = 4.0.to_f32
+  step_i = 0
+  while step_i < 90
+    w_h.step(dt)
+    cur_y = w_h.get_body(arm).pos.y
+    if cur_y < min_arm_y
+      min_arm_y = cur_y
+    end
+    step_i += 1
+  end
+  ab = w_h.get_body(arm)
+  world_anchor_a = w_h.get_body(frame).pos + la.vec3(0.0.to_f32, 0.0.to_f32, 0.5.to_f32)
+  world_anchor_b = ab.pos + ab.orientation.rotate_vec3(la.vec3(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  anchor_err = (world_anchor_b - world_anchor_a).length()
+  world_axis_b = ab.orientation.rotate_vec3(z_axis).normalize()
+  t.assert(anchor_err < 0.05.to_f32, "HingeJoint3D keeps pivot anchor pinned")
+  t.assert(world_axis_b.dot(z_axis).fabs() > 0.98.to_f32, "HingeJoint3D maintains hinge axis alignment")
+  t.assert(min_arm_y < 3.2.to_f32, "HingeJoint3D allows free rotation around hinge axis")
+end
+
+def test_sweeps_sphere_and_capsule() -> Void
+  # 1. sweep_sphere_sphere
+  s_src = phys.sphere(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 1.0.to_f32)
+  s_dst = phys.sphere(la.vec3(5.0.to_f32, 0.0.to_f32, 0.0.to_f32), 1.0.to_f32)
+  hs = phys.sweep_sphere_sphere(s_src, la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 10.0.to_f32, s_dst)
+  t.assert(hs.hit and near_f32(hs.t, 3.0.to_f32, 0.001.to_f32), "sweep_sphere_sphere exact TOI == 3")
+  t.assert(hs.normal.approx_eq(la.vec3(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "sweep_sphere_sphere outward normal")
+  t.assert(hs.point.approx_eq(la.vec3(4.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "sweep_sphere_sphere contact point")
+  t.assert(!phys.sweep_sphere_sphere(s_src, la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 2.5.to_f32, s_dst).hit, "sweep_sphere_sphere respects max_dist")
+
+  # 2. sweep_sphere_aabb: face hit and diagonal corner hit
+  box = la.aabb_new(la.vec3(3.0.to_f32, -1.0.to_f32, -1.0.to_f32), la.vec3(5.0.to_f32, 1.0.to_f32, 1.0.to_f32))
+  ha = phys.sweep_sphere_aabb(phys.sphere(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.5.to_f32), la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 10.0.to_f32, box)
+  t.assert(ha.hit and near_f32(ha.t, 2.5.to_f32, 0.001.to_f32), "sweep_sphere_aabb face hit TOI == 2.5")
+  t.assert(ha.normal.approx_eq(la.vec3(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "sweep_sphere_aabb face normal")
+  t.assert(ha.point.approx_eq(la.vec3(3.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "sweep_sphere_aabb face point")
+
+  # Diagonal hit onto corner (3, 1, 0) from (0, 4, 0) moving along (1, -1, 0)/sqrt(2):
+  # Distance from (0, 4, 0) to (3, 1, 0) is 3*sqrt(2); with r=1.0, exact TOI = 3*sqrt(2) - 1.0
+  diag_dir = la.vec3(1.0.to_f32, -1.0.to_f32, 0.0.to_f32).normalize()
+  hc = phys.sweep_sphere_aabb(phys.sphere(la.vec3(0.0.to_f32, 4.0.to_f32, 0.0.to_f32), 1.0.to_f32), diag_dir, 10.0.to_f32, box)
+  expected_corner_t = (3.0 * 2.0.sqrt() - 1.0).to_f32
+  t.assert(hc.hit and near_f32(hc.t, expected_corner_t, 0.002.to_f32), "sweep_sphere_aabb exact corner TOI")
+  t.assert(hc.point.approx_eq(la.vec3(3.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.01.to_f32), "sweep_sphere_aabb corner contact point")
+
+  # 3. sweep_sphere_obb
+  q45 = la.quat_from_axis_angle(la.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), (math.pi * 0.25).to_f32)
+  robb = phys.obb3d(la.vec3(5.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32), q45)
+  ho = phys.sweep_sphere_obb(phys.sphere(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.5.to_f32), la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 10.0.to_f32, robb)
+  # Rotated corner is at x = 5 - sqrt(2), sphere radius 0.5 -> TOI = 5 - sqrt(2) - 0.5
+  t.assert(ho.hit and near_f32(ho.t, (4.5 - 2.0.sqrt()).to_f32, 0.005.to_f32), "sweep_sphere_obb exact rotated corner TOI")
+
+  # 4. sweep_capsule_aabb
+  cap = phys.capsule3d(la.vec3(0.0.to_f32, 4.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 6.0.to_f32, 0.0.to_f32), 0.5.to_f32)
+  floor_box = la.aabb_new(la.vec3(-5.0.to_f32, -1.0.to_f32, -5.0.to_f32), la.vec3(5.0.to_f32, 1.0.to_f32, 5.0.to_f32))
+  hcap = phys.sweep_capsule_aabb(cap, la.vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32), 10.0.to_f32, floor_box)
+  t.assert(hcap.hit and near_f32(hcap.t, 2.5.to_f32, 0.002.to_f32), "sweep_capsule_aabb exact TOI == 2.5")
+  t.assert(hcap.normal.approx_eq(la.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.002.to_f32), "sweep_capsule_aabb floor normal")
+
+  # 5. PhysicsWorld3D.sweep_sphere & sweep_capsule with layer mask + sensor skip
+  w = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  _ = w.add_body(phys.rigid_body_3d_box(
+    la.vec3(3.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    la.vec3(0.5.to_f32, 2.0.to_f32, 2.0.to_f32),
+    0.0.to_f32,
+    true,
+    0.0.to_f32,
+    0.5.to_f32,
+    la.quat_identity(),
+    1.to_u32,
+    0xFFFFFFFF.to_u32,
+    true
+  ))
+  _ = w.add_body(phys.rigid_body_3d_box(
+    la.vec3(5.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    la.vec3(0.5.to_f32, 2.0.to_f32, 2.0.to_f32),
+    0.0.to_f32,
+    true,
+    0.0.to_f32,
+    0.5.to_f32,
+    la.quat_identity(),
+    2.to_u32,
+    0xFFFFFFFF.to_u32,
+    false
+  ))
+  _ = w.add_body(phys.rigid_body_3d_sphere(
+    la.vec3(8.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    0.5.to_f32,
+    0.0.to_f32,
+    true,
+    0.0.to_f32,
+    0.5.to_f32,
+    4.to_u32,
+    0xFFFFFFFF.to_u32,
+    false
+  ))
+  # Mask 0xFFFFFFFF hits layer 2 box at x=4.5 (radius 0.5 -> t=4.0), skipping sensor at x=3
+  ws1 = w.sweep_sphere(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.5.to_f32, la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 20.0.to_f32, 0xFFFFFFFF.to_u32)
+  t.assert(ws1.hit and near_f32(ws1.t, 4.0.to_f32, 0.005.to_f32), "world sweep_sphere skips sensor and hits nearest solid")
+  # Mask 4 skips layer 2 box and hits layer 4 sphere at x=8 (r=0.5+0.5 -> t=7.0)
+  ws2 = w.sweep_sphere(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.5.to_f32, la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 20.0.to_f32, 4.to_u32)
+  t.assert(ws2.hit and near_f32(ws2.t, 7.0.to_f32, 0.005.to_f32), "world sweep_sphere respects layer mask")
+  wc1 = w.sweep_capsule(la.vec3(0.0.to_f32, -0.5.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 0.5.to_f32, 0.0.to_f32), 0.5.to_f32, la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 20.0.to_f32, 2.to_u32)
+  t.assert(wc1.hit and near_f32(wc1.t, 4.0.to_f32, 0.005.to_f32), "world sweep_capsule hits masked box")
+end
+
+def test_obb2d_and_2d_rotation() -> Void
+  # 1. Obb2D SAT & circle_obb2d
+  a45 = (math.pi * 0.25).to_f32
+  inv_s2 = (1.0 / 2.0.sqrt()).to_f32
+  oa = phys.obb2d(la.vec2(0.0.to_f32, 0.0.to_f32), la.vec2(1.0.to_f32, 3.0.to_f32), a45)
+  ob_sep = phys.obb2d(la.vec2(2.2.to_f32 * inv_s2, 2.2.to_f32 * inv_s2), la.vec2(1.0.to_f32, 3.0.to_f32), a45)
+  t.assert(oa.to_rect().intersects(ob_sep.to_rect()), "Obb2D world AABBs overlap")
+  t.assert(!phys.obb2d_obb2d(oa, ob_sep).hit, "Obb2D SAT rejects separated rotated boxes")
+
+  ob_hit = phys.obb2d(la.vec2(1.6.to_f32 * inv_s2, 1.6.to_f32 * inv_s2), la.vec2(1.0.to_f32, 3.0.to_f32), a45)
+  m_obb = phys.obb2d_obb2d(oa, ob_hit)
+  t.assert(m_obb.hit and near_f32(m_obb.depth, 0.4.to_f32, 0.002.to_f32), "Obb2D SAT exact depth == 0.4")
+  t.assert(m_obb.normal.approx_eq(la.vec3(inv_s2, inv_s2, 0.0.to_f32), 0.002.to_f32), "Obb2D SAT normal")
+
+  c_hit = phys.circle_obb2d(phys.circle2d(la.vec2(1.4.to_f32 * inv_s2, 1.4.to_f32 * inv_s2), 0.6.to_f32), oa)
+  t.assert(c_hit.hit and near_f32(c_hit.depth, 0.2.to_f32, 0.002.to_f32), "circle_obb2d exact depth == 0.2")
+
+  # 2. 2D off-center impulse & torque rotation
+  dt = (1.0 / 60.0).to_f32
+  w = phys.PhysicsWorld2D.new(la.vec2(0.0.to_f32, 0.0.to_f32))
+  box_id = w.add_body(phys.rigid_body_2d_rect(la.vec2(0.0.to_f32, 0.0.to_f32), la.vec2(1.0.to_f32, 0.5.to_f32), 1.0.to_f32))
+  w.apply_impulse_at_point(box_id, la.vec2(0.0.to_f32, 2.0.to_f32), la.vec2(1.0.to_f32, 0.0.to_f32))
+  t.assert(w.get_body(box_id).angular_vel > 1.0.to_f32, "2D off-center impulse induces angular velocity")
+  step_i: Usize = 0
+  while step_i < 30
+    w.step(dt)
+    step_i += 1
+  end
+  t.assert(w.get_body(box_id).angle > 0.5.to_f32, "2D box angle integrates from angular velocity")
+
+  # 3. Tilted 2D box drops onto floor and settles flat
+  w_drop = phys.PhysicsWorld2D.new(la.vec2(0.0.to_f32, -9.81.to_f32))
+  _ = w_drop.add_body(phys.rigid_body_2d_rect(la.vec2(0.0.to_f32, -1.0.to_f32), la.vec2(10.0.to_f32, 1.0.to_f32), 0.0.to_f32, true, 0.0.to_f32, 0.6.to_f32))
+  tilted = w_drop.add_body(phys.rigid_body_2d_rect(la.vec2(0.0.to_f32, 1.5.to_f32), la.vec2(1.0.to_f32, 0.5.to_f32), 1.0.to_f32, false, 0.0.to_f32, 0.6.to_f32, 0.35.to_f32))
+  step_i = 0
+  while step_i < 180
+    w_drop.step(dt)
+    step_i += 1
+  end
+  tb = w_drop.get_body(tilted)
+  t.assert(tb.angle.fabs() < 0.05.to_f32, "2D tilted box rotated and settled flat on floor")
+  t.assert(near_f32(tb.pos.y, 0.5.to_f32, 0.03.to_f32), "2D settled box resting height == 0.5")
+end
+
+def test_distance_joint_high_damping_stability() -> Void
+  # High damping (damping = 2.0) must decay relative velocity monotonically and never diverge/NaN.
+  dt = (1.0 / 60.0).to_f32
+  w = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  a = w.add_body(phys.rigid_body_3d_sphere(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.5.to_f32, 0.0.to_f32, true))
+  b = w.add_body(phys.rigid_body_3d_sphere(la.vec3(2.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.5.to_f32, 1.0.to_f32, false))
+  w.apply_impulse(b, la.vec3(5.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  _ = w.add_distance_joint(phys.distance_joint_3d(a, b, la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 2.0.to_f32, 0.0.to_f32, 2.0.to_f32))
+
+  step_i: Usize = 0
+  while step_i < 60
+    w.step(dt)
+    step_i += 1
+  end
+  bb = w.get_body(b)
+  # Check finite (x == x is false for NaN) and bounded/decayed
+  t.assert(bb.vel.x == bb.vel.x and bb.pos.x == bb.pos.x, "high-damping distance joint stays finite")
+  t.assert(bb.vel.length() < 0.5.to_f32, "high-damping distance joint damps velocity cleanly")
+  t.assert(near_f32(bb.pos.x, 2.0.to_f32, 0.1.to_f32), "high-damping distance joint holds target distance")
+
+  # Unilateral range joint with damping = 2.0
+  wu = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  ua = wu.add_body(phys.rigid_body_3d_sphere(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.5.to_f32, 0.0.to_f32, true))
+  ub = wu.add_body(phys.rigid_body_3d_sphere(la.vec3(2.2.to_f32, 0.0.to_f32, 0.0.to_f32), 0.5.to_f32, 1.0.to_f32, false))
+  wu.apply_impulse(ub, la.vec3(4.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  _ = wu.add_distance_joint(phys.distance_joint_3d_range(ua, ub, la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.5.to_f32, 2.0.to_f32, 0.0.to_f32, 2.0.to_f32))
+  step_i = 0
+  while step_i < 60
+    wu.step(dt)
+    step_i += 1
+  end
+  ubb = wu.get_body(ub)
+  t.assert(ubb.vel.x == ubb.vel.x and ubb.pos.x <= 2.05.to_f32, "unilateral range joint with damping=2.0 stays finite and within max_dist")
+end
+
+def test_tiny_radius_sphere_no_nan() -> Void
+  tiny = phys.rigid_body_3d_sphere(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.00000000000000000001.to_f32, 1.0.to_f32, false)
+  t.assert(tiny.inv_inertia.x == tiny.inv_inertia.x, "tiny sphere inv_inertia.x not NaN")
+  t.assert(near_f32(tiny.inv_inertia.x, 0.0.to_f32, 0.000001.to_f32), "tiny sphere inv_inertia.x guarded to 0")
+  t.assert(near_f32(tiny.inv_inertia.y, 0.0.to_f32, 0.000001.to_f32), "tiny sphere inv_inertia.y guarded to 0")
+  t.assert(near_f32(tiny.inv_inertia.z, 0.0.to_f32, 0.000001.to_f32), "tiny sphere inv_inertia.z guarded to 0")
+end
+
+def test_sweep_capsule_vs_capsule_exact() -> Void
+  # Target vertical capsule at x=5, y in [-1, 1], radius=1.0 (world AABB is x in [4, 6], y in [-2, 2], z in [-1, 1]).
+  # A small capsule swept along +X at y=1.95 passes through the AABB corner (x=4..6, y=1.95)
+  # but misses the actual rounded top hemisphere (center (5, 1, 0), r=1.0 -> at y=1.95, x_min = 5 - sqrt(1 - 0.95^2) = 4.688;
+  # with moving cap radius 0.1 at y=2.05? Wait: let's sweep at y=1.95, z=0.85 where distance to top cap (5,1,0) is sqrt(0.95^2 + 0.85^2) = 1.275 > 1.0 + 0.1).
+  w = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  _ = w.add_body(phys.rigid_body_3d_capsule(la.vec3(5.0.to_f32, 0.0.to_f32, 0.0.to_f32), 1.0.to_f32, 1.0.to_f32, 0.0.to_f32, true))
+
+  # 1. Corner non-hit: swept capsule passes through target's AABB corner (y=1.95, z=0.85) but misses true capsule!
+  h_miss = w.sweep_capsule(
+    la.vec3(0.0.to_f32, 1.95.to_f32, 0.85.to_f32),
+    la.vec3(0.0.to_f32, 2.25.to_f32, 0.85.to_f32),
+    0.1.to_f32,
+    la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    10.0.to_f32
+  )
+  t.assert(!h_miss.hit, "sweep_capsule against capsule misses rounded AABB corner")
+
+  # 2. Exact hit: moving vertical capsule (radius 0.5) at x=0 swept along +X hits target (x=5, r=1.0) at exact TOI = 5 - 1.5 = 3.5.
+  h_hit = w.sweep_capsule(
+    la.vec3(0.0.to_f32, -0.5.to_f32, 0.0.to_f32),
+    la.vec3(0.0.to_f32, 0.5.to_f32, 0.0.to_f32),
+    0.5.to_f32,
+    la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    10.0.to_f32
+  )
+  t.assert(h_hit.hit and near_f32(h_hit.t, 3.5.to_f32, 0.005.to_f32), "sweep_capsule against capsule exact TOI == 3.5")
+  t.assert(h_hit.normal.approx_eq(la.vec3(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.005.to_f32), "sweep_capsule against capsule outward normal")
+end
+
+def test_self_joint_noop() -> Void
+  # Attaching any joint with body_a == body_b must be a safe no-op without clobbering velocity/position.
+  dt = (1.0 / 60.0).to_f32
+  w = phys.PhysicsWorld3D.new(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  w.linear_damping = 0.0.to_f32
+  w.angular_damping = 0.0.to_f32
+  id = w.add_body(phys.rigid_body_3d_box(la.vec3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32), la.vec3(0.5.to_f32, 0.5.to_f32, 0.5.to_f32), 1.0.to_f32, false))
+  w.apply_impulse(id, la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+
+  _ = w.add_spring_joint(phys.spring_joint_3d(id, id, la.vec3(-0.5.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(0.5.to_f32, 0.0.to_f32, 0.0.to_f32), 0.2.to_f32, 100.0.to_f32, 5.0.to_f32))
+  _ = w.add_distance_joint(phys.distance_joint_3d(id, id, la.vec3(-0.5.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(0.5.to_f32, 0.0.to_f32, 0.0.to_f32), 0.2.to_f32, 0.0.to_f32, 0.5.to_f32))
+  _ = w.add_hinge_joint(phys.hinge_joint_3d(id, id, la.vec3(-0.5.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(0.5.to_f32, 0.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), la.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), 0.0.to_f32))
+
+  step_i: Usize = 0
+  while step_i < 10
+    w.step(dt)
+    step_i += 1
+  end
+  b = w.get_body(id)
+  t.assert(b.vel.approx_eq(la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "self-joints leave linear velocity untouched")
+  t.assert(b.angular_vel.approx_eq(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "self-joints leave angular velocity untouched")
+  t.assert(near_f32(b.pos.x, 1.0.to_f32 + 10.0.to_f32 * dt, 0.001.to_f32), "self-joints leave position integration untouched")
+end
+

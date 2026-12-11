@@ -27,6 +27,11 @@ const sqlite_text: I32 = 3
 const sqlite_blob: I32 = 4
 const sqlite_null: I32 = 5
 
+# SQLite3 text encoding and function flags
+const sqlite_utf8: I32 = 1
+const sqlite_deterministic: I32 = 0x00000800
+const sqlite_directonly: I32 = 0x00080000
+
 @[repr(C)]
 struct SqliteApi
   loaded: Bool
@@ -68,6 +73,18 @@ struct SqliteApi
   fn_backup_init: Ptr[Void]?
   fn_backup_step: Ptr[Void]?
   fn_backup_finish: Ptr[Void]?
+  fn_create_function_v2: Ptr[Void]?
+  fn_user_data: Ptr[Void]?
+  fn_value_type: Ptr[Void]?
+  fn_value_int64: Ptr[Void]?
+  fn_value_double: Ptr[Void]?
+  fn_value_text: Ptr[Void]?
+  fn_value_bytes: Ptr[Void]?
+  fn_result_int64: Ptr[Void]?
+  fn_result_double: Ptr[Void]?
+  fn_result_text: Ptr[Void]?
+  fn_result_null: Ptr[Void]?
+  fn_result_error: Ptr[Void]?
 end
 
 g_sqlite_lock: SpinLock = SpinLock.zero()
@@ -164,6 +181,18 @@ def ensure_sqlite_api() -> Result[Bool, String]
   api.fn_backup_init = load_sqlite_sym(lib, "sqlite3_backup_init")?
   api.fn_backup_step = load_sqlite_sym(lib, "sqlite3_backup_step")?
   api.fn_backup_finish = load_sqlite_sym(lib, "sqlite3_backup_finish")?
+  api.fn_create_function_v2 = load_sqlite_sym(lib, "sqlite3_create_function_v2")?
+  api.fn_user_data = load_sqlite_sym(lib, "sqlite3_user_data")?
+  api.fn_value_type = load_sqlite_sym(lib, "sqlite3_value_type")?
+  api.fn_value_int64 = load_sqlite_sym(lib, "sqlite3_value_int64")?
+  api.fn_value_double = load_sqlite_sym(lib, "sqlite3_value_double")?
+  api.fn_value_text = load_sqlite_sym(lib, "sqlite3_value_text")?
+  api.fn_value_bytes = load_sqlite_sym(lib, "sqlite3_value_bytes")?
+  api.fn_result_int64 = load_sqlite_sym(lib, "sqlite3_result_int64")?
+  api.fn_result_double = load_sqlite_sym(lib, "sqlite3_result_double")?
+  api.fn_result_text = load_sqlite_sym(lib, "sqlite3_result_text")?
+  api.fn_result_null = load_sqlite_sym(lib, "sqlite3_result_null")?
+  api.fn_result_error = load_sqlite_sym(lib, "sqlite3_result_error")?
   api.loaded = true
 
   g_sqlite_api = api
@@ -195,6 +224,176 @@ def raw_db_close(db_ptr: Ptr[Void]) -> I32
   end
   f1 = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_close)
   f1(db_ptr)
+end
+
+struct Migration
+  version: I64
+  name: String
+  sql: String
+end
+
+enum SqlVal
+  null_val
+  int_val(I64)
+  float_val(F64)
+  text_val(String)
+  blob_val(Array[U8])
+end
+
+struct SqlValue
+  ptr: Ptr[Void]
+
+  @[nogc]
+  def val_type() -> I32
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_value_type)
+    f(@ptr)
+  end
+
+  @[nogc]
+  def is_null() -> Bool
+    self.val_type() == sqlite_null
+  end
+
+  @[nogc]
+  def as_i64() -> I64
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> I64](g_sqlite_api.fn_value_int64)
+    f(@ptr)
+  end
+
+  @[nogc]
+  def as_f64() -> F64
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> F64](g_sqlite_api.fn_value_double)
+    f(@ptr)
+  end
+
+  @[nogc]
+  def as_text_ptr() -> Ptr[U8]?
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> Ptr[U8]?](g_sqlite_api.fn_value_text)
+    f(@ptr)
+  end
+
+  @[nogc]
+  def bytes_len() -> I32
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_value_bytes)
+    f(@ptr)
+  end
+
+  def as_text() -> String
+    p = self.as_text_ptr()
+    if p == nil
+      return ""
+    end
+    n = self.bytes_len()
+    if n <= 0
+      return ""
+    end
+    String.from_bytes(p, n.to_usize)
+  end
+end
+
+struct SqlArgs
+  argc: I32
+  argv: Ptr[Ptr[Void]?]?
+
+  @[nogc]
+  def len() -> I32
+    @argc
+  end
+
+  @[nogc]
+  def get(idx: I32) -> SqlValue?
+    if idx < 0 or idx >= @argc
+      return nil
+    end
+    av = @argv
+    if av == nil
+      return nil
+    end
+    vp = av[idx.to_usize]
+    if vp == nil
+      return nil
+    end
+    SqlValue.new(vp)
+  end
+end
+
+struct SqlContext
+  ptr: Ptr[Void]
+
+  @[nogc]
+  def user_data() -> Ptr[Void]?
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> Ptr[Void]?](g_sqlite_api.fn_user_data)
+    f(@ptr)
+  end
+
+  @[nogc]
+  def result_i64(val: I64) -> Void
+    f = bitcast[@[nogc] Fn(Ptr[Void], I64) -> Void](g_sqlite_api.fn_result_int64)
+    f(@ptr, val)
+  end
+
+  @[nogc]
+  def result_f64(val: F64) -> Void
+    f = bitcast[@[nogc] Fn(Ptr[Void], F64) -> Void](g_sqlite_api.fn_result_double)
+    f(@ptr, val)
+  end
+
+  @[nogc]
+  def result_null() -> Void
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](g_sqlite_api.fn_result_null)
+    f(@ptr)
+  end
+
+  @[nogc]
+  def result_text_bytes(ptr: Ptr[U8], len: I32) -> Void
+    f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32, Ptr[Void]?) -> Void](g_sqlite_api.fn_result_text)
+    f(@ptr, ptr, len, sqlite_transient_ptr())
+  end
+
+  @[nogc]
+  def result_cstr(cstr: Ptr[U8]) -> Void
+    f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32, Ptr[Void]?) -> Void](g_sqlite_api.fn_result_text)
+    f(@ptr, cstr, -1, sqlite_transient_ptr())
+  end
+
+  def result_text(val: String) -> Void
+    ptr = "".cstr
+    if val.len > 0
+      ptr = val.cstr
+    end
+    self.result_text_bytes(ptr, val.len.to_i32)
+  end
+
+  @[nogc]
+  def result_error_bytes(ptr: Ptr[U8], len: I32) -> Void
+    f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32) -> Void](g_sqlite_api.fn_result_error)
+    f(@ptr, ptr, len)
+  end
+
+  @[nogc]
+  def result_error_cstr(cstr: Ptr[U8]) -> Void
+    f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32) -> Void](g_sqlite_api.fn_result_error)
+    f(@ptr, cstr, -1)
+  end
+
+  def result_error(msg: String) -> Void
+    ptr = "".cstr
+    if msg.len > 0
+      ptr = msg.cstr
+    end
+    self.result_error_bytes(ptr, msg.len.to_i32)
+  end
+end
+
+@[nogc]
+priv def sqlite_scalar_trampoline(ctx_ptr: Ptr[Void], argc: I32, argv: Ptr[Ptr[Void]?]?) -> Void
+  fud = bitcast[@[nogc] Fn(Ptr[Void]) -> Ptr[Void]?](g_sqlite_api.fn_user_data)
+  ud = fud(ctx_ptr)
+  if ud == nil
+    return
+  end
+  cb = bitcast[@[nogc] Fn(SqlContext, SqlArgs) -> Void](ud)
+  cb(SqlContext.new(ctx_ptr), SqlArgs.new(argc, argv))
 end
 
 class SqliteStmt
@@ -695,8 +894,8 @@ class SqliteDb
   end
 
   def journal_mode(mode: String) -> Result[String, String]
-    _ = quote_sqlite_ident(mode)?
-    out = self.query_str("PRAGMA journal_mode = #{mode};")?
+    canon = validate_journal_mode(mode)?
+    out = self.query_str("PRAGMA journal_mode = #{canon};")?
     if out == nil
       return Result[String, String].ok("")
     end
@@ -712,8 +911,13 @@ class SqliteDb
     res = work(self)
     match res
     when .ok(v)
-      _ = self.commit()?
-      return Result[Bool, String].ok(v)
+      match self.commit()
+      when .ok(_)
+        return Result[Bool, String].ok(v)
+      when .err(msg)
+        _ = self.rollback()
+        return Result[Bool, String].err(msg)
+      end
     when .err(msg)
       _ = self.rollback()
       return Result[Bool, String].err(msg)
@@ -769,12 +973,346 @@ class SqliteDb
     f(h)
   end
 
+  def user_version() -> Result[I64, String]
+    v = self.query_i64("PRAGMA user_version;")?
+    if v == nil
+      return Result[I64, String].ok(0)
+    end
+    Result[I64, String].ok(v)
+  end
+
+  def set_user_version(v: I64) -> Result[Bool, String]
+    if v < -2147483648 or v > 2147483647
+      return Result[Bool, String].err("SQLite user_version out of signed 32-bit range: #{v}")
+    end
+    self.exec("PRAGMA user_version = #{v};")
+  end
+
+  def migrate(migrations: Array[Migration]) -> Result[I64, String]
+    if @handle == nil
+      return Result[I64, String].err("SQLite database is closed")
+    end
+    sorted = Array[Migration].new()
+    i: Usize = 0
+    while i < migrations.len
+      m = migrations[i]
+      if m.version <= 0 or m.version > 2147483647
+        return Result[I64, String].err("migration '#{m.name}' has invalid version #{m.version}; must be in 1..2147483647")
+      end
+      sorted.push(m)
+      i += 1
+    end
+
+    # Insertion sort ascending by version
+    k: Usize = 1
+    while k < sorted.len
+      cur_m = sorted[k]
+      j = k
+      while j > 0 and sorted[j - 1].version > cur_m.version
+        sorted[j] = sorted[j - 1]
+        j -= 1
+      end
+      sorted[j] = cur_m
+      k += 1
+    end
+
+    # Reject duplicate versions
+    d: Usize = 1
+    while d < sorted.len
+      if sorted[d].version == sorted[d - 1].version
+        return Result[I64, String].err("duplicate migration version #{sorted[d].version}")
+      end
+      d += 1
+    end
+
+    cur_ver = self.user_version()?
+    idx: Usize = 0
+    while idx < sorted.len
+      m = sorted[idx]
+      if m.version > cur_ver
+        _ = self.begin()?
+        exec_res = self.exec(m.sql)
+        match exec_res
+        when .ok(_)
+          ver_res = self.set_user_version(m.version)
+          match ver_res
+          when .ok(_)
+            com_res = self.commit()
+            match com_res
+            when .ok(_)
+              cur_ver = m.version
+            when .err(msg)
+              _ = self.rollback()
+              return Result[I64, String].err("migration v#{m.version} (#{m.name}) commit failed: #{msg}")
+            end
+          when .err(msg)
+            _ = self.rollback()
+            return Result[I64, String].err("migration v#{m.version} (#{m.name}) version update failed: #{msg}")
+          end
+        when .err(msg)
+          _ = self.rollback()
+          return Result[I64, String].err("migration v#{m.version} (#{m.name}) failed: #{msg}")
+        end
+      end
+      idx += 1
+    end
+    Result[I64, String].ok(cur_ver)
+  end
+
+  def table_exists(name: String) -> Result[Bool, String]
+    if @handle == nil
+      return Result[Bool, String].err("SQLite database is closed")
+    end
+    if name.len == 0
+      return Result[Bool, String].ok(false)
+    end
+    st = self.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1;")?
+    defer st.finalize()
+    _ = st.bind_text(1, name)?
+    st.step()
+  end
+
+  def exec_params(sql: String, params: Array[SqlVal]) -> Result[I32, String]
+    st = self.prepare(sql)?
+    defer st.finalize()
+    _ = bind_sql_params(st, params)?
+    has_row = st.step()?
+    while has_row
+      has_row = st.step()?
+    end
+    Result[I32, String].ok(self.changes())
+  end
+
+  def query_rows(sql: String, params: Array[SqlVal]) -> Result[Array[Array[SqlVal]], String]
+    st = self.prepare(sql)?
+    defer st.finalize()
+    _ = bind_sql_params(st, params)?
+    rows = Array[Array[SqlVal]].new()
+    ncols = st.col_count()
+    while st.step()?
+      row = Array[SqlVal].new()
+      c: I32 = 0
+      while c < ncols
+        ct = st.col_type(c)
+        if ct == sqlite_integer
+          row.push(SqlVal.int_val(st.col_i64(c)))
+        elsif ct == sqlite_float
+          row.push(SqlVal.float_val(st.col_f64(c)))
+        elsif ct == sqlite_text
+          row.push(SqlVal.text_val(st.col_text(c)))
+        elsif ct == sqlite_blob
+          row.push(SqlVal.blob_val(st.col_blob(c)))
+        else
+          row.push(SqlVal.null_val)
+        end
+        c += 1
+      end
+      rows.push(row)
+    end
+    Result[Array[Array[SqlVal]], String].ok(rows)
+  end
+
+  def register_scalar_fn_raw(name: String, n_args: I32, func: @[nogc] Fn(Ptr[Void], I32, Ptr[Ptr[Void]?]?) -> Void, user_data: Ptr[Void]? = nil, deterministic: Bool = false) -> Result[Bool, String]
+    h = @handle
+    if h == nil
+      return Result[Bool, String].err("SQLite database is closed")
+    end
+    if name.len == 0
+      return Result[Bool, String].err("empty SQL function name")
+    end
+    flags = sqlite_utf8
+    if deterministic
+      flags = flags | sqlite_deterministic
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32, I32, Ptr[Void]?, Ptr[Void]?, Ptr[Void]?, Ptr[Void]?, Ptr[Void]?) -> I32](g_sqlite_api.fn_create_function_v2)
+    rc = f(h, name.cstr, n_args, flags, user_data, bitcast[Ptr[Void]?](func), nil, nil, nil)
+    if rc != sqlite_ok
+      return Result[Bool, String].err(raw_db_errmsg(h))
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def register_scalar_fn(name: String, n_args: I32, func: @[nogc] Fn(SqlContext, SqlArgs) -> Void, deterministic: Bool = false) -> Result[Bool, String]
+    self.register_scalar_fn_raw(name, n_args, &sqlite_scalar_trampoline, bitcast[Ptr[Void]?](func), deterministic)
+  end
+
+  def unregister_fn(name: String, n_args: I32) -> Result[Bool, String]
+    h = @handle
+    if h == nil
+      return Result[Bool, String].err("SQLite database is closed")
+    end
+    if name.len == 0
+      return Result[Bool, String].err("empty SQL function name")
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32, I32, Ptr[Void]?, Ptr[Void]?, Ptr[Void]?, Ptr[Void]?, Ptr[Void]?) -> I32](g_sqlite_api.fn_create_function_v2)
+    rc = f(h, name.cstr, n_args, sqlite_utf8, nil, nil, nil, nil, nil)
+    if rc != sqlite_ok
+      return Result[Bool, String].err(raw_db_errmsg(h))
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def stmt_cache(max_size: Usize = 64) -> StmtCache
+    StmtCache.new(self, max_size)
+  end
+
   def close() -> Void
     h = @handle
     if h != nil
       @handle = nil
       _ = raw_db_close(h)
     end
+  end
+end
+
+priv def bind_sql_params(st: SqliteStmt, params: Array[SqlVal]) -> Result[Bool, String]
+  i: Usize = 0
+  while i < params.len
+    idx = (i + 1).to_i32
+    match params[i]
+    when .null_val
+      _ = st.bind_null(idx)?
+    when .int_val(v)
+      _ = st.bind_i64(idx, v)?
+    when .float_val(v)
+      _ = st.bind_f64(idx, v)?
+    when .text_val(v)
+      _ = st.bind_text(idx, v)?
+    when .blob_val(v)
+      _ = st.bind_blob(idx, v.as_slice)?
+    end
+    i += 1
+  end
+  Result[Bool, String].ok(true)
+end
+
+class StmtCache
+  db: SqliteDb
+  max_size: Usize
+  keys: Array[String]
+  stmts: Array[SqliteStmt]
+  closed: Bool
+
+  def initialize(@db: SqliteDb, @max_size: Usize = 64)
+    @keys = Array[String].new()
+    @stmts = Array[SqliteStmt].new()
+    @closed = false
+  end
+
+  def len() -> Usize
+    @keys.len
+  end
+
+  def capacity() -> Usize
+    @max_size
+  end
+
+  def is_closed() -> Bool
+    @closed
+  end
+
+  def contains(sql: String) -> Bool
+    i: Usize = 0
+    while i < @keys.len
+      if @keys[i] == sql
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def prepare_cached(sql: String) -> Result[SqliteStmt, String]
+    if @closed
+      return Result[SqliteStmt, String].err("statement cache is closed")
+    end
+    if !@db.is_open()
+      return Result[SqliteStmt, String].err("SQLite database is closed")
+    end
+
+    # Search cache for existing prepared statement
+    i: Usize = 0
+    while i < @keys.len
+      if @keys[i] == sql
+        st = @stmts[i]
+        if st.is_valid()
+          # sqlite3_reset always resets the VM; its return code only reports the previous step error.
+          _ = st.reset()
+          _ = st.clear_bindings()?
+          # Promote to most-recently-used (back of array)
+          if i + 1 < @keys.len
+            j = i
+            while j + 1 < @keys.len
+              @keys[j] = @keys[j + 1]
+              @stmts[j] = @stmts[j + 1]
+              j += 1
+            end
+            @keys[@keys.len - 1] = sql
+            @stmts[@stmts.len - 1] = st
+          end
+          return Result[SqliteStmt, String].ok(st)
+        else
+          # Remove invalidated entry and re-prepare below
+          self.remove_at(i)
+          break
+        end
+      end
+      i += 1
+    end
+
+    st = @db.prepare(sql)?
+    if @max_size > 0
+      while @keys.len >= @max_size
+        @stmts[0].finalize()
+        self.remove_at(0)
+      end
+      @keys.push(sql)
+      @stmts.push(st)
+    end
+    Result[SqliteStmt, String].ok(st)
+  end
+
+  def evict(sql: String) -> Bool
+    i: Usize = 0
+    while i < @keys.len
+      if @keys[i] == sql
+        @stmts[i].finalize()
+        self.remove_at(i)
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def clear() -> Void
+    i: Usize = 0
+    while i < @stmts.len
+      @stmts[i].finalize()
+      i += 1
+    end
+    @keys = Array[String].new()
+    @stmts = Array[SqliteStmt].new()
+  end
+
+  def close() -> Void
+    self.clear()
+    @closed = true
+  end
+
+  priv def remove_at(idx: Usize) -> Void
+    new_keys = Array[String].new()
+    new_stmts = Array[SqliteStmt].new()
+    i: Usize = 0
+    while i < @keys.len
+      if i != idx
+        new_keys.push(@keys[i])
+        new_stmts.push(@stmts[i])
+      end
+      i += 1
+    end
+    @keys = new_keys
+    @stmts = new_stmts
   end
 end
 
@@ -800,13 +1338,57 @@ def quote_sqlite_ident(name: String) -> Result[String, String]
   Result[String, String].ok(String.from_bytes(&out[0], out.len))
 end
 
+priv def eq_ascii_ci(a: String, b: String) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    ca = a[i]
+    cb = b[i]
+    if ca >= 97 and ca <= 122
+      ca = ca - 32
+    end
+    if cb >= 97 and cb <= 122
+      cb = cb - 32
+    end
+    if ca != cb
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def validate_journal_mode(mode: String) -> Result[String, String]
+  if eq_ascii_ci(mode, "DELETE")
+    return Result[String, String].ok("DELETE")
+  elsif eq_ascii_ci(mode, "TRUNCATE")
+    return Result[String, String].ok("TRUNCATE")
+  elsif eq_ascii_ci(mode, "PERSIST")
+    return Result[String, String].ok("PERSIST")
+  elsif eq_ascii_ci(mode, "MEMORY")
+    return Result[String, String].ok("MEMORY")
+  elsif eq_ascii_ci(mode, "WAL")
+    return Result[String, String].ok("WAL")
+  elsif eq_ascii_ci(mode, "OFF")
+    return Result[String, String].ok("OFF")
+  end
+  Result[String, String].err("invalid SQLite journal_mode: #{mode}")
+end
+
 def with_transaction[T](db: SqliteDb, work: Fn(SqliteDb) -> Result[T, String]) -> Result[T, String]
   _ = db.begin()?
   res = work(db)
   match res
   when .ok(v)
-    _ = db.commit()?
-    return Result[T, String].ok(v)
+    match db.commit()
+    when .ok(_)
+      return Result[T, String].ok(v)
+    when .err(msg)
+      _ = db.rollback()
+      return Result[T, String].err(msg)
+    end
   when .err(msg)
     _ = db.rollback()
     return Result[T, String].err(msg)

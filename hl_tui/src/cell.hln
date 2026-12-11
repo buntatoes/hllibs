@@ -1,0 +1,629 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Colors, styles, cells, 2D character buffer, and minimal ANSI diff renderer for hl_tui.
+
+import "std/io" as io
+import "std/unicode" as uni
+
+@[repr(U8)]
+enum ColorKind
+  default_color = 0
+  ansi16 = 1
+  indexed256 = 2
+  rgb = 3
+end
+
+struct Color
+  kind: ColorKind
+  index: U8
+  r: U8
+  g: U8
+  b: U8
+
+  @[nogc]
+  def ==(other: Color) -> Bool
+    if @kind != other.kind
+      return false
+    end
+    match @kind
+    when .default_color
+      true
+    when .ansi16
+      @index == other.index
+    when .indexed256
+      @index == other.index
+    when .rgb
+      @r == other.r and @g == other.g and @b == other.b
+    end
+  end
+end
+
+@[nogc]
+def color_default() -> Color
+  Color { kind: ColorKind.default_color, index: 0, r: 0, g: 0, b: 0 }
+end
+
+@[nogc]
+def color_ansi(idx: U8) -> Color
+  Color { kind: ColorKind.ansi16, index: idx & 0x0F, r: 0, g: 0, b: 0 }
+end
+
+@[nogc]
+def color_indexed(idx: U8) -> Color
+  Color { kind: ColorKind.indexed256, index: idx, r: 0, g: 0, b: 0 }
+end
+
+@[nogc]
+def color_rgb(r: U8, g: U8, b: U8) -> Color
+  Color { kind: ColorKind.rgb, index: 0, r: r, g: g, b: b }
+end
+
+# Named ANSI 16 palette helpers (0..7 standard, 8..15 bright)
+@[nogc]
+def color_black() -> Color
+  color_ansi(0)
+end
+
+@[nogc]
+def color_red() -> Color
+  color_ansi(1)
+end
+
+@[nogc]
+def color_green() -> Color
+  color_ansi(2)
+end
+
+@[nogc]
+def color_yellow() -> Color
+  color_ansi(3)
+end
+
+@[nogc]
+def color_blue() -> Color
+  color_ansi(4)
+end
+
+@[nogc]
+def color_magenta() -> Color
+  color_ansi(5)
+end
+
+@[nogc]
+def color_cyan() -> Color
+  color_ansi(6)
+end
+
+@[nogc]
+def color_white() -> Color
+  color_ansi(7)
+end
+
+@[nogc]
+def color_bright_black() -> Color
+  color_ansi(8)
+end
+
+@[nogc]
+def color_bright_red() -> Color
+  color_ansi(9)
+end
+
+@[nogc]
+def color_bright_green() -> Color
+  color_ansi(10)
+end
+
+@[nogc]
+def color_bright_yellow() -> Color
+  color_ansi(11)
+end
+
+@[nogc]
+def color_bright_blue() -> Color
+  color_ansi(12)
+end
+
+@[nogc]
+def color_bright_magenta() -> Color
+  color_ansi(13)
+end
+
+@[nogc]
+def color_bright_cyan() -> Color
+  color_ansi(14)
+end
+
+@[nogc]
+def color_bright_white() -> Color
+  color_ansi(15)
+end
+
+struct Style
+  fg: Color
+  bg: Color
+  bold: Bool
+  dim: Bool
+  italic: Bool
+  underline: Bool
+  reverse: Bool
+
+  @[nogc]
+  def ==(other: Style) -> Bool
+    @fg == other.fg and @bg == other.bg and @bold == other.bold and @dim == other.dim and @italic == other.italic and @underline == other.underline and @reverse == other.reverse
+  end
+
+  @[nogc]
+  def is_default() -> Bool
+    @fg.kind == ColorKind.default_color and @bg.kind == ColorKind.default_color and !@bold and !@dim and !@italic and !@underline and !@reverse
+  end
+
+  @[nogc]
+  def with_fg(c: Color) -> Style
+    Style { fg: c, bg: @bg, bold: @bold, dim: @dim, italic: @italic, underline: @underline, reverse: @reverse }
+  end
+
+  @[nogc]
+  def with_bg(c: Color) -> Style
+    Style { fg: @fg, bg: c, bold: @bold, dim: @dim, italic: @italic, underline: @underline, reverse: @reverse }
+  end
+
+  @[nogc]
+  def with_bold(v: Bool = true) -> Style
+    Style { fg: @fg, bg: @bg, bold: v, dim: @dim, italic: @italic, underline: @underline, reverse: @reverse }
+  end
+
+  @[nogc]
+  def with_dim(v: Bool = true) -> Style
+    Style { fg: @fg, bg: @bg, bold: @bold, dim: v, italic: @italic, underline: @underline, reverse: @reverse }
+  end
+
+  @[nogc]
+  def with_italic(v: Bool = true) -> Style
+    Style { fg: @fg, bg: @bg, bold: @bold, dim: @dim, italic: v, underline: @underline, reverse: @reverse }
+  end
+
+  @[nogc]
+  def with_underline(v: Bool = true) -> Style
+    Style { fg: @fg, bg: @bg, bold: @bold, dim: @dim, italic: @italic, underline: v, reverse: @reverse }
+  end
+
+  @[nogc]
+  def with_reverse(v: Bool = true) -> Style
+    Style { fg: @fg, bg: @bg, bold: @bold, dim: @dim, italic: @italic, underline: @underline, reverse: v }
+  end
+end
+
+@[nogc]
+def style_default() -> Style
+  Style {
+    fg: color_default(),
+    bg: color_default(),
+    bold: false,
+    dim: false,
+    italic: false,
+    underline: false,
+    reverse: false
+  }
+end
+
+struct Cell
+  ch: U32
+  style: Style
+
+  @[nogc]
+  def ==(other: Cell) -> Bool
+    @ch == other.ch and @style == other.style
+  end
+end
+
+@[nogc]
+def cell_blank(style: Style = style_default()) -> Cell
+  Cell { ch: 32, style: style }
+end
+
+@[nogc]
+def sanitize_cell_cp(cp: U32) -> U32
+  if cp < 32 or cp == 127 or (cp >= 0x80 and cp <= 0x9F)
+    return 32
+  end
+  cp
+end
+
+@[nogc]
+def cell_from_char(ch: U32, style: Style = style_default()) -> Cell
+  Cell { ch: sanitize_cell_cp(ch), style: style }
+end
+
+class Buffer
+  width: I32
+  height: I32
+  cells: Array[Cell]
+
+  def initialize(width: I32, height: I32)
+    w = width
+    h = height
+    if w < 0
+      w = 0
+    end
+    if h < 0
+      h = 0
+    end
+    @width = w
+    @height = h
+    @cells = Array[Cell].new()
+    total = (w.to_i64 * h.to_i64).to_usize
+    blank = cell_blank()
+    i: Usize = 0
+    while i < total
+      @cells.push(blank)
+      i += 1
+    end
+  end
+
+  def in_bounds(x: I32, y: I32) -> Bool
+    x >= 0 and y >= 0 and x < @width and y < @height
+  end
+
+  def cell_index(x: I32, y: I32) -> Usize
+    (y.to_i64 * @width.to_i64 + x.to_i64).to_usize
+  end
+
+  def set_cell(x: I32, y: I32, cell: Cell) -> Void
+    if !self.in_bounds(x, y)
+      return
+    end
+    idx = self.cell_index(x, y)
+    @cells[idx] = cell
+  end
+
+  def get_cell(x: I32, y: I32) -> Cell
+    if !self.in_bounds(x, y)
+      return cell_blank()
+    end
+    @cells[self.cell_index(x, y)]
+  end
+
+  def put_char(x: I32, y: I32, ch: U32, style: Style = style_default()) -> Void
+    self.set_cell(x, y, cell_from_char(ch, style))
+  end
+
+  def put_str(x: I32, y: I32, text: String, style: Style = style_default()) -> I32
+    if y < 0 or y >= @height or @width <= 0
+      return 0
+    end
+    self.put_str_clipped(x, y, @width - x, text, style)
+  end
+
+  def put_str_clipped(x: I32, y: I32, max_w: I32, text: String, style: Style = style_default()) -> I32
+    if y < 0 or y >= @height or max_w <= 0
+      return 0
+    end
+    src = text.slice(0, text.len)
+    i: Usize = 0
+    col: I32 = 0
+    while i < src.len and col < max_w
+      cp: U32 = 32
+      if src[i] < 0x80
+        cp = src[i].to_u32
+        i += 1
+      else
+        step = uni.decode_utf8_bytes(src.ptr, src.len, i)
+        cp = step.cp
+        if step.size == 0
+          i += 1
+        else
+          i += step.size
+        end
+      end
+      if cp == 10 or cp == 13
+        break
+      end
+      cx = x + col
+      if cx >= @width
+        break
+      end
+      if cx >= 0
+        self.set_cell(cx, y, cell_from_char(cp, style))
+      end
+      col += 1
+    end
+    col
+  end
+
+  def fill_rect(x: I32, y: I32, w: I32, h: I32, cell: Cell) -> Void
+    if w <= 0 or h <= 0
+      return
+    end
+    x0 = x
+    y0 = y
+    x1 = x + w
+    y1 = y + h
+    if x0 < 0
+      x0 = 0
+    end
+    if y0 < 0
+      y0 = 0
+    end
+    if x1 > @width
+      x1 = @width
+    end
+    if y1 > @height
+      y1 = @height
+    end
+    if x0 >= x1 or y0 >= y1
+      return
+    end
+    ry = y0
+    while ry < y1
+      rx = x0
+      while rx < x1
+        @cells[self.cell_index(rx, ry)] = cell
+        rx += 1
+      end
+      ry += 1
+    end
+  end
+
+  def clear(style: Style = style_default()) -> Void
+    blank = cell_blank(style)
+    i: Usize = 0
+    while i < @cells.len
+      @cells[i] = blank
+      i += 1
+    end
+  end
+
+  def resize(new_w: I32, new_h: I32) -> Void
+    w = new_w
+    h = new_h
+    if w < 0
+      w = 0
+    end
+    if h < 0
+      h = 0
+    end
+    new_cells = Array[Cell].new()
+    total = (w.to_i64 * h.to_i64).to_usize
+    blank = cell_blank()
+    i: Usize = 0
+    while i < total
+      new_cells.push(blank)
+      i += 1
+    end
+    copy_w = @width
+    if w < copy_w
+      copy_w = w
+    end
+    copy_h = @height
+    if h < copy_h
+      copy_h = h
+    end
+    y: I32 = 0
+    while y < copy_h
+      x: I32 = 0
+      while x < copy_w
+        old_idx = (y.to_i64 * @width.to_i64 + x.to_i64).to_usize
+        new_idx = (y.to_i64 * w.to_i64 + x.to_i64).to_usize
+        new_cells[new_idx] = @cells[old_idx]
+        x += 1
+      end
+      y += 1
+    end
+    @width = w
+    @height = h
+    @cells = new_cells
+  end
+
+  def clone() -> Buffer
+    out = Buffer.new(@width, @height)
+    i: Usize = 0
+    while i < @cells.len
+      out.cells[i] = @cells[i]
+      i += 1
+    end
+    out
+  end
+
+  def line_text(y: I32) -> String
+    if y < 0 or y >= @height or @width <= 0
+      return ""
+    end
+    out = io.ByteBuf.new()
+    tmp: StaticArray[U8, 4] = StaticArray[U8, 4].zero()
+    x: I32 = 0
+    while x < @width
+      c = @cells[self.cell_index(x, y)].ch
+      n = uni.encode_utf8_lossy(c, &tmp[0], 4)
+      k: Usize = 0
+      while k < n
+        out.write_byte(tmp[k])
+        k += 1
+      end
+      x += 1
+    end
+    out.to_string()
+  end
+end
+
+# --- Internal ANSI escape formatting helpers ---
+
+priv def push_u32_dec(buf: io.ByteBuf, val: U32) -> Void
+  tmp: StaticArray[U8, 16] = StaticArray[U8, 16].zero()
+  n: Usize = 0
+  v = val
+  if v == 0
+    buf.write_byte('0')
+    return
+  end
+  while v > 0 and n < 16
+    d = (v % 10).to_u8
+    tmp[n] = '0' + d
+    n += 1
+    v /= 10
+  end
+  while n > 0
+    n -= 1
+    buf.write_byte(tmp[n])
+  end
+end
+
+priv def push_sgr_sep(buf: io.ByteBuf, first: Bool) -> Bool
+  if !first
+    buf.write_byte(';')
+  end
+  false
+end
+
+priv def emit_style_sgr(buf: io.ByteBuf, st: Style) -> Void
+  # Always start from SGR 0 so previous attributes/colors never bleed across cells.
+  buf.write_byte(0x1B)
+  buf.write_byte('[')
+  buf.write_byte('0')
+
+  if st.bold
+    buf.write_str(";1")
+  end
+  if st.dim
+    buf.write_str(";2")
+  end
+  if st.italic
+    buf.write_str(";3")
+  end
+  if st.underline
+    buf.write_str(";4")
+  end
+  if st.reverse
+    buf.write_str(";7")
+  end
+
+  match st.fg.kind
+  when .default_color
+  when .ansi16
+    buf.write_byte(';')
+    if st.fg.index < 8
+      push_u32_dec(buf, 30 + st.fg.index.to_u32)
+    else
+      push_u32_dec(buf, 90 + (st.fg.index - 8).to_u32)
+    end
+  when .indexed256
+    buf.write_str(";38;5;")
+    push_u32_dec(buf, st.fg.index.to_u32)
+  when .rgb
+    buf.write_str(";38;2;")
+    push_u32_dec(buf, st.fg.r.to_u32)
+    buf.write_byte(';')
+    push_u32_dec(buf, st.fg.g.to_u32)
+    buf.write_byte(';')
+    push_u32_dec(buf, st.fg.b.to_u32)
+  end
+
+  match st.bg.kind
+  when .default_color
+  when .ansi16
+    buf.write_byte(';')
+    if st.bg.index < 8
+      push_u32_dec(buf, 40 + st.bg.index.to_u32)
+    else
+      push_u32_dec(buf, 100 + (st.bg.index - 8).to_u32)
+    end
+  when .indexed256
+    buf.write_str(";48;5;")
+    push_u32_dec(buf, st.bg.index.to_u32)
+  when .rgb
+    buf.write_str(";48;2;")
+    push_u32_dec(buf, st.bg.r.to_u32)
+    buf.write_byte(';')
+    push_u32_dec(buf, st.bg.g.to_u32)
+    buf.write_byte(';')
+    push_u32_dec(buf, st.bg.b.to_u32)
+  end
+
+  buf.write_byte('m')
+end
+
+priv def emit_cursor_pos(buf: io.ByteBuf, x: I32, y: I32) -> Void
+  buf.write_byte(0x1B)
+  buf.write_byte('[')
+  push_u32_dec(buf, (y + 1).to_u32)
+  buf.write_byte(';')
+  push_u32_dec(buf, (x + 1).to_u32)
+  buf.write_byte('H')
+end
+
+priv def emit_codepoint(buf: io.ByteBuf, cp: U32) -> Void
+  c = sanitize_cell_cp(cp)
+  if c < 0x80
+    buf.write_byte(c.to_u8)
+    return
+  end
+  tmp: StaticArray[U8, 4] = StaticArray[U8, 4].zero()
+  n = uni.encode_utf8_lossy(c, &tmp[0], 4)
+  k: Usize = 0
+  while k < n
+    buf.write_byte(tmp[k])
+    k += 1
+  end
+end
+
+# Emit minimal ANSI escape sequences to transform `prev` into `curr`.
+# Only changed cells are written; cursor moves are skipped for adjacent cells on
+# the same row, and SGR sequences are only emitted when style changes.
+def render_diff(prev: Buffer, curr: Buffer) -> String
+  if curr.width <= 0 or curr.height <= 0
+    return ""
+  end
+  out = io.ByteBuf.new()
+  same_dims = prev.width == curr.width and prev.height == curr.height
+  cur_x: I32 = -1
+  cur_y: I32 = -1
+  active_style = style_default()
+  style_initialized = false
+
+  y: I32 = 0
+  while y < curr.height
+    x: I32 = 0
+    while x < curr.width
+      nc = curr.get_cell(x, y)
+      changed = true
+      if same_dims
+        pc = prev.get_cell(x, y)
+        if pc == nc
+          changed = false
+        end
+      end
+      if changed
+        if cur_y != y or cur_x != x
+          emit_cursor_pos(out, x, y)
+        end
+        if !style_initialized
+          if !nc.style.is_default()
+            emit_style_sgr(out, nc.style)
+          end
+          active_style = nc.style
+          style_initialized = true
+        elsif nc.style != active_style
+          emit_style_sgr(out, nc.style)
+          active_style = nc.style
+        end
+        emit_codepoint(out, nc.ch)
+        cur_x = x + 1
+        cur_y = y
+      end
+      x += 1
+    end
+    y += 1
+  end
+
+  if style_initialized and !active_style.is_default()
+    out.write_byte(0x1B)
+    out.write_str("[0m")
+  end
+  out.to_string()
+end
+
+def render_full(buf: Buffer) -> String
+  empty = Buffer.new(0, 0)
+  render_diff(empty, buf)
+end

@@ -934,6 +934,15 @@ def main() -> I32
   c0 = canvas_init(p0_opt, pb0.width, pb0.height)
   canvas_set_font(&c0, &fe)
   u = Ui.new(c0, theme_dark(), inp)
+  win_ptr = &win
+  u.set_clipboard_hooks(
+    fn(s: String) -> Void do
+      _ = window_set_clipboard(win_ptr, s)
+    end,
+    fn() -> String do
+      window_get_clipboard(win_ptr)
+    end
+  )
 
   frames: I32 = 0
   animating = true

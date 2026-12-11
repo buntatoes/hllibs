@@ -1,0 +1,269 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Layout rectangles and constraint-based horizontal/vertical splitting for hl_tui.
+
+@[repr(U8)]
+enum ConstraintKind
+  fixed = 0
+  percent = 1
+  fill = 2
+end
+
+struct Constraint
+  kind: ConstraintKind
+  value: I32
+end
+
+@[nogc]
+def constraint_fixed(n: I32) -> Constraint
+  v = n
+  if v < 0
+    v = 0
+  end
+  Constraint { kind: ConstraintKind.fixed, value: v }
+end
+
+@[nogc]
+def constraint_percent(pct: I32) -> Constraint
+  v = pct
+  if v < 0
+    v = 0
+  elsif v > 100
+    v = 100
+  end
+  Constraint { kind: ConstraintKind.percent, value: v }
+end
+
+@[nogc]
+def constraint_fill(weight: I32 = 1) -> Constraint
+  v = weight
+  if v < 1
+    v = 1
+  end
+  Constraint { kind: ConstraintKind.fill, value: v }
+end
+
+struct Rect
+  x: I32
+  y: I32
+  w: I32
+  h: I32
+
+  @[nogc]
+  def ==(other: Rect) -> Bool
+    @x == other.x and @y == other.y and @w == other.w and @h == other.h
+  end
+
+  @[nogc]
+  def is_empty() -> Bool
+    @w <= 0 or @h <= 0
+  end
+
+  @[nogc]
+  def right() -> I32
+    @x + @w
+  end
+
+  @[nogc]
+  def bottom() -> I32
+    @y + @h
+  end
+
+  @[nogc]
+  def area() -> I32
+    if @w <= 0 or @h <= 0
+      return 0
+    end
+    @w * @h
+  end
+
+  @[nogc]
+  def contains(px: I32, py: I32) -> Bool
+    px >= @x and py >= @y and px < @x + @w and py < @y + @h
+  end
+
+  @[nogc]
+  def inner(pad: I32) -> Rect
+    self.inner_xy(pad, pad)
+  end
+
+  @[nogc]
+  def inner_xy(pad_x: I32, pad_y: I32) -> Rect
+    px = pad_x
+    py = pad_y
+    if px < 0
+      px = 0
+    end
+    if py < 0
+      py = 0
+    end
+    nw = @w - px * 2
+    nh = @h - py * 2
+    if nw < 0
+      nw = 0
+    end
+    if nh < 0
+      nh = 0
+    end
+    Rect { x: @x + px, y: @y + py, w: nw, h: nh }
+  end
+
+  @[nogc]
+  def intersect(other: Rect) -> Rect
+    x0 = @x
+    if other.x > x0
+      x0 = other.x
+    end
+    y0 = @y
+    if other.y > y0
+      y0 = other.y
+    end
+    x1 = @x + @w
+    ox1 = other.x + other.w
+    if ox1 < x1
+      x1 = ox1
+    end
+    y1 = @y + @h
+    oy1 = other.y + other.h
+    if oy1 < y1
+      y1 = oy1
+    end
+    nw = x1 - x0
+    nh = y1 - y0
+    if nw <= 0 or nh <= 0
+      return Rect { x: x0, y: y0, w: 0, h: 0 }
+    end
+    Rect { x: x0, y: y0, w: nw, h: nh }
+  end
+
+  def split_h(constraints: Array[Constraint]) -> Array[Rect]
+    split_h(self, constraints)
+  end
+
+  def split_v(constraints: Array[Constraint]) -> Array[Rect]
+    split_v(self, constraints)
+  end
+end
+
+@[nogc]
+def rect_new(x: I32, y: I32, w: I32, h: I32) -> Rect
+  cw = w
+  ch = h
+  if cw < 0
+    cw = 0
+  end
+  if ch < 0
+    ch = 0
+  end
+  Rect { x: x, y: y, w: cw, h: ch }
+end
+
+# Compute 1D segment lengths for `total` units across `constraints`.
+# Fixed and percentage constraints are allocated first (clamped to remaining space),
+# then remaining space is distributed proportionally across fill constraints.
+priv def solve_1d(total: I32, constraints: Array[Constraint]) -> Array[I32]
+  n = constraints.len
+  sizes = Array[I32].new()
+  i: Usize = 0
+  while i < n
+    sizes.push(0)
+    i += 1
+  end
+  if total <= 0 or n == 0
+    return sizes
+  end
+
+  used: I32 = 0
+  fill_weight: I64 = 0
+  i = 0
+  while i < n
+    c = constraints[i]
+    match c.kind
+    when .fixed
+      want = c.value
+      rem = total - used
+      if want > rem
+        want = rem
+      end
+      if want < 0
+        want = 0
+      end
+      sizes[i] = want
+      used += want
+    when .percent
+      want = ((total.to_i64 * c.value.to_i64) / 100).to_i32
+      rem = total - used
+      if want > rem
+        want = rem
+      end
+      if want < 0
+        want = 0
+      end
+      sizes[i] = want
+      used += want
+    when .fill
+      w = c.value
+      if w < 1
+        w = 1
+      end
+      fill_weight += w.to_i64
+    end
+    i += 1
+  end
+
+  rem = total - used
+  if rem > 0 and fill_weight > 0
+    distributed: I32 = 0
+    last_fill: I64 = -1
+    i = 0
+    while i < n
+      c = constraints[i]
+      if c.kind == ConstraintKind.fill
+        w = c.value
+        if w < 1
+          w = 1
+        end
+        share = ((rem.to_i64 * w.to_i64) / fill_weight).to_i32
+        sizes[i] = share
+        distributed += share
+        last_fill = i.to_i64
+      end
+      i += 1
+    end
+    leftover = rem - distributed
+    if leftover > 0 and last_fill >= 0
+      sizes[last_fill.to_usize] = sizes[last_fill.to_usize] + leftover
+    end
+  end
+
+  sizes
+end
+
+def split_h(r: Rect, constraints: Array[Constraint]) -> Array[Rect]
+  out = Array[Rect].new()
+  sizes = solve_1d(r.w, constraints)
+  cx = r.x
+  i: Usize = 0
+  while i < sizes.len
+    sw = sizes[i]
+    out.push(rect_new(cx, r.y, sw, r.h))
+    cx += sw
+    i += 1
+  end
+  out
+end
+
+def split_v(r: Rect, constraints: Array[Constraint]) -> Array[Rect]
+  out = Array[Rect].new()
+  sizes = solve_1d(r.h, constraints)
+  cy = r.y
+  i: Usize = 0
+  while i < sizes.len
+    sh = sizes[i]
+    out.push(rect_new(r.x, cy, r.w, sh))
+    cy += sh
+    i += 1
+  end
+  out
+end

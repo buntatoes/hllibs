@@ -1,0 +1,432 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Comprehensive tests for hl_tui: Buffer, minimal ANSI diff renderer, Rect layout,
+# widgets, ANSI key input parser, POSIX non-TTY safety, and VirtualTerminal.
+
+import "std/io" as io
+import "std/str" as str
+import "std/test" as t
+import "lib" as tui
+
+def make_esc(rest: String) -> String
+  b = io.ByteBuf.new()
+  b.write_byte(0x1B)
+  b.write_str(rest)
+  b.to_string()
+end
+
+def count_substr(haystack: String, needle: String) -> I32
+  if needle.len == 0 or needle.len > haystack.len
+    return 0
+  end
+  count: I32 = 0
+  i: Usize = 0
+  limit = haystack.len - needle.len
+  while i <= limit
+    j: Usize = 0
+    matched = true
+    while j < needle.len
+      if haystack[i + j] != needle[j]
+        matched = false
+        break
+      end
+      j += 1
+    end
+    if matched
+      count += 1
+      i += needle.len
+    else
+      i += 1
+    end
+  end
+  count
+end
+
+def test_buffer_drawing_clipping_and_resize() -> Void
+  buf = tui.Buffer.new(10, 4)
+  t.assert_eq_i64(buf.width.to_i64, 10, "buffer width")
+  t.assert_eq_i64(buf.height.to_i64, 4, "buffer height")
+
+  st = tui.style_default().with_fg(tui.color_green()).with_bold(true)
+  written = buf.put_str(0, 0, "Hello, world!", st)
+  t.assert_eq_i64(written.to_i64, 10, "put_str clips to buffer width")
+  t.assert_eq_str(buf.line_text(0), "Hello, wor", "row 0 clipped text")
+
+  c0 = buf.get_cell(0, 0)
+  t.assert_eq_i64(c0.ch.to_i64, 'H'.to_i64, "cell (0,0) char")
+  t.assert(c0.style == st, "cell (0,0) style matches")
+
+  # Clipped string with explicit max_w and UTF-8
+  w2 = buf.put_str_clipped(2, 1, 4, "café☕!", tui.style_default())
+  t.assert_eq_i64(w2.to_i64, 4, "put_str_clipped respects max_w")
+  t.assert_eq_str(buf.line_text(1), "  café    ", "UTF-8 codepoints placed properly")
+
+  # Out-of-bounds writes do not crash
+  buf.put_char(-1, 0, 'X'.to_u32, st)
+  buf.put_char(10, 0, 'X'.to_u32, st)
+  buf.put_char(0, 4, 'X'.to_u32, st)
+  t.assert_eq_i64(buf.get_cell(100, 100).ch.to_i64, 32, "oob get_cell returns blank")
+
+  # fill_rect
+  fill_c = tui.cell_from_char('#'.to_u32, st)
+  buf.fill_rect(1, 2, 3, 2, fill_c)
+  t.assert_eq_str(buf.line_text(2), " ###      ", "fill_rect row 2")
+  t.assert_eq_str(buf.line_text(3), " ###      ", "fill_rect row 3")
+
+  # resize preserves top-left contents
+  buf.resize(5, 2)
+  t.assert_eq_i64(buf.width.to_i64, 5, "resized width")
+  t.assert_eq_i64(buf.height.to_i64, 2, "resized height")
+  t.assert_eq_str(buf.line_text(0), "Hello", "resize preserved row 0")
+
+  buf.clear()
+  t.assert_eq_str(buf.line_text(0), "     ", "clear resets cells to space")
+end
+
+def test_render_diff_minimal_ansi() -> Void
+  prev = tui.Buffer.new(10, 3)
+  curr = prev.clone()
+
+  # Identical buffers emit zero bytes
+  diff0 = tui.render_diff(prev, curr)
+  t.assert_eq_str(diff0, "", "identical buffers produce empty diff")
+
+  # Adjacent cells on same row emit only ONE cursor move
+  _ = curr.put_str(2, 1, "ABC", tui.style_default())
+  diff1 = tui.render_diff(prev, curr)
+  expected1 = make_esc("[2;3H") + "ABC"
+  t.assert_eq_str(diff1, expected1, "adjacent default-style cells emit single cursor move")
+
+  # RGB + 256-color + ANSI16 + attributes SGR emission and deduplication
+  prev2 = curr.clone()
+  rgb_st = tui.style_default().with_fg(tui.color_rgb(10, 200, 50)).with_bg(tui.color_indexed(236)).with_bold(true).with_underline(true)
+  _ = curr.put_str(0, 0, "HI", rgb_st)
+  _ = curr.put_str(7, 2, "!", tui.style_default().with_fg(tui.color_bright_red()).with_reverse(true))
+  diff2 = tui.render_diff(prev2, curr)
+
+  # Should contain RGB fg, 256 bg, bold+underline, cursor moves for (1,1) and (3,8), and trailing reset
+  t.assert(str.contains(diff2, make_esc("[1;1H")), "moves cursor to (1,1)")
+  t.assert(str.contains(diff2, make_esc("[0;1;4;38;2;10;200;50;48;5;236mHI")), "emits single SGR for adjacent HI")
+  t.assert(str.contains(diff2, make_esc("[3;8H")), "moves cursor to (3,8)")
+  t.assert(str.contains(diff2, make_esc("[0;7;91m!")), "emits bright red reverse SGR for !")
+  t.assert(str.ends_with(diff2, make_esc("[0m")), "ends with SGR reset")
+  # Verify cursor move count is strictly 2 (one for "HI", one for "!")
+  t.assert_eq_i64(count_substr(diff2, "H").to_i64, 3, "2 cursor moves + 1 literal H in HI")
+end
+
+def test_layout_rect_and_splits() -> Void
+  r = tui.rect_new(0, 0, 100, 40)
+  t.assert(!r.is_empty(), "rect not empty")
+  t.assert_eq_i64(r.area().to_i64, 4000, "rect area")
+  t.assert(r.contains(0, 0), "contains origin")
+  t.assert(r.contains(99, 39), "contains bottom-right inside")
+  t.assert(!r.contains(100, 39), "excludes right edge")
+
+  inn = r.inner(2)
+  t.assert(inn == tui.rect_new(2, 2, 96, 36), "inner(2)")
+
+  a = tui.rect_new(10, 10, 20, 20)
+  b = tui.rect_new(20, 15, 25, 10)
+  inter = a.intersect(b)
+  t.assert(inter == tui.rect_new(20, 15, 10, 10), "intersect overlapping")
+
+  disjoint = a.intersect(tui.rect_new(50, 50, 5, 5))
+  t.assert(disjoint.is_empty(), "disjoint intersection is empty")
+
+  # Horizontal split: fixed(20), percent(30) = 30, fill(1), fill(2) -> remaining 50 split 16 + 34
+  cols = r.split_h([
+    tui.constraint_fixed(20),
+    tui.constraint_percent(30),
+    tui.constraint_fill(1),
+    tui.constraint_fill(2)
+  ])
+  t.assert_eq_i64(cols.len.to_i64, 4, "4 horizontal columns")
+  t.assert(cols[0] == tui.rect_new(0, 0, 20, 40), "col 0 fixed 20")
+  t.assert(cols[1] == tui.rect_new(20, 0, 30, 40), "col 1 percent 30")
+  t.assert(cols[2] == tui.rect_new(50, 0, 16, 40), "col 2 fill(1) = 16")
+  t.assert(cols[3] == tui.rect_new(66, 0, 34, 40), "col 3 fill(2) + remainder = 34")
+
+  # Vertical split: header(3), body(fill), footer(1)
+  rows = r.split_v([
+    tui.constraint_fixed(3),
+    tui.constraint_fill(1),
+    tui.constraint_fixed(1)
+  ])
+  t.assert_eq_i64(rows.len.to_i64, 3, "3 vertical rows")
+  t.assert(rows[0] == tui.rect_new(0, 0, 100, 3), "header row")
+  t.assert(rows[1] == tui.rect_new(0, 3, 100, 36), "body row")
+  t.assert(rows[2] == tui.rect_new(0, 39, 100, 1), "footer row")
+end
+
+def test_widgets_box_and_paragraph() -> Void
+  buf = tui.Buffer.new(16, 6)
+  inner = tui.draw_box(buf, tui.rect_new(0, 0, 16, 6), "Log", tui.BorderStyle.ascii)
+  t.assert(inner == tui.rect_new(1, 1, 14, 4), "box returns inner rect")
+  t.assert_eq_str(buf.line_text(0), "+ Log ---------+", "box top border with title")
+  t.assert_eq_str(buf.line_text(5), "+--------------+", "box bottom border")
+  t.assert_eq_i64(buf.get_cell(0, 2).ch.to_i64, '|'.to_i64, "left border")
+  t.assert_eq_i64(buf.get_cell(15, 2).ch.to_i64, '|'.to_i64, "right border")
+
+  # Word-wrapped paragraph inside inner rect (14 cols wide)
+  n_lines = tui.draw_paragraph(buf, inner, "hello world from hl_tui\nsecond line", tui.style_default(), true)
+  t.assert_eq_i64(n_lines.to_i64, 3, "paragraph wrapped into 3 lines")
+  t.assert_eq_str(buf.line_text(1), "|hello world   |", "wrapped line 1")
+  t.assert_eq_str(buf.line_text(2), "|from hl_tui   |", "wrapped line 2")
+  t.assert_eq_str(buf.line_text(3), "|second line   |", "wrapped line 3")
+
+  # Rounded and Double borders smoke check
+  b2 = tui.Buffer.new(6, 3)
+  _ = tui.draw_box(b2, tui.rect_new(0, 0, 6, 3), "", tui.BorderStyle.rounded)
+  t.assert_eq_i64(b2.get_cell(0, 0).ch.to_i64, 0x256D, "rounded top-left")
+  t.assert_eq_i64(b2.get_cell(5, 2).ch.to_i64, 0x256F, "rounded bottom-right")
+
+  _ = tui.draw_box(b2, tui.rect_new(0, 0, 6, 3), "", tui.BorderStyle.double)
+  t.assert_eq_i64(b2.get_cell(0, 0).ch.to_i64, 0x2554, "double top-left")
+  t.assert_eq_i64(b2.get_cell(5, 2).ch.to_i64, 0x255D, "double bottom-right")
+end
+
+def test_widgets_list_table_progress_spinner() -> Void
+  buf = tui.Buffer.new(20, 6)
+  norm = tui.style_default()
+  sel = tui.style_default().with_bg(tui.color_blue()).with_bold(true)
+
+  items = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"]
+  tui.draw_list(buf, tui.rect_new(0, 0, 10, 3), items, 2, 1, norm, sel)
+  t.assert_eq_str(buf.line_text(0), "Beta                ", "list row 0 scrolled to Beta")
+  t.assert_eq_str(buf.line_text(1), "Gamma               ", "list row 1 is Gamma")
+  t.assert_eq_str(buf.line_text(2), "Delta               ", "list row 2 is Delta")
+  t.assert(buf.get_cell(0, 1).style == sel, "selected row has selected style")
+  t.assert(buf.get_cell(9, 1).style == sel, "selected row padded with selected style")
+  t.assert(buf.get_cell(0, 0).style == norm, "unselected row has normal style")
+
+  # Table
+  tbuf = tui.Buffer.new(20, 4)
+  hdr_st = tui.style_default().with_bold(true)
+  headers = ["Name", "Val"]
+  rows = [
+    ["cpu", "42%"],
+    ["mem", "1.2G"]
+  ]
+  tui.draw_table(tbuf, tui.rect_new(0, 0, 20, 4), headers, rows, [6, 6], 1, hdr_st, norm, sel)
+  t.assert_eq_str(tbuf.line_text(0), "Name   Val          ", "table header row")
+  t.assert_eq_str(tbuf.line_text(1), "cpu    42%          ", "table data row 0")
+  t.assert_eq_str(tbuf.line_text(2), "mem    1.2G         ", "table data row 1")
+  t.assert(tbuf.get_cell(0, 0).style == hdr_st, "header cell style")
+  t.assert(tbuf.get_cell(0, 2).style == sel, "selected table row style")
+
+  # Progress bar
+  pbuf = tui.Buffer.new(10, 1)
+  f_st = tui.style_default().with_fg(tui.color_green())
+  e_st = tui.style_default().with_fg(tui.color_bright_black())
+  tui.draw_progress_bar(pbuf, tui.rect_new(0, 0, 10, 1), 0.5, "50%", f_st, e_st)
+  t.assert_eq_i64(pbuf.get_cell(0, 0).ch.to_i64, 0x2588, "filled block at col 0")
+  t.assert_eq_i64(pbuf.get_cell(9, 0).ch.to_i64, 0x2591, "empty shade at col 9")
+  t.assert(pbuf.get_cell(3, 0).ch == '5'.to_u32, "centered label '5' at col 3")
+  t.assert(pbuf.get_cell(3, 0).style == f_st, "label char in filled half uses filled_style")
+  t.assert(pbuf.get_cell(5, 0).ch == '%'.to_u32, "centered label '%' at col 5")
+  t.assert(pbuf.get_cell(5, 0).style == e_st, "label char in empty half uses empty_style")
+
+  # Spinner cycling
+  t.assert_eq_str(tui.spinner_frame(0), "⠋", "braille spinner 0")
+  t.assert_eq_str(tui.spinner_frame(10), "⠋", "braille spinner wraps at 10")
+  t.assert_eq_str(tui.spinner_frame_ascii(0), "|", "ascii spinner 0")
+  t.assert_eq_str(tui.spinner_frame_ascii(3), "\\", "ascii spinner 3")
+  t.assert_eq_str(tui.spinner_frame_ascii(4), "|", "ascii spinner wraps at 4")
+end
+
+def test_text_input_state_and_rendering() -> Void
+  inp = tui.TextInputState.new("", "type...")
+  t.assert(inp.handle_key(tui.key_char('h'.to_u32)), "insert h")
+  t.assert(inp.handle_key(tui.key_char('i'.to_u32)), "insert i")
+  t.assert(inp.handle_key(tui.key_char('!'.to_u32)), "insert !")
+  t.assert_eq_str(inp.text, "hi!", "typed text")
+  t.assert_eq_i64(inp.cursor.to_i64, 3, "cursor at end")
+
+  t.assert(inp.handle_key(tui.key_code(tui.KeyCode.left)), "move left")
+  t.assert(inp.handle_key(tui.key_char('y'.to_u32)), "insert y before !")
+  t.assert_eq_str(inp.text, "hiy!", "inserted in middle")
+
+  t.assert(inp.handle_key(tui.key_code(tui.KeyCode.backspace)), "backspace removes y")
+  t.assert_eq_str(inp.text, "hi!", "after backspace")
+
+  t.assert(inp.handle_key(tui.key_code(tui.KeyCode.home)), "home moves to 0")
+  t.assert_eq_i64(inp.cursor.to_i64, 0, "cursor at 0")
+  t.assert(inp.handle_key(tui.key_code(tui.KeyCode.delete)), "delete removes h")
+  t.assert_eq_str(inp.text, "i!", "after delete")
+
+  t.assert(inp.handle_key(tui.key_code(tui.KeyCode.end_key)), "end moves to len")
+  t.assert(inp.handle_key(tui.key_ctrl('u'.to_u32)), "ctrl+u clears to cursor")
+  t.assert_eq_str(inp.text, "", "empty after ctrl+u")
+
+  # Placeholder when unfocused and empty
+  buf = tui.Buffer.new(8, 1)
+  st = tui.style_default()
+  cur_st = tui.style_default().with_reverse(true)
+  tui.draw_text_input(buf, tui.rect_new(0, 0, 8, 1), inp, st, cur_st, false)
+  t.assert_eq_str(buf.line_text(0), "type... ", "placeholder rendered when unfocused")
+
+  # Focused input with horizontal scroll
+  buf.clear()
+  inp.set_text("abcdefghij")
+  tui.draw_text_input(buf, tui.rect_new(0, 0, 5, 1), inp, st, cur_st, true)
+  t.assert_eq_str(buf.line_text(0), "ghij    ", "scrolled to show tail + cursor cell")
+  t.assert(buf.get_cell(4, 0).style == cur_st, "cursor cell highlighted")
+end
+
+def test_ansi_key_parser() -> Void
+  # Single keys
+  r_a = tui.parse_key_sequence("a".slice(0, 1))
+  t.assert(r_a.ok and r_a.event == tui.key_char('a'.to_u32) and r_a.consumed == 1, "ASCII 'a'")
+
+  # UTF-8 multi-byte char
+  euro = "€"
+  r_eu = tui.parse_key_sequence(euro.slice(0, euro.len))
+  t.assert(r_eu.ok and r_eu.event == tui.key_char(0x20AC) and r_eu.consumed == 3, "UTF-8 Euro sign")
+
+  # Ctrl+C (0x03)
+  ctrl_c_buf = io.ByteBuf.new()
+  ctrl_c_buf.write_byte(0x03)
+  r_cc = tui.parse_key_sequence(ctrl_c_buf.as_slice())
+  t.assert(r_cc.ok and r_cc.event == tui.key_ctrl('c'.to_u32), "Ctrl+C")
+
+  # Standalone Escape
+  esc_only = io.ByteBuf.new()
+  esc_only.write_byte(0x1B)
+  r_esc = tui.parse_key_sequence(esc_only.as_slice())
+  t.assert(r_esc.ok and r_esc.event == tui.key_code(tui.KeyCode.escape), "Escape")
+
+  # Combined stream: Up, Down, Ctrl+Right, Home, End, Delete, PageUp, PageDown, F1 (SS3), F5 (CSI), F12 (CSI), Enter, Backspace
+  stream = io.ByteBuf.new()
+  stream.write_str(make_esc("[A"))
+  stream.write_str(make_esc("[B"))
+  stream.write_str(make_esc("[1;5C"))
+  stream.write_str(make_esc("[H"))
+  stream.write_str(make_esc("[F"))
+  stream.write_str(make_esc("[3~"))
+  stream.write_str(make_esc("[5~"))
+  stream.write_str(make_esc("[6~"))
+  stream.write_str(make_esc("OP"))
+  stream.write_str(make_esc("[15~"))
+  stream.write_str(make_esc("[24~"))
+  stream.write_byte(0x0D)
+  stream.write_byte(0x7F)
+
+  keys = tui.parse_all_keys(stream.as_slice())
+  t.assert_eq_i64(keys.len.to_i64, 13, "parsed 13 key events from stream")
+  t.assert(keys[0] == tui.key_code(tui.KeyCode.up), "key 0: Up")
+  t.assert(keys[1] == tui.key_code(tui.KeyCode.down), "key 1: Down")
+  t.assert(keys[2] == tui.key_code(tui.KeyCode.right, true, false, false), "key 2: Ctrl+Right")
+  t.assert(keys[3] == tui.key_code(tui.KeyCode.home), "key 3: Home")
+  t.assert(keys[4] == tui.key_code(tui.KeyCode.end_key), "key 4: End")
+  t.assert(keys[5] == tui.key_code(tui.KeyCode.delete), "key 5: Delete")
+  t.assert(keys[6] == tui.key_code(tui.KeyCode.page_up), "key 6: PageUp")
+  t.assert(keys[7] == tui.key_code(tui.KeyCode.page_down), "key 7: PageDown")
+  t.assert(keys[8] == tui.key_code(tui.KeyCode.f1), "key 8: F1")
+  t.assert(keys[9] == tui.key_code(tui.KeyCode.f5), "key 9: F5")
+  t.assert(keys[10] == tui.key_code(tui.KeyCode.f12), "key 10: F12")
+  t.assert(keys[11] == tui.key_code(tui.KeyCode.enter), "key 11: Enter")
+  t.assert(keys[12] == tui.key_code(tui.KeyCode.backspace), "key 12: Backspace")
+end
+
+def test_virtual_terminal_and_posix_safety() -> Void
+  vt = tui.VirtualTerminal.new(12, 3)
+
+  # Frame 1: draw a box with text
+  inner = tui.draw_box(vt.buffer(), tui.rect_new(0, 0, 12, 3), "UI", tui.BorderStyle.ascii)
+  _ = vt.buffer().put_str(inner.x, inner.y, "count: 0", tui.style_default())
+  d1 = vt.flush()
+  t.assert(d1.len > 0, "frame 1 diff non-empty")
+  t.assert_eq_i64(vt.frames_rendered.to_i64, 1, "1 frame rendered")
+  t.assert_eq_str(vt.screen_text(), "+ UI ------+\n|count: 0  |\n+----------+", "frame 1 screen text")
+
+  # Frame 2: no changes -> empty diff
+  d2 = vt.flush()
+  t.assert_eq_str(d2, "", "unchanged frame 2 emits empty diff")
+  t.assert_eq_i64(vt.frames_rendered.to_i64, 2, "2 frames rendered")
+
+  # Frame 3: update single digit '0' -> '1'
+  vt.buffer().put_char(inner.x + 7, inner.y, '1'.to_u32, tui.style_default())
+  d3 = vt.flush()
+  t.assert_eq_str(d3, make_esc("[2;9H") + "1", "frame 3 emits only single changed cell")
+  t.assert_eq_i64(vt.frames_rendered.to_i64, 3, "3 frames rendered")
+  t.assert_eq_str(vt.screen_text(), "+ UI ------+\n|count: 1  |\n+----------+", "frame 3 screen text")
+
+  # Non-TTY POSIX safety: invalid fd never crashes and falls back to 80x24
+  sz = tui.get_terminal_size(-1)
+  t.assert_eq_i64(sz.width.to_i64, 80, "non-tty width fallback")
+  t.assert_eq_i64(sz.height.to_i64, 24, "non-tty height fallback")
+  term = tui.Terminal.new(-1, -1)
+  t.assert(!term.is_interactive(), "invalid fds not interactive")
+  t.assert(!term.enter_raw_mode(), "enter_raw_mode returns false safely on non-tty")
+  t.assert(term.read_key() == nil, "read_key returns nil safely on non-tty")
+end
+
+def test_cell_control_char_sanitization() -> Void
+  t.assert_eq_i64(tui.cell_from_char(0x00).ch.to_i64, 32, "NUL sanitized to space")
+  t.assert_eq_i64(tui.cell_from_char(0x1B).ch.to_i64, 32, "ESC sanitized to space")
+  t.assert_eq_i64(tui.cell_from_char(0x1F).ch.to_i64, 32, "C0 0x1F sanitized to space")
+  t.assert_eq_i64(tui.cell_from_char(0x7F).ch.to_i64, 32, "DEL sanitized to space")
+  t.assert_eq_i64(tui.cell_from_char(0x80).ch.to_i64, 32, "C1 0x80 sanitized to space")
+  t.assert_eq_i64(tui.cell_from_char(0x9B).ch.to_i64, 32, "C1 CSI 0x9B sanitized to space")
+  t.assert_eq_i64(tui.cell_from_char(0x9F).ch.to_i64, 32, "C1 0x9F sanitized to space")
+  t.assert_eq_i64(tui.cell_from_char(0xA0).ch.to_i64, 0xA0, "NBSP 0xA0 preserved")
+  t.assert_eq_i64(tui.cell_from_char('A'.to_u32).ch.to_i64, 'A'.to_i64, "ASCII preserved")
+
+  # Even if a Cell is constructed directly with raw ESC (0x1B) or C1 CSI (0x9B),
+  # render_diff / emit_codepoint must sanitize it to space and not inject raw escapes.
+  prev = tui.Buffer.new(4, 1)
+  curr = tui.Buffer.new(4, 1)
+  curr.set_cell(0, 0, tui.Cell { ch: 'X'.to_u32, style: tui.style_default() })
+  curr.set_cell(1, 0, tui.Cell { ch: 0x1B, style: tui.style_default() })
+  curr.set_cell(2, 0, tui.Cell { ch: 0x9B, style: tui.style_default() })
+  curr.set_cell(3, 0, tui.Cell { ch: 'Y'.to_u32, style: tui.style_default() })
+  diff = tui.render_diff(prev, curr)
+  expected = make_esc("[1;1H") + "X  Y"
+  t.assert_eq_str(diff, expected, "emit_codepoint sanitizes C0/C1 controls to space")
+end
+
+def test_terminal_buffered_read_key_and_csi_overflow_cap() -> Void
+  term = tui.Terminal.new(-1, -1)
+  in_buf = io.ByteBuf.new()
+  in_buf.write_byte('a')
+  in_buf.write_byte('b')
+  in_buf.write_str(make_esc("[A"))
+  in_buf.write_byte('c')
+  term.push_input_bytes(in_buf.as_slice())
+
+  k0 = term.read_key()
+  k1 = term.read_key()
+  k2 = term.read_key()
+  k3 = term.read_key()
+  k4 = term.read_key()
+  t.assert(k0 != nil and k0 == tui.key_char('a'.to_u32), "buffered read_key 0 = 'a'")
+  t.assert(k1 != nil and k1 == tui.key_char('b'.to_u32), "buffered read_key 1 = 'b'")
+  t.assert(k2 != nil and k2 == tui.key_code(tui.KeyCode.up), "buffered read_key 2 = Up")
+  t.assert(k3 != nil and k3 == tui.key_char('c'.to_u32), "buffered read_key 3 = 'c'")
+  t.assert(k4 == nil, "buffered read_key drains completely to nil")
+
+  # Huge CSI parameters must saturate at 65535 without I32 overflow wrapping to a valid key code
+  huge_tilde = make_esc("[4294967299~") # 2^32 + 3 would wrap to 3 (Delete) if not capped
+  r_tilde = tui.parse_key_sequence(huge_tilde.slice(0, huge_tilde.len))
+  t.assert(!r_tilde.ok, "capped huge CSI ~ param does not wrap to Delete")
+  t.assert_eq_i64(r_tilde.consumed.to_i64, huge_tilde.len.to_i64, "huge CSI ~ sequence fully consumed")
+
+  huge_up = make_esc("[999999999999;999999999999A")
+  r_up = tui.parse_key_sequence(huge_up.slice(0, huge_up.len))
+  t.assert(r_up.ok and r_up.event.code == tui.KeyCode.up, "huge CSI Up parsed safely without overflow")
+end
+
+def test_progress_bar_nan_guard() -> Void
+  pbuf = tui.Buffer.new(10, 1)
+  f_st = tui.style_default().with_fg(tui.color_green())
+  e_st = tui.style_default().with_fg(tui.color_bright_black())
+  zero = 0.0
+  nan_val = zero / zero
+  tui.draw_progress_bar(pbuf, tui.rect_new(0, 0, 10, 1), nan_val, "", f_st, e_st)
+  x: I32 = 0
+  while x < 10
+    t.assert_eq_i64(pbuf.get_cell(x, 0).ch.to_i64, 0x2591, "NaN progress bar renders empty cell")
+    x += 1
+  end
+end

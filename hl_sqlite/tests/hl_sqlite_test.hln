@@ -411,3 +411,476 @@ def test_sqlite_file_wal_and_readonly() -> Void
     t.fail("open_readonly err: #{e}")
   end
 end
+
+@[nogc]
+def sql_fn_double_i64(ctx: sqlite.SqlContext, args: sqlite.SqlArgs) -> Void
+  v = args.get(0)
+  if v == nil or v.is_null()
+    ctx.result_null()
+    return
+  end
+  ctx.result_i64(v.as_i64() * 2)
+end
+
+@[nogc]
+def sql_fn_hypot(ctx: sqlite.SqlContext, args: sqlite.SqlArgs) -> Void
+  a = args.get(0)
+  b = args.get(1)
+  if a == nil or b == nil or a.is_null() or b.is_null()
+    ctx.result_null()
+    return
+  end
+  av = a.as_f64()
+  bv = b.as_f64()
+  ctx.result_f64((av * av + bv * bv).sqrt())
+end
+
+@[nogc]
+def sql_fn_upper_ascii(ctx: sqlite.SqlContext, args: sqlite.SqlArgs) -> Void
+  v = args.get(0)
+  if v == nil or v.is_null()
+    ctx.result_null()
+    return
+  end
+  p = v.as_text_ptr()
+  n = v.bytes_len()
+  if p == nil or n <= 0
+    ctx.result_cstr("")
+    return
+  end
+  buf = StaticArray[U8, 64].zero()
+  limit = n
+  if limit > 64
+    limit = 64
+  end
+  i: I32 = 0
+  while i < limit
+    ch = p[i.to_usize]
+    if ch >= 97 and ch <= 122
+      ch = ch - 32
+    end
+    buf[i.to_usize] = ch
+    i += 1
+  end
+  ctx.result_text_bytes(&buf[0], limit)
+end
+
+@[nogc]
+def sql_fn_checked_div(ctx: sqlite.SqlContext, args: sqlite.SqlArgs) -> Void
+  a = args.get(0)
+  b = args.get(1)
+  if a == nil or b == nil or a.is_null() or b.is_null()
+    ctx.result_null()
+    return
+  end
+  denom = b.as_i64()
+  if denom == 0
+    ctx.result_error_cstr("division by zero")
+    return
+  end
+  ctx.result_i64(a.as_i64() / denom)
+end
+
+def test_sqlite_migrations_apply_idempotent_and_rollback() -> Void
+  match sqlite.open_memory()
+  when .ok(db)
+    defer db.close()
+
+    match db.user_version()
+    when .ok(v0)
+      t.assert_eq(v0, 0, "initial user_version == 0")
+    when .err(e)
+      t.fail("user_version err: #{e}")
+    end
+
+    t.assert(result.is_ok(db.set_user_version(7)), "set_user_version(7)")
+    match db.user_version()
+    when .ok(v7)
+      t.assert_eq(v7, 7, "user_version == 7")
+    when .err(e)
+      t.fail("user_version 7 err: #{e}")
+    end
+    t.assert(result.is_ok(db.set_user_version(0)), "reset user_version(0)")
+
+    # Unsorted migrations should be applied in ascending version order
+    m2 = sqlite.Migration {
+      version: 2,
+      name: "add_posts",
+      sql: "CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT);"
+    }
+    m1 = sqlite.Migration {
+      version: 1,
+      name: "add_users",
+      sql: "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO users (id, name) VALUES (1, 'alice');"
+    }
+    batch1: Array[sqlite.Migration] = [m2, m1]
+    match db.migrate(batch1)
+    when .ok(ver)
+      t.assert_eq(ver, 2, "migrate returned final version 2")
+    when .err(e)
+      t.fail("migrate batch1 err: #{e}")
+    end
+
+    match db.user_version()
+    when .ok(uv)
+      t.assert_eq(uv, 2, "user_version updated to 2")
+    when .err(e)
+      t.fail("user_version after batch1 err: #{e}")
+    end
+
+    match db.table_exists("users")
+    when .ok(ex)
+      t.assert(ex, "users table exists after v1")
+    when .err(e)
+      t.fail("table_exists users err: #{e}")
+    end
+    match db.table_exists("posts")
+    when .ok(ex)
+      t.assert(ex, "posts table exists after v2")
+    when .err(e)
+      t.fail("table_exists posts err: #{e}")
+    end
+
+    # Idempotent re-run skips already applied migrations
+    match db.migrate(batch1)
+    when .ok(ver2)
+      t.assert_eq(ver2, 2, "idempotent migrate still returns 2")
+    when .err(e)
+      t.fail("idempotent migrate err: #{e}")
+    end
+
+    # Incremental migration v3 + failing migration v4 (must rollback v4 completely)
+    m3 = sqlite.Migration {
+      version: 3,
+      name: "seed_post",
+      sql: "INSERT INTO posts (id, user_id, title) VALUES (1, 1, 'hello');"
+    }
+    m4_bad = sqlite.Migration {
+      version: 4,
+      name: "broken_step",
+      sql: "CREATE TABLE should_not_exist (x INTEGER); THIS IS NOT VALID SQL;"
+    }
+    batch2: Array[sqlite.Migration] = [m1, m2, m3, m4_bad]
+    res_bad = db.migrate(batch2)
+    t.assert(result.is_err(res_bad), "failing migration v4 returns Result.err")
+
+    # v3 committed, v4 rolled back -> user_version == 3, should_not_exist absent
+    match db.user_version()
+    when .ok(uv3)
+      t.assert_eq(uv3, 3, "user_version remained at 3 after v4 rollback")
+    when .err(e)
+      t.fail("user_version after rollback err: #{e}")
+    end
+    match db.table_exists("should_not_exist")
+    when .ok(ex)
+      t.assert(!ex, "failed migration DDL was rolled back")
+    when .err(e)
+      t.fail("table_exists should_not_exist err: #{e}")
+    end
+
+    # Validation: duplicate version and non-positive version rejected
+    bad_zero: Array[sqlite.Migration] = [sqlite.Migration { version: 0, name: "zero", sql: "SELECT 1;" }]
+    t.assert(result.is_err(db.migrate(bad_zero)), "version 0 rejected")
+    bad_dup: Array[sqlite.Migration] = [
+      sqlite.Migration { version: 5, name: "a", sql: "SELECT 1;" },
+      sqlite.Migration { version: 5, name: "b", sql: "SELECT 1;" }
+    ]
+    t.assert(result.is_err(db.migrate(bad_dup)), "duplicate version rejected")
+  when .err(e)
+    t.fail("open_memory err: #{e}")
+  end
+end
+
+def test_sqlite_stmt_cache_reuse_reset_eviction_and_close() -> Void
+  match sqlite.open_memory()
+  when .ok(db)
+    defer db.close()
+    t.assert(result.is_ok(db.exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);")), "create kv")
+
+    cache = db.stmt_cache(2)
+    defer cache.close()
+    t.assert_eq(cache.capacity().to_i64, 2, "cache capacity == 2")
+    t.assert_eq(cache.len().to_i64, 0, "cache initially empty")
+
+    sql_ins = "INSERT INTO kv (k, v) VALUES (?1, ?2);"
+    sql_sel = "SELECT v FROM kv WHERE k = ?1;"
+    sql_cnt = "SELECT COUNT(*) FROM kv;"
+
+    # First prepare + insert
+    match cache.prepare_cached(sql_ins)
+    when .ok(st1)
+      t.assert_eq(cache.len().to_i64, 1, "cache len == 1")
+      t.assert(cache.contains(sql_ins), "cache contains sql_ins")
+      t.assert(result.is_ok(st1.bind_text(1, "k1")), "bind k1")
+      t.assert(result.is_ok(st1.bind_text(2, "v1")), "bind v1")
+      t.assert(result.is_ok(st1.step()), "insert k1")
+    when .err(e)
+      t.fail("prepare_cached sql_ins err: #{e}")
+    end
+
+    # Reuse sql_ins: clear_bindings must clear ?2 so omitting bind 2 inserts NULL
+    match cache.prepare_cached(sql_ins)
+    when .ok(st1_reused)
+      t.assert_eq(cache.len().to_i64, 1, "cache len still 1 on reuse")
+      t.assert(result.is_ok(st1_reused.bind_text(1, "k2")), "bind k2")
+      t.assert(result.is_ok(st1_reused.step()), "insert k2 with cleared ?2")
+    when .err(e)
+      t.fail("prepare_cached reuse err: #{e}")
+    end
+
+    # Trigger constraint error on cached stmt, then verify reuse still succeeds
+    match cache.prepare_cached(sql_ins)
+    when .ok(st_dup)
+      _ = st_dup.bind_text(1, "k1")
+      _ = st_dup.bind_text(2, "dup")
+      t.assert(result.is_err(st_dup.step()), "duplicate key fails")
+    when .err(e)
+      t.fail("prepare_cached dup err: #{e}")
+    end
+    match cache.prepare_cached(sql_ins)
+    when .ok(st_recover)
+      _ = st_recover.bind_text(1, "k3")
+      _ = st_recover.bind_text(2, "v3")
+      t.assert(result.is_ok(st_recover.step()), "cached stmt recovers after prior step error")
+    when .err(e)
+      t.fail("prepare_cached recover err: #{e}")
+    end
+
+    # Verify k2 has NULL value (proving clear_bindings ran)
+    st_sel_ref: sqlite.SqliteStmt? = nil
+    match cache.prepare_cached(sql_sel)
+    when .ok(st2)
+      st_sel_ref = st2
+      t.assert_eq(cache.len().to_i64, 2, "cache len == 2")
+      _ = st2.bind_text(1, "k2")
+      _ = st2.step()
+      t.assert(st2.col_is_null(0), "k2 value is NULL after cache clear_bindings")
+    when .err(e)
+      t.fail("prepare_cached sql_sel err: #{e}")
+    end
+
+    # Touch sql_ins so sql_sel becomes LRU, then insert sql_cnt -> sql_sel evicted & finalized
+    _ = cache.prepare_cached(sql_ins)
+    match cache.prepare_cached(sql_cnt)
+    when .ok(st3)
+      t.assert_eq(cache.len().to_i64, 2, "cache len stays capped at 2")
+      t.assert(!cache.contains(sql_sel), "LRU sql_sel evicted")
+      t.assert(cache.contains(sql_ins), "MRU sql_ins kept")
+      t.assert(cache.contains(sql_cnt), "new sql_cnt cached")
+      if st_sel_ref != nil
+        t.assert(!st_sel_ref.is_valid(), "evicted stmt was finalized")
+      end
+      _ = st3.step()
+      t.assert_eq(st3.col_i64(0), 3, "count == 3")
+    when .err(e)
+      t.fail("prepare_cached sql_cnt err: #{e}")
+    end
+
+    # Explicit evict + clear + close
+    t.assert(cache.evict(sql_ins), "evict sql_ins returns true")
+    t.assert(!cache.evict(sql_ins), "second evict returns false")
+    t.assert_eq(cache.len().to_i64, 1, "cache len == 1 after evict")
+
+    cache.clear()
+    t.assert_eq(cache.len().to_i64, 0, "cache len == 0 after clear")
+    t.assert(result.is_ok(cache.prepare_cached(sql_cnt)), "cache still usable after clear")
+
+    cache.close()
+    t.assert(cache.is_closed(), "cache.is_closed() == true")
+    t.assert_eq(cache.len().to_i64, 0, "cache len == 0 after close")
+    t.assert(result.is_err(cache.prepare_cached(sql_cnt)), "prepare_cached on closed cache returns err")
+  when .err(e)
+    t.fail("open_memory err: #{e}")
+  end
+end
+
+def test_sqlite_custom_scalar_functions() -> Void
+  match sqlite.open_memory()
+  when .ok(db)
+    defer db.close()
+
+    t.assert(result.is_ok(db.register_scalar_fn("double_val", 1, &sql_fn_double_i64, true)), "register double_val")
+    t.assert(result.is_ok(db.register_scalar_fn("hypot2", 2, &sql_fn_hypot, true)), "register hypot2")
+    t.assert(result.is_ok(db.register_scalar_fn("upper_ascii", 1, &sql_fn_upper_ascii, true)), "register upper_ascii")
+    t.assert(result.is_ok(db.register_scalar_fn("checked_div", 2, &sql_fn_checked_div)), "register checked_div")
+
+    match db.query_i64("SELECT double_val(21);")
+    when .ok(v)
+      t.assert(v != nil and v == 42, "double_val(21) == 42")
+    when .err(e)
+      t.fail("double_val(21) err: #{e}")
+    end
+
+    match db.query_i64("SELECT double_val(NULL);")
+    when .ok(v)
+      t.assert(v == nil, "double_val(NULL) == NULL")
+    when .err(e)
+      t.fail("double_val(NULL) err: #{e}")
+    end
+
+    match db.prepare("SELECT hypot2(3.0, 4.0);")
+    when .ok(st)
+      defer st.finalize()
+      t.assert(result.is_ok(st.step()), "step hypot2")
+      t.assert((st.col_f64(0) - 5.0).fabs() < 0.0001, "hypot2(3, 4) == 5.0")
+    when .err(e)
+      t.fail("hypot2 prepare err: #{e}")
+    end
+
+    match db.query_str("SELECT upper_ascii('hello_h!');")
+    when .ok(s)
+      t.assert(s != nil and s == "HELLO_H!", "upper_ascii('hello_h!') == 'HELLO_H!'")
+    when .err(e)
+      t.fail("upper_ascii err: #{e}")
+    end
+
+    match db.query_i64("SELECT checked_div(20, 4);")
+    when .ok(v)
+      t.assert(v != nil and v == 5, "checked_div(20, 4) == 5")
+    when .err(e)
+      t.fail("checked_div ok err: #{e}")
+    end
+
+    div_err = db.query_i64("SELECT checked_div(20, 0);")
+    t.assert(result.is_err(div_err), "checked_div(20, 0) propagates SQL error")
+
+    # Unregister removes the custom function
+    t.assert(result.is_ok(db.unregister_fn("double_val", 1)), "unregister double_val")
+    t.assert(result.is_err(db.query_i64("SELECT double_val(5);")), "unregistered function fails")
+  when .err(e)
+    t.fail("open_memory err: #{e}")
+  end
+end
+
+def test_sqlite_table_exists_exec_params_and_query_rows() -> Void
+  match sqlite.open_memory()
+  when .ok(db)
+    defer db.close()
+
+    match db.table_exists("widgets")
+    when .ok(ex)
+      t.assert(!ex, "widgets does not exist yet")
+    when .err(e)
+      t.fail("table_exists before err: #{e}")
+    end
+    match db.table_exists("")
+    when .ok(ex)
+      t.assert(!ex, "empty table name returns false")
+    when .err(e)
+      t.fail("table_exists empty err: #{e}")
+    end
+
+    t.assert(result.is_ok(db.exec("CREATE TABLE widgets (id INTEGER PRIMARY KEY, name TEXT, price REAL, data BLOB, note TEXT);")), "create widgets")
+    match db.table_exists("widgets")
+    when .ok(ex)
+      t.assert(ex, "widgets exists after CREATE TABLE")
+    when .err(e)
+      t.fail("table_exists after err: #{e}")
+    end
+
+    blob: Array[U8] = [0xDE, 0xAD, 0xBE, 0xEF]
+    p1: Array[sqlite.SqlVal] = [
+      sqlite.SqlVal.int_val(1),
+      sqlite.SqlVal.text_val("gear"),
+      sqlite.SqlVal.float_val(12.5),
+      sqlite.SqlVal.blob_val(blob),
+      sqlite.SqlVal.null_val
+    ]
+    match db.exec_params("INSERT INTO widgets (id, name, price, data, note) VALUES (?1, ?2, ?3, ?4, ?5);", p1)
+    when .ok(ch)
+      t.assert_eq(ch.to_i64, 1, "exec_params inserted 1 row")
+    when .err(e)
+      t.fail("exec_params err: #{e}")
+    end
+
+    qp: Array[sqlite.SqlVal] = [sqlite.SqlVal.int_val(1)]
+    match db.query_rows("SELECT id, name, price, data, note FROM widgets WHERE id = ?1;", qp)
+    when .ok(rows)
+      t.assert_eq(rows.len.to_i64, 1, "query_rows returned 1 row")
+      row = rows[0]
+      t.assert_eq(row.len.to_i64, 5, "row has 5 columns")
+      match row[0]
+      when .int_val(id)
+        t.assert_eq(id, 1, "col 0 int_val == 1")
+      else
+        t.fail("col 0 expected int_val")
+      end
+      match row[1]
+      when .text_val(nm)
+        t.assert_eq_str(nm, "gear", "col 1 text_val == gear")
+      else
+        t.fail("col 1 expected text_val")
+      end
+      match row[2]
+      when .float_val(pr)
+        t.assert((pr - 12.5).fabs() < 0.0001, "col 2 float_val == 12.5")
+      else
+        t.fail("col 2 expected float_val")
+      end
+      match row[3]
+      when .blob_val(b)
+        t.assert_eq(b.len.to_i64, 4, "col 3 blob len == 4")
+        t.assert_eq(b[0].to_i64, 0xDE, "col 3 blob[0] == 0xDE")
+        t.assert_eq(b[3].to_i64, 0xEF, "col 3 blob[3] == 0xEF")
+      else
+        t.fail("col 3 expected blob_val")
+      end
+      match row[4]
+      when .null_val
+        t.assert(true, "col 4 is null_val")
+      else
+        t.fail("col 4 expected null_val")
+      end
+    when .err(e)
+      t.fail("query_rows err: #{e}")
+    end
+  when .err(e)
+    t.fail("open_memory err: #{e}")
+  end
+end
+
+def test_sqlite_journal_mode_user_version_bounds_and_commit_rollback() -> Void
+  match sqlite.open_memory()
+  when .ok(db)
+    defer db.close()
+
+    # journal_mode allowlist (case-insensitive valid vs invalid/injection rejected)
+    t.assert(result.is_ok(db.journal_mode("memory")), "journal_mode('memory') accepted")
+    t.assert(result.is_err(db.journal_mode("WAL; DROP TABLE x")), "journal_mode injection rejected")
+    t.assert(result.is_err(db.journal_mode("INVALID")), "invalid journal_mode rejected")
+    t.assert(result.is_err(db.journal_mode("")), "empty journal_mode rejected")
+
+    # set_user_version and Migration.version signed 32-bit bounds
+    t.assert(result.is_ok(db.set_user_version(2147483647)), "set_user_version max i32 ok")
+    t.assert(result.is_ok(db.set_user_version(-2147483648)), "set_user_version min i32 ok")
+    t.assert(result.is_ok(db.set_user_version(0)), "set_user_version 0 ok")
+    t.assert(result.is_err(db.set_user_version(2147483648)), "set_user_version > i32 max rejected")
+    t.assert(result.is_err(db.set_user_version(-2147483649)), "set_user_version < i32 min rejected")
+
+    bad_big_mig: Array[sqlite.Migration] = [
+      sqlite.Migration { version: 2147483648, name: "too_large", sql: "SELECT 1;" }
+    ]
+    t.assert(result.is_err(db.migrate(bad_big_mig)), "migration version > i32 max rejected")
+
+    # Commit failure (deferred FK violation) rolls back transaction cleanly instead of leaking open tx
+    t.assert(result.is_ok(db.enable_foreign_keys(true)), "enable foreign_keys for deferred test")
+    t.assert(result.is_ok(db.exec("CREATE TABLE dp (id INTEGER PRIMARY KEY);")), "create dp")
+    t.assert(result.is_ok(db.exec("CREATE TABLE dc (pid INTEGER REFERENCES dp(id) DEFERRABLE INITIALLY DEFERRED);")), "create dc")
+
+    r1 = db.transaction(fn(d: sqlite.SqliteDb) -> Result[Bool, String] do
+      _ = d.exec("INSERT INTO dc (pid) VALUES (999);")?
+      Result[Bool, String].ok(true)
+    end)
+    t.assert(result.is_err(r1), "db.transaction fails on deferred FK commit error")
+    t.assert(db.autocommit(), "db.transaction rolls back on commit error (autocommit restored)")
+
+    r2 = sqlite.with_transaction[I64](db, fn(d: sqlite.SqliteDb) -> Result[I64, String] do
+      _ = d.exec("INSERT INTO dc (pid) VALUES (888);")?
+      Result[I64, String].ok(1)
+    end)
+    t.assert(result.is_err(r2), "with_transaction fails on deferred FK commit error")
+    t.assert(db.autocommit(), "with_transaction rolls back on commit error (autocommit restored)")
+  when .err(e)
+    t.fail("open_memory err: #{e}")
+  end
+end

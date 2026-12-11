@@ -1,0 +1,593 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Unit and TCP loopback integration tests for hl_web.
+
+import "std/test" as t
+import "std/result" as result
+import "std/str" as str
+import "std/fs" as fs
+import "std/path" as path
+import "std/net" as net
+import "std/http" as http
+import "std/thread" as thread
+import "lib" as web
+
+def test_routing_params_wildcards_groups_and_405() -> Void
+  app = web.App.new()
+
+  app.get("/", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("root")
+  end)
+
+  app.get("/users/:id/posts/:post_id", fn(ctx: web.Context) -> web.WebResponse do
+    uid = ctx.param("id") ?? ""
+    pid = ctx.param("post_id") ?? ""
+    web.text("user=#{uid},post=#{pid}")
+  end)
+
+  app.post("/users/:id/posts/:post_id", fn(ctx: web.Context) -> web.WebResponse do
+    uid = ctx.param("id") ?? ""
+    web.json("{\"created_for\":\"#{uid}\"}", 201)
+  end)
+
+  app.put("/items/:id", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("put:" + (ctx.param("id") ?? ""))
+  end)
+
+  app.patch("/items/:id", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("patch:" + (ctx.param("id") ?? ""))
+  end)
+
+  app.delete("/items/:id", fn(ctx: web.Context) -> web.WebResponse do
+    web.status_only(204)
+  end)
+
+  app.get("/files/*filepath", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("file:" + (ctx.param("filepath") ?? ""))
+  end)
+
+  app.group("/api/v1", fn(g: web.RouteGroup) -> Void do
+    g.get("/health", fn(ctx: web.Context) -> web.WebResponse do
+      web.json("{\"ok\":true}")
+    end)
+    g.group("/admin", fn(ag: web.RouteGroup) -> Void do
+      ag.post("/sync", fn(ctx: web.Context) -> web.WebResponse do
+        web.text("synced")
+      end)
+    end)
+  end)
+
+  # Root
+  r_root = app.handle_request(web.make_request("GET", "/"))
+  t.assert_eq(r_root.status.to_i64, 200, "GET / status")
+  t.assert_eq_str(r_root.body, "root", "GET / body")
+
+  # Multi-param + percent decoding
+  r_param = app.handle_request(web.make_request("GET", "/users/alice%20smith/posts/42"))
+  t.assert_eq(r_param.status.to_i64, 200, "GET param status")
+  t.assert_eq_str(r_param.body, "user=alice smith,post=42", "GET param body")
+
+  # POST same pattern
+  r_post = app.handle_request(web.make_request("POST", "/users/bob/posts/9"))
+  t.assert_eq(r_post.status.to_i64, 201, "POST param status")
+  t.assert_eq_str(r_post.body, "{\"created_for\":\"bob\"}", "POST param body")
+
+  # PUT / PATCH / DELETE
+  r_put = app.handle_request(web.make_request("PUT", "/items/7"))
+  t.assert_eq_str(r_put.body, "put:7", "PUT body")
+  r_patch = app.handle_request(web.make_request("PATCH", "/items/7"))
+  t.assert_eq_str(r_patch.body, "patch:7", "PATCH body")
+  r_del = app.handle_request(web.make_request("DELETE", "/items/7"))
+  t.assert_eq(r_del.status.to_i64, 204, "DELETE status")
+
+  # Wildcard suffix
+  r_wild = app.handle_request(web.make_request("GET", "/files/a/b/c.txt"))
+  t.assert_eq(r_wild.status.to_i64, 200, "wildcard status")
+  t.assert_eq_str(r_wild.body, "file:a/b/c.txt", "wildcard captures nested path")
+
+  r_wild_empty = app.handle_request(web.make_request("GET", "/files/"))
+  t.assert_eq(r_wild_empty.status.to_i64, 200, "wildcard empty status")
+  t.assert_eq_str(r_wild_empty.body, "file:", "wildcard empty path")
+
+  # Route groups & nested groups
+  r_grp = app.handle_request(web.make_request("GET", "/api/v1/health"))
+  t.assert_eq(r_grp.status.to_i64, 200, "group GET status")
+  t.assert_eq_str(r_grp.body, "{\"ok\":true}", "group GET body")
+
+  r_nested = app.handle_request(web.make_request("POST", "/api/v1/admin/sync"))
+  t.assert_eq(r_nested.status.to_i64, 200, "nested group POST status")
+  t.assert_eq_str(r_nested.body, "synced", "nested group POST body")
+
+  # 404 Not Found
+  r_404 = app.handle_request(web.make_request("GET", "/does/not/exist"))
+  t.assert_eq(r_404.status.to_i64, 404, "unknown route returns 404")
+
+  # 405 Method Not Allowed + Allow header
+  r_405 = app.handle_request(web.make_request("DELETE", "/users/1/posts/2"))
+  t.assert_eq(r_405.status.to_i64, 405, "wrong method returns 405")
+  allow = r_405.header("Allow") ?? ""
+  t.assert_eq_str(allow, "GET, POST", "Allow header lists matching methods")
+end
+
+def test_response_builders_and_cookies() -> Void
+  r_html = web.html("<h1>Hi</h1>")
+  t.assert_eq(r_html.status.to_i64, 200, "html status")
+  t.assert_eq_str(r_html.header("Content-Type") ?? "", "text/html; charset=utf-8", "html content-type")
+
+  raw_b: Array[U8] = [0x89, 0x50, 0x4E, 0x47]
+  r_bytes = web.bytes("image/png", raw_b.as_slice)
+  t.assert_eq(r_bytes.body.len.to_i64, 4, "bytes len")
+  t.assert_eq_str(r_bytes.header("Content-Type") ?? "", "image/png", "bytes content-type")
+
+  r_redir = web.redirect("/login", 303)
+  t.assert_eq(r_redir.status.to_i64, 303, "redirect status")
+  t.assert_eq_str(r_redir.header("Location") ?? "", "/login", "redirect location")
+
+  r_ck = web.text("ok")
+  _ = r_ck.set_cookie("sid", "abc123", "/", true, true, "Strict", 3600)
+  _ = r_ck.set_cookie("theme", "dark", "/", false, false, "Lax", -1)
+  cookies = r_ck.headers_all("Set-Cookie")
+  t.assert_eq(cookies.len.to_i64, 2, "two Set-Cookie headers preserved")
+  t.assert(str.contains(cookies[0], "sid=abc123") and str.contains(cookies[0], "HttpOnly") and str.contains(cookies[0], "Secure") and str.contains(cookies[0], "Max-Age=3600"), "first cookie attributes")
+  t.assert(str.contains(cookies[1], "theme=dark") and !str.contains(cookies[1], "HttpOnly"), "second cookie attributes")
+
+  wire = web.format_web_response(r_ck, false)
+  t.assert(str.contains(wire, "Set-Cookie: sid=abc123") and str.contains(wire, "Set-Cookie: theme=dark"), "wire format preserves multiple Set-Cookie headers")
+end
+
+def test_query_and_form_parsing() -> Void
+  req = web.make_request("POST", "/search?q=hello+world&tag=c%2B%2B&empty&path=%2Fa%2Fb", "user=jane+doe&note=100%25+ok", "application/x-www-form-urlencoded")
+  t.assert_eq_str(req.query("q") ?? "", "hello world", "query + decoding")
+  t.assert_eq_str(req.query("tag") ?? "", "c++", "query %2B decoding")
+  t.assert_eq_str(req.query("empty") ?? "missing", "", "query valueless flag")
+  t.assert_eq_str(req.query("path") ?? "", "/a/b", "query %2F decoding")
+
+  form = req.form_params()
+  t.assert_eq_str(form.get("user") ?? "", "jane doe", "form + decoding")
+  t.assert_eq_str(form.get("note") ?? "", "100% ok", "form %25 decoding")
+end
+
+def test_multipart_parsing() -> Void
+  ctype = "multipart/form-data; boundary=\"----WebBoundary99\""
+  body = "------WebBoundary99\r\n"
+  body = body + "Content-Disposition: form-data; name=\"title\"\r\n\r\n"
+  body = body + "Hello World\r\n"
+  body = body + "------WebBoundary99\r\n"
+  body = body + "Content-Disposition: form-data; name=\"upload\"; filename=\"notes.txt\"\r\n"
+  body = body + "Content-Type: text/plain\r\n\r\n"
+  body = body + "line1\r\nline2\r\n"
+  body = body + "------WebBoundary99--\r\n"
+
+  res = web.parse_multipart(ctype, body)
+  t.assert(result.is_ok(res), "parse_multipart succeeds")
+  match res
+  when .ok(parts)
+    t.assert_eq(parts.len.to_i64, 2, "multipart part count")
+    t.assert_eq_str(parts[0].name, "title", "part 0 name")
+    t.assert_eq_str(parts[0].filename, "", "part 0 empty filename")
+    t.assert_eq_str(parts[0].data, "Hello World", "part 0 data")
+    t.assert_eq_str(parts[1].name, "upload", "part 1 name")
+    t.assert_eq_str(parts[1].filename, "notes.txt", "part 1 filename")
+    t.assert_eq_str(parts[1].content_type, "text/plain", "part 1 content-type")
+    t.assert_eq_str(parts[1].data, "line1\r\nline2", "part 1 multiline data")
+  when .err(e)
+    t.fail("parse_multipart error: #{e}")
+  end
+
+  bad = web.parse_multipart("application/json", "{}")
+  t.assert(result.is_err(bad), "non-multipart content-type rejected")
+end
+
+def test_middleware_order_short_circuit_and_builtins() -> Void
+  app = web.App.new()
+  trace = Array[String].new()
+  logs = Array[String].new()
+
+  app.use(web.logger_middleware(fn(line: String) -> Void do
+    logs.push(line)
+  end))
+
+  app.use(web.cors_middleware())
+  app.use(web.security_headers_middleware())
+
+  app.use(fn(ctx: web.Context, call_next: web.Next) -> web.WebResponse do
+    trace.push("mw1:before")
+    ctx.set_local("trace_id", "req-42")
+    resp = call_next(ctx)
+    trace.push("mw1:after")
+    resp.set_header("X-MW1", "yes")
+  end)
+
+  app.use(fn(ctx: web.Context, call_next: web.Next) -> web.WebResponse do
+    trace.push("mw2:before")
+    if ctx.path() == "/secret" and (ctx.header("Authorization") ?? "") != "Bearer ok"
+      trace.push("mw2:blocked")
+      return web.text("unauthorized", 401)
+    end
+    resp = call_next(ctx)
+    trace.push("mw2:after")
+    resp.set_header("X-MW2", "yes")
+  end)
+
+  app.get("/ping", fn(ctx: web.Context) -> web.WebResponse do
+    trace.push("handler")
+    tid = ctx.get_local("trace_id") ?? ""
+    web.text("pong:" + tid)
+  end)
+
+  app.get("/secret", fn(ctx: web.Context) -> web.WebResponse do
+    trace.push("secret_handler")
+    web.text("top-secret")
+  end)
+
+  # Normal request through full chain
+  r1 = app.handle_request(web.make_request("GET", "/ping"))
+  t.assert_eq(r1.status.to_i64, 200, "GET /ping status")
+  t.assert_eq_str(r1.body, "pong:req-42", "handler sees local from mw1")
+  t.assert_eq_str(r1.header("X-MW1") ?? "", "yes", "mw1 modified response")
+  t.assert_eq_str(r1.header("X-MW2") ?? "", "yes", "mw2 modified response")
+  t.assert_eq_str(r1.header("Access-Control-Allow-Origin") ?? "", "*", "CORS header added")
+  t.assert_eq_str(r1.header("X-Content-Type-Options") ?? "", "nosniff", "security header added")
+  t.assert_eq_str(r1.header("X-Frame-Options") ?? "", "DENY", "frame options header added")
+  t.assert_eq_str(str.join(trace, ","), "mw1:before,mw2:before,handler,mw2:after,mw1:after", "middleware execution order")
+  t.assert_eq(logs.len.to_i64, 1, "logger captured 1 line")
+  t.assert_eq_str(logs[0], "GET /ping -> 200", "logger line format")
+
+  # Short-circuiting middleware
+  start_len = trace.len
+  r2 = app.handle_request(web.make_request("GET", "/secret"))
+  t.assert_eq(r2.status.to_i64, 401, "short-circuited request returns 401")
+  trace2 = Array[String].new()
+  ti = start_len
+  while ti < trace.len
+    trace2.push(trace[ti])
+    ti += 1
+  end
+  t.assert_eq_str(str.join(trace2, ","), "mw1:before,mw2:before,mw2:blocked,mw1:after", "short-circuit skips handler and mw2:after")
+
+  # CORS preflight OPTIONS
+  r_opt = app.handle_request(web.make_request("OPTIONS", "/ping"))
+  t.assert_eq(r_opt.status.to_i64, 204, "CORS preflight returns 204")
+  t.assert_eq_str(r_opt.header("Access-Control-Allow-Origin") ?? "", "*", "CORS preflight origin")
+  t.assert(str.contains(r_opt.header("Access-Control-Allow-Methods") ?? "", "POST"), "CORS preflight methods")
+end
+
+def test_static_dir_serving_mime_and_traversal() -> Void
+  base = path.join(fs.temp_dir(), "hl_web_static_test")
+  _ = fs.remove_all(base)
+  t.assert(fs.mkdir_all(path.join(base, "sub")), "create temp static dir")
+  defer fs.remove_all(base)
+
+  t.assert(fs.write_file(path.join(base, "index.html"), "<html>ok</html>"), "write index.html")
+  t.assert(fs.write_file(path.join(base, "style.css"), "body{color:red}"), "write style.css")
+  t.assert(fs.write_file(path.join(base, "app.js"), "console.log(1);"), "write app.js")
+  t.assert(fs.write_file(path.join(base, "sub/data.json"), "{\"v\":1}"), "write data.json")
+  t.assert(fs.write_file(path.join(base, "icon.svg"), "<svg></svg>"), "write icon.svg")
+
+  app = web.App.new()
+  app.mount_static("/static", base)
+
+  # Index fallback on directory root
+  r_idx = app.handle_request(web.make_request("GET", "/static"))
+  t.assert_eq(r_idx.status.to_i64, 200, "static root status")
+  t.assert_eq_str(r_idx.body, "<html>ok</html>", "static root serves index.html")
+  t.assert_eq_str(r_idx.header("Content-Type") ?? "", "text/html; charset=utf-8", "html mime")
+
+  # CSS, JS, JSON, SVG MIME types
+  r_css = app.handle_request(web.make_request("GET", "/static/style.css"))
+  t.assert_eq(r_css.status.to_i64, 200, "css status")
+  t.assert_eq_str(r_css.header("Content-Type") ?? "", "text/css; charset=utf-8", "css mime")
+
+  r_js = app.handle_request(web.make_request("GET", "/static/app.js"))
+  t.assert_eq_str(r_js.header("Content-Type") ?? "", "application/javascript; charset=utf-8", "js mime")
+
+  r_json = app.handle_request(web.make_request("GET", "/static/sub/data.json"))
+  t.assert_eq(r_json.status.to_i64, 200, "nested json status")
+  t.assert_eq_str(r_json.body, "{\"v\":1}", "nested json body")
+  t.assert_eq_str(r_json.header("Content-Type") ?? "", "application/json; charset=utf-8", "json mime")
+
+  r_svg = app.handle_request(web.make_request("GET", "/static/icon.svg"))
+  t.assert_eq_str(r_svg.header("Content-Type") ?? "", "image/svg+xml", "svg mime")
+
+  # Missing file -> 404
+  r_miss = app.handle_request(web.make_request("GET", "/static/missing.txt"))
+  t.assert_eq(r_miss.status.to_i64, 404, "missing static file returns 404")
+
+  # Path traversal rejections -> 403
+  r_dotdot = app.handle_request(web.make_request("GET", "/static/../etc/passwd"))
+  t.assert_eq(r_dotdot.status.to_i64, 403, "literal .. rejected")
+
+  r_enc_dotdot = app.handle_request(web.make_request("GET", "/static/%2e%2e/secret"))
+  t.assert_eq(r_enc_dotdot.status.to_i64, 403, "percent-encoded .. rejected")
+
+  r_nul = app.handle_request(web.make_request("GET", "/static/index.html%00.png"))
+  t.assert_eq(r_nul.status.to_i64, 403, "percent-encoded NUL rejected")
+
+  r_bslash = app.handle_request(web.make_request("GET", "/static/sub%5c..%5cindex.html"))
+  t.assert_eq(r_bslash.status.to_i64, 403, "backslash traversal rejected")
+end
+
+def test_sse_formatting() -> Void
+  ev1 = web.SseEvent {
+    event: "update",
+    id: "101",
+    data: "line one\nline two\r\nline three",
+    retry_ms: 3000,
+  }
+  formatted = web.format_sse_event(ev1)
+  expected = "id: 101\nevent: update\nretry: 3000\ndata: line one\ndata: line two\ndata: line three\n\n"
+  t.assert_eq_str(formatted, expected, "SSE multi-line event formatting")
+
+  ev2 = web.SseEvent { event: "", id: "", data: "ping", retry_ms: 0 }
+  events = Array[web.SseEvent].new()
+  events.push(ev1)
+  events.push(ev2)
+  resp = web.sse_response(events)
+  t.assert_eq(resp.status.to_i64, 200, "SSE status")
+  t.assert_eq_str(resp.header("Content-Type") ?? "", "text/event-stream; charset=utf-8", "SSE content-type")
+  t.assert_eq_str(resp.header("Cache-Control") ?? "", "no-cache", "SSE cache-control")
+  t.assert_eq_str(resp.body, expected + "data: ping\n\n", "SSE combined response body")
+end
+
+def test_loopback_tcp_server_and_keepalive() -> Void
+  app = web.App.new()
+  app.use(web.security_headers_middleware())
+  app.get("/hello/:name", fn(ctx: web.Context) -> web.WebResponse do
+    who = ctx.param("name") ?? "world"
+    q = ctx.query("loud") ?? "0"
+    if q == "1"
+      return web.text("HELLO " + str.to_upper(who))
+    end
+    web.text("hello " + who)
+  end)
+  app.post("/echo", fn(ctx: web.Context) -> web.WebResponse do
+    web.json(ctx.body(), 201)
+  end)
+
+  ln_r = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(ln_r), "tcp_listen on loopback ephemeral port")
+  match ln_r
+  when .err(e)
+    t.fail("tcp_listen failed: #{e}")
+  when .ok(ln)
+    defer ln.close()
+    port = ln.local_port()
+
+    # Serve 2 connections in background thread (1st: std/http POST, 2nd: keep-alive 2 requests)
+    srv = thread.spawn(fn() -> Void do
+      _ = app.serve_once(ln)
+      _ = app.serve_once(ln)
+    end)
+
+    # Connection 1: POST via std/http
+    post_r = http.http_request("127.0.0.1", port, "POST", "/echo", "{\"n\":7}", "application/json")
+    t.assert(result.is_ok(post_r), "HTTP POST over loopback ok")
+    match post_r
+    when .ok(resp)
+      t.assert_eq(resp.status.to_i64, 201, "POST status 201")
+      t.assert_eq_str(resp.body, "{\"n\":7}", "POST echo body")
+      t.assert_eq_str(resp.header("X-Content-Type-Options") ?? "", "nosniff", "middleware header over TCP")
+    when .err(e)
+      t.fail("POST failed: #{e}")
+    end
+
+    # Connection 2: HTTP/1.1 keep-alive (two requests on one TcpStream)
+    conn_r = net.tcp_connect("127.0.0.1", port)
+    t.assert(result.is_ok(conn_r), "tcp_connect for keep-alive ok")
+    match conn_r
+    when .ok(c)
+      defer c.close()
+      req1 = "GET /hello/h?loud=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+      _ = c.write_str(req1)
+      raw1_r = http.read_http_stream(c, "GET", true)
+      match raw1_r
+      when .ok(raw1)
+        p1_r = http.parse_response(raw1)
+        match p1_r
+        when .ok(p1)
+          t.assert_eq(p1.status.to_i64, 200, "keep-alive req1 status")
+          t.assert_eq_str(p1.body, "HELLO H", "keep-alive req1 body")
+          t.assert_eq_str(str.to_lower(p1.header("Connection") ?? ""), "keep-alive", "keep-alive req1 Connection header")
+        when .err(e)
+          t.fail("parse_response req1 failed: #{e}")
+        end
+      when .err(e)
+        t.fail("read_http_stream req1 failed: #{e}")
+      end
+
+      req2 = "GET /hello/web HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+      _ = c.write_str(req2)
+      raw2_r = http.read_http_stream(c, "GET", true)
+      match raw2_r
+      when .ok(raw2)
+        p2_r = http.parse_response(raw2)
+        match p2_r
+        when .ok(p2)
+          t.assert_eq(p2.status.to_i64, 200, "keep-alive req2 status")
+          t.assert_eq_str(p2.body, "hello web", "keep-alive req2 body")
+        when .err(e)
+          t.fail("parse_response req2 failed: #{e}")
+        end
+      when .err(e)
+        t.fail("read_http_stream req2 failed: #{e}")
+      end
+    when .err(e)
+      t.fail("tcp_connect failed: #{e}")
+    end
+
+    _ = srv.join()
+  end
+end
+
+def test_http_response_framing_and_connection_override() -> Void
+  # Transfer-Encoding stripped alongside Content-Length
+  r200 = web.text("hello")
+  _ = r200.set_header("Transfer-Encoding", "chunked")
+  _ = r200.set_header("Content-Length", "999")
+  _ = r200.set_header("Connection", "keep-alive")
+  w_close = web.format_web_response(r200, false)
+  t.assert(!str.contains(str.to_lower(w_close), "transfer-encoding"), "Transfer-Encoding stripped")
+  t.assert(str.contains(w_close, "Content-Length: 5\r\n"), "Content-Length matches actual body")
+  t.assert(!str.contains(w_close, "Content-Length: 999"), "forged Content-Length stripped")
+  t.assert(str.contains(w_close, "Connection: close\r\n"), "keep_alive=false forces Connection: close")
+  t.assert(!str.contains(str.to_lower(w_close), "connection: keep-alive"), "handler Connection: keep-alive overridden on close")
+
+  # 1xx and 204 omit Content-Length and body
+  r100 = web.WebResponse.new(100, "ignored")
+  w100 = web.format_web_response(r100, true)
+  t.assert(!str.contains(str.to_lower(w100), "content-length"), "1xx omits Content-Length")
+  t.assert(str.ends_with(w100, "\r\n\r\n"), "1xx omits body")
+
+  r204 = web.WebResponse.new(204, "ignored")
+  w204 = web.format_web_response(r204, true)
+  t.assert(!str.contains(str.to_lower(w204), "content-length"), "204 omits Content-Length")
+  t.assert(str.ends_with(w204, "\r\n\r\n"), "204 omits body")
+
+  # 304 omits body
+  r304 = web.WebResponse.new(304, "ignored")
+  w304 = web.format_web_response(r304, true)
+  t.assert(str.ends_with(w304, "\r\n\r\n"), "304 omits body")
+
+  # HEAD suppresses body while preserving Content-Length
+  rhead = web.text("twelve bytes")
+  whead = web.format_web_response(rhead, true, true)
+  t.assert(str.contains(whead, "Content-Length: 12\r\n"), "HEAD preserves Content-Length")
+  t.assert(str.ends_with(whead, "\r\n\r\n"), "HEAD suppresses body")
+end
+
+def test_multipart_strict_boundaries_and_quoted_semicolons() -> Void
+  # Quoted ';' in Content-Type boundary and Content-Disposition filename,
+  # plus boundary substring mid-line and prefix "--bndextra" on its own line
+  ctype = "multipart/form-data; boundary=\"bnd;1\""
+  body = "--bnd;1\r\n"
+  body = body + "Content-Disposition: form-data; name=\"file\"; filename=\"a;b.txt\"\r\n"
+  body = body + "Content-Type: text/plain\r\n\r\n"
+  body = body + "inline --bnd;1 marker\r\n--bnd;1extra\r\nend\r\n"
+  body = body + "--bnd;1--\r\n"
+
+  res = web.parse_multipart(ctype, body)
+  t.assert(result.is_ok(res), "multipart with quoted ; and boundary substrings succeeds")
+  match res
+  when .ok(parts)
+    t.assert_eq(parts.len.to_i64, 1, "single part parsed")
+    t.assert_eq_str(parts[0].name, "file", "part name")
+    t.assert_eq_str(parts[0].filename, "a;b.txt", "quoted semicolon in filename preserved")
+    t.assert_eq_str(parts[0].data, "inline --bnd;1 marker\r\n--bnd;1extra\r\nend", "boundary substrings inside data preserved")
+  when .err(e)
+    t.fail("unexpected multipart error: #{e}")
+  end
+
+  # Missing closing "--<boundary>--" must return Err
+  no_close = "--bnd;1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nval\r\n--bnd;1"
+  res_nc = web.parse_multipart(ctype, no_close)
+  t.assert(result.is_err(res_nc), "missing closing boundary returns Err")
+end
+
+def test_cookie_injection_form_question_mark_and_cors_wildcard() -> Void
+  # set_cookie rejects '=' and ';' in name, strips ';' and CTLs in value/path/same_site
+  r = web.text("ok")
+  _ = r.set_cookie("bad=name", "v")
+  _ = r.set_cookie("bad;name", "v")
+  t.assert_eq(r.headers_all("Set-Cookie").len.to_i64, 0, "invalid cookie names rejected")
+
+  _ = r.set_cookie("sid", "val; Path=/evil\r\nX-Bad: 1", "/app;x", true, false, "Lax;y", -1)
+  cks = r.headers_all("Set-Cookie")
+  t.assert_eq(cks.len.to_i64, 1, "valid cookie name accepted")
+  t.assert_eq_str(cks[0], "sid=val Path=/evilX-Bad: 1; Path=/appx; HttpOnly; SameSite=Laxy", "semicolons and CTLs stripped from cookie fields")
+
+  # parse_form_urlencoded does not strip leading '?'
+  form = web.parse_form_urlencoded("?foo=bar&x=1")
+  t.assert_eq_str(form.get("?foo") ?? "", "bar", "form preserves leading '?' in key")
+  t.assert_eq_str(form.get("x") ?? "", "1", "form second key intact")
+  t.assert(form.get("foo") == nil, "form does not strip leading '?'")
+
+  # CORS does not emit Access-Control-Allow-Credentials: true with allow_origin: "*"
+  app = web.App.new()
+  cfg = web.CorsConfig {
+    allow_origin: "*",
+    allow_methods: "GET, OPTIONS",
+    allow_headers: "Content-Type",
+    allow_credentials: true,
+    max_age: 60,
+  }
+  app.use(web.cors_middleware(cfg))
+  app.get("/x", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("x")
+  end)
+  r_get = app.handle_request(web.make_request("GET", "/x"))
+  t.assert(r_get.header("Access-Control-Allow-Credentials") == nil, "no Allow-Credentials with wildcard origin on GET")
+  r_opt = app.handle_request(web.make_request("OPTIONS", "/x"))
+  t.assert(r_opt.header("Access-Control-Allow-Credentials") == nil, "no Allow-Credentials with wildcard origin on OPTIONS")
+end
+
+def test_pipelined_keepalive_and_head_over_tcp() -> Void
+  app = web.App.new()
+  app.get("/one", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("first")
+  end)
+  app.post("/two", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("second:" + ctx.body())
+  end)
+  app.head("/three", fn(ctx: web.Context) -> web.WebResponse do
+    r = web.text("hidden-body")
+    r.set_header("Connection", "keep-alive")
+  end)
+
+  ln_r = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(ln_r), "tcp_listen for pipelined test")
+  match ln_r
+  when .err(e)
+    t.fail("tcp_listen failed: #{e}")
+  when .ok(ln)
+    defer ln.close()
+    port = ln.local_port()
+
+    srv = thread.spawn(fn() -> Void do
+      _ = app.serve_once(ln)
+    end)
+
+    conn_r = net.tcp_connect("127.0.0.1", port)
+    t.assert(result.is_ok(conn_r), "tcp_connect for pipelined test")
+    match conn_r
+    when .ok(c)
+      defer c.close()
+      # Send 3 pipelined HTTP/1.1 requests in a single TCP write; 3rd uses comma-separated Connection token "keep-alive, close"
+      pipe_wire = "GET /one HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+      pipe_wire = pipe_wire + "POST /two HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\ndata"
+      pipe_wire = pipe_wire + "HEAD /three HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive, close\r\n\r\n"
+      _ = c.write_str(pipe_wire)
+
+      # Read all responses until server closes connection
+      all = Array[U8].new()
+      with_arena(16384) do |a|
+        buf = a.alloc_slice[U8](4096)
+        while true
+          nr = c.read_bytes(buf)
+          match nr
+          when .ok(n)
+            if n == 0
+              break
+            end
+            i: Usize = 0
+            while i < n
+              all.push(buf[i])
+              i += 1
+            end
+          when .err(_)
+            break
+          end
+        end
+      end
+      resp_all = all.as_slice.to_string
+      t.assert(str.contains(resp_all, "Content-Length: 5\r\nConnection: keep-alive\r\n\r\nfirst"), "pipelined response 1 intact")
+      t.assert(str.contains(resp_all, "Content-Length: 11\r\nConnection: keep-alive\r\n\r\nsecond:data"), "pipelined response 2 intact")
+      t.assert(str.contains(resp_all, "Content-Length: 11\r\nConnection: close\r\n\r\n"), "pipelined response 3 HEAD has Content-Length and forced Connection: close")
+      t.assert(!str.contains(resp_all, "hidden-body"), "HEAD response body suppressed on wire")
+    when .err(e)
+      t.fail("tcp_connect failed: #{e}")
+    end
+
+    _ = srv.join()
+  end
+end

@@ -1,0 +1,293 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# hl_tui: Pure-H terminal UI library with 2D cell buffers, minimal ANSI diff
+# rendering, layout splitting, core TUI widgets, ANSI key input parsing,
+# POSIX raw-mode terminal control, and headless VirtualTerminal.
+
+import "cell" as cell
+import "layout" as layout
+import "term" as term
+import "widgets" as widgets
+
+# --- Re-exported Types ---
+
+type ColorKind = cell.ColorKind
+type Color = cell.Color
+type Style = cell.Style
+type Cell = cell.Cell
+type Buffer = cell.Buffer
+
+type ConstraintKind = layout.ConstraintKind
+type Constraint = layout.Constraint
+type Rect = layout.Rect
+
+type KeyCode = term.KeyCode
+type KeyEvent = term.KeyEvent
+type ParseKeyResult = term.ParseKeyResult
+type TermSize = term.TermSize
+type Terminal = term.Terminal
+type VirtualTerminal = term.VirtualTerminal
+
+type BorderStyle = widgets.BorderStyle
+type TextInputState = widgets.TextInputState
+
+# --- Colors, Styles, Cells, & Diff Renderer ---
+
+@[nogc]
+def color_default() -> Color
+  cell.color_default()
+end
+
+@[nogc]
+def color_ansi(idx: U8) -> Color
+  cell.color_ansi(idx)
+end
+
+@[nogc]
+def color_indexed(idx: U8) -> Color
+  cell.color_indexed(idx)
+end
+
+@[nogc]
+def color_rgb(r: U8, g: U8, b: U8) -> Color
+  cell.color_rgb(r, g, b)
+end
+
+@[nogc]
+def color_black() -> Color
+  cell.color_black()
+end
+
+@[nogc]
+def color_red() -> Color
+  cell.color_red()
+end
+
+@[nogc]
+def color_green() -> Color
+  cell.color_green()
+end
+
+@[nogc]
+def color_yellow() -> Color
+  cell.color_yellow()
+end
+
+@[nogc]
+def color_blue() -> Color
+  cell.color_blue()
+end
+
+@[nogc]
+def color_magenta() -> Color
+  cell.color_magenta()
+end
+
+@[nogc]
+def color_cyan() -> Color
+  cell.color_cyan()
+end
+
+@[nogc]
+def color_white() -> Color
+  cell.color_white()
+end
+
+@[nogc]
+def color_bright_black() -> Color
+  cell.color_bright_black()
+end
+
+@[nogc]
+def color_bright_red() -> Color
+  cell.color_bright_red()
+end
+
+@[nogc]
+def color_bright_green() -> Color
+  cell.color_bright_green()
+end
+
+@[nogc]
+def color_bright_yellow() -> Color
+  cell.color_bright_yellow()
+end
+
+@[nogc]
+def color_bright_blue() -> Color
+  cell.color_bright_blue()
+end
+
+@[nogc]
+def color_bright_magenta() -> Color
+  cell.color_bright_magenta()
+end
+
+@[nogc]
+def color_bright_cyan() -> Color
+  cell.color_bright_cyan()
+end
+
+@[nogc]
+def color_bright_white() -> Color
+  cell.color_bright_white()
+end
+
+@[nogc]
+def style_default() -> Style
+  cell.style_default()
+end
+
+@[nogc]
+def cell_blank(style: Style = cell.style_default()) -> Cell
+  cell.cell_blank(style)
+end
+
+@[nogc]
+def cell_from_char(ch: U32, style: Style = cell.style_default()) -> Cell
+  cell.cell_from_char(ch, style)
+end
+
+def render_diff(prev: Buffer, curr: Buffer) -> String
+  cell.render_diff(prev, curr)
+end
+
+def render_full(buf: Buffer) -> String
+  cell.render_full(buf)
+end
+
+# --- Layout ---
+
+@[nogc]
+def constraint_fixed(n: I32) -> Constraint
+  layout.constraint_fixed(n)
+end
+
+@[nogc]
+def constraint_percent(pct: I32) -> Constraint
+  layout.constraint_percent(pct)
+end
+
+@[nogc]
+def constraint_fill(weight: I32 = 1) -> Constraint
+  layout.constraint_fill(weight)
+end
+
+@[nogc]
+def rect_new(x: I32, y: I32, w: I32, h: I32) -> Rect
+  layout.rect_new(x, y, w, h)
+end
+
+def split_h(r: Rect, constraints: Array[Constraint]) -> Array[Rect]
+  layout.split_h(r, constraints)
+end
+
+def split_v(r: Rect, constraints: Array[Constraint]) -> Array[Rect]
+  layout.split_v(r, constraints)
+end
+
+# --- Widgets ---
+
+def draw_box(buf: Buffer, rect: Rect, title: String, border_style: BorderStyle, style: Style = cell.style_default()) -> Rect
+  widgets.draw_box(buf, rect, title, border_style, style)
+end
+
+def draw_paragraph(buf: Buffer, rect: Rect, text: String, style: Style = cell.style_default(), wrap: Bool = true) -> I32
+  widgets.draw_paragraph(buf, rect, text, style, wrap)
+end
+
+def draw_list(buf: Buffer, rect: Rect, items: Array[String], selected_idx: I32, scroll_offset: I32, normal_style: Style, selected_style: Style) -> Void
+  widgets.draw_list(buf, rect, items, selected_idx, scroll_offset, normal_style, selected_style)
+end
+
+def draw_table(buf: Buffer, rect: Rect, headers: Array[String], rows: Array[Array[String]], col_widths: Array[I32], selected_row: I32, header_style: Style, row_style: Style, selected_style: Style) -> Void
+  widgets.draw_table(buf, rect, headers, rows, col_widths, selected_row, header_style, row_style, selected_style)
+end
+
+def draw_progress_bar(buf: Buffer, rect: Rect, ratio: F64, label: String, filled_style: Style, empty_style: Style) -> Void
+  widgets.draw_progress_bar(buf, rect, ratio, label, filled_style, empty_style)
+end
+
+def spinner_frame(tick: Usize) -> String
+  widgets.spinner_frame(tick)
+end
+
+def spinner_frame_ascii(tick: Usize) -> String
+  widgets.spinner_frame_ascii(tick)
+end
+
+def draw_text_input(buf: Buffer, rect: Rect, state: TextInputState, style: Style, cursor_style: Style, focused: Bool = true) -> Void
+  widgets.draw_text_input(buf, rect, state, style, cursor_style, focused)
+end
+
+# --- Terminal & Input ---
+
+@[nogc]
+def key_none() -> KeyEvent
+  term.key_none()
+end
+
+@[nogc]
+def key_char(ch: U32) -> KeyEvent
+  term.key_char(ch)
+end
+
+@[nogc]
+def key_code(code: KeyCode, ctrl: Bool = false, alt: Bool = false, shift: Bool = false) -> KeyEvent
+  term.key_code(code, ctrl, alt, shift)
+end
+
+@[nogc]
+def key_ctrl(ch: U32) -> KeyEvent
+  term.key_ctrl(ch)
+end
+
+@[nogc]
+def key_alt(ch: U32) -> KeyEvent
+  term.key_alt(ch)
+end
+
+def parse_key_sequence(data: Slice[U8]) -> ParseKeyResult
+  term.parse_key_sequence(data)
+end
+
+def parse_all_keys(data: Slice[U8]) -> Array[KeyEvent]
+  term.parse_all_keys(data)
+end
+
+def seq_enter_alt_screen() -> String
+  term.seq_enter_alt_screen()
+end
+
+def seq_leave_alt_screen() -> String
+  term.seq_leave_alt_screen()
+end
+
+def seq_hide_cursor() -> String
+  term.seq_hide_cursor()
+end
+
+def seq_show_cursor() -> String
+  term.seq_show_cursor()
+end
+
+def seq_clear_screen() -> String
+  term.seq_clear_screen()
+end
+
+def seq_reset_style() -> String
+  term.seq_reset_style()
+end
+
+def seq_move_cursor(x: I32, y: I32) -> String
+  term.seq_move_cursor(x, y)
+end
+
+def is_tty(fd: I32 = 1) -> Bool
+  term.is_tty(fd)
+end
+
+def get_terminal_size(fd: I32 = 1) -> TermSize
+  term.get_terminal_size(fd)
+end

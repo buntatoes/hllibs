@@ -2,7 +2,7 @@
 # Copyright (c) 2026 buntatoes
 #
 # High-level immediate-mode GUI toolkit in H.
-# Built on hlgraphics (2D SDF/gradient/FreeType canvas) and hlwin (Wayland & X11/XWayland).
+# Built on hlgraphics (2D SDF/gradient/FreeType canvas) and hlwin (Wayland, X11/XWayland, Win32).
 
 import "hlgraphics/color"
 import "hlgraphics/font"
@@ -33,61 +33,337 @@ class LayoutFrame
   end
 end
 
+class ScrollState
+  id: String
+  scroll_x: I32
+  scroll_y: I32
+  content_w: I32
+  content_h: I32
+
+  def initialize(id: String)
+    @id = id
+    @scroll_x = 0
+    @scroll_y = 0
+    @content_w = 0
+    @content_h = 0
+  end
+end
+
+class TextEditState
+  id: U32
+  cursor: Usize
+  sel_anchor: Usize
+  initialized: Bool
+
+  def initialize(id: U32)
+    @id = id
+    @cursor = 0
+    @sel_anchor = 0
+    @initialized = false
+  end
+end
+
+class DeferredPopup
+  rect: Rect
+  items: Array[String]
+  selected: I32
+  hovered: I32
+  is_context: Bool
+
+  def initialize(rect: Rect, items: Array[String], selected: I32, hovered: I32, is_context: Bool)
+    @rect = rect
+    @items = items
+    @selected = selected
+    @hovered = hovered
+    @is_context = is_context
+  end
+end
+
+def ui_utf8_prev_char(s: String, pos: Usize) -> Usize
+  if pos == 0
+    return 0
+  end
+  p = pos - 1
+  if p >= s.len
+    p = s.len - 1
+  end
+  while p > 0 and (s[p] & 0xC0) == 0x80
+    p -= 1
+  end
+  p
+end
+
+def ui_utf8_next_char(s: String, pos: Usize) -> Usize
+  if pos >= s.len
+    return s.len
+  end
+  p = pos + 1
+  while p < s.len and (s[p] & 0xC0) == 0x80
+    p += 1
+  end
+  p
+end
+
+def ui_utf8_snap_boundary(s: String, pos: Usize) -> Usize
+  p = pos
+  if p >= s.len
+    return s.len
+  end
+  while p > 0 and (s[p] & 0xC0) == 0x80
+    p -= 1
+  end
+  p
+end
+
+def ui_str_slice_bytes(s: String, start: Usize, end_pos: Usize) -> String
+  st = start
+  en = end_pos
+  if st > s.len
+    st = s.len
+  end
+  if en > s.len
+    en = s.len
+  end
+  if en <= st
+    return ""
+  end
+  buf = Array[U8].new()
+  i = st
+  while i < en
+    buf.push(s[i])
+    i += 1
+  end
+  buf.as_slice.to_string
+end
+
+def ui_str_replace_range(s: String, start: Usize, end_pos: Usize, insert_bytes: Array[U8], max_bytes: Usize) -> String
+  st = ui_utf8_snap_boundary(s, start)
+  en = ui_utf8_snap_boundary(s, end_pos)
+  if en < st
+    en = st
+  end
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < st
+    buf.push(s[i])
+    i += 1
+  end
+  tail_len = s.len - en
+  avail: Usize = 0
+  if max_bytes > buf.len + tail_len
+    avail = max_bytes - (buf.len + tail_len)
+  end
+  take = insert_bytes.len
+  if take > avail
+    take = avail
+    if take > 0
+      lead = take - 1
+      while lead > 0 and (insert_bytes[lead] & 0xC0) == 0x80
+        lead -= 1
+      end
+      b = insert_bytes[lead]
+      need: Usize = 1
+      if b < 0x80
+        need = 1
+      elsif (b & 0xE0) == 0xC0
+        need = 2
+      elsif (b & 0xF0) == 0xE0
+        need = 3
+      elsif (b & 0xF8) == 0xF0
+        need = 4
+      else
+        need = 5
+      end
+      if take - lead < need
+        take = lead
+      end
+    end
+  end
+  j: Usize = 0
+  while j < take
+    buf.push(insert_bytes[j])
+    j += 1
+  end
+  k = en
+  while k < s.len
+    buf.push(s[k])
+    k += 1
+  end
+  buf.as_slice.to_string
+end
+
+def ui_ascii_lower(ch: U8) -> U8
+  if ch >= 65 and ch <= 90
+    return ch + 32
+  end
+  ch
+end
+
 class InputState
   mouse_x: I32
   mouse_y: I32
+  mouse_dx: I32
+  mouse_dy: I32
   mouse_down: Bool
   mouse_pressed: Bool
   mouse_released: Bool
+  right_down: Bool
+  right_pressed: Bool
+  right_released: Bool
+  middle_down: Bool
+  middle_pressed: Bool
+  middle_released: Bool
+  scroll_x: I32
   scroll_y: I32
+  shift_down: Bool
+  ctrl_down: Bool
+  alt_down: Bool
+  super_down: Bool
   typed_chars: Array[U8]
   backspace_count: U32
   enter_pressed: Bool
   escape_pressed: Bool
   tab_pressed: Bool
+  key_enter: Bool
+  key_backspace: Bool
+  key_delete: Bool
+  key_tab: Bool
+  key_left: Bool
+  key_right: Bool
+  key_up: Bool
+  key_down: Bool
+  key_home: Bool
+  key_end: Bool
+  key_escape: Bool
+  ctrl_key: U8
 
   def initialize()
     @mouse_x = -1
     @mouse_y = -1
+    @mouse_dx = 0
+    @mouse_dy = 0
     @mouse_down = false
     @mouse_pressed = false
     @mouse_released = false
+    @right_down = false
+    @right_pressed = false
+    @right_released = false
+    @middle_down = false
+    @middle_pressed = false
+    @middle_released = false
+    @scroll_x = 0
     @scroll_y = 0
+    @shift_down = false
+    @ctrl_down = false
+    @alt_down = false
+    @super_down = false
     @typed_chars = Array[U8].new()
     @backspace_count = 0
     @enter_pressed = false
     @escape_pressed = false
     @tab_pressed = false
+    @key_enter = false
+    @key_backspace = false
+    @key_delete = false
+    @key_tab = false
+    @key_left = false
+    @key_right = false
+    @key_up = false
+    @key_down = false
+    @key_home = false
+    @key_end = false
+    @key_escape = false
+    @ctrl_key = 0
   end
 
   def clear_frame_edges() -> Void
+    @mouse_dx = 0
+    @mouse_dy = 0
     @mouse_pressed = false
     @mouse_released = false
+    @right_pressed = false
+    @right_released = false
+    @middle_pressed = false
+    @middle_released = false
+    @scroll_x = 0
     @scroll_y = 0
     @typed_chars = Array[U8].new()
     @backspace_count = 0
     @enter_pressed = false
     @escape_pressed = false
     @tab_pressed = false
+    @key_enter = false
+    @key_backspace = false
+    @key_delete = false
+    @key_tab = false
+    @key_left = false
+    @key_right = false
+    @key_up = false
+    @key_down = false
+    @key_home = false
+    @key_end = false
+    @key_escape = false
+    @ctrl_key = 0
+  end
+
+  def push_text(s: String) -> Void
+    i: Usize = 0
+    while i < s.len
+      @typed_chars.push(s[i])
+      i += 1
+    end
   end
 
   def sync_from_win(ev: WinInput) -> Void
     @mouse_x = ev.mouse_x
     @mouse_y = ev.mouse_y
+    @mouse_dx = ev.mouse_dx
+    @mouse_dy = ev.mouse_dy
     @mouse_down = ev.mouse_down
     @mouse_pressed = ev.mouse_pressed
     @mouse_released = ev.mouse_released
+    @right_down = ev.right_down
+    @right_pressed = ev.right_pressed
+    @right_released = ev.right_released
+    @middle_down = ev.middle_down
+    @middle_pressed = ev.middle_pressed
+    @middle_released = ev.middle_released
+    @scroll_x = ev.scroll_x
     @scroll_y = ev.scroll_y
+    @shift_down = ev.shift_down
+    @ctrl_down = ev.ctrl_down
+    @alt_down = ev.alt_down
+    @super_down = ev.super_down
     @typed_chars = Array[U8].new()
-    i: Usize = 0
-    while i < ev.key_char_count
-      @typed_chars.push(ev.key_chars[i])
-      i += 1
+    if ev.text_len > 0
+      i: Usize = 0
+      while i < ev.text_len
+        @typed_chars.push(ev.text_utf8[i])
+        i += 1
+      end
+    elsif ev.key_char_count > 0
+      i: Usize = 0
+      while i < ev.key_char_count
+        @typed_chars.push(ev.key_chars[i])
+        i += 1
+      end
     end
     @backspace_count = ev.backspace_count
-    @enter_pressed = ev.enter_pressed
-    @escape_pressed = ev.escape_pressed
-    @tab_pressed = ev.tab_pressed
+    @enter_pressed = ev.enter_pressed or ev.key_enter
+    @escape_pressed = ev.escape_pressed or ev.key_escape
+    @tab_pressed = ev.tab_pressed or ev.key_tab
+    @key_enter = ev.key_enter or ev.enter_pressed
+    @key_backspace = ev.key_backspace or (ev.backspace_count > 0)
+    @key_delete = ev.key_delete
+    @key_tab = ev.key_tab or ev.tab_pressed
+    @key_left = ev.key_left
+    @key_right = ev.key_right
+    @key_up = ev.key_up
+    @key_down = ev.key_down
+    @key_home = ev.key_home
+    @key_end = ev.key_end
+    @key_escape = ev.key_escape or ev.escape_pressed
+    @ctrl_key = ev.ctrl_key
   end
 end
 
@@ -96,20 +372,236 @@ class Ui
   theme: Theme
   input: InputState
   layouts: Array[LayoutFrame]
+  clip_stack: Array[Rect]
   focused_id: U32
   active_id: U32
   next_id: U32
   cursor_hint: CursorShape
+  frame_focus_ids: Array[U32]
+  prev_focus_ids: Array[U32]
+  scroll_states: Array[ScrollState]
+  text_states: Array[TextEditState]
+  deferred_popups: Array[DeferredPopup]
+  open_combo_id: String
+  open_ctx_id: String
+  ctx_x: I32
+  ctx_y: I32
+  prev_overlay_rect: Rect
+  next_overlay_rect: Rect
+  modal_open: Bool
+  prev_modal_open: Bool
+  in_modal: Bool
+  clipboard_text: String
+  has_set_clipboard_hook: Bool
+  has_get_clipboard_hook: Bool
+  set_clipboard_hook: Fn(String) -> Void
+  get_clipboard_hook: Fn() -> String
 
   def initialize(canvas: Canvas, theme: Theme, input: InputState)
     @canvas = canvas
     @theme = theme
     @input = input
     @layouts = Array[LayoutFrame].new()
+    @clip_stack = Array[Rect].new()
     @focused_id = 0
     @active_id = 0
     @next_id = 1
     @cursor_hint = CursorShape.default
+    @frame_focus_ids = Array[U32].new()
+    @prev_focus_ids = Array[U32].new()
+    @scroll_states = Array[ScrollState].new()
+    @text_states = Array[TextEditState].new()
+    @deferred_popups = Array[DeferredPopup].new()
+    @open_combo_id = ""
+    @open_ctx_id = ""
+    @ctx_x = 0
+    @ctx_y = 0
+    @prev_overlay_rect = Rect.new(0, 0, 0, 0)
+    @next_overlay_rect = Rect.new(0, 0, 0, 0)
+    @modal_open = false
+    @prev_modal_open = false
+    @in_modal = false
+    @clipboard_text = ""
+    @has_set_clipboard_hook = false
+    @has_get_clipboard_hook = false
+    @set_clipboard_hook = fn(_s: String) -> Void do
+    end
+    @get_clipboard_hook = fn() -> String do
+      ""
+    end
+  end
+
+  def set_clipboard_hooks(setter: Fn(String) -> Void, getter: Fn() -> String) -> Void
+    @set_clipboard_hook = setter
+    @get_clipboard_hook = getter
+    @has_set_clipboard_hook = true
+    @has_get_clipboard_hook = true
+  end
+
+  def clear_clipboard_hooks() -> Void
+    @has_set_clipboard_hook = false
+    @has_get_clipboard_hook = false
+  end
+
+  def set_clipboard(text: String) -> Void
+    @clipboard_text = text
+    if @has_set_clipboard_hook
+      cb = @set_clipboard_hook
+      cb(text)
+    end
+  end
+
+  def get_clipboard() -> String
+    if @has_get_clipboard_hook
+      cb = @get_clipboard_hook
+      return cb()
+    end
+    @clipboard_text
+  end
+
+  def current_clip() -> Rect
+    if @clip_stack.len == 0
+      return Rect.new(0, 0, @canvas.width, @canvas.height)
+    end
+    @clip_stack[@clip_stack.len - 1]
+  end
+
+  def push_clip(r: Rect) -> Void
+    cur = self.current_clip()
+    inter = rect_intersect(cur, r)
+    @clip_stack.push(inter)
+    canvas_push_clip(&@canvas, inter)
+  end
+
+  def pop_clip() -> Void
+    if @clip_stack.len > 1
+      _ = @clip_stack.pop()
+    end
+    canvas_pop_clip(&@canvas)
+  end
+
+  def is_blocked_by_overlay() -> Bool
+    if @prev_modal_open and !@in_modal
+      return true
+    end
+    if !@in_modal and @prev_overlay_rect.w > 0 and @prev_overlay_rect.h > 0
+      if rect_contains(@prev_overlay_rect, @input.mouse_x, @input.mouse_y)
+        return true
+      end
+    end
+    false
+  end
+
+  def is_hovered(r: Rect) -> Bool
+    if self.is_blocked_by_overlay()
+      return false
+    end
+    if !rect_contains(self.current_clip(), @input.mouse_x, @input.mouse_y)
+      return false
+    end
+    rect_contains(r, @input.mouse_x, @input.mouse_y)
+  end
+
+  def register_focusable(id: U32) -> Void
+    @frame_focus_ids.push(id)
+  end
+
+  def find_or_create_scroll(id: String) -> ScrollState
+    i: Usize = 0
+    while i < @scroll_states.len
+      if @scroll_states[i].id == id
+        return @scroll_states[i]
+      end
+      i += 1
+    end
+    st = ScrollState.new(id)
+    @scroll_states.push(st)
+    st
+  end
+
+  def get_scroll_x(id: String) -> I32
+    st = self.find_or_create_scroll(id)
+    st.scroll_x
+  end
+
+  def get_scroll_y(id: String) -> I32
+    st = self.find_or_create_scroll(id)
+    st.scroll_y
+  end
+
+  def set_scroll(id: String, sx: I32, sy: I32) -> Void
+    st = self.find_or_create_scroll(id)
+    st.scroll_x = sx
+    st.scroll_y = sy
+    if st.scroll_x < 0
+      st.scroll_x = 0
+    end
+    if st.scroll_y < 0
+      st.scroll_y = 0
+    end
+  end
+
+  def find_or_create_text_state(id: U32) -> TextEditState
+    i: Usize = 0
+    while i < @text_states.len
+      if @text_states[i].id == id
+        return @text_states[i]
+      end
+      i += 1
+    end
+    st = TextEditState.new(id)
+    @text_states.push(st)
+    st
+  end
+
+  def focused_text_cursor() -> Usize
+    if @focused_id == 0
+      return 0
+    end
+    i: Usize = 0
+    while i < @text_states.len
+      if @text_states[i].id == @focused_id
+        return @text_states[i].cursor
+      end
+      i += 1
+    end
+    0
+  end
+
+  def focused_text_sel_start() -> Usize
+    if @focused_id == 0
+      return 0
+    end
+    i: Usize = 0
+    while i < @text_states.len
+      if @text_states[i].id == @focused_id
+        st = @text_states[i]
+        if st.sel_anchor < st.cursor
+          return st.sel_anchor
+        end
+        return st.cursor
+      end
+      i += 1
+    end
+    0
+  end
+
+  def focused_text_sel_end() -> Usize
+    if @focused_id == 0
+      return 0
+    end
+    i: Usize = 0
+    while i < @text_states.len
+      if @text_states[i].id == @focused_id
+        st = @text_states[i]
+        if st.sel_anchor > st.cursor
+          return st.sel_anchor
+        end
+        return st.cursor
+      end
+      i += 1
+    end
+    0
   end
 
   def begin_frame(canvas: Canvas, theme: Theme, input: InputState) -> Void
@@ -119,13 +611,88 @@ class Ui
     @next_id = 1
     @cursor_hint = CursorShape.default
     @layouts = Array[LayoutFrame].new()
+    @clip_stack = Array[Rect].new()
+    @clip_stack.push(Rect.new(0, 0, @canvas.width, @canvas.height))
+    @deferred_popups = Array[DeferredPopup].new()
+    @next_overlay_rect = Rect.new(0, 0, 0, 0)
+    @modal_open = false
+    @in_modal = false
+
+    # Tab / Shift+Tab focus cycling across focusable widgets from the previous frame
+    if (@input.tab_pressed or @input.key_tab) and !@prev_modal_open and @prev_focus_ids.len > 0
+      n = @prev_focus_ids.len
+      found: I32 = -1
+      i: Usize = 0
+      while i < n
+        if @prev_focus_ids[i] == @focused_id
+          found = i.to_i32
+          break
+        end
+        i += 1
+      end
+      if found < 0
+        if @input.shift_down
+          @focused_id = @prev_focus_ids[n - 1]
+        else
+          @focused_id = @prev_focus_ids[0]
+        end
+      else
+        if @input.shift_down
+          next_i = (found.to_usize + n - 1) % n
+          @focused_id = @prev_focus_ids[next_i]
+        else
+          next_i = (found.to_usize + 1) % n
+          @focused_id = @prev_focus_ids[next_i]
+        end
+      end
+    end
+    @frame_focus_ids = Array[U32].new()
+
     canvas_clear_gradient(&@canvas, @theme.bg, @theme.bg_bottom)
     pad: I32 = 22
     root = Rect.new(pad, pad, @canvas.width - pad * 2, @canvas.height - pad * 2)
     @layouts.push(LayoutFrame.new(root, 12, LayoutDir.vertical))
   end
 
+  def render_deferred_popups() -> Void
+    if @deferred_popups.len == 0
+      return
+    end
+    pi: Usize = 0
+    while pi < @deferred_popups.len
+      pop = @deferred_popups[pi]
+      canvas_fill_shadow(&@canvas, pop.rect, 8, 10, 4, @theme.shadow)
+      canvas_fill_rounded_rect(&@canvas, pop.rect, 8, @theme.panel_bg, 1, @theme.panel_border)
+      item_h: I32 = 28
+      ii: Usize = 0
+      while ii < pop.items.len
+        idx = ii.to_i32
+        ir = Rect.new(pop.rect.x + 4, pop.rect.y + 4 + idx * item_h, pop.rect.w - 8, item_h - 2)
+        if idx == pop.hovered
+          canvas_fill_rounded_rect(&@canvas, ir, 5, @theme.surface_hover, 0, @theme.surface_hover)
+        elsif !pop.is_context and idx == pop.selected
+          canvas_fill_rounded_rect(&@canvas, ir, 5, color_with_alpha(@theme.accent, 42), 0, @theme.accent)
+        end
+        th = canvas_text_height_px(&@canvas, 13, false)
+        tcol = @theme.text
+        if !pop.is_context and idx == pop.selected
+          tcol = @theme.accent
+        end
+        canvas_draw_text_px(&@canvas, ir.x + 10, ir.y + (ir.h - th) / 2 + 1, pop.items[ii], 13, !pop.is_context and idx == pop.selected, tcol)
+        if !pop.is_context and idx == pop.selected
+          canvas_fill_circle(&@canvas, ir.x + ir.w - 10, ir.y + ir.h / 2, 3, @theme.accent)
+        end
+        ii += 1
+      end
+      pi += 1
+    end
+  end
+
   def end_frame() -> Void
+    self.render_deferred_popups()
+    @prev_focus_ids = @frame_focus_ids
+    @prev_overlay_rect = @next_overlay_rect
+    @prev_modal_open = @modal_open
     if @input.mouse_released
       @active_id = 0
     end
@@ -233,6 +800,140 @@ class Ui
     _ = self.allocate(row_rect.w, used_h)
   end
 
+  def scroll_area(id: String, width: I32, height: I32) -> Void
+    vp = self.allocate(width, height)
+    canvas_fill_rounded_rect(&@canvas, vp, 8, @theme.input_bg, 1, @theme.panel_border)
+    st = self.find_or_create_scroll(id)
+
+    pad: I32 = 6
+    sb_reserve: I32 = 12
+    inner_w = vp.w - pad * 2 - sb_reserve
+    inner_h = vp.h - pad * 2
+    if inner_w < 16
+      inner_w = 16
+    end
+    if inner_h < 16
+      inner_h = 16
+    end
+    inner = Rect.new(vp.x + pad, vp.y + pad, inner_w, inner_h)
+
+    # Apply wheel scrolling when pointer is over the scroll viewport
+    if self.is_hovered(vp)
+      step: I32 = 24
+      if @input.scroll_y != 0
+        st.scroll_y = st.scroll_y + @input.scroll_y * step
+      end
+      if @input.scroll_x != 0
+        st.scroll_x = st.scroll_x + @input.scroll_x * step
+      end
+    end
+
+    # Clamp against previously known content bounds before laying out children
+    prev_max_y = st.content_h - inner.h
+    if prev_max_y < 0
+      prev_max_y = 0
+    end
+    if st.scroll_y < 0
+      st.scroll_y = 0
+    elsif st.content_h > 0 and st.scroll_y > prev_max_y
+      st.scroll_y = prev_max_y
+    end
+    prev_max_x = st.content_w - inner.w
+    if prev_max_x < 0
+      prev_max_x = 0
+    end
+    if st.scroll_x < 0
+      st.scroll_x = 0
+    elsif st.content_w > 0 and st.scroll_x > prev_max_x
+      st.scroll_x = prev_max_x
+    end
+
+    self.push_clip(inner)
+    content_bounds = Rect.new(inner.x - st.scroll_x, inner.y - st.scroll_y, inner.w, inner.h)
+    frame = LayoutFrame.new(content_bounds, 8, LayoutDir.vertical)
+    @layouts.push(frame)
+    yield self
+    _ = @layouts.pop()
+    self.pop_clip()
+
+    measured_h = frame.cursor_y - (inner.y - st.scroll_y)
+    if measured_h > 8
+      measured_h = measured_h - 8
+    end
+    if measured_h < 0
+      measured_h = 0
+    end
+    measured_w = frame.max_cross
+    if measured_w < 0
+      measured_w = 0
+    end
+    st.content_h = measured_h
+    st.content_w = measured_w
+
+    # Re-clamp after measuring current frame content
+    max_y = st.content_h - inner.h
+    if max_y < 0
+      max_y = 0
+    end
+    if st.scroll_y < 0
+      st.scroll_y = 0
+    elsif st.scroll_y > max_y
+      st.scroll_y = max_y
+    end
+
+    max_x = st.content_w - inner.w
+    if max_x < 0
+      max_x = 0
+    end
+    if st.scroll_x < 0
+      st.scroll_x = 0
+    elsif st.scroll_x > max_x
+      st.scroll_x = max_x
+    end
+
+    # Render vertical scrollbar track and thumb when content overflows vertically
+    if st.content_h > inner.h and vp.h > 16
+      track = Rect.new(vp.x + vp.w - 10, vp.y + 4, 6, vp.h - 8)
+      canvas_fill_rounded_rect(&@canvas, track, 3, @theme.panel_bg, 0, @theme.panel_bg)
+      thumb_h = (track.h * inner.h) / st.content_h
+      if thumb_h < 20
+        thumb_h = 20
+      end
+      if thumb_h > track.h
+        thumb_h = track.h
+      end
+      thumb_y = track.y
+      if max_y > 0 and track.h > thumb_h
+        thumb_y = track.y + ((track.h - thumb_h) * st.scroll_y) / max_y
+      end
+      thumb = Rect.new(track.x, thumb_y, track.w, thumb_h)
+      thumb_col = @theme.text_muted
+      if self.is_hovered(track)
+        thumb_col = @theme.accent
+      end
+      canvas_fill_rounded_rect(&@canvas, thumb, 3, thumb_col, 0, thumb_col)
+    end
+
+    # Render horizontal scrollbar track and thumb when content overflows horizontally
+    if st.content_w > inner.w and vp.w > 24
+      htrack = Rect.new(vp.x + 4, vp.y + vp.h - 8, inner.w, 4)
+      canvas_fill_rounded_rect(&@canvas, htrack, 2, @theme.panel_bg, 0, @theme.panel_bg)
+      hthumb_w = (htrack.w * inner.w) / st.content_w
+      if hthumb_w < 20
+        hthumb_w = 20
+      end
+      if hthumb_w > htrack.w
+        hthumb_w = htrack.w
+      end
+      hthumb_x = htrack.x
+      if max_x > 0 and htrack.w > hthumb_w
+        hthumb_x = htrack.x + ((htrack.w - hthumb_w) * st.scroll_x) / max_x
+      end
+      hthumb = Rect.new(hthumb_x, htrack.y, hthumb_w, htrack.h)
+      canvas_fill_rounded_rect(&@canvas, hthumb, 2, @theme.text_muted, 0, @theme.text_muted)
+    end
+  end
+
   def header_bar(title: String, subtitle: String) -> Void
     r = self.allocate(0, 56)
     canvas_fill_shadow(&@canvas, r, 12, 8, 3, @theme.shadow)
@@ -290,23 +991,24 @@ class Ui
     canvas_draw_text_px(&@canvas, r.x + 19, r.y + (r.h - th) / 2 + 1, text, 12, true, @theme.text)
   end
 
-  def tabs(labels: Array[String], active: I32) -> I32
+  def tabs(labels: Array[String], active_idx: I32) -> I32
     r = self.allocate(0, 40)
     canvas_fill_rounded_rect(&@canvas, r, 10, @theme.input_bg, 1, @theme.panel_border)
     n = labels.len.to_i32
     if n <= 0
-      return active
+      return active_idx
     end
     pad: I32 = 4
     gap: I32 = 4
     inner_w = r.w - pad * 2 - gap * (n - 1)
     tab_w = inner_w / n
-    next_active = active
+    next_active = active_idx
     i: I32 = 0
     while i < n
       id = self.alloc_widget_id()
+      self.register_focusable(id)
       tr = Rect.new(r.x + pad + i * (tab_w + gap), r.y + pad, tab_w, r.h - pad * 2)
-      hovered = rect_contains(tr, @input.mouse_x, @input.mouse_y)
+      hovered = self.is_hovered(tr)
       if hovered
         @cursor_hint = CursorShape.pointer
       end
@@ -317,6 +1019,9 @@ class Ui
       if hovered and @input.mouse_released and @active_id == id
         next_active = i
       end
+      if @focused_id == id and (@input.enter_pressed or @input.key_enter)
+        next_active = i
+      end
 
       is_sel = (i == next_active)
       if is_sel
@@ -325,6 +1030,8 @@ class Ui
           @theme.accent, @theme.accent_end,
           true, 0, @theme.accent, rgba(255, 255, 255, 65)
         )
+        # Active indicator bar along bottom edge
+        canvas_fill_rect(&@canvas, Rect.new(tr.x + 8, tr.y + tr.h - 2, tr.w - 16, 2), @theme.accent_text)
       elsif hovered
         canvas_fill_rounded_rect(&@canvas, tr, 7, @theme.surface_hover, 0, @theme.surface_hover)
       end
@@ -342,6 +1049,316 @@ class Ui
       i += 1
     end
     next_active
+  end
+
+  def combo_box(id: String, label_text: String, items: Array[String], selected: I32) -> I32
+    wid = self.alloc_widget_id()
+    self.register_focusable(wid)
+    has_label = label_text.len > 0
+    total_h: I32 = 34
+    if has_label
+      total_h = 54
+    end
+    r = self.allocate(0, total_h)
+    box_y = r.y
+    if has_label
+      canvas_draw_text_px(&@canvas, r.x, r.y, label_text, 12, false, @theme.text_muted)
+      box_y = r.y + 18
+    end
+    box = Rect.new(r.x, box_y, r.w, 34)
+
+    out_sel = selected
+    if out_sel < 0 and items.len > 0
+      out_sel = 0
+    elsif out_sel >= items.len.to_i32 and items.len > 0
+      out_sel = items.len.to_i32 - 1
+    end
+
+    is_open = (@open_combo_id == id)
+    hovered_box = self.is_hovered(box)
+    if hovered_box
+      @cursor_hint = CursorShape.pointer
+    end
+
+    if is_open
+      item_h: I32 = 28
+      menu_h = items.len.to_i32 * item_h + 8
+      if menu_h < 32
+        menu_h = 32
+      end
+      menu_y = box.y + box.h + 4
+      if menu_y + menu_h > @canvas.height - 4
+        above_y = box.y - menu_h - 4
+        if above_y >= 4
+          menu_y = above_y
+        end
+      end
+      menu_r = Rect.new(box.x, menu_y, box.w, menu_h)
+
+      hov_idx: I32 = -1
+      if !@prev_modal_open and rect_contains(menu_r, @input.mouse_x, @input.mouse_y)
+        @cursor_hint = CursorShape.pointer
+        rel = @input.mouse_y - (menu_r.y + 4)
+        if rel >= 0
+          cand = rel / item_h
+          if cand >= 0 and cand < items.len.to_i32
+            hov_idx = cand
+          end
+        end
+      end
+
+      if !@prev_modal_open
+        if @input.escape_pressed or @input.key_escape
+          @open_combo_id = ""
+          is_open = false
+        elsif @input.mouse_pressed
+          if hov_idx >= 0
+            out_sel = hov_idx
+            @open_combo_id = ""
+            @focused_id = wid
+            is_open = false
+          elsif hovered_box
+            @open_combo_id = ""
+            is_open = false
+          else
+            @open_combo_id = ""
+            is_open = false
+          end
+        end
+      end
+
+      if is_open
+        @next_overlay_rect = menu_r
+        @deferred_popups.push(DeferredPopup.new(menu_r, items, out_sel, hov_idx, false))
+      end
+    else
+      if hovered_box and @input.mouse_pressed
+        @open_combo_id = id
+        @open_ctx_id = ""
+        @focused_id = wid
+        item_h: I32 = 28
+        menu_h = items.len.to_i32 * item_h + 8
+        if menu_h < 32
+          menu_h = 32
+        end
+        menu_y = box.y + box.h + 4
+        if menu_y + menu_h > @canvas.height - 4
+          above_y = box.y - menu_h - 4
+          if above_y >= 4
+            menu_y = above_y
+          end
+        end
+        menu_r = Rect.new(box.x, menu_y, box.w, menu_h)
+        @next_overlay_rect = menu_r
+        @deferred_popups.push(DeferredPopup.new(menu_r, items, out_sel, -1, false))
+        is_open = true
+      end
+    end
+
+    border = @theme.panel_border
+    bw: I32 = 1
+    if is_open or @focused_id == wid
+      border = @theme.accent
+      bw = 2
+    elsif hovered_box
+      border = @theme.text_muted
+    end
+    fill = @theme.input_bg
+    if hovered_box and !is_open
+      fill = @theme.surface
+    end
+    canvas_fill_rounded_rect(&@canvas, box, 8, fill, bw, border)
+
+    cur_text = ""
+    if out_sel >= 0 and out_sel < items.len.to_i32
+      cur_text = items[out_sel.to_usize]
+    end
+    th = canvas_text_height_px(&@canvas, 14, false)
+    canvas_push_clip(&@canvas, Rect.new(box.x + 10, box.y + 4, box.w - 34, box.h - 8))
+    canvas_draw_text_px(&@canvas, box.x + 12, box.y + (box.h - th) / 2 + 1, cur_text, 14, false, @theme.text)
+    canvas_pop_clip(&@canvas)
+
+    # Chevron indicator on the right
+    cx = box.x + box.w - 16
+    cy = box.y + box.h / 2
+    chev_col = @theme.text_muted
+    if is_open or hovered_box
+      chev_col = @theme.accent
+    end
+    if is_open
+      canvas_fill_rect(&@canvas, Rect.new(cx - 4, cy + 1, 9, 2), chev_col)
+      canvas_fill_rect(&@canvas, Rect.new(cx - 2, cy - 1, 5, 2), chev_col)
+      canvas_fill_rect(&@canvas, Rect.new(cx, cy - 3, 1, 2), chev_col)
+    else
+      canvas_fill_rect(&@canvas, Rect.new(cx - 4, cy - 2, 9, 2), chev_col)
+      canvas_fill_rect(&@canvas, Rect.new(cx - 2, cy, 5, 2), chev_col)
+      canvas_fill_rect(&@canvas, Rect.new(cx, cy + 2, 1, 2), chev_col)
+    end
+    out_sel
+  end
+
+  def context_menu_for(id: String, target: Rect, items: Array[String]) -> I32
+    if items.len == 0
+      return -1
+    end
+    if @input.right_pressed and !@modal_open and !@prev_modal_open and rect_contains(target, @input.mouse_x, @input.mouse_y) and rect_contains(self.current_clip(), @input.mouse_x, @input.mouse_y)
+      @open_ctx_id = id
+      @open_combo_id = ""
+      @ctx_x = @input.mouse_x
+      @ctx_y = @input.mouse_y
+    end
+
+    if @open_ctx_id != id
+      return -1
+    end
+
+    item_h: I32 = 28
+    max_w: I32 = 140
+    i: Usize = 0
+    while i < items.len
+      tw = canvas_measure_text_px(&@canvas, items[i], 13, false) + 32
+      if tw > max_w
+        max_w = tw
+      end
+      i += 1
+    end
+    menu_h = items.len.to_i32 * item_h + 8
+    mx = @ctx_x
+    my = @ctx_y
+    if mx + max_w > @canvas.width - 4
+      mx = @canvas.width - max_w - 4
+    end
+    if my + menu_h > @canvas.height - 4
+      my = @canvas.height - menu_h - 4
+    end
+    if mx < 4
+      mx = 4
+    end
+    if my < 4
+      my = 4
+    end
+    mr = Rect.new(mx, my, max_w, menu_h)
+
+    hov_idx: I32 = -1
+    if !@prev_modal_open and rect_contains(mr, @input.mouse_x, @input.mouse_y)
+      @cursor_hint = CursorShape.pointer
+      rel = @input.mouse_y - (mr.y + 4)
+      if rel >= 0
+        cand = rel / item_h
+        if cand >= 0 and cand < items.len.to_i32
+          hov_idx = cand
+        end
+      end
+    end
+
+    if !@prev_modal_open
+      if @input.escape_pressed or @input.key_escape
+        @open_ctx_id = ""
+        return -1
+      end
+
+      if @input.mouse_pressed
+        if hov_idx >= 0
+          @open_ctx_id = ""
+          return hov_idx
+        end
+        @open_ctx_id = ""
+        return -1
+      end
+    end
+
+    @next_overlay_rect = mr
+    @deferred_popups.push(DeferredPopup.new(mr, items, -1, hov_idx, true))
+    -1
+  end
+
+  def context_menu(id: String, items: Array[String]) -> I32
+    self.context_menu_for(id, self.current_clip(), items)
+  end
+
+  def modal(id: String, title: String, open: Bool, body: Fn() -> Void) -> Bool
+    if !open
+      return false
+    end
+    _ = id
+    @modal_open = true
+    still_open = true
+
+    # Save current clip state and render modal at full canvas bounds
+    saved_depth = @canvas.clip_depth
+    saved_canvas_clips = @canvas.clip_stack
+    saved_clips = @clip_stack
+    @canvas.clip_depth = 1
+    @clip_stack = Array[Rect].new()
+    full_rect = Rect.new(0, 0, @canvas.width, @canvas.height)
+    @clip_stack.push(full_rect)
+
+    # Dimmed backdrop
+    canvas_fill_rect(&@canvas, full_rect, rgba(0, 0, 0, 145))
+
+    # Centered dialog panel
+    dlg_w: I32 = 460
+    if dlg_w > @canvas.width - 48
+      dlg_w = @canvas.width - 48
+    end
+    dlg_h: I32 = 280
+    if dlg_h > @canvas.height - 48
+      dlg_h = @canvas.height - 48
+    end
+    dlg_x = (@canvas.width - dlg_w) / 2
+    dlg_y = (@canvas.height - dlg_h) / 2
+    dlg = Rect.new(dlg_x, dlg_y, dlg_w, dlg_h)
+
+    canvas_fill_shadow(&@canvas, dlg, 12, 16, 6, @theme.shadow)
+    canvas_fill_rounded_gradient(
+      &@canvas, dlg, 12,
+      @theme.panel_header_bg, @theme.panel_bg,
+      false, 1, @theme.accent, @theme.panel_highlight
+    )
+
+    # Title bar and close button
+    pad: I32 = 16
+    canvas_draw_text_px(&@canvas, dlg.x + pad, dlg.y + 14, title, 16, true, @theme.text)
+    close_r = Rect.new(dlg.x + dlg.w - pad - 26, dlg.y + 10, 26, 26)
+    close_hov = rect_contains(close_r, @input.mouse_x, @input.mouse_y)
+    if close_hov
+      @cursor_hint = CursorShape.pointer
+    end
+    close_bg = @theme.surface
+    if close_hov
+      close_bg = @theme.danger
+    end
+    canvas_fill_rounded_rect(&@canvas, close_r, 6, close_bg, 1, @theme.panel_border)
+    xw = canvas_measure_text_px(&@canvas, "X", 12, true)
+    xh = canvas_text_height_px(&@canvas, 12, true)
+    canvas_draw_text_px(&@canvas, close_r.x + (close_r.w - xw) / 2, close_r.y + (close_r.h - xh) / 2 + 1, "X", 12, true, @theme.text)
+
+    if @input.escape_pressed or @input.key_escape
+      still_open = false
+    elsif close_hov and @input.mouse_pressed
+      still_open = false
+    end
+    if !still_open
+      @modal_open = false
+    end
+
+    sep_y = dlg.y + 44
+    canvas_fill_rect(&@canvas, Rect.new(dlg.x + pad, sep_y, dlg.w - pad * 2, 1), @theme.panel_border)
+
+    inner = Rect.new(dlg.x + pad, sep_y + 12, dlg.w - pad * 2, dlg.h - 44 - 12 - pad)
+    self.push_clip(inner)
+    @layouts.push(LayoutFrame.new(inner, 10, LayoutDir.vertical))
+    @in_modal = true
+    body()
+    @in_modal = false
+    _ = @layouts.pop()
+    self.pop_clip()
+
+    # Restore clip state
+    @canvas.clip_stack = saved_canvas_clips
+    @canvas.clip_depth = saved_depth
+    @clip_stack = saved_clips
+    still_open
   end
 
   def panel_w(title: String, width: I32, height: I32) -> Void
@@ -373,11 +1390,11 @@ class Ui
       inner_h = 0
     end
     inner = Rect.new(outer.x + pad, top_y, outer.w - pad * 2, inner_h)
-    canvas_push_clip(&@canvas, inner)
+    self.push_clip(inner)
     @layouts.push(LayoutFrame.new(inner, 8, LayoutDir.vertical))
     yield self
     _ = @layouts.pop()
-    canvas_pop_clip(&@canvas)
+    self.pop_clip()
   end
 
   def panel(title: String, height: I32) -> Void
@@ -434,6 +1451,7 @@ class Ui
 
   def button(text: String) -> Bool
     id = self.alloc_widget_id()
+    self.register_focusable(id)
     tw = canvas_measure_text_px(&@canvas, text, 14, true)
     th = canvas_text_height_px(&@canvas, 14, true)
     bw = tw + 28
@@ -441,7 +1459,7 @@ class Ui
       bw = 84
     end
     r = self.allocate(bw, 34)
-    hovered = rect_contains(r, @input.mouse_x, @input.mouse_y)
+    hovered = self.is_hovered(r)
     if hovered
       @cursor_hint = CursorShape.pointer
     end
@@ -451,6 +1469,9 @@ class Ui
       @focused_id = id
     end
     if hovered and @input.mouse_released and @active_id == id
+      clicked = true
+    end
+    if @focused_id == id and (@input.enter_pressed or @input.key_enter)
       clicked = true
     end
 
@@ -478,6 +1499,7 @@ class Ui
 
   def compact_button(text: String) -> Bool
     id = self.alloc_widget_id()
+    self.register_focusable(id)
     tw = canvas_measure_text_px(&@canvas, text, 12, true)
     th = canvas_text_height_px(&@canvas, 12, true)
     bw = tw + 22
@@ -485,7 +1507,7 @@ class Ui
       bw = 64
     end
     r = self.allocate(bw, 28)
-    hovered = rect_contains(r, @input.mouse_x, @input.mouse_y)
+    hovered = self.is_hovered(r)
     if hovered
       @cursor_hint = CursorShape.pointer
     end
@@ -497,6 +1519,9 @@ class Ui
     if hovered and @input.mouse_released and @active_id == id
       clicked = true
     end
+    if @focused_id == id and (@input.enter_pressed or @input.key_enter)
+      clicked = true
+    end
 
     fill = @theme.surface
     if @active_id == id and @input.mouse_down
@@ -505,7 +1530,7 @@ class Ui
       fill = @theme.surface_hover
     end
     border = @theme.panel_border
-    if hovered
+    if hovered or @focused_id == id
       border = @theme.accent
     end
     canvas_fill_rounded_rect(&@canvas, r, 7, fill, 1, border)
@@ -515,6 +1540,7 @@ class Ui
 
   def accent_button(text: String) -> Bool
     id = self.alloc_widget_id()
+    self.register_focusable(id)
     tw = canvas_measure_text_px(&@canvas, text, 14, true)
     th = canvas_text_height_px(&@canvas, 14, true)
     bw = tw + 28
@@ -522,7 +1548,7 @@ class Ui
       bw = 92
     end
     r = self.allocate(bw, 34)
-    hovered = rect_contains(r, @input.mouse_x, @input.mouse_y)
+    hovered = self.is_hovered(r)
     if hovered
       @cursor_hint = CursorShape.pointer
     end
@@ -532,6 +1558,9 @@ class Ui
       @focused_id = id
     end
     if hovered and @input.mouse_released and @active_id == id
+      clicked = true
+    end
+    if @focused_id == id and (@input.enter_pressed or @input.key_enter)
       clicked = true
     end
 
@@ -554,9 +1583,10 @@ class Ui
 
   def toggle(text: String, on: Bool) -> Bool
     id = self.alloc_widget_id()
+    self.register_focusable(id)
     r = self.allocate(0, 28)
     pill = Rect.new(r.x, r.y + 3, 42, 22)
-    hovered = rect_contains(r, @input.mouse_x, @input.mouse_y)
+    hovered = self.is_hovered(r)
     if hovered
       @cursor_hint = CursorShape.pointer
     end
@@ -568,12 +1598,15 @@ class Ui
     if hovered and @input.mouse_released and @active_id == id
       next_val = !on
     end
+    if @focused_id == id and (@input.enter_pressed or @input.key_enter)
+      next_val = !on
+    end
 
     if next_val
       canvas_fill_rounded_gradient(&@canvas, pill, 11, @theme.accent, @theme.accent_end, true, 0, @theme.accent, rgba(255, 255, 255, 45))
     else
       bdr = @theme.panel_border
-      if hovered
+      if hovered or @focused_id == id
         bdr = @theme.accent
       end
       canvas_fill_rounded_rect(&@canvas, pill, 11, @theme.input_bg, 1, bdr)
@@ -591,9 +1624,10 @@ class Ui
 
   def checkbox(text: String, checked: Bool) -> Bool
     id = self.alloc_widget_id()
+    self.register_focusable(id)
     tw = canvas_measure_text_px(&@canvas, text, 14, false)
     r = self.allocate(24 + 10 + tw, 26)
-    hovered = rect_contains(r, @input.mouse_x, @input.mouse_y)
+    hovered = self.is_hovered(r)
     if hovered
       @cursor_hint = CursorShape.pointer
     end
@@ -605,6 +1639,9 @@ class Ui
     if hovered and @input.mouse_released and @active_id == id
       next_val = !checked
     end
+    if @focused_id == id and (@input.enter_pressed or @input.key_enter)
+      next_val = !checked
+    end
 
     box = Rect.new(r.x, r.y + 2, 22, 22)
     if next_val
@@ -612,7 +1649,7 @@ class Ui
       canvas_draw_checkmark(&@canvas, box, @theme.accent_text)
     else
       box_border = @theme.panel_border
-      if hovered
+      if hovered or @focused_id == id
         box_border = @theme.accent
       end
       canvas_fill_rounded_rect(&@canvas, box, 6, @theme.input_bg, 1, box_border)
@@ -624,6 +1661,7 @@ class Ui
 
   def slider(text: String, value: F32, min_v: F32, max_v: F32) -> F32
     id = self.alloc_widget_id()
+    self.register_focusable(id)
     r = self.allocate(0, 40)
     val = value
     if val < min_v
@@ -634,7 +1672,7 @@ class Ui
 
     track = Rect.new(r.x, r.y + 22, r.w, 10)
     hit = Rect.new(track.x - 8, track.y - 10, track.w + 16, track.h + 20)
-    hovered = rect_contains(hit, @input.mouse_x, @input.mouse_y)
+    hovered = self.is_hovered(hit)
     if hovered or @active_id == id
       @cursor_hint = CursorShape.pointer
     end
@@ -670,7 +1708,7 @@ class Ui
     end
     knob_x = track.x + fill_w
     knob_y = track.y + track.h / 2
-    if hovered or @active_id == id
+    if hovered or @active_id == id or @focused_id == id
       canvas_fill_circle(&@canvas, knob_x, knob_y, 12, color_with_alpha(@theme.accent, 65))
     end
     canvas_fill_circle(&@canvas, knob_x, knob_y, 8, rgb(255, 255, 255))
@@ -709,7 +1747,7 @@ class Ui
 
   def viewport_box(width: I32, height: I32) -> Rect
     r = self.allocate(width, height)
-    if rect_contains(r, @input.mouse_x, @input.mouse_y)
+    if self.is_hovered(r)
       @cursor_hint = CursorShape.pointer
     end
     r
@@ -717,41 +1755,223 @@ class Ui
 
   def text_input(label_text: String, value: String) -> String
     id = self.alloc_widget_id()
+    self.register_focusable(id)
     r = self.allocate(0, 56)
     canvas_draw_text_px(&@canvas, r.x, r.y, label_text, 12, false, @theme.text_muted)
     box = Rect.new(r.x, r.y + 18, r.w, 36)
-    hovered = rect_contains(box, @input.mouse_x, @input.mouse_y)
+    hovered = self.is_hovered(box)
     if hovered
       @cursor_hint = CursorShape.text
     end
+
+    st = self.find_or_create_text_state(id)
+    if !st.initialized
+      st.cursor = value.len
+      st.sel_anchor = value.len
+      st.initialized = true
+    end
+    st.cursor = ui_utf8_snap_boundary(value, st.cursor)
+    st.sel_anchor = ui_utf8_snap_boundary(value, st.sel_anchor)
+
     if hovered and @input.mouse_pressed
       @focused_id = id
+      # Position cursor at nearest UTF-8 boundary to click x
+      rel_x = @input.mouse_x - (box.x + 12)
+      if rel_x <= 0
+        st.cursor = 0
+      else
+        pos: Usize = 0
+        best_pos: Usize = value.len
+        while pos < value.len
+          nxt = ui_utf8_next_char(value, pos)
+          w_cur = canvas_measure_text_px(&@canvas, ui_str_slice_bytes(value, 0, pos), 14, false)
+          w_nxt = canvas_measure_text_px(&@canvas, ui_str_slice_bytes(value, 0, nxt), 14, false)
+          mid = (w_cur + w_nxt) / 2
+          if rel_x <= mid
+            best_pos = pos
+            break
+          end
+          pos = nxt
+        end
+        st.cursor = best_pos
+      end
+      if !@input.shift_down
+        st.sel_anchor = st.cursor
+      end
     end
 
     out = value
     focused = (@focused_id == id)
+    max_bytes: Usize = 256
     if focused
+      sel_lo = st.sel_anchor
+      sel_hi = st.cursor
+      if sel_lo > sel_hi
+        tmp = sel_lo
+        sel_lo = sel_hi
+        sel_hi = tmp
+      end
+      has_sel = sel_lo != sel_hi
+
+      # Ctrl shortcuts (Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V)
+      if @input.ctrl_down and @input.ctrl_key != 0
+        ck = ui_ascii_lower(@input.ctrl_key)
+        if ck == 97
+          # Ctrl+A: select all
+          st.sel_anchor = 0
+          st.cursor = out.len
+        elsif ck == 99
+          # Ctrl+C: copy selection
+          if has_sel
+            self.set_clipboard(ui_str_slice_bytes(out, sel_lo, sel_hi))
+          end
+        elsif ck == 120
+          # Ctrl+X: cut selection
+          if has_sel
+            self.set_clipboard(ui_str_slice_bytes(out, sel_lo, sel_hi))
+            empty_b = Array[U8].new()
+            out = ui_str_replace_range(out, sel_lo, sel_hi, empty_b, max_bytes)
+            st.cursor = sel_lo
+            st.sel_anchor = sel_lo
+          end
+        elsif ck == 118
+          # Ctrl+V: paste from clipboard
+          clip = self.get_clipboard()
+          if clip.len > 0
+            ins = Array[U8].new()
+            ci: Usize = 0
+            while ci < clip.len
+              b = clip[ci]
+              if b >= 32 and b != 127
+                ins.push(b)
+              end
+              ci += 1
+            end
+            before_len = out.len
+            removed = sel_hi - sel_lo
+            out = ui_str_replace_range(out, sel_lo, sel_hi, ins, max_bytes)
+            inserted = (out.len + removed) - before_len
+            st.cursor = sel_lo + inserted
+            st.sel_anchor = st.cursor
+          end
+        end
+      end
+
+      # Recompute selection after shortcuts
+      sel_lo = st.sel_anchor
+      sel_hi = st.cursor
+      if sel_lo > sel_hi
+        tmp = sel_lo
+        sel_lo = sel_hi
+        sel_hi = tmp
+      end
+      has_sel = sel_lo != sel_hi
+
+      # Navigation keys (Left, Right, Home, End) with Shift selection
+      if @input.key_left
+        if @input.shift_down
+          st.cursor = ui_utf8_prev_char(out, st.cursor)
+        else
+          if has_sel
+            st.cursor = sel_lo
+          else
+            st.cursor = ui_utf8_prev_char(out, st.cursor)
+          end
+          st.sel_anchor = st.cursor
+        end
+      end
+      if @input.key_right
+        if @input.shift_down
+          st.cursor = ui_utf8_next_char(out, st.cursor)
+        else
+          if has_sel
+            st.cursor = sel_hi
+          else
+            st.cursor = ui_utf8_next_char(out, st.cursor)
+          end
+          st.sel_anchor = st.cursor
+        end
+      end
+      if @input.key_home
+        st.cursor = 0
+        if !@input.shift_down
+          st.sel_anchor = 0
+        end
+      end
+      if @input.key_end
+        st.cursor = out.len
+        if !@input.shift_down
+          st.sel_anchor = out.len
+        end
+      end
+
+      # Backspace
       b_left = @input.backspace_count
-      while b_left > 0 and out.len > 0
-        out = out.slice(0, out.len - 1).to_string
+      if b_left == 0 and @input.key_backspace
+        b_left = 1
+      end
+      while b_left > 0
+        sel_lo = st.sel_anchor
+        sel_hi = st.cursor
+        if sel_lo > sel_hi
+          tmp = sel_lo
+          sel_lo = sel_hi
+          sel_hi = tmp
+        end
+        empty_b = Array[U8].new()
+        if sel_lo != sel_hi
+          out = ui_str_replace_range(out, sel_lo, sel_hi, empty_b, max_bytes)
+          st.cursor = sel_lo
+          st.sel_anchor = sel_lo
+        elsif st.cursor > 0
+          prev_p = ui_utf8_prev_char(out, st.cursor)
+          out = ui_str_replace_range(out, prev_p, st.cursor, empty_b, max_bytes)
+          st.cursor = prev_p
+          st.sel_anchor = prev_p
+        end
         b_left -= 1
       end
-      if @input.typed_chars.len > 0
-        buf = Array[U8].new()
-        i: Usize = 0
-        while i < out.len
-          buf.push(out[i])
-          i += 1
+
+      # Delete key
+      if @input.key_delete
+        sel_lo = st.sel_anchor
+        sel_hi = st.cursor
+        if sel_lo > sel_hi
+          tmp = sel_lo
+          sel_lo = sel_hi
+          sel_hi = tmp
         end
-        ci: Usize = 0
-        while ci < @input.typed_chars.len
-          if buf.len < 64
-            buf.push(@input.typed_chars[ci])
-          end
-          ci += 1
+        empty_b = Array[U8].new()
+        if sel_lo != sel_hi
+          out = ui_str_replace_range(out, sel_lo, sel_hi, empty_b, max_bytes)
+          st.cursor = sel_lo
+          st.sel_anchor = sel_lo
+        elsif st.cursor < out.len
+          next_p = ui_utf8_next_char(out, st.cursor)
+          out = ui_str_replace_range(out, st.cursor, next_p, empty_b, max_bytes)
+          st.sel_anchor = st.cursor
         end
-        out = buf.as_slice.to_string
       end
+
+      # Typed UTF-8 text (skip if ctrl shortcut is active)
+      if @input.typed_chars.len > 0 and !@input.ctrl_down
+        sel_lo = st.sel_anchor
+        sel_hi = st.cursor
+        if sel_lo > sel_hi
+          tmp = sel_lo
+          sel_lo = sel_hi
+          sel_hi = tmp
+        end
+        before_len = out.len
+        removed = sel_hi - sel_lo
+        out = ui_str_replace_range(out, sel_lo, sel_hi, @input.typed_chars, max_bytes)
+        inserted = (out.len + removed) - before_len
+        st.cursor = sel_lo + inserted
+        st.sel_anchor = st.cursor
+      end
+
+      st.cursor = ui_utf8_snap_boundary(out, st.cursor)
+      st.sel_anchor = ui_utf8_snap_boundary(out, st.sel_anchor)
     end
 
     border = @theme.panel_border
@@ -764,15 +1984,32 @@ class Ui
     end
     canvas_fill_rounded_rect(&@canvas, box, 8, @theme.input_bg, bw, border)
 
-    canvas_push_clip(&@canvas, Rect.new(box.x + 10, box.y + 4, box.w - 20, box.h - 8))
+    self.push_clip(Rect.new(box.x + 10, box.y + 4, box.w - 20, box.h - 8))
     th = canvas_text_height_px(&@canvas, 14, false)
     ty = box.y + (box.h - th) / 2 + 1
+
+    # Draw selection highlight if focused and selection is non-empty
+    if focused and st.sel_anchor != st.cursor
+      s_lo = st.sel_anchor
+      s_hi = st.cursor
+      if s_lo > s_hi
+        tmp = s_lo
+        s_lo = s_hi
+        s_hi = tmp
+      end
+      x0 = box.x + 12 + canvas_measure_text_px(&@canvas, ui_str_slice_bytes(out, 0, s_lo), 14, false)
+      x1 = box.x + 12 + canvas_measure_text_px(&@canvas, ui_str_slice_bytes(out, 0, s_hi), 14, false)
+      if x1 > x0
+        canvas_fill_rect(&@canvas, Rect.new(x0, box.y + 7, x1 - x0, box.h - 14), color_with_alpha(@theme.accent, 85))
+      end
+    end
+
     canvas_draw_text_px(&@canvas, box.x + 12, ty, out, 14, false, @theme.text)
     if focused
-      caret_x = box.x + 12 + canvas_measure_text_px(&@canvas, out, 14, false) + 2
+      caret_x = box.x + 12 + canvas_measure_text_px(&@canvas, ui_str_slice_bytes(out, 0, st.cursor), 14, false) + 1
       canvas_fill_rect(&@canvas, Rect.new(caret_x, box.y + 8, 2, 20), @theme.accent)
     end
-    canvas_pop_clip(&@canvas)
+    self.pop_clip()
     out
   end
 end

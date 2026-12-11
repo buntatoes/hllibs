@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 buntatoes
 #
-# Unified @[nogc] Window abstraction over native Wayland and X11 / XWayland.
+# Unified @[nogc] Window abstraction over native Wayland, X11 / XWayland, and Win32.
 
 import "events"
 import "wayland"
 import "x11"
+import "win32"
 
 extern "C" def win_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
 
@@ -16,6 +17,8 @@ def choose_display_backend(requested: DisplayBackend, has_wayland: Bool, has_dis
     return DisplayBackend.wayland
   elsif requested == DisplayBackend.x11
     return DisplayBackend.x11
+  elsif requested == DisplayBackend.win32
+    return DisplayBackend.win32
   end
   if has_wayland
     return DisplayBackend.wayland
@@ -30,6 +33,8 @@ def parse_backend_name(name: String) -> DisplayBackend
     return DisplayBackend.wayland
   elsif name == "x11" or name == "xwayland" or name == "xorg"
     return DisplayBackend.x11
+  elsif name == "win32" or name == "windows"
+    return DisplayBackend.win32
   end
   DisplayBackend.auto
 end
@@ -48,11 +53,19 @@ struct Window
   active_backend: DisplayBackend
   wl: WlWindow
   x11: X11Window
+  win32: Win32Window
+  fallback_clip: StaticArray[U8, 4096]
+  fallback_clip_len: Usize
 end
 
 @[nogc]
 def window_empty() -> Window
-  Window.new(DisplayBackend.auto, wl_window_empty(), x11_window_empty())
+  w = Window.zero()
+  w.active_backend = DisplayBackend.auto
+  w.wl = wl_window_empty()
+  w.x11 = x11_window_empty()
+  w.win32 = win32_window_empty()
+  w
 end
 
 @[nogc]
@@ -67,7 +80,7 @@ def window_open_mode(w: Ptr[Window], title: Ptr[U8], width: I32, height: I32, re
       w.active_backend = DisplayBackend.wayland
       return true
     end
-    # In auto mode, seamlessly fall back to XWayland / X11 if Wayland connect fails
+    # In auto mode, fall back to XWayland / X11 if Wayland connect fails
     if requested == DisplayBackend.auto and has_x11
       if x11_window_open_mode(&w.x11, title, width, height, fullscreen)
         w.active_backend = DisplayBackend.x11
@@ -87,6 +100,17 @@ def window_open_mode(w: Ptr[Window], title: Ptr[U8], width: I32, height: I32, re
       end
     end
     return false
+  elsif first == DisplayBackend.win32
+    if win32_window_open_mode(&w.win32, title, width, height, fullscreen)
+      w.active_backend = DisplayBackend.win32
+      return true
+    end
+    return false
+  elsif requested == DisplayBackend.auto and win32_is_available()
+    if win32_window_open_mode(&w.win32, title, width, height, fullscreen)
+      w.active_backend = DisplayBackend.win32
+      return true
+    end
   end
   false
 end
@@ -102,6 +126,8 @@ def window_set_fullscreen(w: Ptr[Window], enable: Bool) -> Void
     wl_window_set_fullscreen(&w.wl, enable)
   elsif w.active_backend == DisplayBackend.x11
     x11_window_set_fullscreen(&w.x11, enable)
+  elsif w.active_backend == DisplayBackend.win32
+    win32_window_set_fullscreen(&w.win32, enable)
   end
 end
 
@@ -111,8 +137,101 @@ def window_is_fullscreen(w: Ptr[Window]) -> Bool
     return w.wl.fullscreen
   elsif w.active_backend == DisplayBackend.x11
     return w.x11.fullscreen
+  elsif w.active_backend == DisplayBackend.win32
+    return w.win32.fullscreen
   end
   false
+end
+
+@[nogc]
+def window_set_pointer_lock(win: Ptr[Window], locked: Bool) -> Bool
+  if win.active_backend == DisplayBackend.wayland
+    return wl_window_set_pointer_lock(&win.wl, locked)
+  elsif win.active_backend == DisplayBackend.x11
+    return x11_window_set_pointer_lock(&win.x11, locked)
+  elsif win.active_backend == DisplayBackend.win32
+    return win32_window_set_pointer_lock(&win.win32, locked)
+  end
+  false
+end
+
+@[nogc]
+def window_is_pointer_locked(win: Ptr[Window]) -> Bool
+  if win.active_backend == DisplayBackend.wayland
+    return wl_window_is_pointer_locked(&win.wl)
+  elsif win.active_backend == DisplayBackend.x11
+    return x11_window_is_pointer_locked(&win.x11)
+  elsif win.active_backend == DisplayBackend.win32
+    return win32_window_is_pointer_locked(&win.win32)
+  end
+  false
+end
+
+@[nogc]
+def window_set_clipboard_bytes(win: Ptr[Window], data: Ptr[U8], len: Usize) -> Bool
+  if win.active_backend == DisplayBackend.wayland
+    return wl_window_set_clipboard(&win.wl, data, len)
+  elsif win.active_backend == DisplayBackend.x11
+    return x11_window_set_clipboard(&win.x11, data, len)
+  elsif win.active_backend == DisplayBackend.win32
+    return win32_window_set_clipboard(&win.win32, data, len)
+  end
+  n = len
+  if n > 4095
+    n = 4095
+  end
+  i: Usize = 0
+  while i < n
+    win.fallback_clip[i] = data[i]
+    i += 1
+  end
+  win.fallback_clip[n] = 0
+  win.fallback_clip_len = n
+  true
+end
+
+@[nogc]
+def window_get_clipboard_bytes(win: Ptr[Window], out: Ptr[U8], cap: Usize) -> Usize
+  if win.active_backend == DisplayBackend.wayland
+    return wl_window_get_clipboard(&win.wl, out, cap)
+  elsif win.active_backend == DisplayBackend.x11
+    return x11_window_get_clipboard(&win.x11, out, cap)
+  elsif win.active_backend == DisplayBackend.win32
+    return win32_window_get_clipboard(&win.win32, out, cap)
+  end
+  n = win.fallback_clip_len
+  if n > cap
+    n = cap
+  end
+  i: Usize = 0
+  while i < n
+    out[i] = win.fallback_clip[i]
+    i += 1
+  end
+  n
+end
+
+def window_set_clipboard(win: Ptr[Window], text: String) -> Bool
+  if text.len == 0
+    empty: U8 = 0
+    return window_set_clipboard_bytes(win, &empty, 0)
+  end
+  window_set_clipboard_bytes(win, text.cstr, text.len)
+end
+
+def window_get_clipboard(win: Ptr[Window]) -> String
+  buf = StaticArray[U8, 4096].zero()
+  n = window_get_clipboard_bytes(win, &buf[0], 4095)
+  if n == 0
+    return ""
+  end
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < n
+    out.push(buf[i])
+    i += 1
+  end
+  out.as_slice.to_string
 end
 
 @[nogc]
@@ -121,6 +240,8 @@ def window_is_closed(w: Ptr[Window]) -> Bool
     return w.wl.closed
   elsif w.active_backend == DisplayBackend.x11
     return w.x11.closed
+  elsif w.active_backend == DisplayBackend.win32
+    return w.win32.closed
   end
   true
 end
@@ -131,6 +252,8 @@ def window_needs_redraw(w: Ptr[Window]) -> Bool
     return w.wl.needs_redraw
   elsif w.active_backend == DisplayBackend.x11
     return w.x11.needs_redraw
+  elsif w.active_backend == DisplayBackend.win32
+    return w.win32.needs_redraw
   end
   false
 end
@@ -141,6 +264,8 @@ def window_width(w: Ptr[Window]) -> I32
     return w.wl.width
   elsif w.active_backend == DisplayBackend.x11
     return w.x11.width
+  elsif w.active_backend == DisplayBackend.win32
+    return w.win32.width
   end
   0
 end
@@ -151,6 +276,8 @@ def window_height(w: Ptr[Window]) -> I32
     return w.wl.height
   elsif w.active_backend == DisplayBackend.x11
     return w.x11.height
+  elsif w.active_backend == DisplayBackend.win32
+    return w.win32.height
   end
   0
 end
@@ -177,6 +304,8 @@ def window_pixel_buffer(w: Ptr[Window]) -> WinPixelBuffer
     return wl_window_pixel_buffer(&w.wl)
   elsif w.active_backend == DisplayBackend.x11
     return x11_window_pixel_buffer(&w.x11)
+  elsif w.active_backend == DisplayBackend.win32
+    return win32_window_pixel_buffer(&w.win32)
   end
   WinPixelBuffer.new(nil, 0, 0, 120)
 end
@@ -187,6 +316,8 @@ def window_input(w: Ptr[Window]) -> WinInput
     return w.wl.input
   elsif w.active_backend == DisplayBackend.x11
     return w.x11.input
+  elsif w.active_backend == DisplayBackend.win32
+    return w.win32.input
   end
   win_input_empty()
 end
@@ -197,6 +328,8 @@ def window_set_cursor(w: Ptr[Window], shape: CursorShape) -> Void
     wl_set_cursor(&w.wl, shape)
   elsif w.active_backend == DisplayBackend.x11
     x11_set_cursor(&w.x11, shape)
+  elsif w.active_backend == DisplayBackend.win32
+    win32_set_cursor(&w.win32, shape)
   end
 end
 
@@ -206,6 +339,8 @@ def window_present(w: Ptr[Window]) -> Bool
     return wl_window_present(&w.wl)
   elsif w.active_backend == DisplayBackend.x11
     return x11_window_present(&w.x11)
+  elsif w.active_backend == DisplayBackend.win32
+    return win32_window_present(&w.win32)
   end
   false
 end
@@ -216,6 +351,8 @@ def window_begin_frame_input(w: Ptr[Window]) -> Void
     wl_begin_frame_input(&w.wl)
   elsif w.active_backend == DisplayBackend.x11
     x11_begin_frame_input(&w.x11)
+  elsif w.active_backend == DisplayBackend.win32
+    win32_begin_frame_input(&w.win32)
   end
 end
 
@@ -225,6 +362,8 @@ def window_pump_events(w: Ptr[Window], timeout_ms: I32) -> Bool
     return wl_pump_events(&w.wl, timeout_ms)
   elsif w.active_backend == DisplayBackend.x11
     return x11_pump_events(&w.x11, timeout_ms)
+  elsif w.active_backend == DisplayBackend.win32
+    return win32_pump_events(&w.win32, timeout_ms)
   end
   false
 end
@@ -235,6 +374,8 @@ def window_close(w: Ptr[Window]) -> Void
     wl_window_close(&w.wl)
   elsif w.active_backend == DisplayBackend.x11
     x11_window_close(&w.x11)
+  elsif w.active_backend == DisplayBackend.win32
+    win32_window_close(&w.win32)
   end
   w.active_backend = DisplayBackend.auto
 end
@@ -244,6 +385,8 @@ def window_backend_label(w: Ptr[Window]) -> String
     return "Wayland (Native)"
   elsif w.active_backend == DisplayBackend.x11
     return "XWayland / X11"
+  elsif w.active_backend == DisplayBackend.win32
+    return "Win32"
   end
   "Headless"
 end

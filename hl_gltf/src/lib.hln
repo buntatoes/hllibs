@@ -1,0 +1,1485 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H glTF 2.0 and GLB binary asset loader built on std/json, std/base64,
+# hl_linalg, and hl_image.
+
+import "std/base64" as base64
+import "std/binary" as binary
+import "std/fs" as fs
+import "std/json" as json
+import "std/path" as path
+import "std/result"
+import "std/str" as str
+import "hl_linalg" as la
+import "hl_image" as img
+import "hl_image/image"
+import "glb"
+
+# glTF 2.0 accessor componentType constants
+const comp_i8: U32 = 5120
+const comp_u8: U32 = 5121
+const comp_i16: U32 = 5122
+const comp_u16: U32 = 5123
+const comp_u32: U32 = 5125
+const comp_f32: U32 = 5126
+
+# glTF 2.0 primitive mode constants
+const mode_points: U32 = 0
+const mode_lines: U32 = 1
+const mode_line_loop: U32 = 2
+const mode_line_strip: U32 = 3
+const mode_triangles: U32 = 4
+const mode_triangle_strip: U32 = 5
+const mode_triangle_fan: U32 = 6
+
+# glTF 2.0 bufferView target constants
+const target_array_buffer: U32 = 34962
+const target_element_array_buffer: U32 = 34963
+
+# glTF 2.0 default sampler wrap mode (REPEAT)
+const wrap_repeat: U32 = 10497
+
+enum AccessorType
+  scalar
+  vec2
+  vec3
+  vec4
+  mat2
+  mat3
+  mat4
+end
+
+enum AlphaMode
+  opaque
+  mask
+  blend
+end
+
+enum AnimInterpolation
+  linear
+  step
+  cubicspline
+end
+
+class GltfAsset
+  version: String
+  generator: String
+  copyright: String
+  min_version: String
+
+  def initialize(@version: String, @generator: String, @copyright: String, @min_version: String)
+  end
+end
+
+class GltfBuffer
+  uri: String
+  byte_length: Usize
+  data: Array[U8]
+
+  def initialize(@uri: String, @byte_length: Usize, @data: Array[U8])
+  end
+end
+
+class GltfBufferView
+  buffer: Usize
+  byte_offset: Usize
+  byte_length: Usize
+  byte_stride: Usize
+  target: U32
+
+  def initialize(@buffer: Usize, @byte_offset: Usize, @byte_length: Usize, @byte_stride: Usize, @target: U32)
+  end
+end
+
+class GltfAccessor
+  buffer_view: I64
+  byte_offset: Usize
+  component_type: U32
+  normalized: Bool
+  count: Usize
+  accessor_type: AccessorType
+  min: Array[F64]
+  max: Array[F64]
+
+  def initialize(
+    @buffer_view: I64,
+    @byte_offset: Usize,
+    @component_type: U32,
+    @normalized: Bool,
+    @count: Usize,
+    @accessor_type: AccessorType,
+    @min: Array[F64],
+    @max: Array[F64]
+  )
+  end
+end
+
+class GltfPrimitive
+  position: I64
+  normal: I64
+  texcoord_0: I64
+  texcoord_1: I64
+  tangent: I64
+  color_0: I64
+  joints_0: I64
+  weights_0: I64
+  indices: I64
+  material: I64
+  mode: U32
+
+  def initialize(
+    @position: I64,
+    @normal: I64,
+    @texcoord_0: I64,
+    @texcoord_1: I64,
+    @tangent: I64,
+    @color_0: I64,
+    @joints_0: I64,
+    @weights_0: I64,
+    @indices: I64,
+    @material: I64,
+    @mode: U32
+  )
+  end
+end
+
+class GltfMesh
+  name: String
+  primitives: Array[GltfPrimitive]
+
+  def initialize(@name: String, @primitives: Array[GltfPrimitive])
+  end
+end
+
+struct GltfTextureInfo
+  index: I64
+  tex_coord: U32
+  scale: F32
+end
+
+def empty_texture_info() -> GltfTextureInfo
+  GltfTextureInfo.new(-1, 0, 1.0.to_f32)
+end
+
+class GltfPbrMetallicRoughness
+  base_color_factor: la.Vec4
+  base_color_texture: GltfTextureInfo
+  metallic_factor: F32
+  roughness_factor: F32
+  metallic_roughness_texture: GltfTextureInfo
+
+  def initialize(
+    @base_color_factor: la.Vec4,
+    @base_color_texture: GltfTextureInfo,
+    @metallic_factor: F32,
+    @roughness_factor: F32,
+    @metallic_roughness_texture: GltfTextureInfo
+  )
+  end
+end
+
+class GltfMaterial
+  name: String
+  pbr: GltfPbrMetallicRoughness
+  normal_texture: GltfTextureInfo
+  occlusion_texture: GltfTextureInfo
+  emissive_texture: GltfTextureInfo
+  emissive_factor: la.Vec3
+  alpha_mode: AlphaMode
+  alpha_cutoff: F32
+  double_sided: Bool
+
+  def initialize(
+    @name: String,
+    @pbr: GltfPbrMetallicRoughness,
+    @normal_texture: GltfTextureInfo,
+    @occlusion_texture: GltfTextureInfo,
+    @emissive_texture: GltfTextureInfo,
+    @emissive_factor: la.Vec3,
+    @alpha_mode: AlphaMode,
+    @alpha_cutoff: F32,
+    @double_sided: Bool
+  )
+  end
+end
+
+class GltfSampler
+  mag_filter: I64
+  min_filter: I64
+  wrap_s: U32
+  wrap_t: U32
+
+  def initialize(@mag_filter: I64, @min_filter: I64, @wrap_s: U32, @wrap_t: U32)
+  end
+end
+
+class GltfTexture
+  name: String
+  sampler: I64
+  source: I64
+
+  def initialize(@name: String, @sampler: I64, @source: I64)
+  end
+end
+
+class GltfImage
+  name: String
+  uri: String
+  mime_type: String
+  buffer_view: I64
+
+  def initialize(@name: String, @uri: String, @mime_type: String, @buffer_view: I64)
+  end
+end
+
+class GltfNode
+  name: String
+  mesh: I64
+  children: Array[Usize]
+  has_matrix: Bool
+  matrix: la.Mat4
+  translation: la.Vec3
+  rotation: la.Quat
+  scale: la.Vec3
+
+  def initialize(
+    @name: String,
+    @mesh: I64,
+    @children: Array[Usize],
+    @has_matrix: Bool,
+    @matrix: la.Mat4,
+    @translation: la.Vec3,
+    @rotation: la.Quat,
+    @scale: la.Vec3
+  )
+  end
+
+  def local_transform() -> la.Mat4
+    if @has_matrix
+      return @matrix
+    end
+    t = la.mat4_translate(@translation)
+    q = @rotation
+    if q.length_sq() <= 0.000000000001.to_f32
+      q = la.quat_identity()
+    else
+      q = q.normalize()
+    end
+    r = q.to_mat4()
+    s = la.mat4_scale(@scale)
+    t * r * s
+  end
+end
+
+class GltfScene
+  name: String
+  nodes: Array[Usize]
+
+  def initialize(@name: String, @nodes: Array[Usize])
+  end
+end
+
+class GltfAnimSampler
+  input: Usize
+  output: Usize
+  interpolation: AnimInterpolation
+
+  def initialize(@input: Usize, @output: Usize, @interpolation: AnimInterpolation)
+  end
+end
+
+class GltfAnimChannel
+  sampler: Usize
+  target_node: I64
+  target_path: String
+
+  def initialize(@sampler: Usize, @target_node: I64, @target_path: String)
+  end
+end
+
+class GltfAnimation
+  name: String
+  channels: Array[GltfAnimChannel]
+  samplers: Array[GltfAnimSampler]
+
+  def initialize(@name: String, @channels: Array[GltfAnimChannel], @samplers: Array[GltfAnimSampler])
+  end
+end
+
+class GltfDocument
+  asset: GltfAsset
+  base_dir: String
+  default_scene: I64
+  scenes: Array[GltfScene]
+  nodes: Array[GltfNode]
+  meshes: Array[GltfMesh]
+  materials: Array[GltfMaterial]
+  textures: Array[GltfTexture]
+  samplers: Array[GltfSampler]
+  images: Array[GltfImage]
+  accessors: Array[GltfAccessor]
+  buffer_views: Array[GltfBufferView]
+  buffers: Array[GltfBuffer]
+  animations: Array[GltfAnimation]
+
+  def initialize(
+    @asset: GltfAsset,
+    @base_dir: String,
+    @default_scene: I64,
+    @scenes: Array[GltfScene],
+    @nodes: Array[GltfNode],
+    @meshes: Array[GltfMesh],
+    @materials: Array[GltfMaterial],
+    @textures: Array[GltfTexture],
+    @samplers: Array[GltfSampler],
+    @images: Array[GltfImage],
+    @accessors: Array[GltfAccessor],
+    @buffer_views: Array[GltfBufferView],
+    @buffers: Array[GltfBuffer],
+    @animations: Array[GltfAnimation]
+  )
+  end
+end
+
+# Re-export GLB helpers
+def parse_glb(data: Slice[U8]) -> Result[glb.GlbContainer, String]
+  glb.parse_glb(data)
+end
+
+def glb_pack(json_str: String, bin_bytes: Slice[U8]) -> Array[U8]
+  glb.glb_pack(json_str, bin_bytes)
+end
+
+# --- Internal JSON & URI helpers ---
+
+priv def json_f32(v: json.JsonValue, key: String, fallback: F32) -> F32
+  item = json.obj_get(v, key)
+  if item == nil
+    return fallback
+  end
+  n = json.as_f64(item)
+  if n == nil
+    return fallback
+  end
+  n.to_f32
+end
+
+priv def json_nonneg_usize(v: json.JsonValue, key: String, fallback: Usize) -> Result[Usize, String]
+  item = json.obj_get(v, key)
+  if item == nil
+    return Result[Usize, String].ok(fallback)
+  end
+  n = json.as_i64(item)
+  if n == nil or n < 0
+    return Result[Usize, String].err("invalid non-negative integer for '#{key}'")
+  end
+  Result[Usize, String].ok(n.to_usize)
+end
+
+priv def json_req_usize(v: json.JsonValue, key: String) -> Result[Usize, String]
+  item = json.obj_get(v, key)
+  if item == nil
+    return Result[Usize, String].err("missing required field '#{key}'")
+  end
+  n = json.as_i64(item)
+  if n == nil or n < 0
+    return Result[Usize, String].err("invalid non-negative integer for '#{key}'")
+  end
+  Result[Usize, String].ok(n.to_usize)
+end
+
+priv def json_opt_index(v: json.JsonValue, key: String) -> I64
+  n = json.obj_get_i64(v, key)
+  if n == nil or n < 0
+    return -1
+  end
+  n
+end
+
+priv def parse_f64_array(v: json.JsonValue) -> Array[F64]
+  out = Array[F64].new()
+  arr = json.as_arr(v)
+  if arr == nil
+    return out
+  end
+  i: Usize = 0
+  while i < arr.len
+    n = json.as_f64(arr[i])
+    if n != nil
+      out.push(n)
+    end
+    i += 1
+  end
+  out
+end
+
+priv def parse_usize_array(v: json.JsonValue) -> Result[Array[Usize], String]
+  out = Array[Usize].new()
+  arr = json.as_arr(v)
+  if arr == nil
+    return Result[Array[Usize], String].err("expected JSON array of indices")
+  end
+  i: Usize = 0
+  while i < arr.len
+    n = json.as_i64(arr[i])
+    if n == nil or n < 0
+      return Result[Array[Usize], String].err("invalid index in array")
+    end
+    out.push(n.to_usize)
+    i += 1
+  end
+  Result[Array[Usize], String].ok(out)
+end
+
+priv def decode_data_uri(uri: String) -> Result[Array[U8], String]
+  marker = str.index_of(uri, ";base64,")
+  if marker == nil
+    return Result[Array[U8], String].err("unsupported data URI (expected ;base64,)")
+  end
+  payload = uri.slice(marker + 8, uri.len).to_string
+  base64.decode(payload)
+end
+
+priv def hex_val(ch: U8) -> I32
+  if ch >= '0' and ch <= '9'
+    return (ch - '0').to_i32
+  elsif ch >= 'a' and ch <= 'f'
+    return (ch - 'a').to_i32 + 10
+  elsif ch >= 'A' and ch <= 'F'
+    return (ch - 'A').to_i32 + 10
+  end
+  -1
+end
+
+priv def percent_decode_uri(uri: String) -> Result[String, String]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < uri.len
+    ch = uri[i]
+    if ch == 0
+      return Result[String, String].err("URI contains NUL byte")
+    end
+    if ch == '%'
+      if i + 2 >= uri.len
+        return Result[String, String].err("malformed percent-encoding in URI")
+      end
+      hi = hex_val(uri[i + 1])
+      lo = hex_val(uri[i + 2])
+      if hi < 0 or lo < 0
+        return Result[String, String].err("invalid hex in percent-encoded URI")
+      end
+      dec = ((hi << 4) | lo).to_u8
+      if dec == 0
+        return Result[String, String].err("URI contains percent-encoded NUL byte")
+      end
+      out.push(dec)
+      i += 3
+    else
+      out.push(ch)
+      i += 1
+    end
+  end
+  Result[String, String].ok(out.as_slice.to_string)
+end
+
+priv def has_unsafe_uri_segments(p: String) -> Bool
+  if p.len == 0
+    return true
+  end
+  if p[0] == '/' or p[0] == '\\'
+    return true
+  end
+  if p.len >= 2 and p[1] == ':'
+    return true
+  end
+  if str.index_of(p, "://") != nil
+    return true
+  end
+  i: Usize = 0
+  seg_start: Usize = 0
+  while i <= p.len
+    at_end = i == p.len
+    ch: U8 = 0
+    if !at_end
+      ch = p[i]
+      if ch == 0 or ch == '\\'
+        return true
+      end
+    end
+    if at_end or ch == '/'
+      seg_len = i - seg_start
+      if seg_len == 2 and p[seg_start] == '.' and p[seg_start + 1] == '.'
+        return true
+      end
+      seg_start = i + 1
+    end
+    i += 1
+  end
+  false
+end
+
+def resolve_safe_uri(base_dir: String, uri: String) -> Result[String, String]
+  if base_dir.len == 0
+    return Result[String, String].err("external URI '#{uri}' disallowed without base directory")
+  end
+  if has_unsafe_uri_segments(uri)
+    return Result[String, String].err("unsafe external URI '#{uri}'")
+  end
+  decoded = percent_decode_uri(uri)?
+  if has_unsafe_uri_segments(decoded) or path.is_abs_path(decoded)
+    return Result[String, String].err("unsafe decoded external URI '#{uri}'")
+  end
+
+  base_real = fs.realpath(base_dir)?
+  joined = path.join(base_real, decoded)
+  target_real = fs.realpath(joined)?
+
+  base_prefix = base_real
+  if base_real.len > 0 and base_real[base_real.len - 1] != '/'
+    base_prefix = base_real + "/"
+  end
+  if !str.starts_with(target_real, base_prefix)
+    return Result[String, String].err("external URI '#{uri}' escapes base directory")
+  end
+  Result[String, String].ok(target_real)
+end
+
+priv def bytes_from_string(s: String) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out
+end
+
+priv def bytes_from_slice(s: Slice[U8]) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out
+end
+
+priv def parse_accessor_type(s: String) -> Result[AccessorType, String]
+  if s == "SCALAR"
+    return Result[AccessorType, String].ok(AccessorType.scalar)
+  elsif s == "VEC2"
+    return Result[AccessorType, String].ok(AccessorType.vec2)
+  elsif s == "VEC3"
+    return Result[AccessorType, String].ok(AccessorType.vec3)
+  elsif s == "VEC4"
+    return Result[AccessorType, String].ok(AccessorType.vec4)
+  elsif s == "MAT2"
+    return Result[AccessorType, String].ok(AccessorType.mat2)
+  elsif s == "MAT3"
+    return Result[AccessorType, String].ok(AccessorType.mat3)
+  elsif s == "MAT4"
+    return Result[AccessorType, String].ok(AccessorType.mat4)
+  end
+  Result[AccessorType, String].err("unknown accessor type '#{s}'")
+end
+
+def accessor_component_count(t: AccessorType) -> Usize
+  match t
+  when .scalar
+    1
+  when .vec2
+    2
+  when .vec3
+    3
+  when .vec4
+    4
+  when .mat2
+    4
+  when .mat3
+    9
+  when .mat4
+    16
+  end
+end
+
+def component_byte_size(comp_type: U32) -> Usize
+  if comp_type == comp_i8 or comp_type == comp_u8
+    return 1
+  elsif comp_type == comp_i16 or comp_type == comp_u16
+    return 2
+  elsif comp_type == comp_u32 or comp_type == comp_f32
+    return 4
+  end
+  0
+end
+
+priv def parse_texture_info(v: json.JsonValue?, scale_key: String) -> GltfTextureInfo
+  if v == nil
+    return empty_texture_info()
+  end
+  idx = json_opt_index(v, "index")
+  tc_i = json.obj_get_i64(v, "texCoord") ?? 0
+  tc: U32 = 0
+  if tc_i > 0
+    tc = tc_i.to_u32
+  end
+  sc = 1.0.to_f32
+  if scale_key.len > 0
+    sc = json_f32(v, scale_key, 1.0.to_f32)
+  end
+  GltfTextureInfo.new(idx, tc, sc)
+end
+
+priv def parse_alpha_mode(s: String) -> AlphaMode
+  if s == "MASK"
+    return AlphaMode.mask
+  elsif s == "BLEND"
+    return AlphaMode.blend
+  end
+  AlphaMode.opaque
+end
+
+priv def parse_anim_interpolation(s: String) -> AnimInterpolation
+  if s == "STEP"
+    return AnimInterpolation.step
+  elsif s == "CUBICSPLINE"
+    return AnimInterpolation.cubicspline
+  end
+  AnimInterpolation.linear
+end
+
+# --- Core glTF 2.0 JSON parsing ---
+
+priv def parse_gltf_internal(json_str: String, base_dir: String, external_bin: Slice[U8]?) -> Result[GltfDocument, String]
+  root = json.parse(json_str)?
+  if json.as_obj(root) == nil
+    return Result[GltfDocument, String].err("glTF root must be a JSON object")
+  end
+
+  # asset (required)
+  asset_val = json.obj_get(root, "asset")
+  if asset_val == nil or json.as_obj(asset_val) == nil
+    return Result[GltfDocument, String].err("glTF missing required 'asset' object")
+  end
+  asset_ver = json.obj_get_str(asset_val, "version") ?? ""
+  if asset_ver.len == 0
+    return Result[GltfDocument, String].err("glTF asset missing 'version'")
+  end
+  asset = GltfAsset.new(
+    asset_ver,
+    json.obj_get_str(asset_val, "generator") ?? "",
+    json.obj_get_str(asset_val, "copyright") ?? "",
+    json.obj_get_str(asset_val, "minVersion") ?? ""
+  )
+
+  # buffers
+  buffers = Array[GltfBuffer].new()
+  buffers_val = json.obj_get(root, "buffers")
+  if buffers_val != nil
+    barr = json.as_arr(buffers_val)
+    if barr == nil
+      return Result[GltfDocument, String].err("'buffers' must be a JSON array")
+    end
+    bi: Usize = 0
+    while bi < barr.len
+      bobj = barr[bi]
+      blen = json_req_usize(bobj, "byteLength")?
+      buri = json.obj_get_str(bobj, "uri") ?? ""
+      bdata = Array[U8].new()
+
+      if buri.len == 0
+        if bi == 0 and external_bin != nil
+          bdata = bytes_from_slice(external_bin)
+        else
+          return Result[GltfDocument, String].err("buffer #{bi} has no URI and no GLB BIN chunk")
+        end
+      elsif str.starts_with(buri, "data:")
+        bdata = decode_data_uri(buri)?
+      else
+        full_path = resolve_safe_uri(base_dir, buri)?
+        raw = fs.read_file(full_path)
+        if raw == nil
+          return Result[GltfDocument, String].err("failed to read external buffer '#{full_path}'")
+        end
+        bdata = bytes_from_string(raw)
+      end
+
+      if bdata.len < blen
+        return Result[GltfDocument, String].err("buffer #{bi} data shorter than declared byteLength")
+      end
+
+      buffers.push(GltfBuffer.new(buri, blen, bdata))
+      bi += 1
+    end
+  end
+
+  # bufferViews
+  buffer_views = Array[GltfBufferView].new()
+  bvs_val = json.obj_get(root, "bufferViews")
+  if bvs_val != nil
+    bvarr = json.as_arr(bvs_val)
+    if bvarr == nil
+      return Result[GltfDocument, String].err("'bufferViews' must be a JSON array")
+    end
+    i: Usize = 0
+    while i < bvarr.len
+      bv = bvarr[i]
+      buf_idx = json_req_usize(bv, "buffer")?
+      boff = json_nonneg_usize(bv, "byteOffset", 0)?
+      blen = json_req_usize(bv, "byteLength")?
+      bstride = json_nonneg_usize(bv, "byteStride", 0)?
+      targ = json_nonneg_usize(bv, "target", 0)?.to_u32
+      buffer_views.push(GltfBufferView.new(buf_idx, boff, blen, bstride, targ))
+      i += 1
+    end
+  end
+
+  # accessors
+  accessors = Array[GltfAccessor].new()
+  accs_val = json.obj_get(root, "accessors")
+  if accs_val != nil
+    aarr = json.as_arr(accs_val)
+    if aarr == nil
+      return Result[GltfDocument, String].err("'accessors' must be a JSON array")
+    end
+    i: Usize = 0
+    while i < aarr.len
+      ac = aarr[i]
+      bv_idx = json_opt_index(ac, "bufferView")
+      boff = json_nonneg_usize(ac, "byteOffset", 0)?
+      ctype = json_req_usize(ac, "componentType")?.to_u32
+      if component_byte_size(ctype) == 0
+        return Result[GltfDocument, String].err("unsupported accessor componentType #{ctype}")
+      end
+      norm = json.obj_get_bool(ac, "normalized") ?? false
+      cnt = json_req_usize(ac, "count")?
+      tstr = json.obj_get_str(ac, "type") ?? ""
+      atype = parse_accessor_type(tstr)?
+      min_arr = Array[F64].new()
+      min_v = json.obj_get(ac, "min")
+      if min_v != nil
+        min_arr = parse_f64_array(min_v)
+      end
+      max_arr = Array[F64].new()
+      max_v = json.obj_get(ac, "max")
+      if max_v != nil
+        max_arr = parse_f64_array(max_v)
+      end
+      accessors.push(GltfAccessor.new(bv_idx, boff, ctype, norm, cnt, atype, min_arr, max_arr))
+      i += 1
+    end
+  end
+
+  # meshes
+  meshes = Array[GltfMesh].new()
+  meshes_val = json.obj_get(root, "meshes")
+  if meshes_val != nil
+    marr = json.as_arr(meshes_val)
+    if marr == nil
+      return Result[GltfDocument, String].err("'meshes' must be a JSON array")
+    end
+    mi: Usize = 0
+    while mi < marr.len
+      mobj = marr[mi]
+      mname = json.obj_get_str(mobj, "name") ?? ""
+      prims = Array[GltfPrimitive].new()
+      p_val = json.obj_get(mobj, "primitives")
+      if p_val != nil
+        parr = json.as_arr(p_val)
+        if parr == nil
+          return Result[GltfDocument, String].err("mesh 'primitives' must be a JSON array")
+        end
+        pi: Usize = 0
+        while pi < parr.len
+          pobj = parr[pi]
+          pos_idx: I64 = -1
+          norm_idx: I64 = -1
+          uv0_idx: I64 = -1
+          uv1_idx: I64 = -1
+          tan_idx: I64 = -1
+          col0_idx: I64 = -1
+          j0_idx: I64 = -1
+          w0_idx: I64 = -1
+          attrs = json.obj_get(pobj, "attributes")
+          if attrs != nil
+            pos_idx = json_opt_index(attrs, "POSITION")
+            norm_idx = json_opt_index(attrs, "NORMAL")
+            uv0_idx = json_opt_index(attrs, "TEXCOORD_0")
+            uv1_idx = json_opt_index(attrs, "TEXCOORD_1")
+            tan_idx = json_opt_index(attrs, "TANGENT")
+            col0_idx = json_opt_index(attrs, "COLOR_0")
+            j0_idx = json_opt_index(attrs, "JOINTS_0")
+            w0_idx = json_opt_index(attrs, "WEIGHTS_0")
+          end
+          ind_idx = json_opt_index(pobj, "indices")
+          mat_idx = json_opt_index(pobj, "material")
+          mode_u = json_nonneg_usize(pobj, "mode", mode_triangles.to_usize)?.to_u32
+          prims.push(GltfPrimitive.new(
+            pos_idx, norm_idx, uv0_idx, uv1_idx, tan_idx, col0_idx, j0_idx, w0_idx,
+            ind_idx, mat_idx, mode_u
+          ))
+          pi += 1
+        end
+      end
+      meshes.push(GltfMesh.new(mname, prims))
+      mi += 1
+    end
+  end
+
+  # materials
+  materials = Array[GltfMaterial].new()
+  mats_val = json.obj_get(root, "materials")
+  if mats_val != nil
+    mat_arr = json.as_arr(mats_val)
+    if mat_arr == nil
+      return Result[GltfDocument, String].err("'materials' must be a JSON array")
+    end
+    i: Usize = 0
+    while i < mat_arr.len
+      mobj = mat_arr[i]
+      mname = json.obj_get_str(mobj, "name") ?? ""
+
+      bcf = la.vec4(1.0.to_f32, 1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+      bct = empty_texture_info()
+      mf = 1.0.to_f32
+      rf = 1.0.to_f32
+      mrt = empty_texture_info()
+
+      pbr_val = json.obj_get(mobj, "pbrMetallicRoughness")
+      if pbr_val != nil
+        bcf_val = json.obj_get(pbr_val, "baseColorFactor")
+        if bcf_val != nil
+          fa = parse_f64_array(bcf_val)
+          if fa.len >= 4
+            bcf = la.vec4(fa[0].to_f32, fa[1].to_f32, fa[2].to_f32, fa[3].to_f32)
+          end
+        end
+        bct = parse_texture_info(json.obj_get(pbr_val, "baseColorTexture"), "")
+        mf = json_f32(pbr_val, "metallicFactor", 1.0.to_f32)
+        rf = json_f32(pbr_val, "roughnessFactor", 1.0.to_f32)
+        mrt = parse_texture_info(json.obj_get(pbr_val, "metallicRoughnessTexture"), "")
+      end
+
+      pbr = GltfPbrMetallicRoughness.new(bcf, bct, mf, rf, mrt)
+      nt = parse_texture_info(json.obj_get(mobj, "normalTexture"), "scale")
+      ot = parse_texture_info(json.obj_get(mobj, "occlusionTexture"), "strength")
+      et = parse_texture_info(json.obj_get(mobj, "emissiveTexture"), "")
+
+      ef = la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+      ef_val = json.obj_get(mobj, "emissiveFactor")
+      if ef_val != nil
+        efa = parse_f64_array(ef_val)
+        if efa.len >= 3
+          ef = la.vec3(efa[0].to_f32, efa[1].to_f32, efa[2].to_f32)
+        end
+      end
+
+      am_str = json.obj_get_str(mobj, "alphaMode") ?? "OPAQUE"
+      am = parse_alpha_mode(am_str)
+      acut = json_f32(mobj, "alphaCutoff", 0.5.to_f32)
+      ds = json.obj_get_bool(mobj, "doubleSided") ?? false
+
+      materials.push(GltfMaterial.new(mname, pbr, nt, ot, et, ef, am, acut, ds))
+      i += 1
+    end
+  end
+
+  # samplers
+  samplers = Array[GltfSampler].new()
+  samps_val = json.obj_get(root, "samplers")
+  if samps_val != nil
+    sarr = json.as_arr(samps_val)
+    if sarr == nil
+      return Result[GltfDocument, String].err("'samplers' must be a JSON array")
+    end
+    i: Usize = 0
+    while i < sarr.len
+      sobj = sarr[i]
+      mag = json_opt_index(sobj, "magFilter")
+      minf = json_opt_index(sobj, "minFilter")
+      ws = json_nonneg_usize(sobj, "wrapS", wrap_repeat.to_usize)?.to_u32
+      wt = json_nonneg_usize(sobj, "wrapT", wrap_repeat.to_usize)?.to_u32
+      samplers.push(GltfSampler.new(mag, minf, ws, wt))
+      i += 1
+    end
+  end
+
+  # textures
+  textures = Array[GltfTexture].new()
+  texs_val = json.obj_get(root, "textures")
+  if texs_val != nil
+    tarr = json.as_arr(texs_val)
+    if tarr == nil
+      return Result[GltfDocument, String].err("'textures' must be a JSON array")
+    end
+    i: Usize = 0
+    while i < tarr.len
+      tobj = tarr[i]
+      tname = json.obj_get_str(tobj, "name") ?? ""
+      tsamp = json_opt_index(tobj, "sampler")
+      tsrc = json_opt_index(tobj, "source")
+      textures.push(GltfTexture.new(tname, tsamp, tsrc))
+      i += 1
+    end
+  end
+
+  # images
+  images = Array[GltfImage].new()
+  imgs_val = json.obj_get(root, "images")
+  if imgs_val != nil
+    iarr = json.as_arr(imgs_val)
+    if iarr == nil
+      return Result[GltfDocument, String].err("'images' must be a JSON array")
+    end
+    i: Usize = 0
+    while i < iarr.len
+      iobj = iarr[i]
+      iname = json.obj_get_str(iobj, "name") ?? ""
+      iuri = json.obj_get_str(iobj, "uri") ?? ""
+      imime = json.obj_get_str(iobj, "mimeType") ?? ""
+      ibv = json_opt_index(iobj, "bufferView")
+      images.push(GltfImage.new(iname, iuri, imime, ibv))
+      i += 1
+    end
+  end
+
+  # nodes
+  nodes = Array[GltfNode].new()
+  nodes_val = json.obj_get(root, "nodes")
+  if nodes_val != nil
+    narr = json.as_arr(nodes_val)
+    if narr == nil
+      return Result[GltfDocument, String].err("'nodes' must be a JSON array")
+    end
+    i: Usize = 0
+    while i < narr.len
+      nobj = narr[i]
+      nname = json.obj_get_str(nobj, "name") ?? ""
+      nmesh = json_opt_index(nobj, "mesh")
+      children = Array[Usize].new()
+      ch_val = json.obj_get(nobj, "children")
+      if ch_val != nil
+        children = parse_usize_array(ch_val)?
+      end
+
+      has_mat = false
+      mat = la.mat4_identity()
+      mat_val = json.obj_get(nobj, "matrix")
+      if mat_val != nil
+        ma = parse_f64_array(mat_val)
+        if ma.len != 16
+          return Result[GltfDocument, String].err("node matrix must have 16 elements")
+        end
+        k: Usize = 0
+        while k < 16
+          mat.m[k] = ma[k].to_f32
+          k += 1
+        end
+        has_mat = true
+      end
+
+      trans = la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+      t_val = json.obj_get(nobj, "translation")
+      if t_val != nil
+        ta = parse_f64_array(t_val)
+        if ta.len >= 3
+          trans = la.vec3(ta[0].to_f32, ta[1].to_f32, ta[2].to_f32)
+        end
+      end
+
+      rot = la.Quat.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+      r_val = json.obj_get(nobj, "rotation")
+      if r_val != nil
+        ra = parse_f64_array(r_val)
+        if ra.len >= 4
+          qraw = la.Quat.new(ra[0].to_f32, ra[1].to_f32, ra[2].to_f32, ra[3].to_f32)
+          if qraw.length_sq() > 0.000000000001.to_f32
+            rot = qraw.normalize()
+          end
+        end
+      end
+
+      scl = la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+      s_val = json.obj_get(nobj, "scale")
+      if s_val != nil
+        sa = parse_f64_array(s_val)
+        if sa.len >= 3
+          scl = la.vec3(sa[0].to_f32, sa[1].to_f32, sa[2].to_f32)
+        end
+      end
+
+      nodes.push(GltfNode.new(nname, nmesh, children, has_mat, mat, trans, rot, scl))
+      i += 1
+    end
+  end
+
+  # scenes & default_scene
+  default_scene = json_opt_index(root, "scene")
+  scenes = Array[GltfScene].new()
+  scenes_val = json.obj_get(root, "scenes")
+  if scenes_val != nil
+    sc_arr = json.as_arr(scenes_val)
+    if sc_arr == nil
+      return Result[GltfDocument, String].err("'scenes' must be a JSON array")
+    end
+    i: Usize = 0
+    while i < sc_arr.len
+      scobj = sc_arr[i]
+      scname = json.obj_get_str(scobj, "name") ?? ""
+      scnodes = Array[Usize].new()
+      sn_val = json.obj_get(scobj, "nodes")
+      if sn_val != nil
+        scnodes = parse_usize_array(sn_val)?
+      end
+      scenes.push(GltfScene.new(scname, scnodes))
+      i += 1
+    end
+  end
+
+  # animations
+  animations = Array[GltfAnimation].new()
+  anims_val = json.obj_get(root, "animations")
+  if anims_val != nil
+    an_arr = json.as_arr(anims_val)
+    if an_arr == nil
+      return Result[GltfDocument, String].err("'animations' must be a JSON array")
+    end
+    ai: Usize = 0
+    while ai < an_arr.len
+      aobj = an_arr[ai]
+      aname = json.obj_get_str(aobj, "name") ?? ""
+
+      asamplers = Array[GltfAnimSampler].new()
+      as_val = json.obj_get(aobj, "samplers")
+      if as_val != nil
+        as_arr = json.as_arr(as_val)
+        if as_arr == nil
+          return Result[GltfDocument, String].err("animation 'samplers' must be a JSON array")
+        end
+        si: Usize = 0
+        while si < as_arr.len
+          sobj = as_arr[si]
+          inp = json_req_usize(sobj, "input")?
+          outp = json_req_usize(sobj, "output")?
+          istr = json.obj_get_str(sobj, "interpolation") ?? "LINEAR"
+          asamplers.push(GltfAnimSampler.new(inp, outp, parse_anim_interpolation(istr)))
+          si += 1
+        end
+      end
+
+      achannels = Array[GltfAnimChannel].new()
+      ac_val = json.obj_get(aobj, "channels")
+      if ac_val != nil
+        ac_arr = json.as_arr(ac_val)
+        if ac_arr == nil
+          return Result[GltfDocument, String].err("animation 'channels' must be a JSON array")
+        end
+        ci: Usize = 0
+        while ci < ac_arr.len
+          cobj = ac_arr[ci]
+          samp_i = json_req_usize(cobj, "sampler")?
+          tnode: I64 = -1
+          tpath = ""
+          tval = json.obj_get(cobj, "target")
+          if tval != nil
+            tnode = json_opt_index(tval, "node")
+            tpath = json.obj_get_str(tval, "path") ?? ""
+          end
+          achannels.push(GltfAnimChannel.new(samp_i, tnode, tpath))
+          ci += 1
+        end
+      end
+
+      animations.push(GltfAnimation.new(aname, achannels, asamplers))
+      ai += 1
+    end
+  end
+
+  Result[GltfDocument, String].ok(GltfDocument.new(
+    asset, base_dir, default_scene, scenes, nodes, meshes,
+    materials, textures, samplers, images, accessors, buffer_views, buffers, animations
+  ))
+end
+
+# --- Public loader entry points ---
+
+def parse_gltf(json_str: String, external_bin: Slice[U8]? = nil) -> Result[GltfDocument, String]
+  parse_gltf_internal(json_str, "", external_bin)
+end
+
+def load_gltf_json(json_str: String, base_dir: String = "") -> Result[GltfDocument, String]
+  parse_gltf_internal(json_str, base_dir, nil)
+end
+
+def load_gltf_file(file_path: String) -> Result[GltfDocument, String]
+  raw = fs.read_file(file_path)
+  if raw == nil
+    return Result[GltfDocument, String].err("failed to read glTF file '#{file_path}'")
+  end
+  dir = path.dirname(file_path)
+  parse_gltf_internal(raw, dir, nil)
+end
+
+def load_glb(bytes: Slice[U8]) -> Result[GltfDocument, String]
+  container = glb.parse_glb(bytes)?
+  if container.has_bin
+    return parse_gltf_internal(container.json, "", container.bin.as_slice)
+  end
+  parse_gltf_internal(container.json, "", nil)
+end
+
+def load_glb_file(file_path: String) -> Result[GltfDocument, String]
+  raw = fs.read_file(file_path)
+  if raw == nil
+    return Result[GltfDocument, String].err("failed to read GLB file '#{file_path}'")
+  end
+  load_glb(raw.slice(0, raw.len))
+end
+
+# --- Accessor bounds & typed readers ---
+
+priv struct AccessorView
+  buf: Slice[U8]
+  base_off: Usize
+  stride: Usize
+  count: Usize
+  comp_type: U32
+  comp_size: Usize
+  normalized: Bool
+end
+
+priv def resolve_accessor_view(
+  doc: GltfDocument,
+  acc_idx: Usize,
+  expected_type: AccessorType
+) -> Result[AccessorView, String]
+  if acc_idx >= doc.accessors.len
+    return Result[AccessorView, String].err("accessor index #{acc_idx} out of bounds")
+  end
+  acc = doc.accessors[acc_idx]
+  if acc.accessor_type != expected_type
+    return Result[AccessorView, String].err("accessor #{acc_idx} type mismatch")
+  end
+  if acc.buffer_view < 0 or acc.buffer_view.to_usize >= doc.buffer_views.len
+    return Result[AccessorView, String].err("accessor #{acc_idx} bufferView out of bounds")
+  end
+  bv = doc.buffer_views[acc.buffer_view.to_usize]
+  if bv.buffer >= doc.buffers.len
+    return Result[AccessorView, String].err("bufferView buffer index #{bv.buffer} out of bounds")
+  end
+  buf = doc.buffers[bv.buffer]
+  buf_slice = buf.data.as_slice
+
+  if bv.byte_offset > buf_slice.len or bv.byte_length > buf_slice.len - bv.byte_offset
+    return Result[AccessorView, String].err("bufferView range out of buffer bounds")
+  end
+
+  csize = component_byte_size(acc.component_type)
+  if csize == 0
+    return Result[AccessorView, String].err("unsupported accessor componentType")
+  end
+  ncomp = accessor_component_count(acc.accessor_type)
+  elem_size = csize * ncomp
+  stride = bv.byte_stride
+  if stride == 0
+    stride = elem_size
+  end
+  if stride < elem_size
+    return Result[AccessorView, String].err("bufferView byteStride smaller than element size")
+  end
+
+  if acc.byte_offset > bv.byte_length
+    return Result[AccessorView, String].err("accessor byteOffset exceeds bufferView byteLength")
+  end
+
+  if acc.count > 0
+    avail = bv.byte_length - acc.byte_offset
+    if avail < elem_size
+      return Result[AccessorView, String].err("accessor data exceeds bufferView bounds")
+    end
+    steps = acc.count - 1
+    if steps > (avail - elem_size) / stride
+      return Result[AccessorView, String].err("accessor count exceeds bufferView bounds")
+    end
+  end
+
+  Result[AccessorView, String].ok(AccessorView.new(
+    buf_slice,
+    bv.byte_offset + acc.byte_offset,
+    stride,
+    acc.count,
+    acc.component_type,
+    csize,
+    acc.normalized
+  ))
+end
+
+priv def read_comp_f32(buf: Slice[U8], off: Usize, comp_type: U32, normalized: Bool) -> F32
+  if comp_type == comp_f32
+    return bitcast[F32](binary.get_u32_le(buf, off))
+  elsif comp_type == comp_i8
+    v = buf[off].to_i8.to_f32
+    if normalized
+      return (v / 127.0.to_f32).max(-1.0.to_f32)
+    end
+    return v
+  elsif comp_type == comp_u8
+    v = buf[off].to_f32
+    if normalized
+      return v / 255.0.to_f32
+    end
+    return v
+  elsif comp_type == comp_i16
+    v = binary.get_u16_le(buf, off).to_i16.to_f32
+    if normalized
+      return (v / 32767.0.to_f32).max(-1.0.to_f32)
+    end
+    return v
+  elsif comp_type == comp_u16
+    v = binary.get_u16_le(buf, off).to_f32
+    if normalized
+      return v / 65535.0.to_f32
+    end
+    return v
+  elsif comp_type == comp_u32
+    return binary.get_u32_le(buf, off).to_f32
+  end
+  0.0.to_f32
+end
+
+def read_scalars_f32(doc: GltfDocument, acc_idx: Usize) -> Result[Array[F32], String]
+  v = resolve_accessor_view(doc, acc_idx, AccessorType.scalar)?
+  out = Array[F32].new()
+  i: Usize = 0
+  while i < v.count
+    off = v.base_off + i * v.stride
+    out.push(read_comp_f32(v.buf, off, v.comp_type, v.normalized))
+    i += 1
+  end
+  Result[Array[F32], String].ok(out)
+end
+
+def read_uvs(doc: GltfDocument, acc_idx: Usize) -> Result[Array[la.Vec2], String]
+  v = resolve_accessor_view(doc, acc_idx, AccessorType.vec2)?
+  out = Array[la.Vec2].new()
+  i: Usize = 0
+  while i < v.count
+    off = v.base_off + i * v.stride
+    x = read_comp_f32(v.buf, off, v.comp_type, v.normalized)
+    y = read_comp_f32(v.buf, off + v.comp_size, v.comp_type, v.normalized)
+    out.push(la.vec2(x, y))
+    i += 1
+  end
+  Result[Array[la.Vec2], String].ok(out)
+end
+
+def read_positions(doc: GltfDocument, acc_idx: Usize) -> Result[Array[la.Vec3], String]
+  v = resolve_accessor_view(doc, acc_idx, AccessorType.vec3)?
+  out = Array[la.Vec3].new()
+  i: Usize = 0
+  while i < v.count
+    off = v.base_off + i * v.stride
+    x = read_comp_f32(v.buf, off, v.comp_type, v.normalized)
+    y = read_comp_f32(v.buf, off + v.comp_size, v.comp_type, v.normalized)
+    z = read_comp_f32(v.buf, off + v.comp_size * 2, v.comp_type, v.normalized)
+    out.push(la.vec3(x, y, z))
+    i += 1
+  end
+  Result[Array[la.Vec3], String].ok(out)
+end
+
+def read_normals(doc: GltfDocument, acc_idx: Usize) -> Result[Array[la.Vec3], String]
+  read_positions(doc, acc_idx)
+end
+
+def read_vec4s(doc: GltfDocument, acc_idx: Usize) -> Result[Array[la.Vec4], String]
+  v = resolve_accessor_view(doc, acc_idx, AccessorType.vec4)?
+  out = Array[la.Vec4].new()
+  i: Usize = 0
+  while i < v.count
+    off = v.base_off + i * v.stride
+    x = read_comp_f32(v.buf, off, v.comp_type, v.normalized)
+    y = read_comp_f32(v.buf, off + v.comp_size, v.comp_type, v.normalized)
+    z = read_comp_f32(v.buf, off + v.comp_size * 2, v.comp_type, v.normalized)
+    w = read_comp_f32(v.buf, off + v.comp_size * 3, v.comp_type, v.normalized)
+    out.push(la.vec4(x, y, z, w))
+    i += 1
+  end
+  Result[Array[la.Vec4], String].ok(out)
+end
+
+def read_indices(doc: GltfDocument, acc_idx: Usize) -> Result[Array[U32], String]
+  v = resolve_accessor_view(doc, acc_idx, AccessorType.scalar)?
+  if v.comp_type != comp_u8 and v.comp_type != comp_u16 and v.comp_type != comp_u32
+    return Result[Array[U32], String].err("index accessor must use U8, U16, or U32 componentType")
+  end
+  out = Array[U32].new()
+  i: Usize = 0
+  while i < v.count
+    off = v.base_off + i * v.stride
+    if v.comp_type == comp_u8
+      out.push(v.buf[off].to_u32)
+    elsif v.comp_type == comp_u16
+      out.push(binary.get_u16_le(v.buf, off).to_u32)
+    else
+      out.push(binary.get_u32_le(v.buf, off))
+    end
+    i += 1
+  end
+  Result[Array[U32], String].ok(out)
+end
+
+# --- Image decoding via hl_image ---
+
+def decode_image(doc: GltfDocument, image_idx: Usize) -> Result[Image, String]
+  if image_idx >= doc.images.len
+    return Result[Image, String].err("image index #{image_idx} out of bounds")
+  end
+  im = doc.images[image_idx]
+  raw_bytes = Array[U8].new()
+
+  if im.buffer_view >= 0
+    bv_idx = im.buffer_view.to_usize
+    if bv_idx >= doc.buffer_views.len
+      return Result[Image, String].err("image bufferView #{bv_idx} out of bounds")
+    end
+    bv = doc.buffer_views[bv_idx]
+    if bv.buffer >= doc.buffers.len
+      return Result[Image, String].err("image buffer #{bv.buffer} out of bounds")
+    end
+    bdata = doc.buffers[bv.buffer].data.as_slice
+    if bv.byte_offset > bdata.len or bv.byte_length > bdata.len - bv.byte_offset
+      return Result[Image, String].err("image bufferView range out of buffer bounds")
+    end
+    raw_bytes = bytes_from_slice(bdata.slice(bv.byte_offset, bv.byte_offset + bv.byte_length))
+  elsif str.starts_with(im.uri, "data:")
+    raw_bytes = decode_data_uri(im.uri)?
+  elsif im.uri.len > 0
+    full_path = resolve_safe_uri(doc.base_dir, im.uri)?
+    file_data = fs.read_file(full_path)
+    if file_data == nil
+      return Result[Image, String].err("failed to read external image '#{full_path}'")
+    end
+    raw_bytes = bytes_from_string(file_data)
+  else
+    return Result[Image, String].err("image #{image_idx} has neither bufferView nor uri")
+  end
+
+  sl = raw_bytes.as_slice
+  if sl.len == 0
+    return Result[Image, String].err("image #{image_idx} payload is empty")
+  end
+
+  # Dispatch by MIME type or magic signature
+  if im.mime_type == "image/png" or (sl.len >= 4 and sl[0] == 0x89 and sl[1] == 'P' and sl[2] == 'N' and sl[3] == 'G')
+    return img.decode_png(sl)
+  elsif im.mime_type == "image/jpeg" or im.mime_type == "image/jpg" or (sl.len >= 2 and sl[0] == 0xFF and sl[1] == 0xD8)
+    return img.decode_jpeg(sl)
+  elsif im.mime_type == "image/bmp" or (sl.len >= 2 and sl[0] == 'B' and sl[1] == 'M')
+    return img.decode_bmp(sl)
+  elsif sl.len >= 4 and sl[0] == 'q' and sl[1] == 'o' and sl[2] == 'i' and sl[3] == 'f'
+    return img.decode_qoi(sl)
+  end
+
+  Result[Image, String].err("unsupported image format for image #{image_idx}")
+end
+
+# --- Scene graph world transforms ---
+
+priv struct NodeStackEntry
+  idx: Usize
+  parent_world: la.Mat4
+end
+
+priv def traverse_node_world(
+  doc: GltfDocument,
+  start_idx: Usize,
+  start_parent_world: la.Mat4,
+  world: Array[la.Mat4],
+  visited: Array[Bool]
+) -> Void
+  stack = Array[NodeStackEntry].new()
+  stack.push(NodeStackEntry.new(start_idx, start_parent_world))
+  while stack.len > 0
+    entry = stack.pop()
+    if entry == nil
+      break
+    end
+    idx = entry.idx
+    if idx >= doc.nodes.len or visited[idx]
+      next
+    end
+    visited[idx] = true
+    node = doc.nodes[idx]
+    w = entry.parent_world * node.local_transform()
+    world[idx] = w
+    # Push children in reverse order so traversal visits them in declaration order.
+    ci = node.children.len
+    while ci > 0
+      ci -= 1
+      stack.push(NodeStackEntry.new(node.children[ci], w))
+    end
+  end
+end
+
+def compute_world_transforms(doc: GltfDocument) -> Array[la.Mat4]
+  n = doc.nodes.len
+  world = Array[la.Mat4].new()
+  visited = Array[Bool].new()
+  has_parent = Array[Bool].new()
+  ident = la.mat4_identity()
+
+  i: Usize = 0
+  while i < n
+    world.push(ident)
+    visited.push(false)
+    has_parent.push(false)
+    i += 1
+  end
+
+  i = 0
+  while i < n
+    ch = doc.nodes[i].children
+    j: Usize = 0
+    while j < ch.len
+      if ch[j] < n
+        has_parent[ch[j]] = true
+      end
+      j += 1
+    end
+    i += 1
+  end
+
+  # Traverse default scene or all scenes first
+  s: Usize = 0
+  while s < doc.scenes.len
+    snodes = doc.scenes[s].nodes
+    k: Usize = 0
+    while k < snodes.len
+      traverse_node_world(doc, snodes[k], ident, world, visited)
+      k += 1
+    end
+    s += 1
+  end
+
+  # Traverse any unvisited root nodes
+  i = 0
+  while i < n
+    if !visited[i] and !has_parent[i]
+      traverse_node_world(doc, i, ident, world, visited)
+    end
+    i += 1
+  end
+
+  # Fallback for any remaining disconnected cyclic nodes
+  i = 0
+  while i < n
+    if !visited[i]
+      traverse_node_world(doc, i, ident, world, visited)
+    end
+    i += 1
+  end
+
+  world
+end

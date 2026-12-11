@@ -1,0 +1,735 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Tests for bicubic resize, premultiply/unpremultiply alpha, 16-bit & Adam7 PNG,
+# TGA (uncompressed & RLE), and Baseline JPEG decoder/encoder.
+
+import "std/test" as t
+import "std/result" as result
+import "std/binary" as binary
+import "image"
+import "png"
+import "tga"
+import "jpeg"
+import "lib"
+
+def imgs_equal(a: Image, b: Image) -> Bool
+  if a.width != b.width or a.height != b.height or a.pixels.len != b.pixels.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.pixels.len
+    if a.pixels[i] != b.pixels[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def make_smooth_image(w: U32, h: U32) -> Image
+  match image.create_image(w, h)
+  when .ok(im)
+    y: U32 = 0
+    while y < h
+      x: U32 = 0
+      while x < w
+        r = ((x * 240) / w + 8).to_u8
+        g = ((y * 220) / h + 16).to_u8
+        b = ((((x + y) * 180) / (w + h)) + 30).to_u8
+        _ = im.set_pixel(x, y, r, g, b, 255)
+        x += 1
+      end
+      y += 1
+    end
+    return im
+  when .err(_)
+    return Image.new(0, 0, Array[U8].new())
+  end
+end
+
+def mean_abs_rgb_diff(a: Image, b: Image) -> F64
+  if a.width != b.width or a.height != b.height
+    return 999.0
+  end
+  npx = a.width.to_usize * a.height.to_usize
+  sum: I64 = 0
+  i: Usize = 0
+  while i < npx
+    off = i * 4
+    dr = a.pixels[off].to_i64 - b.pixels[off].to_i64
+    dg = a.pixels[off + 1].to_i64 - b.pixels[off + 1].to_i64
+    db = a.pixels[off + 2].to_i64 - b.pixels[off + 2].to_i64
+    if dr < 0
+      dr = -dr
+    end
+    if dg < 0
+      dg = -dg
+    end
+    if db < 0
+      db = -db
+    end
+    sum += dr + dg + db
+    i += 1
+  end
+  sum.to_f64 / (npx * 3).to_f64
+end
+
+def test_bicubic_and_premultiply_alpha() -> Void
+  # Solid color preserved by bicubic resize
+  match lib.filled_image(5, 5, 42, 128, 210, 190)
+  when .ok(solid)
+    match lib.resize_bicubic(solid, 11, 9)
+    when .ok(resized)
+      t.assert_eq_i64(resized.width.to_i64, 11, "bicubic width")
+      t.assert_eq_i64(resized.height.to_i64, 9, "bicubic height")
+      p = resized.get_pixel(5, 4)
+      t.assert(p != nil and p == image.rgba(42, 128, 210, 190), "bicubic preserves solid color")
+    when .err(e)
+      t.fail("resize_bicubic solid err: #{e}")
+    end
+  when .err(e)
+    t.fail("filled_image err: #{e}")
+  end
+
+  # Smooth gradient bicubic sequential vs parallel match
+  grad = make_smooth_image(131, 97)
+  match lib.resize_bicubic(grad, 163, 127)
+  when .ok(bc_seq)
+    match lib.resize_bicubic_parallel(grad, 163, 127, 4)
+    when .ok(bc_par)
+      t.assert(imgs_equal(bc_seq, bc_par), "resize_bicubic_parallel matches sequential")
+    when .err(e)
+      t.fail("resize_bicubic_parallel err: #{e}")
+    end
+    match lib.resize_bicubic_parallel(grad, 163, 127, 0)
+    when .ok(bc_auto)
+      t.assert(imgs_equal(bc_seq, bc_auto), "resize_bicubic_parallel auto matches sequential")
+    when .err(e)
+      t.fail("resize_bicubic_parallel auto err: #{e}")
+    end
+  when .err(e)
+    t.fail("resize_bicubic seq err: #{e}")
+  end
+
+  # Premultiply & unpremultiply alpha
+  match lib.new_image(3, 1)
+  when .ok(im)
+    _ = im.set_pixel(0, 0, 200, 100, 50, 0)   # fully transparent
+    _ = im.set_pixel(1, 0, 200, 100, 50, 128) # ~50% alpha
+    _ = im.set_pixel(2, 0, 200, 100, 50, 255) # opaque
+
+    match lib.premultiply_alpha(im)
+    when .ok(pm)
+      p0 = pm.get_pixel(0, 0)
+      p1 = pm.get_pixel(1, 0)
+      p2 = pm.get_pixel(2, 0)
+      t.assert(p0 != nil and p0 == image.rgba(0, 0, 0, 0), "premultiply zeroes RGB when alpha=0")
+      t.assert(p1 != nil and p1.r == 100 and p1.g == 50 and p1.b == 25 and p1.a == 128, "premultiply scales RGB by alpha")
+      t.assert(p2 != nil and p2 == image.rgba(200, 100, 50, 255), "premultiply preserves opaque pixel")
+
+      match lib.unpremultiply_alpha(pm)
+      when .ok(upm)
+        u0 = upm.get_pixel(0, 0)
+        u1 = upm.get_pixel(1, 0)
+        u2 = upm.get_pixel(2, 0)
+        t.assert(u0 != nil and u0 == image.rgba(0, 0, 0, 0), "unpremultiply keeps alpha=0 zero")
+        t.assert(u1 != nil and u1.r >= 199 and u1.r <= 201 and u1.g >= 99 and u1.g <= 101 and u1.b >= 49 and u1.b <= 51 and u1.a == 128, "unpremultiply restores semi-transparent RGB")
+        t.assert(u2 != nil and u2 == image.rgba(200, 100, 50, 255), "unpremultiply preserves opaque pixel")
+      when .err(e)
+        t.fail("unpremultiply_alpha err: #{e}")
+      end
+    when .err(e)
+      t.fail("premultiply_alpha err: #{e}")
+    end
+  when .err(e)
+    t.fail("new_image err: #{e}")
+  end
+
+  bad = Image.new(0, 0, Array[U8].new())
+  t.assert(result.is_err(lib.resize_bicubic(bad, 4, 4)), "resize_bicubic rejects invalid image")
+  t.assert(result.is_err(lib.premultiply_alpha(bad)), "premultiply_alpha rejects invalid image")
+  t.assert(result.is_err(lib.unpremultiply_alpha(bad)), "unpremultiply_alpha rejects invalid image")
+end
+
+def build_png_ex(
+  w: U32,
+  h: U32,
+  bit_depth: U8,
+  color_type: U8,
+  interlace: U8,
+  plte: Slice[U8],
+  trns: Slice[U8],
+  scanlines: Slice[U8]
+) -> Array[U8]
+  out = Array[U8].new()
+  out.push(137)
+  out.push(80)
+  out.push(78)
+  out.push(71)
+  out.push(13)
+  out.push(10)
+  out.push(26)
+  out.push(10)
+
+  ihdr = StaticArray[U8, 13].zero()
+  binary.put_u32_be(ihdr.as_slice, 0, w)
+  binary.put_u32_be(ihdr.as_slice, 4, h)
+  ihdr[8] = bit_depth
+  ihdr[9] = color_type
+  ihdr[12] = interlace
+  png.append_png_chunk(out, 'I', 'H', 'D', 'R', ihdr.as_slice)
+
+  if plte.len > 0
+    png.append_png_chunk(out, 'P', 'L', 'T', 'E', plte)
+  end
+  if trns.len > 0
+    png.append_png_chunk(out, 't', 'R', 'N', 'S', trns)
+  end
+
+  zbytes = png.zlib_compress(scanlines)
+  png.append_png_chunk(out, 'I', 'D', 'A', 'T', zbytes.as_slice)
+  empty = ihdr.as_slice.slice(0, 0)
+  png.append_png_chunk(out, 'I', 'E', 'N', 'D', empty)
+  out
+end
+
+def encode_adam7_rgba_png(im: Image, bit_depth: U8, ftype: U8) -> Array[U8]
+  xs = [0, 4, 0, 2, 0, 1, 0]
+  ys = [0, 0, 4, 0, 2, 0, 1]
+  xd = [8, 8, 4, 4, 2, 2, 1]
+  yd = [8, 8, 8, 4, 4, 2, 2]
+  img_w = im.width.to_usize
+  img_h = im.height.to_usize
+  bps: Usize = (bit_depth / 8).to_usize
+  bpp = 4 * bps
+
+  raw = Array[U8].new()
+  pass: Usize = 0
+  while pass < 7
+    x0 = xs[pass].to_usize
+    y0 = ys[pass].to_usize
+    dx = xd[pass].to_usize
+    dy = yd[pass].to_usize
+    if img_w > x0 and img_h > y0
+      pw = (img_w - x0 + dx - 1) / dx
+      ph = (img_h - y0 + dy - 1) / dy
+      stride = pw * bpp
+      pass_buf = Array[U8].new()
+      py: Usize = 0
+      while py < ph
+        sy = y0 + py * dy
+        px: Usize = 0
+        while px < pw
+          sx = x0 + px * dx
+          soff = (sy * img_w + sx) * 4
+          c: Usize = 0
+          while c < 4
+            v = im.pixels[soff + c]
+            pass_buf.push(v)
+            if bit_depth == 16
+              pass_buf.push(v) # 0xVVVV downsamples cleanly to 0xVV
+            end
+            c += 1
+          end
+          px += 1
+        end
+        py += 1
+      end
+      row_out = Heap.alloc_slice[U8](1 + stride)
+      ry: Usize = 0
+      while ry < ph
+        _ = png.apply_row_filter(pass_buf.as_slice, ry, stride, bpp, ftype, row_out)
+        ri: Usize = 0
+        while ri < 1 + stride
+          raw.push(row_out[ri])
+          ri += 1
+        end
+        ry += 1
+      end
+      Heap.free_slice(row_out)
+    end
+    pass += 1
+  end
+
+  empty = Array[U8].new()
+  build_png_ex(im.width, im.height, bit_depth, 6, 1, empty.as_slice, empty.as_slice, raw.as_slice)
+end
+
+def test_png_16bit_and_adam7_interlaced() -> Void
+  empty = Array[U8].new()
+
+  # 16-bit RGBA (2x1)
+  raw16 = Array[U8].new()
+  raw16.push(0) # filter None
+  # Pixel 0: R=0xFFFF (255), G=0x8000 (128), B=0x0000 (0), A=0x4000 (64)
+  raw16.push(0xFF)
+  raw16.push(0xFF)
+  raw16.push(0x80)
+  raw16.push(0x00)
+  raw16.push(0x00)
+  raw16.push(0x00)
+  raw16.push(0x40)
+  raw16.push(0x00)
+  # Pixel 1: R=0xC0C0 (192), G=0x0101 (1), B=0xFEFE (254), A=0xFFFF (255)
+  raw16.push(0xC0)
+  raw16.push(0xC0)
+  raw16.push(0x01)
+  raw16.push(0x01)
+  raw16.push(0xFE)
+  raw16.push(0xFE)
+  raw16.push(0xFF)
+  raw16.push(0xFF)
+  p16_bytes = build_png_ex(2, 1, 16, 6, 0, empty.as_slice, empty.as_slice, raw16.as_slice)
+  match lib.decode_png(p16_bytes.as_slice)
+  when .ok(im16)
+    px0 = im16.get_pixel(0, 0)
+    px1 = im16.get_pixel(1, 0)
+    t.assert(px0 != nil and px0 == image.rgba(255, 128, 0, 64), "16-bit RGBA pixel 0 exact")
+    t.assert(px1 != nil and px1 == image.rgba(192, 1, 254, 255), "16-bit RGBA pixel 1 exact")
+  when .err(e)
+    t.fail("16-bit RGBA PNG decode err: #{e}")
+  end
+
+  # 16-bit RGB with 16-bit tRNS key (2x1)
+  raw16_rgb = Array[U8].new()
+  raw16_rgb.push(0)
+  # Pixel 0 matches tRNS key (0x1234, 0x5678, 0x9ABC) -> alpha 0
+  raw16_rgb.push(0x12)
+  raw16_rgb.push(0x34)
+  raw16_rgb.push(0x56)
+  raw16_rgb.push(0x78)
+  raw16_rgb.push(0x9A)
+  raw16_rgb.push(0xBC)
+  # Pixel 1 differs -> alpha 255
+  raw16_rgb.push(0x12)
+  raw16_rgb.push(0x35)
+  raw16_rgb.push(0x56)
+  raw16_rgb.push(0x78)
+  raw16_rgb.push(0x9A)
+  raw16_rgb.push(0xBC)
+  trns16 = [0x12.to_u8, 0x34, 0x56, 0x78, 0x9A, 0xBC]
+  p16_rgb = build_png_ex(2, 1, 16, 2, 0, empty.as_slice, trns16.as_slice, raw16_rgb.as_slice)
+  match lib.decode_png(p16_rgb.as_slice)
+  when .ok(im_rgb)
+    q0 = im_rgb.get_pixel(0, 0)
+    q1 = im_rgb.get_pixel(1, 0)
+    t.assert(q0 != nil and q0.a == 0, "16-bit RGB tRNS key matches -> alpha=0")
+    t.assert(q1 != nil and q1.a == 255, "16-bit RGB non-key -> alpha=255")
+  when .err(e)
+    t.fail("16-bit RGB tRNS PNG err: #{e}")
+  end
+
+  # 16-bit Grayscale + Alpha (color type 4)
+  raw16_ga = Array[U8].new()
+  raw16_ga.push(0)
+  raw16_ga.push(0x80)
+  raw16_ga.push(0x00)
+  raw16_ga.push(0xC0)
+  raw16_ga.push(0x00)
+  p16_ga = build_png_ex(1, 1, 16, 4, 0, empty.as_slice, empty.as_slice, raw16_ga.as_slice)
+  match lib.decode_png(p16_ga.as_slice)
+  when .ok(im_ga)
+    pga = im_ga.get_pixel(0, 0)
+    t.assert(pga != nil and pga == image.rgba(128, 128, 128, 191), "16-bit GA decoded cleanly")
+  when .err(e)
+    t.fail("16-bit GA PNG err: #{e}")
+  end
+
+  # 16-bit Indexed (color type 3) must be rejected
+  bad_idx16 = build_png_ex(1, 1, 16, 3, 0, [255.to_u8, 0, 0].as_slice, empty.as_slice, [0.to_u8, 0, 0].as_slice)
+  t.assert(result.is_err(lib.decode_png(bad_idx16.as_slice)), "reject 16-bit indexed PNG")
+
+  # Duplicate PLTE and duplicate tRNS chunks must be rejected per PNG spec
+  dup_plte = Array[U8].new()
+  dup_plte.push(137)
+  dup_plte.push(80)
+  dup_plte.push(78)
+  dup_plte.push(71)
+  dup_plte.push(13)
+  dup_plte.push(10)
+  dup_plte.push(26)
+  dup_plte.push(10)
+  ihdr_p = StaticArray[U8, 13].zero()
+  binary.put_u32_be(ihdr_p.as_slice, 0, 1)
+  binary.put_u32_be(ihdr_p.as_slice, 4, 1)
+  ihdr_p[8] = 8
+  ihdr_p[9] = 3
+  png.append_png_chunk(dup_plte, 'I', 'H', 'D', 'R', ihdr_p.as_slice)
+  pal_bytes = [255.to_u8, 0, 0]
+  png.append_png_chunk(dup_plte, 'P', 'L', 'T', 'E', pal_bytes.as_slice)
+  png.append_png_chunk(dup_plte, 'P', 'L', 'T', 'E', pal_bytes.as_slice)
+  z_idx = png.zlib_compress([0.to_u8, 0].as_slice)
+  png.append_png_chunk(dup_plte, 'I', 'D', 'A', 'T', z_idx.as_slice)
+  png.append_png_chunk(dup_plte, 'I', 'E', 'N', 'D', empty.as_slice)
+  t.assert(result.is_err(lib.decode_png(dup_plte.as_slice)), "reject duplicate PNG PLTE chunk")
+
+  dup_trns = Array[U8].new()
+  dup_trns.push(137)
+  dup_trns.push(80)
+  dup_trns.push(78)
+  dup_trns.push(71)
+  dup_trns.push(13)
+  dup_trns.push(10)
+  dup_trns.push(26)
+  dup_trns.push(10)
+  png.append_png_chunk(dup_trns, 'I', 'H', 'D', 'R', ihdr_p.as_slice)
+  png.append_png_chunk(dup_trns, 'P', 'L', 'T', 'E', pal_bytes.as_slice)
+  trns_b = [128.to_u8]
+  png.append_png_chunk(dup_trns, 't', 'R', 'N', 'S', trns_b.as_slice)
+  png.append_png_chunk(dup_trns, 't', 'R', 'N', 'S', trns_b.as_slice)
+  png.append_png_chunk(dup_trns, 'I', 'D', 'A', 'T', z_idx.as_slice)
+  png.append_png_chunk(dup_trns, 'I', 'E', 'N', 'D', empty.as_slice)
+  t.assert(result.is_err(lib.decode_png(dup_trns.as_slice)), "reject duplicate PNG tRNS chunk")
+
+  # Adam7 interlaced PNG: 1x1, 3x3, 7x5, 13x11 (8-bit with Paeth filter + 16-bit with Sub filter)
+  sizes_w = [1.to_u32, 3, 7, 13]
+  sizes_h = [1.to_u32, 3, 5, 11]
+  si: Usize = 0
+  while si < 4
+    src = make_smooth_image(sizes_w[si], sizes_h[si])
+    # Vary alpha too
+    if src.width > 1
+      _ = src.set_pixel(0, 0, 15, 240, 77, 123)
+    end
+    a7_8 = encode_adam7_rgba_png(src, 8, 4) # Paeth
+    match lib.decode_png(a7_8.as_slice)
+    when .ok(dec8)
+      t.assert(imgs_equal(src, dec8), "Adam7 8-bit Paeth decode matches original")
+    when .err(e)
+      t.fail("Adam7 8-bit decode err: #{e}")
+    end
+
+    a7_16 = encode_adam7_rgba_png(src, 16, 1) # Sub
+    match lib.decode_png(a7_16.as_slice)
+    when .ok(dec16)
+      t.assert(imgs_equal(src, dec16), "Adam7 16-bit Sub decode matches original")
+    when .err(e)
+      t.fail("Adam7 16-bit decode err: #{e}")
+    end
+    si += 1
+  end
+end
+
+def test_tga_codec() -> Void
+  match lib.new_image(5, 4)
+  when .ok(im)
+    y: U32 = 0
+    while y < 4
+      x: U32 = 0
+      while x < 5
+        _ = im.set_pixel(x, y, ((x * 45 + 10) & 255).to_u8, ((y * 60 + 20) & 255).to_u8, ((x + y) * 30).to_u8, ((x * 50 + 55) & 255).to_u8)
+        x += 1
+      end
+      y += 1
+    end
+
+    # 32-bit BGRA top-left roundtrip
+    match lib.encode_tga(im)
+    when .ok(t32)
+      match lib.decode_tga(t32.as_slice)
+      when .ok(dec32)
+        t.assert(imgs_equal(im, dec32), "TGA 32-bit top-left roundtrip exact")
+      when .err(e)
+        t.fail("decode_tga 32 err: #{e}")
+      end
+    when .err(e)
+      t.fail("encode_tga 32 err: #{e}")
+    end
+
+    # 32-bit BGRA bottom-left origin roundtrip
+    match tga.encode_tga_bpp(im, 32, false)
+    when .ok(t32_bl)
+      match lib.decode_tga(t32_bl.as_slice)
+      when .ok(dec32_bl)
+        t.assert(imgs_equal(im, dec32_bl), "TGA 32-bit bottom-left roundtrip exact")
+      when .err(e)
+        t.fail("decode_tga 32 bottom-left err: #{e}")
+      end
+    when .err(e)
+      t.fail("encode_tga 32 bottom-left err: #{e}")
+    end
+
+    # 24-bit BGR roundtrip
+    match lib.encode_tga_rgb24(im)
+    when .ok(t24)
+      match lib.decode_tga(t24.as_slice)
+      when .ok(dec24)
+        p0 = dec24.get_pixel(0, 0)
+        p43 = dec24.get_pixel(4, 3)
+        t.assert(p0 != nil and p0.r == 10 and p0.g == 20 and p0.b == 0 and p0.a == 255, "TGA 24-bit (0,0) ok")
+        t.assert(p43 != nil and p43.r == 190 and p43.g == 200 and p43.b == 210 and p43.a == 255, "TGA 24-bit (4,3) ok")
+      when .err(e)
+        t.fail("decode_tga 24 err: #{e}")
+      end
+    when .err(e)
+      t.fail("encode_tga_rgb24 err: #{e}")
+    end
+  when .err(e)
+    t.fail("new_image tga err: #{e}")
+  end
+
+  # RLE type 10 (32-bit BGRA, 3x2, top-left, with 4-byte ID field, run crossing scanline)
+  rle = Array[U8].new()
+  hdr = StaticArray[U8, 18].zero()
+  hdr[0] = 4    # ID length
+  hdr[2] = 10   # RLE true-color
+  binary.put_u16_le(hdr.as_slice, 12, 3)
+  binary.put_u16_le(hdr.as_slice, 14, 2)
+  hdr[16] = 32
+  hdr[17] = 0x28 # top-left + 8-bit alpha
+  hi: Usize = 0
+  while hi < 18
+    rle.push(hdr[hi])
+    hi += 1
+  end
+  # 4-byte ID
+  rle.push('T')
+  rle.push('E')
+  rle.push('S')
+  rle.push('T')
+  # Packet 1: run of 4 pixels (crosses from row 0 into row 1!) -> BGRA (30, 20, 10, 200) -> RGBA (10, 20, 30, 200)
+  rle.push(0x80 | 3)
+  rle.push(30)
+  rle.push(20)
+  rle.push(10)
+  rle.push(200)
+  # Packet 2: raw 2 pixels -> (1, 2, 3, 255) and (4, 5, 6, 128)
+  rle.push(1)
+  rle.push(3)
+  rle.push(2)
+  rle.push(1)
+  rle.push(255)
+  rle.push(6)
+  rle.push(5)
+  rle.push(4)
+  rle.push(128)
+
+  match lib.decode_tga(rle.as_slice)
+  when .ok(im_rle)
+    p00 = im_rle.get_pixel(0, 0)
+    p01 = im_rle.get_pixel(0, 1)
+    p11 = im_rle.get_pixel(1, 1)
+    p21 = im_rle.get_pixel(2, 1)
+    t.assert(p00 != nil and p00 == image.rgba(10, 20, 30, 200), "TGA RLE run pixel (0,0)")
+    t.assert(p01 != nil and p01 == image.rgba(10, 20, 30, 200), "TGA RLE run crosses scanline to (0,1)")
+    t.assert(p11 != nil and p11 == image.rgba(1, 2, 3, 255), "TGA RLE raw pixel (1,1)")
+    t.assert(p21 != nil and p21 == image.rgba(4, 5, 6, 128), "TGA RLE raw pixel (2,1)")
+  when .err(e)
+    t.fail("TGA RLE decode err: #{e}")
+  end
+
+  # Error handling
+  t.assert(result.is_err(lib.decode_tga("short".slice(0, 5))), "TGA rejects truncated header")
+  bad_rle = Array[U8].new()
+  i: Usize = 0
+  while i < 18
+    bad_rle.push(hdr[i])
+    i += 1
+  end
+  bad_rle[0] = 0
+  bad_rle.push(0x80 | 10) # 11 pixels > 6 total pixels
+  bad_rle.push(0)
+  bad_rle.push(0)
+  bad_rle.push(0)
+  bad_rle.push(255)
+  t.assert(result.is_err(lib.decode_tga(bad_rle.as_slice)), "TGA rejects RLE overrun")
+end
+
+def test_jpeg_baseline_decoder_and_encoder() -> Void
+  src = make_smooth_image(32, 24)
+
+  # 4:4:4 roundtrip
+  match lib.encode_jpeg(src, 95)
+  when .ok(j444)
+    match lib.decode_jpeg(j444.as_slice)
+    when .ok(dec)
+      t.assert_eq_i64(dec.width.to_i64, 32, "JPEG 4:4:4 width")
+      t.assert_eq_i64(dec.height.to_i64, 24, "JPEG 4:4:4 height")
+      mae = mean_abs_rgb_diff(src, dec)
+      t.assert(mae < 2.5, "JPEG 4:4:4 Q95 mean abs RGB error < 2.5")
+      p = dec.get_pixel(10, 10)
+      t.assert(p != nil and p.a == 255, "JPEG decoded alpha is 255")
+    when .err(e)
+      t.fail("JPEG 4:4:4 decode err: #{e}")
+    end
+
+    # Inject APP1 (EXIF) and COM markers right after SOI and verify clean skip
+    with_app = Array[U8].new()
+    with_app.push(0xFF)
+    with_app.push(0xD8)
+    # APP1 "Exif\0\0"
+    with_app.push(0xFF)
+    with_app.push(0xE1)
+    with_app.push(0x00)
+    with_app.push(0x08)
+    with_app.push('E')
+    with_app.push('x')
+    with_app.push('i')
+    with_app.push('f')
+    with_app.push(0)
+    with_app.push(0)
+    # COM "hi"
+    with_app.push(0xFF)
+    with_app.push(0xFE)
+    with_app.push(0x00)
+    with_app.push(0x04)
+    with_app.push('h')
+    with_app.push('i')
+    ji: Usize = 2
+    while ji < j444.len
+      with_app.push(j444[ji])
+      ji += 1
+    end
+    match lib.decode_jpeg(with_app.as_slice)
+    when .ok(dec_app)
+      t.assert(mean_abs_rgb_diff(src, dec_app) < 2.5, "JPEG with APP1/COM markers decodes cleanly")
+    when .err(e)
+      t.fail("JPEG APP1/COM decode err: #{e}")
+    end
+  when .err(e)
+    t.fail("JPEG 4:4:4 encode err: #{e}")
+  end
+
+  # 4:2:2 subsampling roundtrip
+  match lib.encode_jpeg_ex(src, 90, jpeg.jpeg_mode_422, 0)
+  when .ok(j422)
+    match lib.decode_jpeg(j422.as_slice)
+    when .ok(dec422)
+      t.assert(mean_abs_rgb_diff(src, dec422) < 4.0, "JPEG 4:2:2 Q90 mean abs RGB error < 4.0")
+    when .err(e)
+      t.fail("JPEG 4:2:2 decode err: #{e}")
+    end
+  when .err(e)
+    t.fail("JPEG 4:2:2 encode err: #{e}")
+  end
+
+  # 4:2:0 subsampling on non-multiple-of-16 dimensions (19x13)
+  odd = make_smooth_image(19, 13)
+  match lib.encode_jpeg_ex(odd, 90, jpeg.jpeg_mode_420, 0)
+  when .ok(j420)
+    match lib.decode_jpeg(j420.as_slice)
+    when .ok(dec420)
+      t.assert_eq_i64(dec420.width.to_i64, 19, "JPEG 4:2:0 odd width")
+      t.assert_eq_i64(dec420.height.to_i64, 13, "JPEG 4:2:0 odd height")
+      t.assert(mean_abs_rgb_diff(odd, dec420) < 5.0, "JPEG 4:2:0 odd dims mean abs RGB error < 5.0")
+    when .err(e)
+      t.fail("JPEG 4:2:0 decode err: #{e}")
+    end
+  when .err(e)
+    t.fail("JPEG 4:2:0 encode err: #{e}")
+  end
+
+  # 1-component grayscale
+  match lib.grayscale(src)
+  when .ok(gsrc)
+    match lib.encode_jpeg_ex(gsrc, 95, jpeg.jpeg_mode_gray, 0)
+    when .ok(jgray)
+      match lib.decode_jpeg(jgray.as_slice)
+      when .ok(decg)
+        t.assert(mean_abs_rgb_diff(gsrc, decg) < 2.0, "JPEG grayscale Q95 mean abs error < 2.0")
+        pg = decg.get_pixel(7, 9)
+        t.assert(pg != nil and pg.r == pg.g and pg.g == pg.b and pg.a == 255, "JPEG grayscale channels equal")
+      when .err(e)
+        t.fail("JPEG grayscale decode err: #{e}")
+      end
+    when .err(e)
+      t.fail("JPEG grayscale encode err: #{e}")
+    end
+  when .err(e)
+    t.fail("grayscale err: #{e}")
+  end
+
+  # DRI restart intervals (interval=1 across 12 MCUs -> exercises RST0..RST7 wraparound!)
+  match lib.encode_jpeg_ex(src, 90, jpeg.jpeg_mode_444, 1)
+  when .ok(jdri)
+    match lib.decode_jpeg(jdri.as_slice)
+    when .ok(decdri)
+      t.assert(mean_abs_rgb_diff(src, decdri) < 3.0, "JPEG DRI restart markers decode accurately")
+    when .err(e)
+      t.fail("JPEG DRI decode err: #{e}")
+    end
+  when .err(e)
+    t.fail("JPEG DRI encode err: #{e}")
+  end
+
+  # Malformed JPEG inputs rejected cleanly
+  t.assert(result.is_err(lib.decode_jpeg("bad".slice(0, 3))), "JPEG rejects short input")
+  t.assert(result.is_err(lib.decode_jpeg([0x00.to_u8, 0xD8, 0xFF, 0xD9].as_slice)), "JPEG rejects bad SOI")
+  t.assert(result.is_err(lib.decode_jpeg([0xFF.to_u8, 0xD8, 0xFF, 0xD9].as_slice)), "JPEG rejects EOI before SOS")
+  # SOF2 (progressive) rejected
+  sof2 = [0xFF.to_u8, 0xD8, 0xFF, 0xC2, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0xFF, 0xD9]
+  t.assert(result.is_err(lib.decode_jpeg(sof2.as_slice)), "JPEG rejects progressive SOF2")
+
+  # Reordered SOS component selectors and duplicate SOS/SOF0 selector rejection
+  match lib.filled_image(8, 8, 220, 40, 20, 255)
+  when .ok(red_img)
+    match lib.encode_jpeg(red_img, 95)
+    when .ok(jred)
+      # Locate SOS (FF DA) and SOF0 (FF C0) segments
+      sos_off: Usize = 0
+      sof_off: Usize = 0
+      k: Usize = 2
+      while k + 4 <= jred.len
+        if jred[k] == 0xFF and jred[k + 1] == 0xC0
+          sof_off = k
+        end
+        if jred[k] == 0xFF and jred[k + 1] == 0xDA
+          sos_off = k
+          break
+        end
+        if jred[k] == 0xFF and jred[k + 1] != 0x00 and jred[k + 1] != 0xD8 and jred[k + 1] != 0xD9
+          slen = binary.get_u16_be(jred.as_slice, k + 2).to_usize
+          k += 2 + slen
+        else
+          k += 1
+        end
+      end
+      t.assert(sos_off > 0 and sof_off > 0, "found SOF0 and SOS in encoded JPEG")
+
+      # Swap SOS component selectors 2 (Cb) and 3 (Cr):
+      # SOS layout: FF DA [len_hi len_lo] [ns=3] [c0=1 td0] [c1=2 td1] [c2=3 td2] ...
+      reordered = Array[U8].new()
+      ci: Usize = 0
+      while ci < jred.len
+        reordered.push(jred[ci])
+        ci += 1
+      end
+      reordered[sos_off + 7] = 3
+      reordered[sos_off + 9] = 2
+      match lib.decode_jpeg(reordered.as_slice)
+      when .ok(swapped)
+        px = swapped.get_pixel(4, 4)
+        # Swapping Cb and Cr turns reddish (R=220, B=20) into bluish (B >> R)
+        t.assert(px != nil and px.b > 160 and px.r < 80, "JPEG decodes reordered SOS components in scan order")
+      when .err(e)
+        t.fail("JPEG reordered SOS decode err: #{e}")
+      end
+
+      # Duplicate SOS component selector (1, 2, 2) must be rejected
+      dup_sos = Array[U8].new()
+      ci = 0
+      while ci < jred.len
+        dup_sos.push(jred[ci])
+        ci += 1
+      end
+      dup_sos[sos_off + 9] = 2
+      t.assert(result.is_err(lib.decode_jpeg(dup_sos.as_slice)), "JPEG rejects duplicate SOS component selector")
+
+      # Duplicate SOF0 component ID (1, 2, 2) must be rejected
+      # SOF0 layout: FF C0 [len_hi len_lo] [P=8] [H_hi H_lo] [W_hi W_lo] [nf=3] [id0 hv0 q0] [id1 hv1 q1] [id2 hv2 q2]
+      dup_sof = Array[U8].new()
+      ci = 0
+      while ci < jred.len
+        dup_sof.push(jred[ci])
+        ci += 1
+      end
+      dup_sof[sof_off + 16] = 2
+      t.assert(result.is_err(lib.decode_jpeg(dup_sof.as_slice)), "JPEG rejects duplicate SOF0 component ID")
+    when .err(e)
+      t.fail("JPEG solid red encode err: #{e}")
+    end
+  when .err(e)
+    t.fail("filled_image red err: #{e}")
+  end
+end

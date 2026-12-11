@@ -2,13 +2,14 @@
 # Copyright (c) 2026 buntatoes
 #
 # Shared @[nogc] window input events, cursor shapes, display backend enum,
-# and raw ARGB8888 pixel buffer handle for hlwin.
+# keymap translation helpers, and raw ARGB8888 pixel buffer handle for hlwin.
 
 @[repr(U32)]
 enum DisplayBackend
   auto = 0
   wayland = 1
   x11 = 2
+  win32 = 3
 end
 
 @[repr(U32)]
@@ -23,6 +24,23 @@ enum MouseButton
   left = 0
   right = 1
   middle = 2
+end
+
+@[repr(U32)]
+enum EditKey
+  none = 0
+  enter = 1
+  backspace = 2
+  delete_key = 3
+  tab = 4
+  left = 5
+  right = 6
+  up = 7
+  down = 8
+  home = 9
+  end_key = 10
+  escape = 11
+  f11 = 12
 end
 
 struct WinPixelBuffer
@@ -52,13 +70,28 @@ struct WinInput
   shift_down: Bool
   ctrl_down: Bool
   alt_down: Bool
+  super_down: Bool
   key_chars: StaticArray[U8, 32]
   key_char_count: Usize
+  text_utf8: StaticArray[U8, 64]
+  text_len: Usize
   backspace_count: U32
   enter_pressed: Bool
   escape_pressed: Bool
   tab_pressed: Bool
   f11_pressed: Bool
+  key_enter: Bool
+  key_backspace: Bool
+  key_delete: Bool
+  key_tab: Bool
+  key_left: Bool
+  key_right: Bool
+  key_up: Bool
+  key_down: Bool
+  key_home: Bool
+  key_end: Bool
+  key_escape: Bool
+  ctrl_key: U8
 end
 
 @[nogc]
@@ -79,11 +112,24 @@ def win_input_clear_edges(inp: Ptr[WinInput]) -> Void
   inp.scroll_x = 0
   inp.scroll_y = 0
   inp.key_char_count = 0
+  inp.text_len = 0
   inp.backspace_count = 0
   inp.enter_pressed = false
   inp.escape_pressed = false
   inp.tab_pressed = false
   inp.f11_pressed = false
+  inp.key_enter = false
+  inp.key_backspace = false
+  inp.key_delete = false
+  inp.key_tab = false
+  inp.key_left = false
+  inp.key_right = false
+  inp.key_up = false
+  inp.key_down = false
+  inp.key_home = false
+  inp.key_end = false
+  inp.key_escape = false
+  inp.ctrl_key = 0
 end
 
 @[nogc]
@@ -104,6 +150,12 @@ def win_input_set_pos(inp: Ptr[WinInput], nx: I32, ny: I32) -> Void
   inp.mouse_dy = inp.mouse_dy + (ny - inp.mouse_y)
   inp.mouse_x = nx
   inp.mouse_y = ny
+end
+
+@[nogc]
+def win_input_add_rel_motion(inp: Ptr[WinInput], dx: I32, dy: I32) -> Void
+  inp.mouse_dx = inp.mouse_dx + dx
+  inp.mouse_dy = inp.mouse_dy + dy
 end
 
 @[nogc]
@@ -171,9 +223,475 @@ end
 
 @[nogc]
 def win_input_push_char(inp: Ptr[WinInput], ch: U8) -> Void
-  if ch >= 32 and ch <= 126 and inp.key_char_count < 32
-    inp.key_chars[inp.key_char_count] = ch
-    inp.key_char_count = inp.key_char_count + 1
+  if ch >= 32 and ch <= 126
+    if inp.key_char_count < 32
+      inp.key_chars[inp.key_char_count] = ch
+      inp.key_char_count = inp.key_char_count + 1
+    end
+    if inp.text_len < 64
+      inp.text_utf8[inp.text_len] = ch
+      inp.text_len = inp.text_len + 1
+    end
+  end
+end
+
+@[nogc]
+def win_input_push_utf8(inp: Ptr[WinInput], bytes: Ptr[U8], len: Usize) -> Void
+  if len == 0
+    return
+  end
+  if len == 1
+    win_input_push_char(inp, bytes[0])
+    return
+  end
+  # Reject ASCII control bytes (0..31, 127) anywhere in the sequence
+  ci: Usize = 0
+  while ci < len
+    if bytes[ci] < 32 or bytes[ci] == 127
+      return
+    end
+    ci += 1
+  end
+  if inp.text_len + len > 64
+    return
+  end
+  i: Usize = 0
+  while i < len
+    inp.text_utf8[inp.text_len + i] = bytes[i]
+    i += 1
+  end
+  inp.text_len = inp.text_len + len
+end
+
+@[nogc]
+def win_input_push_codepoint(inp: Ptr[WinInput], cp: U32) -> Void
+  if cp < 32 or cp == 127 or (cp >= 0xD800 and cp <= 0xDFFF) or cp > 0x10FFFF
+    return
+  end
+  if cp < 0x80
+    win_input_push_char(inp, cp.to_u8)
+    return
+  end
+  buf = StaticArray[U8, 4].zero()
+  n: Usize = 0
+  if cp < 0x800
+    buf[0] = (0xC0 | (cp >> 6)).to_u8
+    buf[1] = (0x80 | (cp & 0x3F)).to_u8
+    n = 2
+  elsif cp < 0x10000
+    buf[0] = (0xE0 | (cp >> 12)).to_u8
+    buf[1] = (0x80 | ((cp >> 6) & 0x3F)).to_u8
+    buf[2] = (0x80 | (cp & 0x3F)).to_u8
+    n = 3
+  else
+    buf[0] = (0xF0 | (cp >> 18)).to_u8
+    buf[1] = (0x80 | ((cp >> 12) & 0x3F)).to_u8
+    buf[2] = (0x80 | ((cp >> 6) & 0x3F)).to_u8
+    buf[3] = (0x80 | (cp & 0x3F)).to_u8
+    n = 4
+  end
+  win_input_push_utf8(inp, &buf[0], n)
+end
+
+@[nogc]
+def win_input_press_key(inp: Ptr[WinInput], key: EditKey) -> Void
+  match key
+  when .enter
+    inp.enter_pressed = true
+    inp.key_enter = true
+  when .backspace
+    inp.backspace_count = inp.backspace_count + 1
+    inp.key_backspace = true
+  when .delete_key
+    inp.key_delete = true
+  when .tab
+    inp.tab_pressed = true
+    inp.key_tab = true
+  when .left
+    inp.key_left = true
+  when .right
+    inp.key_right = true
+  when .up
+    inp.key_up = true
+  when .down
+    inp.key_down = true
+  when .home
+    inp.key_home = true
+  when .end_key
+    inp.key_end = true
+  when .escape
+    inp.escape_pressed = true
+    inp.key_escape = true
+  when .f11
+    inp.f11_pressed = true
+  when .none
+    return
+  end
+end
+
+@[nogc]
+def win_ascii_lower(ch: U8) -> U8
+  if ch >= 65 and ch <= 90
+    return ch + 32
+  end
+  ch
+end
+
+@[nogc]
+def win_input_record_ctrl_key(inp: Ptr[WinInput], ch: U8) -> Void
+  lo = win_ascii_lower(ch)
+  if lo >= 97 and lo <= 122
+    inp.ctrl_key = lo
+  end
+end
+
+@[nogc]
+def win_input_ctrl_shortcut(inp: Ptr[WinInput], ch: U8) -> Bool
+  inp.ctrl_down and inp.ctrl_key == win_ascii_lower(ch)
+end
+
+@[nogc]
+def win_evdev_to_edit_key(code: U32) -> EditKey
+  match code
+  when 1
+    return EditKey.escape
+  when 14
+    return EditKey.backspace
+  when 15
+    return EditKey.tab
+  when 28
+    return EditKey.enter
+  when 87
+    return EditKey.f11
+  when 96
+    return EditKey.enter
+  when 102
+    return EditKey.home
+  when 103
+    return EditKey.up
+  when 105
+    return EditKey.left
+  when 106
+    return EditKey.right
+  when 107
+    return EditKey.end_key
+  when 108
+    return EditKey.down
+  when 111
+    return EditKey.delete_key
+  else
+    return EditKey.none
+  end
+end
+
+@[nogc]
+def win_evdev_to_ascii(code: U32, shift: Bool) -> U8
+  match code
+  when 2
+    if shift
+      return 33
+    end
+    return 49
+  when 3
+    if shift
+      return 64
+    end
+    return 50
+  when 4
+    if shift
+      return 35
+    end
+    return 51
+  when 5
+    if shift
+      return 36
+    end
+    return 52
+  when 6
+    if shift
+      return 37
+    end
+    return 53
+  when 7
+    if shift
+      return 94
+    end
+    return 54
+  when 8
+    if shift
+      return 38
+    end
+    return 55
+  when 9
+    if shift
+      return 42
+    end
+    return 56
+  when 10
+    if shift
+      return 40
+    end
+    return 57
+  when 11
+    if shift
+      return 41
+    end
+    return 48
+  when 12
+    if shift
+      return 95
+    end
+    return 45
+  when 13
+    if shift
+      return 43
+    end
+    return 61
+  when 16
+    if shift
+      return 81
+    end
+    return 113
+  when 17
+    if shift
+      return 87
+    end
+    return 119
+  when 18
+    if shift
+      return 69
+    end
+    return 101
+  when 19
+    if shift
+      return 82
+    end
+    return 114
+  when 20
+    if shift
+      return 84
+    end
+    return 116
+  when 21
+    if shift
+      return 89
+    end
+    return 121
+  when 22
+    if shift
+      return 85
+    end
+    return 117
+  when 23
+    if shift
+      return 73
+    end
+    return 105
+  when 24
+    if shift
+      return 79
+    end
+    return 111
+  when 25
+    if shift
+      return 80
+    end
+    return 112
+  when 26
+    if shift
+      return 123
+    end
+    return 91
+  when 27
+    if shift
+      return 125
+    end
+    return 93
+  when 30
+    if shift
+      return 65
+    end
+    return 97
+  when 31
+    if shift
+      return 83
+    end
+    return 115
+  when 32
+    if shift
+      return 68
+    end
+    return 100
+  when 33
+    if shift
+      return 70
+    end
+    return 102
+  when 34
+    if shift
+      return 71
+    end
+    return 103
+  when 35
+    if shift
+      return 72
+    end
+    return 104
+  when 36
+    if shift
+      return 74
+    end
+    return 106
+  when 37
+    if shift
+      return 75
+    end
+    return 107
+  when 38
+    if shift
+      return 76
+    end
+    return 108
+  when 39
+    if shift
+      return 58
+    end
+    return 59
+  when 40
+    if shift
+      return 34
+    end
+    return 39
+  when 41
+    if shift
+      return 126
+    end
+    return 96
+  when 43
+    if shift
+      return 124
+    end
+    return 92
+  when 44
+    if shift
+      return 90
+    end
+    return 122
+  when 45
+    if shift
+      return 88
+    end
+    return 120
+  when 46
+    if shift
+      return 67
+    end
+    return 99
+  when 47
+    if shift
+      return 86
+    end
+    return 118
+  when 48
+    if shift
+      return 66
+    end
+    return 98
+  when 49
+    if shift
+      return 78
+    end
+    return 110
+  when 50
+    if shift
+      return 77
+    end
+    return 109
+  when 51
+    if shift
+      return 60
+    end
+    return 44
+  when 52
+    if shift
+      return 62
+    end
+    return 46
+  when 53
+    if shift
+      return 63
+    end
+    return 47
+  when 57
+    return 32
+  else
+    return 0
+  end
+end
+
+@[nogc]
+def win_x11_keysym_to_edit_key(ksym: U64) -> EditKey
+  match ksym
+  when 0xFF1B
+    return EditKey.escape
+  when 0xFF08
+    return EditKey.backspace
+  when 0xFFFF
+    return EditKey.delete_key
+  when 0xFF09
+    return EditKey.tab
+  when 0xFF0D
+    return EditKey.enter
+  when 0xFF8D
+    return EditKey.enter
+  when 0xFF50
+    return EditKey.home
+  when 0xFF51
+    return EditKey.left
+  when 0xFF52
+    return EditKey.up
+  when 0xFF53
+    return EditKey.right
+  when 0xFF54
+    return EditKey.down
+  when 0xFF57
+    return EditKey.end_key
+  when 0xFFC8
+    return EditKey.f11
+  else
+    return EditKey.none
+  end
+end
+
+@[nogc]
+def win_vk_to_edit_key(vk: U32) -> EditKey
+  match vk
+  when 0x08
+    return EditKey.backspace
+  when 0x09
+    return EditKey.tab
+  when 0x0D
+    return EditKey.enter
+  when 0x1B
+    return EditKey.escape
+  when 0x23
+    return EditKey.end_key
+  when 0x24
+    return EditKey.home
+  when 0x25
+    return EditKey.left
+  when 0x26
+    return EditKey.up
+  when 0x27
+    return EditKey.right
+  when 0x28
+    return EditKey.down
+  when 0x2E
+    return EditKey.delete_key
+  when 0x7A
+    return EditKey.f11
+  else
+    return EditKey.none
   end
 end
 

@@ -1,19 +1,38 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 buntatoes
 #
-# hl_audio: Pure-H audio DSP, RIFF/WAVE codecs, thread-safe ring buffer,
-# multi-voice software mixer, dynamic OS audio sinks via std/ffi, and
-# headless NullAudioDevice.
+# hl_audio: Pure-H audio DSP, RIFF/WAVE, QOA, and FLAC codecs, biquad/delay/reverb
+# effects, 3D spatial audio, thread-safe ring buffer, multi-voice software mixer,
+# dynamic OS audio sinks via std/ffi, and headless NullAudioDevice.
 
 import "std/math" as math
 import "std/result"
 import "std/sync" as sync
 import "sample" as sample
 import "wav" as wav
+import "qoa" as qoa
+import "flac" as flac
+import "dsp" as dsp
 import "sink" as sink
 
 const wav_format_pcm: U16 = wav.wav_format_pcm
 const wav_format_ieee_float: U16 = wav.wav_format_ieee_float
+
+type QoaLms = qoa.QoaLms
+type QoaData = qoa.QoaData
+type QoaS16Data = qoa.QoaS16Data
+type FlacData = flac.FlacData
+type FlacI32Data = flac.FlacI32Data
+type FlacBitReader = flac.FlacBitReader
+type FlacBitWriter = flac.FlacBitWriter
+type BiquadFilter = dsp.BiquadFilter
+type DelayLine = dsp.DelayLine
+type SimpleReverb = dsp.SimpleReverb
+type Vec3 = dsp.Vec3
+type DistanceModel = dsp.DistanceModel
+type SpatialListener = dsp.SpatialListener
+type SpatialSource = dsp.SpatialSource
+type SpatialMix = dsp.SpatialMix
 
 # --- Sample Conversions, Panning, Clipping & Resampling ---
 
@@ -241,6 +260,95 @@ end
 def wav_decode(data: Slice[U8]) -> Result[WavData, String]
   parsed = wav.wav_decode_raw(data)?
   Result[WavData, String].ok(WavData.new(parsed.sample_rate, parsed.channels, parsed.bits_per_sample, parsed.audio_format, parsed.samples))
+end
+
+# --- QOA (Quite OK Audio) Codec ---
+
+def qoa_encode(samples: Slice[F32], sample_rate: U32, channels: U16) -> Result[Array[U8], String]
+  qoa.qoa_encode(samples, sample_rate, channels)
+end
+
+def qoa_encode_s16(samples: Slice[I16], sample_rate: U32, channels: U16) -> Result[Array[U8], String]
+  qoa.qoa_encode_s16(samples, sample_rate, channels)
+end
+
+def qoa_decode(data: Slice[U8]) -> Result[qoa.QoaData, String]
+  qoa.qoa_decode(data)
+end
+
+def qoa_decode_s16(data: Slice[U8]) -> Result[qoa.QoaS16Data, String]
+  qoa.qoa_decode_s16(data)
+end
+
+# --- FLAC Codec ---
+
+@[nogc]
+def flac_crc8(data: Slice[U8], start: Usize, len: Usize) -> U8
+  flac.flac_crc8(data, start, len)
+end
+
+@[nogc]
+def flac_crc16(data: Slice[U8], start: Usize, len: Usize) -> U16
+  flac.flac_crc16(data, start, len)
+end
+
+def flac_decode(data: Slice[U8]) -> Result[flac.FlacData, String]
+  flac.flac_decode(data)
+end
+
+def flac_decode_i32(data: Slice[U8]) -> Result[flac.FlacI32Data, String]
+  flac.flac_decode_i32(data)
+end
+
+def flac_encode_verbatim(samples: Slice[I32], sample_rate: U32, channels: U16, bits_per_sample: U16 = 16) -> Result[Array[U8], String]
+  flac.flac_encode_verbatim(samples, sample_rate, channels, bits_per_sample)
+end
+
+# --- DSP Effects & 3D Spatial Audio ---
+
+@[nogc]
+def biquad_identity() -> dsp.BiquadFilter
+  dsp.biquad_identity()
+end
+
+@[nogc]
+def biquad_lowpass(sample_rate: F32, cutoff_hz: F32, q: F32 = 0.70710678.to_f32) -> dsp.BiquadFilter
+  dsp.biquad_lowpass(sample_rate, cutoff_hz, q)
+end
+
+@[nogc]
+def biquad_highpass(sample_rate: F32, cutoff_hz: F32, q: F32 = 0.70710678.to_f32) -> dsp.BiquadFilter
+  dsp.biquad_highpass(sample_rate, cutoff_hz, q)
+end
+
+@[nogc]
+def biquad_bandpass(sample_rate: F32, center_hz: F32, q: F32 = 1.0.to_f32) -> dsp.BiquadFilter
+  dsp.biquad_bandpass(sample_rate, center_hz, q)
+end
+
+@[nogc]
+def biquad_notch(sample_rate: F32, center_hz: F32, q: F32 = 1.0.to_f32) -> dsp.BiquadFilter
+  dsp.biquad_notch(sample_rate, center_hz, q)
+end
+
+@[nogc]
+def biquad_peaking_eq(sample_rate: F32, center_hz: F32, q: F32, gain_db: F32) -> dsp.BiquadFilter
+  dsp.biquad_peaking_eq(sample_rate, center_hz, q, gain_db)
+end
+
+@[nogc]
+def spatial_listener_default() -> dsp.SpatialListener
+  dsp.spatial_listener_default()
+end
+
+@[nogc]
+def spatial_source_at(x: F32, y: F32, z: F32, min_distance: F32 = 1.0.to_f32, max_distance: F32 = 100.0.to_f32, rolloff: F32 = 1.0.to_f32, distance_model: dsp.DistanceModel = dsp.DistanceModel.inverse_clamped) -> dsp.SpatialSource
+  dsp.spatial_source_at(x, y, z, min_distance, max_distance, rolloff, distance_model)
+end
+
+@[nogc]
+def compute_spatial_gain_pan(listener: dsp.SpatialListener, source: dsp.SpatialSource) -> dsp.SpatialMix
+  dsp.compute_spatial_gain_pan(listener, source)
 end
 
 # --- Thread-Safe Audio Ring Buffer ---
@@ -490,6 +598,14 @@ end
 
 def clip_from_wav(w: WavData) -> AudioClip
   AudioClip.new(w.samples, w.sample_rate, w.channels.to_u32)
+end
+
+def clip_from_qoa(q: qoa.QoaData) -> AudioClip
+  AudioClip.new(q.samples, q.sample_rate, q.channels.to_u32)
+end
+
+def clip_from_flac(f: flac.FlacData) -> AudioClip
+  AudioClip.new(f.samples, f.sample_rate, f.channels.to_u32)
 end
 
 class AudioVoice
@@ -919,6 +1035,14 @@ def open_null(sample_rate: U32 = 48000, channels: U32 = 2) -> Result[NullAudioDe
   Result[NullAudioDevice, String].ok(NullAudioDevice.new(sample_rate, channels))
 end
 
+def probe_pipewire() -> sink.SinkProbeInfo
+  sink.probe_pipewire()
+end
+
+def has_pipewire() -> Bool
+  sink.has_pipewire()
+end
+
 def probe_pulse() -> sink.SinkProbeInfo
   sink.probe_pulse()
 end
@@ -1044,6 +1168,12 @@ def open_sink(backend: sink.AudioBackend, sample_rate: U32 = 48000, channels: U3
     out = AudioSink.new(sink.AudioBackend.null_dev)
     out.null_dev = nd
     return Result[AudioSink, String].ok(out)
+  when .pipewire
+    p = sink.probe_pipewire()
+    if !p.symbols_ok
+      return Result[AudioSink, String].err("PipeWire unavailable: #{p.detail}")
+    end
+    return Result[AudioSink, String].err("PipeWire probe succeeded; use pulse or alsa backend for streaming playback")
   when .pulse
     ps = sink.open_pulse(sample_rate, channels)?
     out = AudioSink.new(sink.AudioBackend.pulse)

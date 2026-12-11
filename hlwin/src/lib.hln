@@ -6,4 +6,5 @@
 import "events"
 import "wayland"
 import "x11"
+import "win32"
 import "window"

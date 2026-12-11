@@ -13,6 +13,9 @@ import "kdf" as kdf
 import "blake3" as blake3
 import "chacha20_poly1305" as aead
 import "x25519" as x25519
+import "ed25519" as ed25519
+import "aes_gcm" as aes_gcm
+import "argon2" as argon2
 
 def random_bytes(n: Usize) -> Result[Array[U8], String]
   rand.bytes(n)
@@ -182,4 +185,76 @@ end
 
 def x25519_keypair() -> Result[x25519.X25519Keypair, String]
   x25519.x25519_keypair()
+end
+
+@[nogc]
+def ed25519_public_key(seed: StaticArray[U8, 32]) -> StaticArray[U8, 32]
+  ed25519.ed25519_public_key(seed)
+end
+
+def ed25519_public_key_slice(seed: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  ed25519.ed25519_public_key_slice(seed)
+end
+
+@[nogc]
+def ed25519_keypair_from_seed(seed: StaticArray[U8, 32]) -> ed25519.Ed25519Keypair
+  ed25519.ed25519_keypair_from_seed(seed)
+end
+
+def ed25519_keypair() -> Result[ed25519.Ed25519Keypair, String]
+  ed25519.ed25519_keypair()
+end
+
+@[nogc]
+def ed25519_sign(seed: StaticArray[U8, 32], msg: Slice[U8]) -> StaticArray[U8, 64]
+  ed25519.ed25519_sign(seed, msg)
+end
+
+def ed25519_sign_slice(seed: Slice[U8], msg: Slice[U8]) -> Result[StaticArray[U8, 64], String]
+  ed25519.ed25519_sign_slice(seed, msg)
+end
+
+@[nogc]
+def ed25519_verify(pubkey: Slice[U8], msg: Slice[U8], sig: Slice[U8]) -> Bool
+  ed25519.ed25519_verify(pubkey, msg, sig)
+end
+
+def aes128_gcm_seal(key: Slice[U8], nonce: Slice[U8], plaintext: Slice[U8], aad: Slice[U8]) -> Result[Array[U8], String]
+  aes_gcm.aes128_gcm_seal(key, nonce, plaintext, aad)
+end
+
+def aes128_gcm_open(key: Slice[U8], nonce: Slice[U8], ciphertext_and_tag: Slice[U8], aad: Slice[U8]) -> Result[Array[U8], String]
+  aes_gcm.aes128_gcm_open(key, nonce, ciphertext_and_tag, aad)
+end
+
+def aes256_gcm_seal(key: Slice[U8], nonce: Slice[U8], plaintext: Slice[U8], aad: Slice[U8]) -> Result[Array[U8], String]
+  aes_gcm.aes256_gcm_seal(key, nonce, plaintext, aad)
+end
+
+def aes256_gcm_open(key: Slice[U8], nonce: Slice[U8], ciphertext_and_tag: Slice[U8], aad: Slice[U8]) -> Result[Array[U8], String]
+  aes_gcm.aes256_gcm_open(key, nonce, ciphertext_and_tag, aad)
+end
+
+def argon2id_hash(
+  password: Slice[U8],
+  salt: Slice[U8],
+  time_cost: U32,
+  mem_kib: U32,
+  parallelism: U32,
+  out_len: Usize
+) -> Result[Array[U8], String]
+  argon2.argon2id_hash(password, salt, time_cost, mem_kib, parallelism, out_len)
+end
+
+def argon2id_hash_with_ad(
+  password: Slice[U8],
+  salt: Slice[U8],
+  secret: Slice[U8],
+  ad: Slice[U8],
+  time_cost: U32,
+  mem_kib: U32,
+  parallelism: U32,
+  out_len: Usize
+) -> Result[Array[U8], String]
+  argon2.argon2id_hash_with_ad(password, salt, secret, ad, time_cost, mem_kib, parallelism, out_len)
 end

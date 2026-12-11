@@ -2,7 +2,7 @@
 # Copyright (c) 2026 buntatoes
 #
 # hl_image public package API: Image creation, pixel access, resize/crop,
-# and PPM/QOI/PNG codecs.
+# filters, alpha operations, and PPM/QOI/PNG/BMP/TGA/JPEG codecs.
 
 import "std/result"
 import "image"
@@ -10,6 +10,8 @@ import "ppm"
 import "qoi"
 import "png"
 import "bmp"
+import "tga"
+import "jpeg"
 
 def new_image(width: U32, height: U32) -> Result[Image, String]
   image.create_image(width, height)
@@ -49,6 +51,22 @@ end
 
 def resize_bilinear_parallel(img: Image, new_w: U32, new_h: U32, threads: Usize = 0) -> Result[Image, String]
   img.resize_bilinear_parallel(new_w, new_h, threads)
+end
+
+def resize_bicubic(img: Image, new_w: U32, new_h: U32) -> Result[Image, String]
+  img.resize_bicubic(new_w, new_h)
+end
+
+def resize_bicubic_parallel(img: Image, new_w: U32, new_h: U32, threads: Usize = 0) -> Result[Image, String]
+  img.resize_bicubic_parallel(new_w, new_h, threads)
+end
+
+def premultiply_alpha(img: Image) -> Result[Image, String]
+  img.premultiply_alpha()
+end
+
+def unpremultiply_alpha(img: Image) -> Result[Image, String]
+  img.unpremultiply_alpha()
 end
 
 def box_blur(img: Image, radius: U32) -> Result[Image, String]
@@ -157,4 +175,28 @@ end
 
 def encode_bmp_rgb24(img: Image) -> Result[Array[U8], String]
   bmp.encode_rgb24(img)
+end
+
+def decode_tga(data: Slice[U8]) -> Result[Image, String]
+  tga.decode(data)
+end
+
+def encode_tga(img: Image) -> Result[Array[U8], String]
+  tga.encode(img)
+end
+
+def encode_tga_rgb24(img: Image) -> Result[Array[U8], String]
+  tga.encode_rgb24(img)
+end
+
+def decode_jpeg(data: Slice[U8]) -> Result[Image, String]
+  jpeg.decode(data)
+end
+
+def encode_jpeg(img: Image, quality: I32 = 85) -> Result[Array[U8], String]
+  jpeg.encode(img, quality)
+end
+
+def encode_jpeg_ex(img: Image, quality: I32 = 85, mode: I32 = 0, restart_interval: U16 = 0) -> Result[Array[U8], String]
+  jpeg.encode_ex(img, quality, mode, restart_interval)
 end

@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# GLB (Binary glTF 2.0) container parser and packer.
+
+import "std/binary" as binary
+import "std/result"
+
+const glb_magic: U32 = 0x46546C67
+const glb_version_2: U32 = 2
+const glb_chunk_json: U32 = 0x4E4F534A
+const glb_chunk_bin: U32 = 0x004E4942
+const glb_header_size: Usize = 12
+
+class GlbContainer
+  version: U32
+  json: String
+  bin: Array[U8]
+  has_bin: Bool
+
+  def initialize(@version: U32, @json: String, @bin: Array[U8], @has_bin: Bool)
+  end
+end
+
+def push_u32_le(out: Array[U8], val: U32) -> Void
+  out.push((val & 0xFF).to_u8)
+  out.push(((val >> 8) & 0xFF).to_u8)
+  out.push(((val >> 16) & 0xFF).to_u8)
+  out.push(((val >> 24) & 0xFF).to_u8)
+end
+
+def align4(n: Usize) -> Usize
+  (n + 3) & (0.to_usize - 4.to_usize)
+end
+
+def parse_glb(data: Slice[U8]) -> Result[GlbContainer, String]
+  if data.len < glb_header_size
+    return Result[GlbContainer, String].err("GLB data shorter than 12-byte header")
+  end
+
+  magic = binary.get_u32_le(data, 0)
+  if magic != glb_magic
+    return Result[GlbContainer, String].err("invalid GLB magic")
+  end
+
+  version = binary.get_u32_le(data, 4)
+  if version != glb_version_2
+    return Result[GlbContainer, String].err("unsupported GLB version")
+  end
+
+  total_len = binary.get_u32_le(data, 8).to_usize
+  if total_len < glb_header_size or total_len > data.len
+    return Result[GlbContainer, String].err("GLB declared length out of bounds")
+  end
+  if (total_len & 3) != 0
+    return Result[GlbContainer, String].err("GLB total length must be 4-byte aligned")
+  end
+
+  if total_len < glb_header_size + 8
+    return Result[GlbContainer, String].err("GLB missing JSON chunk")
+  end
+
+  off: Usize = glb_header_size
+  json_str = ""
+  has_json = false
+  bin_out = Array[U8].new()
+  has_bin = false
+
+  while off < total_len
+    if total_len - off < 8
+      return Result[GlbContainer, String].err("truncated GLB chunk header")
+    end
+    chunk_len = binary.get_u32_le(data, off).to_usize
+    chunk_type = binary.get_u32_le(data, off + 4)
+    off += 8
+
+    if (chunk_len & 3) != 0
+      return Result[GlbContainer, String].err("GLB chunk length must be 4-byte aligned")
+    end
+    if chunk_len > total_len - off
+      return Result[GlbContainer, String].err("truncated GLB chunk payload")
+    end
+
+    if !has_json
+      if chunk_type != glb_chunk_json
+        return Result[GlbContainer, String].err("first GLB chunk must be JSON")
+      end
+      json_end = off + chunk_len
+      while json_end > off and (data[json_end - 1] == 0x20 or data[json_end - 1] == 0)
+        json_end -= 1
+      end
+      json_str = data.slice(off, json_end).to_string
+      has_json = true
+    elsif chunk_type == glb_chunk_bin and !has_bin
+      i: Usize = 0
+      while i < chunk_len
+        bin_out.push(data[off + i])
+        i += 1
+      end
+      has_bin = true
+    end
+
+    off += chunk_len
+  end
+
+  if !has_json
+    return Result[GlbContainer, String].err("GLB missing JSON chunk")
+  end
+
+  Result[GlbContainer, String].ok(GlbContainer.new(version, json_str, bin_out, has_bin))
+end
+
+def glb_pack(json_str: String, bin_bytes: Slice[U8]) -> Array[U8]
+  json_padded = align4(json_str.len)
+  has_bin = bin_bytes.len > 0
+  bin_padded: Usize = 0
+  if has_bin
+    bin_padded = align4(bin_bytes.len)
+  end
+
+  total_len = glb_header_size + 8 + json_padded
+  if has_bin
+    total_len += 8 + bin_padded
+  end
+
+  out = Array[U8].new()
+  push_u32_le(out, glb_magic)
+  push_u32_le(out, glb_version_2)
+  push_u32_le(out, total_len.to_u32)
+
+  # JSON chunk (padded with ASCII space 0x20)
+  push_u32_le(out, json_padded.to_u32)
+  push_u32_le(out, glb_chunk_json)
+  i: Usize = 0
+  while i < json_str.len
+    out.push(json_str[i])
+    i += 1
+  end
+  while i < json_padded
+    out.push(0x20)
+    i += 1
+  end
+
+  # Optional BIN chunk (padded with 0x00)
+  if has_bin
+    push_u32_le(out, bin_padded.to_u32)
+    push_u32_le(out, glb_chunk_bin)
+    j: Usize = 0
+    while j < bin_bytes.len
+      out.push(bin_bytes[j])
+      j += 1
+    end
+    while j < bin_padded
+      out.push(0)
+      j += 1
+    end
+  end
+
+  out
+end

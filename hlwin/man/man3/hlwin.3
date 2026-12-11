@@ -1,6 +1,6 @@
 .TH HLWIN 3 "December 2026" "H 0.1.0" "H Library Manual"
 .SH NAME
-hlwin \- Linux Wayland and X11/XWayland windowing library for H
+hlwin \- Wayland, X11/XWayland, and Win32 windowing library for H
 .SH SYNOPSIS
 .B hlpkg pin
 \fIhlwin\fR | \fIhllibs\fR
@@ -10,25 +10,28 @@ hlwin \- Linux Wayland and X11/XWayland windowing library for H
 \fBimport "hllibs/hlwin/window"\fR
 .SH DESCRIPTION
 .B hlwin
-provides a lightweight Linux windowing and input library written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It implements an \fB@[nogc]\fR native Wayland client speaking the binary Wayland protocol directly over AF_UNIX (\fIwl_shm\fR double buffering, \fIxdg\-shell\fR, cursor shapes, fractional scaling, and DRM syncobj detection) together with a dynamically loaded X11 / XWayland backend (\fIlibX11.so.6\fR).
+provides a lightweight windowing and input library written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It implements an \fB@[nogc]\fR native Wayland client speaking the binary Wayland protocol directly over AF_UNIX (\fIwl_shm\fR double buffering, \fIxdg\-shell\fR, cursor shapes, fractional scaling, DRM syncobj detection, relative pointer lock, and \fIwl_data_device_manager\fR clipboard), a dynamically loaded X11 / XWayland backend (\fIlibX11.so.6\fR), and a dynamically loaded Win32 backend (\fIuser32.dll\fR / \fIgdi32.dll\fR via \fIstd/ffi\fR, returning unavailable on Linux).
 .SH MODULES
 .TP
 .B hlwin
 Package root re-exporting all submodules (\fIsrc/lib.hln\fR).
 .TP
 .B hlwin/events
-Shared input events (\fBWinInput\fR), mouse buttons (\fBMouseButton\fR: \fBleft\fR, \fBright\fR, \fBmiddle\fR), cursor shapes (\fBCursorShape\fR), backend enum (\fBDisplayBackend\fR), and framebuffer handles (\fBWinPixelBuffer\fR).
+Shared input events (\fBWinInput\fR), mouse buttons (\fBMouseButton\fR: \fBleft\fR, \fBright\fR, \fBmiddle\fR), editing keys (\fBEditKey\fR), cursor shapes (\fBCursorShape\fR), backend enum (\fBDisplayBackend\fR: \fBauto\fR, \fBwayland\fR, \fBx11\fR, \fBwin32\fR), keymap helpers (\fBwin_evdev_to_ascii\fR, \fBwin_evdev_to_edit_key\fR, \fBwin_x11_keysym_to_edit_key\fR, \fBwin_vk_to_edit_key\fR), and framebuffer handles (\fBWinPixelBuffer\fR).
 .B WinInput
-tracks left/right/middle down, pressed, and released states, pointer coordinates (\fBmouse_x\fR, \fBmouse_y\fR), per-pump deltas (\fBmouse_dx\fR, \fBmouse_dy\fR), horizontal/vertical scroll (\fBscroll_x\fR, \fBscroll_y\fR), pointer focus (\fBmouse_inside\fR), modifiers (\fBshift_down\fR, \fBctrl_down\fR, \fBalt_down\fR), and keyboard text/control keys including \fBf11_pressed\fR, alongside \fB@[nogc]\fR helpers (\fBwin_input_enter\fR, \fBwin_input_leave\fR, \fBwin_input_set_pos\fR, \fBwin_input_set_button\fR, \fBwin_input_button_down\fR, \fBwin_input_button_pressed\fR, \fBwin_input_button_released\fR).
+tracks left/right/middle button states, pointer coordinates (\fBmouse_x\fR, \fBmouse_y\fR), per-pump deltas (\fBmouse_dx\fR, \fBmouse_dy\fR), horizontal/vertical scroll (\fBscroll_x\fR, \fBscroll_y\fR), pointer focus (\fBmouse_inside\fR), modifiers (\fBshift_down\fR, \fBctrl_down\fR, \fBalt_down\fR, \fBsuper_down\fR), UTF-8 text input (\fBtext_utf8\fR, \fBtext_len\fR), editing/navigation key edges (\fBkey_enter\fR, \fBkey_backspace\fR, \fBkey_delete\fR, \fBkey_tab\fR, \fBkey_left\fR, \fBkey_right\fR, \fBkey_up\fR, \fBkey_down\fR, \fBkey_home\fR, \fBkey_end\fR, \fBkey_escape\fR, \fBf11_pressed\fR), and Ctrl shortcuts (\fBwin_input_ctrl_shortcut\fR).
 .TP
 .B hlwin/wayland
-Pure-H AF_UNIX Wayland wire client (\fBWlWindow\fR, \fBwl_window_open\fR, \fBwl_window_open_mode\fR, \fBwl_window_set_fullscreen\fR, \fBwl_pump_events\fR, \fBwl_window_present\fR, \fBwl_window_close\fR) with double-buffered SHM surfaces and frame pacing.
+Pure-H AF_UNIX Wayland wire client (\fBWlWindow\fR, \fBwl_window_open\fR, \fBwl_window_open_mode\fR, \fBwl_window_set_fullscreen\fR, \fBwl_window_set_pointer_lock\fR, \fBwl_window_is_pointer_locked\fR, \fBwl_window_set_clipboard\fR, \fBwl_window_get_clipboard\fR, \fBwl_pump_events\fR, \fBwl_window_present\fR, \fBwl_window_close\fR) with double-buffered SHM surfaces, frame pacing, relative pointer constraints, and clipboard selection.
 .TP
 .B hlwin/x11
-Dynamic \fIlibX11.so.6\fR X11 / XWayland window backend (\fBX11Window\fR, \fBx11_window_open\fR, \fBx11_window_open_mode\fR, \fBx11_window_set_fullscreen\fR, \fBx11_pump_events\fR, \fBx11_window_present\fR, \fBx11_window_close\fR).
+Dynamic \fIlibX11.so.6\fR X11 / XWayland window backend (\fBX11Window\fR, \fBx11_window_open\fR, \fBx11_window_open_mode\fR, \fBx11_window_set_fullscreen\fR, \fBx11_window_set_pointer_lock\fR, \fBx11_window_is_pointer_locked\fR, \fBx11_window_set_clipboard\fR, \fBx11_window_get_clipboard\fR, \fBx11_pump_events\fR, \fBx11_window_present\fR, \fBx11_window_close\fR).
+.TP
+.B hlwin/win32
+Dynamic \fIuser32.dll\fR / \fIgdi32.dll\fR Win32 window backend via \fIstd/ffi\fR (\fBWin32Window\fR, \fBwin32_is_available\fR, \fBwin32_window_open\fR, \fBwin32_window_open_mode\fR, \fBwin32_window_set_fullscreen\fR, \fBwin32_window_set_pointer_lock\fR, \fBwin32_window_is_pointer_locked\fR, \fBwin32_window_set_clipboard\fR, \fBwin32_window_get_clipboard\fR, \fBwin32_pump_events\fR, \fBwin32_window_present\fR, \fBwin32_window_close\fR).
 .TP
 .B hlwin/window
-Unified \fBWindow\fR interface (\fBwindow_open\fR, \fBwindow_open_mode\fR, \fBwindow_set_fullscreen\fR, \fBwindow_is_fullscreen\fR, \fBwindow_pump_events\fR, \fBwindow_present\fR, \fBwindow_pixel_buffer\fR, \fBwindow_input\fR, \fBwindow_set_cursor\fR, \fBwindow_close\fR) selecting Wayland or XWayland at runtime.
+Unified \fBWindow\fR interface (\fBwindow_open\fR, \fBwindow_open_mode\fR, \fBwindow_set_fullscreen\fR, \fBwindow_is_fullscreen\fR, \fBwindow_set_pointer_lock\fR, \fBwindow_is_pointer_locked\fR, \fBwindow_set_clipboard\fR, \fBwindow_get_clipboard\fR, \fBwindow_pump_events\fR, \fBwindow_present\fR, \fBwindow_pixel_buffer\fR, \fBwindow_input\fR, \fBwindow_set_cursor\fR, \fBwindow_close\fR) selecting Wayland, X11/XWayland, or Win32 at runtime.
 .SH INSTALL
 In a project initialized with \fBhlpkg seed\fR:
 .PP

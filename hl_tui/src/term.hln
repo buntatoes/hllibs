@@ -1,0 +1,702 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# ANSI input key parser, POSIX raw-mode terminal control, and headless
+# VirtualTerminal for deterministic testing in hl_tui.
+
+import "std/io" as io
+import "std/unicode" as uni
+import "cell" as cell
+
+@[repr(U8)]
+enum KeyCode
+  none = 0
+  char_key = 1
+  enter = 2
+  backspace = 3
+  delete = 4
+  tab = 5
+  back_tab = 6
+  escape = 7
+  up = 8
+  down = 9
+  left = 10
+  right = 11
+  home = 12
+  end_key = 13
+  page_up = 14
+  page_down = 15
+  insert = 16
+  f1 = 17
+  f2 = 18
+  f3 = 19
+  f4 = 20
+  f5 = 21
+  f6 = 22
+  f7 = 23
+  f8 = 24
+  f9 = 25
+  f10 = 26
+  f11 = 27
+  f12 = 28
+end
+
+struct KeyEvent
+  code: KeyCode
+  ch: U32
+  ctrl: Bool
+  alt: Bool
+  shift: Bool
+
+  @[nogc]
+  def ==(other: KeyEvent) -> Bool
+    @code == other.code and @ch == other.ch and @ctrl == other.ctrl and @alt == other.alt and @shift == other.shift
+  end
+end
+
+@[nogc]
+def key_none() -> KeyEvent
+  KeyEvent { code: KeyCode.none, ch: 0, ctrl: false, alt: false, shift: false }
+end
+
+@[nogc]
+def key_char(ch: U32) -> KeyEvent
+  KeyEvent { code: KeyCode.char_key, ch: ch, ctrl: false, alt: false, shift: false }
+end
+
+@[nogc]
+def key_code(code: KeyCode, ctrl: Bool = false, alt: Bool = false, shift: Bool = false) -> KeyEvent
+  KeyEvent { code: code, ch: 0, ctrl: ctrl, alt: alt, shift: shift }
+end
+
+@[nogc]
+def key_ctrl(ch: U32) -> KeyEvent
+  KeyEvent { code: KeyCode.char_key, ch: ch, ctrl: true, alt: false, shift: false }
+end
+
+@[nogc]
+def key_alt(ch: U32) -> KeyEvent
+  KeyEvent { code: KeyCode.char_key, ch: ch, ctrl: false, alt: true, shift: false }
+end
+
+struct ParseKeyResult
+  event: KeyEvent
+  consumed: Usize
+  ok: Bool
+end
+
+priv def decode_xterm_mods(mod_param: I32) -> StaticArray[Bool, 3]
+  # Returns [shift, alt, ctrl]
+  flags = StaticArray[Bool, 3].zero()
+  if mod_param <= 1
+    return flags
+  end
+  bits = mod_param - 1
+  flags[0] = (bits & 1) != 0
+  flags[1] = (bits & 2) != 0
+  flags[2] = (bits & 4) != 0
+  flags
+end
+
+priv def parse_csi(data: Slice[U8]) -> ParseKeyResult
+  # data[0] == 0x1B, data[1] == '['
+  if data.len < 3
+    return ParseKeyResult { event: key_code(KeyCode.escape), consumed: 1, ok: true }
+  end
+  p0: I32 = 0
+  p1: I32 = 0
+  has_p0 = false
+  has_p1 = false
+  param_idx: I32 = 0
+  i: Usize = 2
+  while i < data.len
+    b = data[i]
+    if b >= '0' and b <= '9'
+      d = (b - '0').to_i32
+      if param_idx == 0
+        if p0 < 65535
+          p0 = p0 * 10 + d
+          if p0 > 65535
+            p0 = 65535
+          end
+        end
+        has_p0 = true
+      elsif param_idx == 1
+        if p1 < 65535
+          p1 = p1 * 10 + d
+          if p1 > 65535
+            p1 = 65535
+          end
+        end
+        has_p1 = true
+      end
+      i += 1
+    elsif b == ';'
+      param_idx += 1
+      i += 1
+    elsif b >= 0x40 and b <= 0x7E
+      consumed = i + 1
+      mod_val: I32 = 0
+      if has_p1
+        mod_val = p1
+      end
+      mods = decode_xterm_mods(mod_val)
+      sh = mods[0]
+      al = mods[1]
+      ct = mods[2]
+      if b == 'A'
+        return ParseKeyResult { event: key_code(KeyCode.up, ct, al, sh), consumed: consumed, ok: true }
+      elsif b == 'B'
+        return ParseKeyResult { event: key_code(KeyCode.down, ct, al, sh), consumed: consumed, ok: true }
+      elsif b == 'C'
+        return ParseKeyResult { event: key_code(KeyCode.right, ct, al, sh), consumed: consumed, ok: true }
+      elsif b == 'D'
+        return ParseKeyResult { event: key_code(KeyCode.left, ct, al, sh), consumed: consumed, ok: true }
+      elsif b == 'H'
+        return ParseKeyResult { event: key_code(KeyCode.home, ct, al, sh), consumed: consumed, ok: true }
+      elsif b == 'F'
+        return ParseKeyResult { event: key_code(KeyCode.end_key, ct, al, sh), consumed: consumed, ok: true }
+      elsif b == 'Z'
+        return ParseKeyResult { event: key_code(KeyCode.back_tab, ct, al, true), consumed: consumed, ok: true }
+      elsif b == 'P'
+        return ParseKeyResult { event: key_code(KeyCode.f1, ct, al, sh), consumed: consumed, ok: true }
+      elsif b == 'Q'
+        return ParseKeyResult { event: key_code(KeyCode.f2, ct, al, sh), consumed: consumed, ok: true }
+      elsif b == 'R'
+        return ParseKeyResult { event: key_code(KeyCode.f3, ct, al, sh), consumed: consumed, ok: true }
+      elsif b == 'S'
+        return ParseKeyResult { event: key_code(KeyCode.f4, ct, al, sh), consumed: consumed, ok: true }
+      elsif b == '~'
+        code = KeyCode.none
+        if has_p0
+          if p0 == 1 or p0 == 7
+            code = KeyCode.home
+          elsif p0 == 2
+            code = KeyCode.insert
+          elsif p0 == 3
+            code = KeyCode.delete
+          elsif p0 == 4 or p0 == 8
+            code = KeyCode.end_key
+          elsif p0 == 5
+            code = KeyCode.page_up
+          elsif p0 == 6
+            code = KeyCode.page_down
+          elsif p0 == 11
+            code = KeyCode.f1
+          elsif p0 == 12
+            code = KeyCode.f2
+          elsif p0 == 13
+            code = KeyCode.f3
+          elsif p0 == 14
+            code = KeyCode.f4
+          elsif p0 == 15
+            code = KeyCode.f5
+          elsif p0 == 17
+            code = KeyCode.f6
+          elsif p0 == 18
+            code = KeyCode.f7
+          elsif p0 == 19
+            code = KeyCode.f8
+          elsif p0 == 20
+            code = KeyCode.f9
+          elsif p0 == 21
+            code = KeyCode.f10
+          elsif p0 == 23
+            code = KeyCode.f11
+          elsif p0 == 24
+            code = KeyCode.f12
+          end
+        end
+        return ParseKeyResult { event: key_code(code, ct, al, sh), consumed: consumed, ok: code != KeyCode.none }
+      else
+        return ParseKeyResult { event: key_none(), consumed: consumed, ok: false }
+      end
+    else
+      break
+    end
+  end
+  ParseKeyResult { event: key_code(KeyCode.escape), consumed: 1, ok: true }
+end
+
+priv def parse_ss3(data: Slice[U8]) -> ParseKeyResult
+  # data[0] == 0x1B, data[1] == 'O'
+  if data.len < 3
+    return ParseKeyResult { event: key_code(KeyCode.escape), consumed: 1, ok: true }
+  end
+  b = data[2]
+  if b == 'P'
+    return ParseKeyResult { event: key_code(KeyCode.f1), consumed: 3, ok: true }
+  elsif b == 'Q'
+    return ParseKeyResult { event: key_code(KeyCode.f2), consumed: 3, ok: true }
+  elsif b == 'R'
+    return ParseKeyResult { event: key_code(KeyCode.f3), consumed: 3, ok: true }
+  elsif b == 'S'
+    return ParseKeyResult { event: key_code(KeyCode.f4), consumed: 3, ok: true }
+  elsif b == 'H'
+    return ParseKeyResult { event: key_code(KeyCode.home), consumed: 3, ok: true }
+  elsif b == 'F'
+    return ParseKeyResult { event: key_code(KeyCode.end_key), consumed: 3, ok: true }
+  elsif b == 'A'
+    return ParseKeyResult { event: key_code(KeyCode.up), consumed: 3, ok: true }
+  elsif b == 'B'
+    return ParseKeyResult { event: key_code(KeyCode.down), consumed: 3, ok: true }
+  elsif b == 'C'
+    return ParseKeyResult { event: key_code(KeyCode.right), consumed: 3, ok: true }
+  elsif b == 'D'
+    return ParseKeyResult { event: key_code(KeyCode.left), consumed: 3, ok: true }
+  end
+  ParseKeyResult { event: key_none(), consumed: 3, ok: false }
+end
+
+# Parse a single KeyEvent from raw terminal input bytes.
+def parse_key_sequence(data: Slice[U8]) -> ParseKeyResult
+  if data.len == 0
+    return ParseKeyResult { event: key_none(), consumed: 0, ok: false }
+  end
+  b0 = data[0]
+  if b0 == 0x1B
+    if data.len == 1
+      return ParseKeyResult { event: key_code(KeyCode.escape), consumed: 1, ok: true }
+    end
+    b1 = data[1]
+    if b1 == '['
+      return parse_csi(data)
+    elsif b1 == 'O'
+      return parse_ss3(data)
+    elsif b1 >= 0x20 and b1 <= 0x7E
+      return ParseKeyResult { event: key_alt(b1.to_u32), consumed: 2, ok: true }
+    end
+    return ParseKeyResult { event: key_code(KeyCode.escape), consumed: 1, ok: true }
+  end
+
+  if b0 == 0x0D or b0 == 0x0A
+    return ParseKeyResult { event: key_code(KeyCode.enter), consumed: 1, ok: true }
+  elsif b0 == 0x09
+    return ParseKeyResult { event: key_code(KeyCode.tab), consumed: 1, ok: true }
+  elsif b0 == 0x7F or b0 == 0x08
+    return ParseKeyResult { event: key_code(KeyCode.backspace), consumed: 1, ok: true }
+  elsif b0 >= 1 and b0 <= 26
+    ch = ('a'.to_u32) + (b0 - 1).to_u32
+    return ParseKeyResult { event: key_ctrl(ch), consumed: 1, ok: true }
+  elsif b0 >= 0x20 and b0 <= 0x7E
+    return ParseKeyResult { event: key_char(b0.to_u32), consumed: 1, ok: true }
+  elsif b0 >= 0x80
+    step = uni.decode_utf8_bytes(data.ptr, data.len, 0)
+    cons = step.size
+    if cons == 0
+      cons = 1
+    end
+    return ParseKeyResult { event: key_char(step.cp), consumed: cons, ok: step.ok }
+  end
+
+  ParseKeyResult { event: key_none(), consumed: 1, ok: false }
+end
+
+# Parse all KeyEvents from a byte buffer.
+def parse_all_keys(data: Slice[U8]) -> Array[KeyEvent]
+  out = Array[KeyEvent].new()
+  pos: Usize = 0
+  while pos < data.len
+    sub = data.slice(pos, data.len)
+    res = parse_key_sequence(sub)
+    if res.ok
+      out.push(res.event)
+    end
+    if res.consumed == 0
+      pos += 1
+    else
+      pos += res.consumed
+    end
+  end
+  out
+end
+
+# --- Terminal Control Escape Sequences ---
+
+priv def esc_seq(rest: String) -> String
+  buf = io.ByteBuf.new()
+  buf.write_byte(0x1B)
+  buf.write_str(rest)
+  buf.to_string()
+end
+
+def seq_enter_alt_screen() -> String
+  esc_seq("[?1049h")
+end
+
+def seq_leave_alt_screen() -> String
+  esc_seq("[?1049l")
+end
+
+def seq_hide_cursor() -> String
+  esc_seq("[?25l")
+end
+
+def seq_show_cursor() -> String
+  esc_seq("[?25h")
+end
+
+def seq_clear_screen() -> String
+  buf = io.ByteBuf.new()
+  buf.write_byte(0x1B)
+  buf.write_str("[2J")
+  buf.write_byte(0x1B)
+  buf.write_str("[H")
+  buf.to_string()
+end
+
+def seq_reset_style() -> String
+  esc_seq("[0m")
+end
+
+def seq_move_cursor(x: I32, y: I32) -> String
+  cx = x
+  cy = y
+  if cx < 0
+    cx = 0
+  end
+  if cy < 0
+    cy = 0
+  end
+  esc_seq("[#{cy + 1};#{cx + 1}H")
+end
+
+# --- POSIX Terminal Control (safe when stdin/stdout is not a TTY) ---
+
+extern "C" def isatty(fd: I32) -> I32 = "isatty"
+extern "C" def tcgetattr(fd: I32, termios_p: Ptr[Void]) -> I32 = "tcgetattr"
+extern "C" def tcsetattr(fd: I32, optional_actions: I32, termios_p: Ptr[Void]) -> I32 = "tcsetattr"
+extern "C" def ioctl(fd: I32, request: U64, ...) -> I32 = "ioctl"
+extern "C" def read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
+extern "C" def write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+
+const posix_tiocgwinsz: U64 = 0x5413
+const posix_tcsaflush: I32 = 2
+const posix_iflag_raw_mask: U32 = 0x000005FB
+const posix_oflag_opost: U32 = 0x00000001
+const posix_lflag_raw_mask: U32 = 0x0000804B
+const posix_cflag_csize_parenb: U32 = 0x00000130
+const posix_cflag_cs8: U32 = 0x00000030
+const posix_vmin_idx: Usize = 6
+const posix_vtime_idx: Usize = 5
+
+@[repr(C)]
+struct PosixWinsize
+  ws_row: U16
+  ws_col: U16
+  ws_xpixel: U16
+  ws_ypixel: U16
+end
+
+@[repr(C)]
+struct PosixTermios
+  c_iflag: U32
+  c_oflag: U32
+  c_cflag: U32
+  c_lflag: U32
+  c_line: U8
+  c_cc: StaticArray[U8, 32]
+  pad: StaticArray[U8, 64]
+end
+
+struct TermSize
+  width: I32
+  height: I32
+end
+
+def is_tty(fd: I32 = 1) -> Bool
+  isatty(fd) != 0
+end
+
+def get_terminal_size(fd: I32 = 1) -> TermSize
+  if Target.os != "linux"
+    return TermSize { width: 80, height: 24 }
+  end
+  if isatty(fd) == 0
+    return TermSize { width: 80, height: 24 }
+  end
+  ws = PosixWinsize.zero()
+  rc = ioctl(fd, posix_tiocgwinsz, bitcast[Ptr[Void]](&ws))
+  if rc != 0 or ws.ws_col == 0 or ws.ws_row == 0
+    return TermSize { width: 80, height: 24 }
+  end
+  TermSize { width: ws.ws_col.to_i32, height: ws.ws_row.to_i32 }
+end
+
+class Terminal
+  stdin_fd: I32
+  stdout_fd: I32
+  raw_active: Bool
+  alt_screen_active: Bool
+  cursor_hidden: Bool
+  saved_termios: PosixTermios
+  front: cell.Buffer
+  back: cell.Buffer
+  pending_in: Array[U8]
+  pending_off: Usize
+
+  def initialize(stdin_fd: I32 = 0, stdout_fd: I32 = 1)
+    @stdin_fd = stdin_fd
+    @stdout_fd = stdout_fd
+    @raw_active = false
+    @alt_screen_active = false
+    @cursor_hidden = false
+    @saved_termios = PosixTermios.zero()
+    sz = get_terminal_size(stdout_fd)
+    @front = cell.Buffer.new(sz.width, sz.height)
+    @back = cell.Buffer.new(sz.width, sz.height)
+    @pending_in = Array[U8].new()
+    @pending_off = 0
+  end
+
+  def is_interactive() -> Bool
+    isatty(@stdin_fd) != 0 and isatty(@stdout_fd) != 0
+  end
+
+  def size() -> TermSize
+    get_terminal_size(@stdout_fd)
+  end
+
+  def write_str(s: String) -> Void
+    if s.len == 0
+      return
+    end
+    sl = s.slice(0, s.len)
+    off: Usize = 0
+    while off < sl.len
+      n = write(@stdout_fd, sl.ptr.offset(off.to_isize), sl.len - off)
+      if n <= 0
+        break
+      end
+      off += n.to_usize
+    end
+  end
+
+  def enter_raw_mode() -> Bool
+    if @raw_active
+      return true
+    end
+    if Target.os != "linux"
+      return false
+    end
+    if isatty(@stdin_fd) == 0
+      return false
+    end
+    orig = PosixTermios.zero()
+    if tcgetattr(@stdin_fd, bitcast[Ptr[Void]](&orig)) != 0
+      return false
+    end
+    @saved_termios = orig
+    raw = orig
+    raw.c_iflag = raw.c_iflag & (~posix_iflag_raw_mask)
+    raw.c_oflag = raw.c_oflag & (~posix_oflag_opost)
+    raw.c_lflag = raw.c_lflag & (~posix_lflag_raw_mask)
+    raw.c_cflag = (raw.c_cflag & (~posix_cflag_csize_parenb)) | posix_cflag_cs8
+    raw.c_cc[posix_vmin_idx] = 1
+    raw.c_cc[posix_vtime_idx] = 0
+    if tcsetattr(@stdin_fd, posix_tcsaflush, bitcast[Ptr[Void]](&raw)) != 0
+      return false
+    end
+    @raw_active = true
+    true
+  end
+
+  def leave_raw_mode() -> Bool
+    if !@raw_active
+      return true
+    end
+    if Target.os != "linux"
+      @raw_active = false
+      return false
+    end
+    if isatty(@stdin_fd) == 0
+      @raw_active = false
+      return false
+    end
+    saved = @saved_termios
+    rc = tcsetattr(@stdin_fd, posix_tcsaflush, bitcast[Ptr[Void]](&saved))
+    @raw_active = false
+    rc == 0
+  end
+
+  def enter_alt_screen() -> Void
+    if !@alt_screen_active
+      self.write_str(seq_enter_alt_screen())
+      self.write_str(seq_clear_screen())
+      @alt_screen_active = true
+    end
+  end
+
+  def leave_alt_screen() -> Void
+    if @alt_screen_active
+      self.write_str(seq_leave_alt_screen())
+      @alt_screen_active = false
+    end
+  end
+
+  def hide_cursor() -> Void
+    if !@cursor_hidden
+      self.write_str(seq_hide_cursor())
+      @cursor_hidden = true
+    end
+  end
+
+  def show_cursor() -> Void
+    if @cursor_hidden
+      self.write_str(seq_show_cursor())
+      @cursor_hidden = false
+    end
+  end
+
+  def buffer() -> cell.Buffer
+    @back
+  end
+
+  def flush_diff() -> String
+    diff = cell.render_diff(@front, @back)
+    if diff.len > 0
+      self.write_str(diff)
+    end
+    @front = @back.clone()
+    diff
+  end
+
+  def push_input_bytes(data: Slice[U8]) -> Void
+    if @pending_off >= @pending_in.len
+      @pending_in = Array[U8].new()
+      @pending_off = 0
+    end
+    i: Usize = 0
+    while i < data.len
+      @pending_in.push(data[i])
+      i += 1
+    end
+  end
+
+  def pop_pending_key() -> KeyEvent?
+    while @pending_off < @pending_in.len
+      rem = @pending_in.as_slice.slice(@pending_off, @pending_in.len)
+      res = parse_key_sequence(rem)
+      step = res.consumed
+      if step == 0
+        step = 1
+      end
+      @pending_off += step
+      if @pending_off >= @pending_in.len
+        @pending_in = Array[U8].new()
+        @pending_off = 0
+      end
+      if res.ok
+        return res.event
+      end
+    end
+    nil
+  end
+
+  def read_key() -> KeyEvent?
+    if @pending_off < @pending_in.len
+      ev = self.pop_pending_key()
+      if ev != nil
+        return ev
+      end
+    end
+    if Target.os != "linux"
+      return nil
+    end
+    if isatty(@stdin_fd) == 0
+      return nil
+    end
+    buf: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+    n = read(@stdin_fd, &buf[0], 32)
+    if n <= 0
+      return nil
+    end
+    i: Usize = 0
+    while i < n.to_usize
+      @pending_in.push(buf[i])
+      i += 1
+    end
+    self.pop_pending_key()
+  end
+
+  def close() -> Void
+    self.show_cursor()
+    self.leave_alt_screen()
+    _ = self.leave_raw_mode()
+  end
+end
+
+# --- Headless Double-Buffered VirtualTerminal for Deterministic Testing ---
+
+class VirtualTerminal
+  width: I32
+  height: I32
+  front: cell.Buffer
+  back: cell.Buffer
+  frames_rendered: Usize
+  last_diff: String
+  output_log: Array[String]
+
+  def initialize(width: I32, height: I32)
+    w = width
+    h = height
+    if w < 0
+      w = 0
+    end
+    if h < 0
+      h = 0
+    end
+    @width = w
+    @height = h
+    @front = cell.Buffer.new(w, h)
+    @back = cell.Buffer.new(w, h)
+    @frames_rendered = 0
+    @last_diff = ""
+    @output_log = Array[String].new()
+  end
+
+  def buffer() -> cell.Buffer
+    @back
+  end
+
+  def clear(style: cell.Style = cell.style_default()) -> Void
+    @back.clear(style)
+  end
+
+  def resize(new_w: I32, new_h: I32) -> Void
+    w = new_w
+    h = new_h
+    if w < 0
+      w = 0
+    end
+    if h < 0
+      h = 0
+    end
+    @width = w
+    @height = h
+    @front.resize(w, h)
+    @back.resize(w, h)
+  end
+
+  def flush() -> String
+    diff = cell.render_diff(@front, @back)
+    @front = @back.clone()
+    @frames_rendered += 1
+    @last_diff = diff
+    @output_log.push(diff)
+    diff
+  end
+
+  def screen_text() -> String
+    out = io.ByteBuf.new()
+    y: I32 = 0
+    while y < @height
+      if y > 0
+        out.write_byte('\n')
+      end
+      out.write_str(@front.line_text(y))
+      y += 1
+    end
+    out.to_string()
+  end
+end

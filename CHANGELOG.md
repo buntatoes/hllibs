@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.4.0
+
+### New Packages
+- `hl_gltf`: Pure-H glTF 2.0 and GLB v2 binary loader built on `std/json`, `std/base64`, `hl_linalg`, and `hl_image` with safe URI resolution, interleaved/normalized accessor readers, PBR materials, animations, iterative node world transforms, and embedded image decoding.
+- `hl_tui`: Terminal UI library with 2D `Buffer`, control-character-sanitized minimal ANSI diff renderer, `Rect` layout splits, box/paragraph/list/table/progress/spinner/text-input widgets, ANSI key sequence parser, POSIX raw mode, and `VirtualTerminal`.
+- `hl_web`: HTTP/1.1 web framework and server utilities with `:param`/`*wildcard` routing, 404/405 `Allow` handling, middleware chain (`cors`, `logger`, `security_headers`), query/form/multipart parsers, traversal-safe static file serving, SSE formatting, and pipelined keep-alive serving.
+- `hl_redis`: Pure-H Redis RESP2/RESP3 wire codec and TCP/TLS `RedisClient` with bounded buffered reads, typed command helpers, `RedisPipeline`, transactions, and pub/sub.
+
+### Libraries Deepened
+- `hl_crypto`: Added pure-H RFC 8032 Ed25519 signing/verification, NIST SP 800-38D AES-128/256-GCM AEAD, and RFC 9106 Argon2id with parameter and length validation.
+- `hl_image`: Added TGA encode/decode, Baseline JPEG (`SOF0`) decoder/encoder (4:4:4, 4:2:2, 4:2:0, grayscale, scan-order aware), Catmull-Rom bicubic resize, premultiply/unpremultiply alpha, and 16-bit and Adam7 interlaced PNG decode.
+- `hl_sqlite`: Added transactional `Migration` runner (`PRAGMA user_version`), LRU `StmtCache`, dynamic custom SQL scalar functions via `std/ffi`, `table_exists`, `exec_params`, and `query_rows`.
+- `hl_ws`: Added RFC 7692 `permessage-deflate` negotiation and framing, streaming fragmented send/receive with max message size limits, and ping/pong heartbeat tracking with buffered interleaved frames.
+- `hlwin`: Added Wayland/X11 pointer lock and relative motion, clipboard read/write (Wayland `wl_data_device` and X11 `CLIPBOARD`/`UTF8_STRING`), UTF-8/editing key input and Ctrl shortcuts, and a dynamic Win32 backend (`src/win32.hln`).
+- `hlgui`: Wired full `hlwin` input and clipboard hooks; added clip stack and `scroll_area`, `tabs`, `combo_box`, `modal`, `context_menu`, UTF-8 cursor/selection/clipboard `text_input`, and `Tab`/`Shift+Tab` focus cycling.
+- `hl_physics`: Added collision layers/masks, sensor volumes with overlap events, body sleeping/waking, 3D `DistanceJoint3D`/`SpringJoint3D`/`HingeJoint3D`, sphere and capsule sweeps (including capsule-vs-capsule), and 2D rotational `Obb2D`.
+- `hl_ecs`: Added `query4`/`intersect4`, `without` exclusion filters (`EntityFilter`), per-component change-detection ticks, staged `Scheduler`, and cycle-safe `Hierarchy` with recursive despawn.
+- `hl_audio`: Added pure-H QOA codec, pure-H FLAC decoder (`CONSTANT`/`VERBATIM`/`FIXED`/`LPC`, Rice/Rice2, CRC-8/16), `BiquadFilter`, `DelayLine`, `SimpleReverb`, 3D spatial audio helpers, and dynamic PipeWire probing.
+
+### Fixes
+- `hl_crypto`: Guarded `argon2id_hash_with_ad` against `U32` parallelism/length overflows and enforced NIST SP 800-38D AES-GCM length bounds.
+- `hl_image`: Fixed JPEG `SOS` component scan-order decoding, rejected duplicate `SOF0`/`SOS` selectors, and rejected duplicate PNG `PLTE`/`tRNS` chunks.
+- `hl_sqlite`: Validated `journal_mode` allowlist, rolled back open transactions on `commit()` failure in `transaction`/`with_transaction`, and enforced 32-bit `PRAGMA user_version` bounds.
+- `hl_ws`: Fixed `close_handshake` socket cleanup on validation errors, `client_key`/extra-header CRLF checks, `server_no_context_takeover` / unsolicited extension validation, and `close_sent` guard in `recv_frame_limited`.
+- `hlwin`: Fixed Wayland retired data-source fd FIFO cleanup, MIME offer priority, empty clipboard clearing, X11 Latin-1 decoding, and Win32 `GlobalFree`/`CF_UNICODETEXT`/`GWLP_USERDATA` handling.
+- `hlgui`: Fixed `modal` preserving the full outer canvas clip stack, UTF-8 boundary snapping on truncation, and modal overlay hit-test blocking.
+- `hl_physics`: Stabilized `DistanceJoint3D` velocity damping, guarded tiny-radius sphere inertia inversion, and guarded self-joints.
+- `hl_ecs`: Fixed `Hierarchy.set_parent` to roll back on stale-entity insert failure.
+- `hl_audio`: Fixed `DelayLine` sub-sample `(0, 1)` fractional interpolation, QOA frame-header LMS clamping, and FLAC per-frame `ss_code` normalization / `min_block_size` clamping.
+
 ## 0.3.0
 
 ### Libraries Updated
