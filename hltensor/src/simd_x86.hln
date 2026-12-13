@@ -20,7 +20,7 @@ struct CpuidRegs
   edx: U32
 end
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def probe_hw_tier() -> I32
   r0 = asm[CpuidRegs](
@@ -74,7 +74,7 @@ def probe_hw_tier() -> I32
   simd_tier_avx2
 end
 
-@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[cfg(not(all(arch = "x86_64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def probe_hw_tier() -> I32
   simd_tier_scalar
@@ -101,7 +101,7 @@ def set_simd_tier_override(tier: I32) -> Void
   (&g_tier_override).store(tier)
 end
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 global_asm("
 .rodata
 .p2align 6
@@ -4944,127 +4944,127 @@ hlt_gemm8_q4k_rep_avx512:
 .size hlt_gemm8_q4k_rep_avx512, .-hlt_gemm8_q4k_rep_avx512
 ")
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_dot_q4k_q8k_avx512(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize) -> F32
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemv_q4k_q8k_avx512(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemm4_q4k_q8k_avx512(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_dot_q8k_q8k_avx512(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize) -> F32
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemv_q8k_q8k_avx512(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemm4_q8k_q8k_avx512(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemv_q8_q8_avx512(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemv_q4_q8_avx512(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemm4_q8_q8_avx512(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemm4_q4_q8_avx512(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_dot_q4k_q8k_avx2(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize) -> F32
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemv_q4k_q8k_avx2(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemm4_q4k_q8k_avx2(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_dot_q8k_q8k_avx2(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize) -> F32
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemv_q8k_q8k_avx2(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemm4_q8k_q8k_avx2(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemv_q8_q8_avx2(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemv_q4_q8_avx2(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemm4_q8_q8_avx2(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemm4_q4_q8_avx2(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemv_q8k_rep_avx512(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemm8_q8k_rep_avx512(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemv_q4k_rep_avx512(q_w: Ptr[U8], q_x: Ptr[U8], y: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 @[callconv("sysv64")]
 extern "C" def hlt_gemm8_q4k_rep_avx512(q_w: Ptr[U8], x0: Ptr[U8], y0: Ptr[F32], meta: Ptr[Usize]) -> Void
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_dot_q4k_q8k(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize, out: Ptr[F32]) -> Bool
   t = simd_tier()
@@ -5079,13 +5079,13 @@ def try_dot_q4k_q8k(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize, out: Ptr[F32]) 
   false
 end
 
-@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[cfg(not(all(arch = "x86_64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_dot_q4k_q8k(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize, out: Ptr[F32]) -> Bool
   false
 end
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_gemv_q4k_q8k(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   t = simd_tier()
@@ -5105,13 +5105,13 @@ def try_gemv_q4k_q8k(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], 
   true
 end
 
-@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[cfg(not(all(arch = "x86_64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_gemv_q4k_q8k(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   false
 end
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_gemm4_q4k_q8k(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   t = simd_tier()
@@ -5133,13 +5133,13 @@ def try_gemm4_q4k_q8k(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes
   true
 end
 
-@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[cfg(not(all(arch = "x86_64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_gemm4_q4k_q8k(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   false
 end
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_dot_q8k_q8k(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize, out: Ptr[F32]) -> Bool
   t = simd_tier()
@@ -5154,13 +5154,13 @@ def try_dot_q8k_q8k(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize, out: Ptr[F32]) 
   false
 end
 
-@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[cfg(not(all(arch = "x86_64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_dot_q8k_q8k(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize, out: Ptr[F32]) -> Bool
   false
 end
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_gemv_q8k_q8k(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   t = simd_tier()
@@ -5180,13 +5180,13 @@ def try_gemv_q8k_q8k(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], 
   true
 end
 
-@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[cfg(not(all(arch = "x86_64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_gemv_q8k_q8k(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   false
 end
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_gemm4_q8k_q8k(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   t = simd_tier()
@@ -5208,13 +5208,13 @@ def try_gemm4_q8k_q8k(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes
   true
 end
 
-@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[cfg(not(all(arch = "x86_64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_gemm4_q8k_q8k(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   false
 end
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_gemv_q8_q8(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   t = simd_tier()
@@ -5234,13 +5234,13 @@ def try_gemv_q8_q8(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_
   true
 end
 
-@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[cfg(not(all(arch = "x86_64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_gemv_q8_q8(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   false
 end
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_gemv_q4_q8(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   t = simd_tier()
@@ -5260,13 +5260,13 @@ def try_gemv_q4_q8(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_
   true
 end
 
-@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[cfg(not(all(arch = "x86_64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_gemv_q4_q8(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   false
 end
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_gemm4_q8_q8(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   t = simd_tier()
@@ -5288,13 +5288,13 @@ def try_gemm4_q8_q8(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: 
   true
 end
 
-@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[cfg(not(all(arch = "x86_64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_gemm4_q8_q8(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   false
 end
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_gemm4_q4_q8(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   t = simd_tier()
@@ -5316,13 +5316,13 @@ def try_gemm4_q4_q8(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: 
   true
 end
 
-@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[cfg(not(all(arch = "x86_64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_gemm4_q4_q8(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   false
 end
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_gemv_q8k_rep(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   t = simd_tier()
@@ -5338,13 +5338,13 @@ def try_gemv_q8k_rep(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], 
   true
 end
 
-@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[cfg(not(all(arch = "x86_64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_gemv_q8k_rep(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   false
 end
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_gemm8_q8k_rep(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   t = simd_tier()
@@ -5362,13 +5362,13 @@ def try_gemm8_q8k_rep(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes
   true
 end
 
-@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[cfg(not(all(arch = "x86_64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_gemm8_q8k_rep(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   false
 end
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_gemv_q4k_rep(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   t = simd_tier()
@@ -5384,13 +5384,13 @@ def try_gemv_q4k_rep(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], 
   true
 end
 
-@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[cfg(not(all(arch = "x86_64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_gemv_q4k_rep(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   false
 end
 
-@[cfg(all(arch = "x86_64", os = "linux"))]
+@[cfg(all(arch = "x86_64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_gemm8_q4k_rep(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   t = simd_tier()
@@ -5408,7 +5408,7 @@ def try_gemm8_q4k_rep(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes
   true
 end
 
-@[cfg(not(all(arch = "x86_64", os = "linux")))]
+@[cfg(not(all(arch = "x86_64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_gemm8_q4k_rep(q_w: Ptr[U8], w_row_bytes: Usize, x0: Ptr[U8], x_row_bytes: Usize, y0: Ptr[F32], y_stride_bytes: Usize, r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   false

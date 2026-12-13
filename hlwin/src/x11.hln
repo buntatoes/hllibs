@@ -298,6 +298,12 @@ def x11_window_open_mode(w: Ptr[X11Window], title: Ptr[U8], width: I32, height: 
 
   dl_opt = x11_dlopen("libX11.so.6", x11_rtld_lazy)
   if dl_opt == nil
+    dl_opt = x11_dlopen("/usr/local/lib/libX11.so.6", x11_rtld_lazy)
+  end
+  if dl_opt == nil
+    dl_opt = x11_dlopen("libX11.so", x11_rtld_lazy)
+  end
+  if dl_opt == nil
     return false
   end
   dl: Ptr[U8] = dl_opt

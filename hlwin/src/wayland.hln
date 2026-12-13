@@ -15,12 +15,7 @@ import "events"
 
 const af_unix: I32 = 1
 const sock_stream: I32 = 1
-const sock_cloexec: I32 = 0x80000
-const sol_socket: I32 = 1
 const scm_rights: I32 = 1
-const msg_nosignal: I32 = 0x4000
-const msg_dontwait: I32 = 0x40
-const msg_cmsg_cloexec: I32 = 0x40000000
 const wl_recv_buf_cap: Usize = 16384
 const prot_read_write: I32 = 3
 const map_shared: I32 = 1
@@ -29,10 +24,109 @@ const pollin: I16 = 1
 
 const wl_display_id: U32 = 1
 
+@[cfg(any(os = "linux", os = "windows"))]
+const sock_cloexec: I32 = 0x80000
+@[cfg(any(os = "linux", os = "windows"))]
+const sol_socket: I32 = 1
+@[cfg(any(os = "linux", os = "windows"))]
+const msg_nosignal: I32 = 0x4000
+@[cfg(any(os = "linux", os = "windows"))]
+const msg_dontwait: I32 = 0x40
+@[cfg(any(os = "linux", os = "windows"))]
+const msg_cmsg_cloexec: I32 = 0x40000000
+@[cfg(any(os = "linux", os = "windows"))]
+const wl_sun_path_cap: Usize = 108
+@[cfg(any(os = "linux", os = "windows"))]
+const cmsg_level_off: Usize = 8
+@[cfg(any(os = "linux", os = "windows"))]
+const cmsg_type_off: Usize = 12
+
+@[cfg(os = "freebsd")]
+const sock_cloexec: I32 = 0x10000000
+@[cfg(os = "freebsd")]
+const sol_socket: I32 = 0xFFFF
+@[cfg(os = "freebsd")]
+const msg_nosignal: I32 = 0x20000
+@[cfg(os = "freebsd")]
+const msg_dontwait: I32 = 0x80
+@[cfg(os = "freebsd")]
+const msg_cmsg_cloexec: I32 = 0x40000
+@[cfg(os = "freebsd")]
+const wl_sun_path_cap: Usize = 104
+@[cfg(os = "freebsd")]
+const cmsg_level_off: Usize = 4
+@[cfg(os = "freebsd")]
+const cmsg_type_off: Usize = 8
+
+@[cfg(os = "macos")]
+const sock_cloexec: I32 = 0
+@[cfg(os = "macos")]
+const sol_socket: I32 = 0xFFFF
+@[cfg(os = "macos")]
+const msg_nosignal: I32 = 0
+@[cfg(os = "macos")]
+const msg_dontwait: I32 = 0x80
+@[cfg(os = "macos")]
+const msg_cmsg_cloexec: I32 = 0
+@[cfg(os = "macos")]
+const wl_sun_path_cap: Usize = 104
+@[cfg(os = "macos")]
+const cmsg_level_off: Usize = 4
+@[cfg(os = "macos")]
+const cmsg_type_off: Usize = 8
+
+@[cfg(any(os = "linux", os = "windows"))]
 @[repr(C)]
 struct SockAddrUn
   sun_family: U16
   sun_path: StaticArray[U8, 108]
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[repr(C)]
+struct SockAddrUn
+  sun_len: U8
+  sun_family: U8
+  sun_path: StaticArray[U8, 104]
+end
+
+@[cfg(any(os = "linux", os = "windows"))]
+@[nogc]
+def wl_set_sun_addr(sa: Ptr[SockAddrUn], total_len: U32) -> Void
+  _ = total_len
+  sa.sun_family = af_unix.to_u16
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def wl_set_sun_addr(sa: Ptr[SockAddrUn], total_len: U32) -> Void
+  sa.sun_len = total_len.to_u8
+  sa.sun_family = af_unix.to_u8
+end
+
+@[nogc]
+def wl_af_unix() -> I32
+  af_unix
+end
+
+@[nogc]
+def wl_sock_stream() -> I32
+  sock_stream
+end
+
+@[nogc]
+def wl_sock_cloexec() -> I32
+  sock_cloexec
+end
+
+@[nogc]
+def wl_msg_dontwait() -> I32
+  msg_dontwait
+end
+
+@[nogc]
+def wl_sun_path_max() -> Usize
+  wl_sun_path_cap
 end
 
 @[repr(C)]
@@ -41,6 +135,7 @@ struct Iovec
   iov_len: Usize
 end
 
+@[cfg(any(os = "linux", os = "windows"))]
 @[repr(C)]
 struct Msghdr
   msg_name: Ptr[U8]?
@@ -52,6 +147,20 @@ struct Msghdr
   msg_controllen: Usize
   msg_flags: I32
   pad1: I32
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[repr(C)]
+struct Msghdr
+  msg_name: Ptr[U8]?
+  msg_namelen: U32
+  pad0: U32
+  msg_iov: Ptr[Iovec]?
+  msg_iovlen: I32
+  pad1: I32
+  msg_control: Ptr[U8]?
+  msg_controllen: U32
+  msg_flags: I32
 end
 
 @[repr(C)]
@@ -225,12 +334,10 @@ def wl_send_raw(fd: I32, data: Ptr[U8], len: Usize, attach_fd: I32) -> Bool
   msg.msg_iovlen = 1
 
   if attach_fd >= 0
-    # x86_64 Linux cmsghdr: cmsg_len=20 (Usize), cmsg_level=SOL_SOCKET (I32), cmsg_type=SCM_RIGHTS (I32), fd (I32)
     cmsg_len: Usize = 20
     wl_put_u32(&ctrl[0], 0, cmsg_len.to_u32)
-    wl_put_u32(&ctrl[0], 4, 0)
-    wl_put_u32(&ctrl[0], 8, sol_socket.to_u32)
-    wl_put_u32(&ctrl[0], 12, scm_rights.to_u32)
+    wl_put_u32(&ctrl[0], cmsg_level_off, sol_socket.to_u32)
+    wl_put_u32(&ctrl[0], cmsg_type_off, scm_rights.to_u32)
     wl_put_u32(&ctrl[0], 16, attach_fd.to_u32)
     msg.msg_control = &ctrl[0]
     msg.msg_controllen = 24
@@ -1223,13 +1330,14 @@ def wl_pump_events(w: Ptr[WlWindow], timeout_ms: I32) -> Bool
     end
     if n > 0
       w.recv_len = w.recv_len + n.to_usize
-      if rmsg.msg_controllen >= 16
+      ctrl_len = rmsg.msg_controllen.to_usize
+      if ctrl_len >= 16
         coff: Usize = 0
-        while coff + 16 <= rmsg.msg_controllen
+        while coff + 16 <= ctrl_len
           cmsg_len = wl_get_u32(&ctrl[0], coff).to_usize
-          cmsg_level = bitcast[I32](wl_get_u32(&ctrl[0], coff + 8))
-          cmsg_type = bitcast[I32](wl_get_u32(&ctrl[0], coff + 12))
-          if cmsg_len < 16 or coff + cmsg_len > rmsg.msg_controllen
+          cmsg_level = bitcast[I32](wl_get_u32(&ctrl[0], coff + cmsg_level_off))
+          cmsg_type = bitcast[I32](wl_get_u32(&ctrl[0], coff + cmsg_type_off))
+          if cmsg_len < 16 or coff + cmsg_len > ctrl_len
             break
           end
           if cmsg_level == sol_socket and cmsg_type == scm_rights
@@ -1330,12 +1438,13 @@ def wl_window_open_mode(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I3
 
   xdg_len = wl_cstr_len(xdg)
   disp_len = wl_cstr_len(disp)
-  if xdg_len + 1 + disp_len + 1 > 108
+  if xdg_len + 1 + disp_len + 1 > wl_sun_path_cap
     return false
   end
 
+  addr_len = (2 + xdg_len + 1 + disp_len + 1).to_u32
   sa = SockAddrUn.zero()
-  sa.sun_family = af_unix.to_u16
+  wl_set_sun_addr(&sa, addr_len)
   _ = wl_memcpy(&sa.sun_path[0], xdg, xdg_len)
   sa.sun_path[xdg_len] = 47
   _ = wl_memcpy(&sa.sun_path[xdg_len + 1], disp, disp_len)
@@ -1345,7 +1454,6 @@ def wl_window_open_mode(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I3
   if fd < 0
     return false
   end
-  addr_len = (2 + xdg_len + 1 + disp_len + 1).to_u32
   if wl_connect(fd, &sa, addr_len) != 0
     _ = wl_close(fd)
     return false

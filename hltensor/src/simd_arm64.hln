@@ -10,14 +10,14 @@ const arm_tier_neon: I32 = 1
 
 g_arm_tier_override: AtomicI32 = AtomicI32.new(-1)
 
-@[cfg(all(arch = "aarch64", os = "linux"))]
+@[cfg(all(arch = "aarch64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def probe_hw_tier() -> I32
   # Baseline AArch64 ISA guarantees ASIMD / NEON registers and instructions.
   arm_tier_neon
 end
 
-@[cfg(not(all(arch = "aarch64", os = "linux")))]
+@[cfg(not(all(arch = "aarch64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def probe_hw_tier() -> I32
   arm_tier_scalar
@@ -38,7 +38,7 @@ def set_simd_tier_override(tier: I32) -> Void
   (&g_arm_tier_override).store(tier)
 end
 
-@[cfg(all(arch = "aarch64", os = "linux"))]
+@[cfg(all(arch = "aarch64", any(os = "linux", os = "freebsd")))]
 global_asm("
 .text
 .p2align 4
@@ -656,18 +656,18 @@ hlt_gemv_q4k_rep_neon:
 .size hlt_gemv_q4k_rep_neon, .-hlt_gemv_q4k_rep_neon
 ")
 
-@[cfg(all(arch = "aarch64", os = "linux"))]
+@[cfg(all(arch = "aarch64", any(os = "linux", os = "freebsd")))]
 extern "C" def hlt_dot_q8k_q8k_neon(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize) -> F32 = "hlt_dot_q8k_q8k_neon"
-@[cfg(all(arch = "aarch64", os = "linux"))]
+@[cfg(all(arch = "aarch64", any(os = "linux", os = "freebsd")))]
 extern "C" def hlt_gemv_q8_q8_neon(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Void = "hlt_gemv_q8_q8_neon"
-@[cfg(all(arch = "aarch64", os = "linux"))]
+@[cfg(all(arch = "aarch64", any(os = "linux", os = "freebsd")))]
 extern "C" def hlt_gemv_q4_q8_neon(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Void = "hlt_gemv_q4_q8_neon"
-@[cfg(all(arch = "aarch64", os = "linux"))]
+@[cfg(all(arch = "aarch64", any(os = "linux", os = "freebsd")))]
 extern "C" def hlt_gemv_q8k_rep_neon(rep_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Void = "hlt_gemv_q8k_rep_neon"
-@[cfg(all(arch = "aarch64", os = "linux"))]
+@[cfg(all(arch = "aarch64", any(os = "linux", os = "freebsd")))]
 extern "C" def hlt_gemv_q4k_rep_neon(rep_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Void = "hlt_gemv_q4k_rep_neon"
 
-@[cfg(all(arch = "aarch64", os = "linux"))]
+@[cfg(all(arch = "aarch64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_dot_q8k_q8k(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize, out_res: Ptr[F32]) -> Bool
   if simd_tier() == arm_tier_scalar
@@ -677,13 +677,13 @@ def try_dot_q8k_q8k(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize, out_res: Ptr[F3
   true
 end
 
-@[cfg(not(all(arch = "aarch64", os = "linux")))]
+@[cfg(not(all(arch = "aarch64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_dot_q8k_q8k(q_w: Ptr[U8], q_x: Ptr[U8], n_blocks: Usize, out_res: Ptr[F32]) -> Bool
   false
 end
 
-@[cfg(all(arch = "aarch64", os = "linux"))]
+@[cfg(all(arch = "aarch64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_gemv_q8_q8(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   if simd_tier() == arm_tier_scalar
@@ -693,13 +693,13 @@ def try_gemv_q8_q8(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_
   true
 end
 
-@[cfg(not(all(arch = "aarch64", os = "linux")))]
+@[cfg(not(all(arch = "aarch64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_gemv_q8_q8(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   false
 end
 
-@[cfg(all(arch = "aarch64", os = "linux"))]
+@[cfg(all(arch = "aarch64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_gemv_q4_q8(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   if simd_tier() == arm_tier_scalar
@@ -709,13 +709,13 @@ def try_gemv_q4_q8(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_
   true
 end
 
-@[cfg(not(all(arch = "aarch64", os = "linux")))]
+@[cfg(not(all(arch = "aarch64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_gemv_q4_q8(q_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   false
 end
 
-@[cfg(all(arch = "aarch64", os = "linux"))]
+@[cfg(all(arch = "aarch64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_gemv_q8k_rep(rep_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   if simd_tier() == arm_tier_scalar
@@ -725,13 +725,13 @@ def try_gemv_q8k_rep(rep_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32]
   true
 end
 
-@[cfg(not(all(arch = "aarch64", os = "linux")))]
+@[cfg(not(all(arch = "aarch64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_gemv_q8k_rep(rep_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   false
 end
 
-@[cfg(all(arch = "aarch64", os = "linux"))]
+@[cfg(all(arch = "aarch64", any(os = "linux", os = "freebsd")))]
 @[nogc]
 def try_gemv_q4k_rep(rep_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   if simd_tier() == arm_tier_scalar
@@ -741,7 +741,7 @@ def try_gemv_q4k_rep(rep_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32]
   true
 end
 
-@[cfg(not(all(arch = "aarch64", os = "linux")))]
+@[cfg(not(all(arch = "aarch64", any(os = "linux", os = "freebsd"))))]
 @[nogc]
 def try_gemv_q4k_rep(rep_w: Ptr[U8], row_bytes: Usize, q_x: Ptr[U8], y: Ptr[F32], r_start: Usize, r_end: Usize, n_blocks: Usize) -> Bool
   false

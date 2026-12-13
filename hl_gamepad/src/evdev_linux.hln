@@ -12,9 +12,17 @@ const evdev_max_devices: Usize = 32
 
 const ev_o_rdonly: I32 = 0
 const ev_o_rdwr: I32 = 2
-const ev_o_nonblock: I32 = 0x800
 const ev_eintr: I32 = 4
+
+@[cfg(not(os = "freebsd"))]
+const ev_o_nonblock: I32 = 0x800
+@[cfg(not(os = "freebsd"))]
 const ev_eagain: I32 = 11
+
+@[cfg(os = "freebsd")]
+const ev_o_nonblock: I32 = 0x4
+@[cfg(os = "freebsd")]
+const ev_eagain: I32 = 35
 
 # Linux input event types
 const ev_syn: U16 = 0x00
@@ -52,17 +60,38 @@ const ev_abs_rz: U16 = 0x05
 const ev_abs_hat0x: U16 = 0x10
 const ev_abs_hat0y: U16 = 0x11
 
-# Linux evdev ioctl request constants (_IOC encoding on asm-generic/ioctl.h)
+# evdev ioctl request constants (Linux asm-generic/ioctl.h vs FreeBSD _IOC)
+@[cfg(not(os = "freebsd"))]
+const ev_ioctl_out_base: U32 = 0x80004500
+@[cfg(not(os = "freebsd"))]
 const eviocgid: U32 = 0x80084502
+@[cfg(not(os = "freebsd"))]
 const eviocgname_256: U32 = 0x81004506
+@[cfg(not(os = "freebsd"))]
 const eviocgabs_base: U32 = 0x80184540
+@[cfg(not(os = "freebsd"))]
 const eviocsff: U32 = 0x40304580
+@[cfg(not(os = "freebsd"))]
 const eviocrmff: U32 = 0x40044581
+
+@[cfg(os = "freebsd")]
+const ev_ioctl_out_base: U32 = 0x40004500
+@[cfg(os = "freebsd")]
+const eviocgid: U32 = 0x40084502
+@[cfg(os = "freebsd")]
+const eviocgname_256: U32 = 0x41004506
+@[cfg(os = "freebsd")]
+const eviocgabs_base: U32 = 0x40184540
+@[cfg(os = "freebsd")]
+const eviocsff: U32 = 0x80304580
+@[cfg(os = "freebsd")]
+const eviocrmff: U32 = 0x20044581
+
 const ff_rumble: U16 = 0x50
 
 @[nogc]
 def eviocgname(buf_len: U32) -> U32
-  0x80004506.to_u32 | ((buf_len & 0x3FFF) << 16)
+  (ev_ioctl_out_base | 0x06) | ((buf_len & 0x3FFF) << 16)
 end
 
 @[nogc]
@@ -72,7 +101,7 @@ end
 
 @[nogc]
 def eviocgbit(ev_type: U16, buf_len: U32) -> U32
-  0x80004520.to_u32 | ((buf_len & 0x3FFF) << 16) | (ev_type.to_u32 & 0x1F)
+  (ev_ioctl_out_base | 0x20) | ((buf_len & 0x3FFF) << 16) | (ev_type.to_u32 & 0x1F)
 end
 
 @[repr(C)]
@@ -300,29 +329,31 @@ def evdev_build_ff_play_event(effect_id: I16, play: Bool) -> StaticArray[U8, 24]
   evdev_encode_event(EvdevInputEvent.new(0, 0, ev_ff, effect_id.to_u16, val))
 end
 
-# --- Linux POSIX syscalls (guarded cleanly for cross-platform compilation) ---
+# --- Linux and FreeBSD POSIX syscalls (guarded cleanly for cross-platform compilation) ---
 
-@[cfg(os = "linux")]
+@[cfg(any(os = "linux", os = "freebsd"))]
 extern "C" def os_ev_open(path: Ptr[U8], flags: I32) -> I32 = "open"
-@[cfg(os = "linux")]
+@[cfg(any(os = "linux", os = "freebsd"))]
 extern "C" def os_ev_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
-@[cfg(os = "linux")]
+@[cfg(any(os = "linux", os = "freebsd"))]
 extern "C" def os_ev_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
-@[cfg(os = "linux")]
+@[cfg(any(os = "linux", os = "freebsd"))]
 extern "C" def os_ev_close(fd: I32) -> I32 = "close"
-@[cfg(os = "linux")]
+@[cfg(any(os = "linux", os = "freebsd"))]
 extern "C" def os_ev_ioctl(fd: I32, req: U64, arg: Ptr[Void]?) -> I32 = "ioctl"
 @[cfg(os = "linux")]
 extern "C" def os_ev_errno() -> Ptr[I32] = "__errno_location"
+@[cfg(os = "freebsd")]
+extern "C" def os_ev_errno() -> Ptr[I32] = "__error"
 
-@[cfg(not(os = "linux"))]
+@[cfg(not(any(os = "linux", os = "freebsd")))]
 def os_ev_open(path: Ptr[U8], flags: I32) -> I32
   _ = path
   _ = flags
   -1
 end
 
-@[cfg(not(os = "linux"))]
+@[cfg(not(any(os = "linux", os = "freebsd")))]
 def os_ev_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize
   _ = fd
   _ = buf
@@ -330,7 +361,7 @@ def os_ev_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize
   -1
 end
 
-@[cfg(not(os = "linux"))]
+@[cfg(not(any(os = "linux", os = "freebsd")))]
 def os_ev_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize
   _ = fd
   _ = buf
@@ -338,13 +369,13 @@ def os_ev_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize
   -1
 end
 
-@[cfg(not(os = "linux"))]
+@[cfg(not(any(os = "linux", os = "freebsd")))]
 def os_ev_close(fd: I32) -> I32
   _ = fd
   -1
 end
 
-@[cfg(not(os = "linux"))]
+@[cfg(not(any(os = "linux", os = "freebsd")))]
 def os_ev_ioctl(fd: I32, req: U64, arg: Ptr[Void]?) -> I32
   _ = fd
   _ = req
@@ -352,12 +383,12 @@ def os_ev_ioctl(fd: I32, req: U64, arg: Ptr[Void]?) -> I32
   -1
 end
 
-@[cfg(not(os = "linux"))]
+@[cfg(not(any(os = "linux", os = "freebsd")))]
 def os_ev_errno_val() -> I32
   0
 end
 
-@[cfg(os = "linux")]
+@[cfg(any(os = "linux", os = "freebsd"))]
 def os_ev_errno_val() -> I32
   os_ev_errno().*
 end
@@ -403,8 +434,8 @@ def evdev_query_abs(fd: I32, abs_code: U16, fallback: AbsInfo) -> AbsInfo
 end
 
 def evdev_open_index(index: Usize, read_write: Bool = false) -> Result[EvdevDeviceInfo, String]
-  if Target.os != "linux"
-    return Result[EvdevDeviceInfo, String].err("evdev is only supported on Linux")
+  if Target.os != "linux" and Target.os != "freebsd"
+    return Result[EvdevDeviceInfo, String].err("evdev is only supported on Linux and FreeBSD")
   end
   if index >= evdev_max_devices
     return Result[EvdevDeviceInfo, String].err("evdev device index out of range 0..31")

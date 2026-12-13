@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 buntatoes
 #
-# Low-level @[nogc] OS bindings for Linux and Windows.
+# Low-level @[nogc] OS bindings for Linux, FreeBSD, macOS, and Windows.
 
 import "types" as types
 
@@ -37,6 +37,52 @@ const lin_eintr: I32 = 4
 const lin_eagain: I32 = 11
 @[cfg(os = "linux")]
 const lin_einprogress: I32 = 115
+
+# --- Constants (FreeBSD & macOS) ---
+
+@[cfg(os = "freebsd")]
+const bsd_clock_monotonic: I32 = 4
+@[cfg(os = "macos")]
+const bsd_clock_monotonic: I32 = 6
+@[cfg(os = "freebsd")]
+const bsd_so_nosigpipe: I32 = 0x800
+@[cfg(os = "macos")]
+const bsd_so_nosigpipe: I32 = 0x1022
+@[cfg(os = "freebsd")]
+const bsd_send_flags: I32 = 0x20000
+@[cfg(os = "macos")]
+const bsd_send_flags: I32 = 0
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+const bsd_af_inet: I32 = 2
+@[cfg(any(os = "freebsd", os = "macos"))]
+const bsd_sock_stream: I32 = 1
+@[cfg(any(os = "freebsd", os = "macos"))]
+const bsd_sock_dgram: I32 = 2
+@[cfg(any(os = "freebsd", os = "macos"))]
+const bsd_sol_socket: I32 = 0xFFFF
+@[cfg(any(os = "freebsd", os = "macos"))]
+const bsd_so_reuseaddr: I32 = 0x4
+@[cfg(any(os = "freebsd", os = "macos"))]
+const bsd_so_error: I32 = 0x1007
+@[cfg(any(os = "freebsd", os = "macos"))]
+const bsd_f_getfd: I32 = 1
+@[cfg(any(os = "freebsd", os = "macos"))]
+const bsd_f_setfd: I32 = 2
+@[cfg(any(os = "freebsd", os = "macos"))]
+const bsd_f_getfl: I32 = 3
+@[cfg(any(os = "freebsd", os = "macos"))]
+const bsd_f_setfl: I32 = 4
+@[cfg(any(os = "freebsd", os = "macos"))]
+const bsd_fd_cloexec: I32 = 1
+@[cfg(any(os = "freebsd", os = "macos"))]
+const bsd_o_nonblock: I32 = 0x4
+@[cfg(any(os = "freebsd", os = "macos"))]
+const bsd_eintr: I32 = 4
+@[cfg(any(os = "freebsd", os = "macos"))]
+const bsd_eagain: I32 = 35
+@[cfg(any(os = "freebsd", os = "macos"))]
+const bsd_einprogress: I32 = 36
 
 # --- Constants (Windows) ---
 
@@ -77,9 +123,20 @@ struct HlevTimespec
   tv_nsec: I64
 end
 
+@[cfg(any(os = "linux", os = "windows"))]
 @[repr(C)]
 struct HlevSockAddrIn
   sin_family: U16
+  sin_port: U16
+  sin_addr: U32
+  sin_zero: StaticArray[U8, 8]
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[repr(C)]
+struct HlevSockAddrIn
+  sin_len: U8
+  sin_family: U8
   sin_port: U16
   sin_addr: U32
   sin_zero: StaticArray[U8, 8]
@@ -133,6 +190,55 @@ extern "C" def lin_getsockopt(fd: I32, level: I32, optname: I32, optval: Ptr[I32
 extern "C" def lin_getsockname(fd: I32, addr: Ptr[HlevSockAddrIn], addrlen: Ptr[U32]) -> I32 = "getsockname"
 @[cfg(os = "linux")]
 extern "C" def lin_inet_pton(af: I32, src: Ptr[U8], dst: Ptr[U32]) -> I32 = "inet_pton"
+
+# --- FreeBSD & macOS Externs ---
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_calloc(nmemb: Usize, size: Usize) -> Ptr[Void]? = "calloc"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_free(ptr: Ptr[Void]?) -> Void = "free"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_errno_loc() -> Ptr[I32] = "__error"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_clock_gettime(clk_id: I32, tp: Ptr[HlevTimespec]) -> I32 = "clock_gettime"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_nanosleep(req: Ptr[HlevTimespec], rem: Ptr[HlevTimespec]?) -> I32 = "nanosleep"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_close(fd: I32) -> I32 = "close"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_pipe(fds: Ptr[I32]) -> I32 = "pipe"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_fcntl(fd: I32, cmd: I32, arg: I32) -> I32 = "fcntl"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_socket(domain: I32, kind: I32, proto: I32) -> I32 = "socket"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_bind(fd: I32, addr: Ptr[HlevSockAddrIn], addrlen: U32) -> I32 = "bind"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_listen(fd: I32, backlog: I32) -> I32 = "listen"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_accept(fd: I32, addr: Ptr[HlevSockAddrIn]?, addrlen: Ptr[U32]?) -> I32 = "accept"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_connect(fd: I32, addr: Ptr[HlevSockAddrIn], addrlen: U32) -> I32 = "connect"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_recv(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize = "recv"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_send(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize = "send"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_sendto(fd: I32, buf: Ptr[U8], len: Usize, flags: I32, addr: Ptr[HlevSockAddrIn], addrlen: U32) -> Isize = "sendto"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_recvfrom(fd: I32, buf: Ptr[U8], len: Usize, flags: I32, addr: Ptr[HlevSockAddrIn]?, addrlen: Ptr[U32]?) -> Isize = "recvfrom"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_setsockopt(fd: I32, level: I32, optname: I32, optval: Ptr[I32], optlen: U32) -> I32 = "setsockopt"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_getsockopt(fd: I32, level: I32, optname: I32, optval: Ptr[I32], optlen: Ptr[U32]) -> I32 = "getsockopt"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_getsockname(fd: I32, addr: Ptr[HlevSockAddrIn], addrlen: Ptr[U32]) -> I32 = "getsockname"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_inet_pton(af: I32, src: Ptr[U8], dst: Ptr[U32]) -> I32 = "inet_pton"
 
 # --- Windows Externs ---
 
@@ -808,6 +914,324 @@ def hlev_os_sock_local_port(fd: I64) -> U16
   sa = HlevSockAddrIn.zero()
   salen: I32 = 16
   if win_getsockname(fd.to_u64, &sa, &salen) != 0
+    return 0
+  end
+  hlev_ntohs(sa.sin_port)
+end
+
+# --- FreeBSD & macOS Implementations ---
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_alloc_zero(bytes: Usize) -> Ptr[Void]?
+  if bytes == 0
+    return nil
+  end
+  bsd_calloc(1, bytes)
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_free(ptr: Ptr[Void]?) -> Void
+  if ptr != nil
+    bsd_free(ptr)
+  end
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_now_ms() -> U64
+  ts = HlevTimespec.zero()
+  if bsd_clock_gettime(bsd_clock_monotonic, &ts) != 0
+    return 0
+  end
+  (ts.tv_sec.to_u64 * 1000) + (ts.tv_nsec.to_u64 / 1000000)
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_sleep_ms(ms: U32) -> Void
+  if ms == 0
+    return
+  end
+  ts = HlevTimespec.new((ms / 1000).to_i64, ((ms % 1000).to_i64) * 1000000)
+  _ = bsd_nanosleep(&ts, nil)
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_net_init() -> I32
+  types.hlev_ok
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_fill_addr4(ip_cstr: Ptr[U8]?, port: U16, out: Ptr[HlevSockAddrIn]) -> I32
+  out.sin_len = 16
+  out.sin_family = bsd_af_inet.to_u8
+  out.sin_port = hlev_htons(port)
+  if ip_cstr == nil
+    out.sin_addr = 0
+    return types.hlev_ok
+  end
+  ip = ip_cstr
+  if ip[0] == 0
+    out.sin_addr = 0
+    return types.hlev_ok
+  end
+  addr_v: U32 = 0
+  if bsd_inet_pton(bsd_af_inet, ip, &addr_v) != 1
+    return types.hlev_err_inval
+  end
+  out.sin_addr = addr_v
+  types.hlev_ok
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_sock_set_nonblock(fd: I64) -> I32
+  if fd < 0
+    return types.hlev_err_inval
+  end
+  flags = bsd_fcntl(fd.to_i32, bsd_f_getfl, 0)
+  if flags < 0
+    return types.hlev_err_io
+  end
+  if bsd_fcntl(fd.to_i32, bsd_f_setfl, flags | bsd_o_nonblock) < 0
+    return types.hlev_err_io
+  end
+  types.hlev_ok
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def bsd_prep_fd(fd: I32, is_sock: Bool) -> I32
+  fdf = bsd_fcntl(fd, bsd_f_getfd, 0)
+  if fdf >= 0
+    _ = bsd_fcntl(fd, bsd_f_setfd, fdf | bsd_fd_cloexec)
+  end
+  if is_sock
+    one: I32 = 1
+    _ = bsd_setsockopt(fd, bsd_sol_socket, bsd_so_nosigpipe, &one, 4)
+  end
+  hlev_os_sock_set_nonblock(fd.to_i64)
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_sock_close(fd: I64) -> Void
+  if fd >= 0
+    _ = bsd_close(fd.to_i32)
+  end
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_tcp_listen(ip_cstr: Ptr[U8]?, port: U16, backlog: I32) -> I64
+  sa = HlevSockAddrIn.zero()
+  if hlev_os_fill_addr4(ip_cstr, port, &sa) != types.hlev_ok
+    return types.hlev_err_inval.to_i64
+  end
+  fd = bsd_socket(bsd_af_inet, bsd_sock_stream, 0)
+  if fd < 0
+    return types.hlev_err_io.to_i64
+  end
+  if bsd_prep_fd(fd, true) != types.hlev_ok
+    _ = bsd_close(fd)
+    return types.hlev_err_io.to_i64
+  end
+  one: I32 = 1
+  _ = bsd_setsockopt(fd, bsd_sol_socket, bsd_so_reuseaddr, &one, 4)
+  if bsd_bind(fd, &sa, 16) != 0
+    _ = bsd_close(fd)
+    return types.hlev_err_io.to_i64
+  end
+  bl: I32 = backlog
+  if bl <= 0
+    bl = 128
+  end
+  if bsd_listen(fd, bl) != 0
+    _ = bsd_close(fd)
+    return types.hlev_err_io.to_i64
+  end
+  fd.to_i64
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_tcp_accept(listen_fd: I64) -> I64
+  if listen_fd < 0
+    return types.hlev_err_inval.to_i64
+  end
+  c = bsd_accept(listen_fd.to_i32, nil, nil)
+  if c >= 0
+    if bsd_prep_fd(c, true) != types.hlev_ok
+      _ = bsd_close(c)
+      return types.hlev_err_io.to_i64
+    end
+    return c.to_i64
+  end
+  err = bsd_errno_loc().*
+  if err == bsd_eagain or err == bsd_eintr
+    return types.hlev_err_again.to_i64
+  end
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_tcp_connect(ip_cstr: Ptr[U8], port: U16, out_in_progress: Ptr[I32]?) -> I64
+  sa = HlevSockAddrIn.zero()
+  if hlev_os_fill_addr4(ip_cstr, port, &sa) != types.hlev_ok
+    return types.hlev_err_inval.to_i64
+  end
+  fd = bsd_socket(bsd_af_inet, bsd_sock_stream, 0)
+  if fd < 0
+    return types.hlev_err_io.to_i64
+  end
+  if bsd_prep_fd(fd, true) != types.hlev_ok
+    _ = bsd_close(fd)
+    return types.hlev_err_io.to_i64
+  end
+  if out_in_progress != nil
+    p = out_in_progress
+    p.* = 0
+  end
+  if bsd_connect(fd, &sa, 16) == 0
+    return fd.to_i64
+  end
+  err = bsd_errno_loc().*
+  if err == bsd_einprogress or err == bsd_eagain
+    if out_in_progress != nil
+      p = out_in_progress
+      p.* = 1
+    end
+    return fd.to_i64
+  end
+  _ = bsd_close(fd)
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_tcp_connect_status(fd: I64) -> I32
+  if fd < 0
+    return types.hlev_err_inval
+  end
+  soerr: I32 = 0
+  solen: U32 = 4
+  if bsd_getsockopt(fd.to_i32, bsd_sol_socket, bsd_so_error, &soerr, &solen) != 0
+    return types.hlev_err_io
+  end
+  if soerr != 0
+    return types.hlev_err_io
+  end
+  types.hlev_ok
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_sock_read(fd: I64, buf: Ptr[U8], len: Usize) -> I64
+  if fd < 0
+    return types.hlev_err_inval.to_i64
+  end
+  n = bsd_recv(fd.to_i32, buf, len, 0)
+  if n >= 0
+    return n.to_i64
+  end
+  err = bsd_errno_loc().*
+  if err == bsd_eagain or err == bsd_eintr
+    return types.hlev_err_again.to_i64
+  end
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_sock_write(fd: I64, buf: Ptr[U8], len: Usize) -> I64
+  if fd < 0
+    return types.hlev_err_inval.to_i64
+  end
+  n = bsd_send(fd.to_i32, buf, len, bsd_send_flags)
+  if n >= 0
+    return n.to_i64
+  end
+  err = bsd_errno_loc().*
+  if err == bsd_eagain or err == bsd_eintr
+    return types.hlev_err_again.to_i64
+  end
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_udp_bind(ip_cstr: Ptr[U8]?, port: U16) -> I64
+  sa = HlevSockAddrIn.zero()
+  if hlev_os_fill_addr4(ip_cstr, port, &sa) != types.hlev_ok
+    return types.hlev_err_inval.to_i64
+  end
+  fd = bsd_socket(bsd_af_inet, bsd_sock_dgram, 0)
+  if fd < 0
+    return types.hlev_err_io.to_i64
+  end
+  if bsd_prep_fd(fd, true) != types.hlev_ok
+    _ = bsd_close(fd)
+    return types.hlev_err_io.to_i64
+  end
+  if bsd_bind(fd, &sa, 16) != 0
+    _ = bsd_close(fd)
+    return types.hlev_err_io.to_i64
+  end
+  fd.to_i64
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_udp_send(fd: I64, ip_cstr: Ptr[U8], port: U16, buf: Ptr[U8], len: Usize) -> I64
+  sa = HlevSockAddrIn.zero()
+  if hlev_os_fill_addr4(ip_cstr, port, &sa) != types.hlev_ok
+    return types.hlev_err_inval.to_i64
+  end
+  n = bsd_sendto(fd.to_i32, buf, len, bsd_send_flags, &sa, 16)
+  if n >= 0
+    return n.to_i64
+  end
+  err = bsd_errno_loc().*
+  if err == bsd_eagain or err == bsd_eintr
+    return types.hlev_err_again.to_i64
+  end
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_udp_recv(fd: I64, buf: Ptr[U8], len: Usize, out_port: Ptr[U16]?) -> I64
+  sa = HlevSockAddrIn.zero()
+  salen: U32 = 16
+  n = bsd_recvfrom(fd.to_i32, buf, len, 0, &sa, &salen)
+  if n >= 0
+    if out_port != nil
+      pp = out_port
+      pp.* = hlev_ntohs(sa.sin_port)
+    end
+    return n.to_i64
+  end
+  err = bsd_errno_loc().*
+  if err == bsd_eagain or err == bsd_eintr
+    return types.hlev_err_again.to_i64
+  end
+  types.hlev_err_io.to_i64
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_os_sock_local_port(fd: I64) -> U16
+  if fd < 0
+    return 0
+  end
+  sa = HlevSockAddrIn.zero()
+  salen: U32 = 16
+  if bsd_getsockname(fd.to_i32, &sa, &salen) != 0
     return 0
   end
   hlev_ntohs(sa.sin_port)

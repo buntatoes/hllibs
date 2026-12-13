@@ -496,7 +496,7 @@ class GamepadManager
   end
 
   def scan_linux_evdev() -> Usize
-    if Target.os != "linux"
+    if Target.os != "linux" and Target.os != "freebsd"
       return 0
     end
     opened: Usize = 0
@@ -597,7 +597,7 @@ class GamepadManager
   end
 
   def scan_devices() -> Usize
-    if Target.os == "linux"
+    if Target.os == "linux" or Target.os == "freebsd"
       return self.scan_linux_evdev()
     elsif Target.os == "windows"
       return self.scan_windows_xinput()
