@@ -42,7 +42,7 @@ Each directory below is an H package with its own `h.toml`, `Makefile`, `README.
 
 ## Documentation
 
-Full package guides, usage examples, and architecture notes live in the [wiki](wiki/Home.md). Each package also ships its own `README.md` and `man/man3/<pkg>.3` manual page.
+Full package guides, usage examples, and architecture notes live in the [wiki](wiki/Home.md). Version history is tracked in [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/buntatoes/hllibs/releases). Each package also ships its own `README.md` and `man/man3/<pkg>.3` manual page.
 
 ## Running Tests
 
