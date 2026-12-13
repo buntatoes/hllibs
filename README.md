@@ -2,6 +2,9 @@
 
 Official library collection for the [H programming language](https://github.com/buntatoes/h-lang).
 
+> [!NOTE]
+> **Developer's Note:** AI was used throughout this project for coding/development.
+
 Each directory below is an H package with its own `h.toml`, `Makefile`, `README.md`, man page (`man/man3/`), and tests. You can pin the whole repository (`hlpkg pin hllibs`, then `import "hllibs/<pkg>"`), pin an individual package subdirectory from `buntatoes/hllibs` (using `hlpkg pin <pkg>` for registered aliases or `subdir = "<pkg>"` in `h.toml`), or depend on a local checkout path (`hlpkg pin ../hllibs/<pkg>`).
 
 ## Packages
