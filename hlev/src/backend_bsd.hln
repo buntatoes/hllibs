@@ -1,0 +1,281 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# FreeBSD and macOS kqueue and self-pipe reactor backend for hlev.
+
+import "types"
+import "os"
+
+@[cfg(os = "freebsd")]
+@[repr(C)]
+struct HlevKevent
+  ident: Usize
+  filter: I16
+  flags: U16
+  fflags: U32
+  data: I64
+  udata: Ptr[Void]?
+  ext: StaticArray[U64, 4]
+end
+
+@[cfg(os = "freebsd")]
+static_assert(sizeof[HlevKevent]() == 64, "FreeBSD struct kevent must be 64 bytes")
+
+@[cfg(os = "macos")]
+@[repr(C)]
+struct HlevKevent
+  ident: Usize
+  filter: I16
+  flags: U16
+  fflags: U32
+  data: I64
+  udata: Ptr[Void]?
+end
+
+@[cfg(os = "macos")]
+static_assert(sizeof[HlevKevent]() == 32, "macOS struct kevent must be 32 bytes")
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+const evfilt_read: I16 = -1
+@[cfg(any(os = "freebsd", os = "macos"))]
+const evfilt_write: I16 = -2
+@[cfg(any(os = "freebsd", os = "macos"))]
+const ev_add: U16 = 0x1
+@[cfg(any(os = "freebsd", os = "macos"))]
+const ev_delete: U16 = 0x2
+@[cfg(any(os = "freebsd", os = "macos"))]
+const ev_enable: U16 = 0x4
+@[cfg(any(os = "freebsd", os = "macos"))]
+const ev_error: U16 = 0x4000
+@[cfg(any(os = "freebsd", os = "macos"))]
+const ev_eof: U16 = 0x8000
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_kqueue() -> I32 = "kqueue"
+@[cfg(any(os = "freebsd", os = "macos"))]
+extern "C" def bsd_kevent(
+  kq: I32,
+  changelist: Ptr[HlevKevent]?,
+  nchanges: I32,
+  eventlist: Ptr[HlevKevent]?,
+  nevents: I32,
+  timeout: Ptr[os.HlevTimespec]?
+) -> I32 = "kevent"
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def bsd_set_cloexec(fd: I32) -> Void
+  flags = os.bsd_fcntl(fd, os.bsd_f_getfd, 0)
+  if flags >= 0
+    _ = os.bsd_fcntl(fd, os.bsd_f_setfd, flags | os.bsd_fd_cloexec)
+  end
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def bsd_kq_set_filter(kq: I32, fd: I64, filter: I16, flags: U16, udata: Ptr[Void]?) -> I32
+  ch = HlevKevent.zero()
+  ch.ident = fd.to_usize
+  ch.filter = filter
+  ch.flags = flags
+  ch.udata = udata
+  bsd_kevent(kq, &ch, 1, nil, 0, nil)
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_backend_open(lp: Ptr[HlevLoop]) -> I32
+  kq = bsd_kqueue()
+  if kq < 0
+    return types.hlev_err_io
+  end
+  bsd_set_cloexec(kq)
+  fds = StaticArray[I32, 2].zero()
+  if os.bsd_pipe(&fds[0]) != 0
+    _ = os.bsd_close(kq)
+    return types.hlev_err_io
+  end
+  bsd_set_cloexec(fds[0])
+  bsd_set_cloexec(fds[1])
+  if os.hlev_os_sock_set_nonblock(fds[0].to_i64) != types.hlev_ok or \
+     os.hlev_os_sock_set_nonblock(fds[1].to_i64) != types.hlev_ok
+    _ = os.bsd_close(fds[0])
+    _ = os.bsd_close(fds[1])
+    _ = os.bsd_close(kq)
+    return types.hlev_err_io
+  end
+  if bsd_kq_set_filter(kq, fds[0].to_i64, evfilt_read, ev_add | ev_enable, nil) < 0
+    _ = os.bsd_close(fds[0])
+    _ = os.bsd_close(fds[1])
+    _ = os.bsd_close(kq)
+    return types.hlev_err_io
+  end
+  (&lp.backend_fd).atomic_store(kq.to_i64, 2)
+  (&lp.wake_rx).atomic_store(fds[0].to_i64, 2)
+  (&lp.wake_tx).atomic_store(fds[1].to_i64, 2)
+  types.hlev_ok
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_backend_close(lp: Ptr[HlevLoop]) -> Void
+  tx = (&lp.wake_tx).atomic_load(1)
+  if tx >= 0
+    (&lp.wake_tx).atomic_store(types.hlev_invalid_fd, 2)
+    _ = os.bsd_close(tx.to_i32)
+  end
+  rx = (&lp.wake_rx).atomic_load(1)
+  if rx >= 0
+    (&lp.wake_rx).atomic_store(types.hlev_invalid_fd, 2)
+    _ = os.bsd_close(rx.to_i32)
+  end
+  bfd = (&lp.backend_fd).atomic_load(1)
+  if bfd >= 0
+    (&lp.backend_fd).atomic_store(types.hlev_invalid_fd, 2)
+    _ = os.bsd_close(bfd.to_i32)
+  end
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_backend_notify(lp: Ptr[HlevLoop]) -> I32
+  tx = (&lp.wake_tx).atomic_load(1)
+  if tx < 0
+    return types.hlev_err_closed
+  end
+  b: U8 = 1
+  while true
+    n = os.bsd_write(tx.to_i32, &b, 1)
+    if n == 1
+      return types.hlev_ok
+    end
+    err = os.bsd_errno_loc().*
+    if err == os.bsd_eintr
+      next
+    end
+    if err == os.bsd_eagain
+      return types.hlev_ok
+    end
+    return types.hlev_err_io
+  end
+  types.hlev_ok
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_backend_poll_update(lp: Ptr[HlevLoop], poll: Ptr[HlevPoll], events: I32, is_add: Bool) -> I32
+  if lp.backend_fd < 0 or poll.fd < 0
+    return types.hlev_err_inval
+  end
+  kq = lp.backend_fd.to_i32
+  ud = poll.as_ptr[Void]()
+  if (events & types.hlev_readable) != 0
+    if bsd_kq_set_filter(kq, poll.fd, evfilt_read, ev_add | ev_enable, ud) < 0
+      return types.hlev_err_io
+    end
+  elsif !is_add
+    _ = bsd_kq_set_filter(kq, poll.fd, evfilt_read, ev_delete, nil)
+  end
+  if (events & types.hlev_writable) != 0
+    if bsd_kq_set_filter(kq, poll.fd, evfilt_write, ev_add | ev_enable, ud) < 0
+      return types.hlev_err_io
+    end
+  elsif !is_add
+    _ = bsd_kq_set_filter(kq, poll.fd, evfilt_write, ev_delete, nil)
+  end
+  types.hlev_ok
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_backend_poll_remove(lp: Ptr[HlevLoop], poll: Ptr[HlevPoll]) -> I32
+  if lp.backend_fd < 0 or poll.fd < 0
+    return types.hlev_err_inval
+  end
+  kq = lp.backend_fd.to_i32
+  _ = bsd_kq_set_filter(kq, poll.fd, evfilt_read, ev_delete, nil)
+  _ = bsd_kq_set_filter(kq, poll.fd, evfilt_write, ev_delete, nil)
+  types.hlev_ok
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def bsd_drain_wake(rx: I32) -> Void
+  buf = StaticArray[U8, 64].zero()
+  while true
+    n = os.bsd_read(rx, &buf[0], 64)
+    if n <= 0
+      break
+    end
+  end
+end
+
+@[cfg(any(os = "freebsd", os = "macos"))]
+@[nogc]
+def hlev_backend_wait(lp: Ptr[HlevLoop], timeout_ms: I32) -> I32
+  if lp.backend_fd < 0
+    return types.hlev_err_closed
+  end
+  evs = StaticArray[HlevKevent, 64].zero()
+  nfds: I32 = 0
+  tmo = timeout_ms
+  ts = os.HlevTimespec.zero()
+  while true
+    tmo_ptr: Ptr[os.HlevTimespec]? = nil
+    if tmo >= 0
+      ts.tv_sec = (tmo / 1000).to_i64
+      ts.tv_nsec = ((tmo % 1000).to_i64) * 1000000
+      tmo_ptr = &ts
+    end
+    nfds = bsd_kevent(lp.backend_fd.to_i32, nil, 0, &evs[0], 64, tmo_ptr)
+    if nfds >= 0
+      break
+    end
+    err = os.bsd_errno_loc().*
+    if err != os.bsd_eintr
+      return types.hlev_err_io
+    end
+    tmo = 0
+  end
+  lp.time_ms = os.hlev_os_now_ms()
+  lp.dispatch_depth += 1
+  i: I32 = 0
+  while i < nfds
+    ev = evs[i]
+    ud_opt = ev.udata
+    if ud_opt == nil
+      rx = (&lp.wake_rx).atomic_load(1)
+      if rx >= 0
+        bsd_drain_wake(rx.to_i32)
+      end
+    else
+      ud: Ptr[Void] = ud_opt
+      poll = ud.as_ptr[HlevPoll]()
+      active_ok = (poll.hdr.flags & (types.hlev_flag_active | types.hlev_flag_closing | types.hlev_flag_closed | types.hlev_flag_free_pending)) == types.hlev_flag_active
+      if active_ok and poll.cb.to_usize != 0
+        rev: I32 = 0
+        if ev.filter == evfilt_read
+          rev = rev | types.hlev_readable
+        elsif ev.filter == evfilt_write
+          rev = rev | types.hlev_writable
+        end
+        if (ev.flags & ev_error) != 0
+          rev = rev | types.hlev_err
+        end
+        if (ev.flags & ev_eof) != 0
+          rev = rev | types.hlev_hup
+          if ev.filter == evfilt_read
+            rev = rev | types.hlev_readable
+          end
+        end
+        if rev != 0
+          f = poll.cb
+          f(poll.as_ptr[Void](), types.hlev_ok, rev, poll.hdr.user_data)
+        end
+      end
+    end
+    i += 1
+  end
+  lp.dispatch_depth -= 1
+  types.hlev_ok
+end

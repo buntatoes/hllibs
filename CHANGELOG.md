@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.1
+
+### Fixes & Cross-OS Compatibility
+- `hlev`: Added FreeBSD and macOS OS bindings (`hlev/src/os.hln`), a `kqueue` + self-pipe backend (`hlev/src/backend_bsd.hln`, wired in `hlev/src/core.hln`), and `CC ?= cc` in `hlev/Makefile`.
+- `hlwin`: Fixed `SockAddrUn`, `Msghdr`, `cmsghdr`, `SOCK_CLOEXEC`, `SOL_SOCKET`, `MSG_DONTWAIT`, `MSG_NOSIGNAL`, and `MSG_CMSG_CLOEXEC` definitions across Linux, FreeBSD, and macOS in `hlwin/src/wayland.hln`, added `/usr/local/lib/libX11.so.6` and `libX11.so` fallback paths in `hlwin/src/x11.hln`, and updated `hlwin/tests/hlwin_test.hln` to use the platform-aware constants cleanly.
+- `hltensor`, `hl_zbench`: Replaced GNU Make conditionals and shell functions in `Makefile` with POSIX `sh` architecture checks (`x86_64` and `amd64`) compatible with both BSD Make and GNU Make, and enabled x86_64/AArch64 SIMD kernels on FreeBSD in `hltensor/src/simd_x86.hln` and `hltensor/src/simd_arm64.hln`.
+- `hl_tui`: Added FreeBSD and macOS `PosixTermios`, `TIOCGWINSZ`, raw-mode masks, and `VMIN`/`VTIME` indices in `hl_tui/src/term.hln`, enabling raw mode and terminal sizing across Linux, FreeBSD, and macOS.
+- `hl_audio`: Enabled PipeWire, PulseAudio, and ALSA backend probing on FreeBSD alongside Linux with `/usr/local/lib/` library candidates (`hl_audio/src/sink.hln`, `hl_audio/src/lib.hln`).
+- `hl_gamepad`: Added FreeBSD `evdev` support (`__error`, `O_NONBLOCK`, `EAGAIN`, and FreeBSD `_IOC` constants) across `hl_gamepad/src/evdev_linux.hln`, `hl_gamepad/src/lib.hln`, and `hl_gamepad/tests/hl_gamepad_test.hln`.
+
 ## 0.4.0
 
 ### New Packages

@@ -370,15 +370,62 @@ extern "C" def ioctl(fd: I32, request: U64, ...) -> I32 = "ioctl"
 extern "C" def read(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "read"
 extern "C" def write(fd: I32, buf: Ptr[U8], count: Usize) -> Isize = "write"
 
+@[cfg(not(any(os = "freebsd", os = "macos")))]
 const posix_tiocgwinsz: U64 = 0x5413
+@[cfg(not(any(os = "freebsd", os = "macos")))]
 const posix_tcsaflush: I32 = 2
+@[cfg(not(any(os = "freebsd", os = "macos")))]
 const posix_iflag_raw_mask: U32 = 0x000005FB
+@[cfg(not(any(os = "freebsd", os = "macos")))]
 const posix_oflag_opost: U32 = 0x00000001
+@[cfg(not(any(os = "freebsd", os = "macos")))]
 const posix_lflag_raw_mask: U32 = 0x0000804B
+@[cfg(not(any(os = "freebsd", os = "macos")))]
 const posix_cflag_csize_parenb: U32 = 0x00000130
+@[cfg(not(any(os = "freebsd", os = "macos")))]
 const posix_cflag_cs8: U32 = 0x00000030
+@[cfg(not(any(os = "freebsd", os = "macos")))]
 const posix_vmin_idx: Usize = 6
+@[cfg(not(any(os = "freebsd", os = "macos")))]
 const posix_vtime_idx: Usize = 5
+
+@[cfg(os = "freebsd")]
+const posix_tiocgwinsz: U64 = 0x40087468
+@[cfg(os = "freebsd")]
+const posix_tcsaflush: I32 = 2
+@[cfg(os = "freebsd")]
+const posix_iflag_raw_mask: U32 = 0x00000332
+@[cfg(os = "freebsd")]
+const posix_oflag_opost: U32 = 0x00000001
+@[cfg(os = "freebsd")]
+const posix_lflag_raw_mask: U32 = 0x00000588
+@[cfg(os = "freebsd")]
+const posix_cflag_csize_parenb: U32 = 0x00001300
+@[cfg(os = "freebsd")]
+const posix_cflag_cs8: U32 = 0x00000300
+@[cfg(os = "freebsd")]
+const posix_vmin_idx: Usize = 16
+@[cfg(os = "freebsd")]
+const posix_vtime_idx: Usize = 17
+
+@[cfg(os = "macos")]
+const posix_tiocgwinsz: U64 = 0x40087468
+@[cfg(os = "macos")]
+const posix_tcsaflush: I32 = 2
+@[cfg(os = "macos")]
+const posix_iflag_raw_mask: U64 = 0x00000332
+@[cfg(os = "macos")]
+const posix_oflag_opost: U64 = 0x00000001
+@[cfg(os = "macos")]
+const posix_lflag_raw_mask: U64 = 0x00000588
+@[cfg(os = "macos")]
+const posix_cflag_csize_parenb: U64 = 0x00001300
+@[cfg(os = "macos")]
+const posix_cflag_cs8: U64 = 0x00000300
+@[cfg(os = "macos")]
+const posix_vmin_idx: Usize = 16
+@[cfg(os = "macos")]
+const posix_vtime_idx: Usize = 17
 
 @[repr(C)]
 struct PosixWinsize
@@ -388,6 +435,7 @@ struct PosixWinsize
   ws_ypixel: U16
 end
 
+@[cfg(not(any(os = "freebsd", os = "macos")))]
 @[repr(C)]
 struct PosixTermios
   c_iflag: U32
@@ -397,6 +445,31 @@ struct PosixTermios
   c_line: U8
   c_cc: StaticArray[U8, 32]
   pad: StaticArray[U8, 64]
+end
+
+@[cfg(os = "freebsd")]
+@[repr(C)]
+struct PosixTermios
+  c_iflag: U32
+  c_oflag: U32
+  c_cflag: U32
+  c_lflag: U32
+  c_cc: StaticArray[U8, 20]
+  c_ispeed: U32
+  c_ospeed: U32
+end
+
+@[cfg(os = "macos")]
+@[repr(C)]
+struct PosixTermios
+  c_iflag: U64
+  c_oflag: U64
+  c_cflag: U64
+  c_lflag: U64
+  c_cc: StaticArray[U8, 20]
+  pad0: StaticArray[U8, 4]
+  c_ispeed: U64
+  c_ospeed: U64
 end
 
 struct TermSize
@@ -409,7 +482,7 @@ def is_tty(fd: I32 = 1) -> Bool
 end
 
 def get_terminal_size(fd: I32 = 1) -> TermSize
-  if Target.os != "linux"
+  if Target.os != "linux" and Target.os != "freebsd" and Target.os != "macos"
     return TermSize { width: 80, height: 24 }
   end
   if isatty(fd) == 0
@@ -476,7 +549,7 @@ class Terminal
     if @raw_active
       return true
     end
-    if Target.os != "linux"
+    if Target.os != "linux" and Target.os != "freebsd" and Target.os != "macos"
       return false
     end
     if isatty(@stdin_fd) == 0
@@ -505,7 +578,7 @@ class Terminal
     if !@raw_active
       return true
     end
-    if Target.os != "linux"
+    if Target.os != "linux" and Target.os != "freebsd" and Target.os != "macos"
       @raw_active = false
       return false
     end
@@ -600,7 +673,7 @@ class Terminal
         return ev
       end
     end
-    if Target.os != "linux"
+    if Target.os != "linux" and Target.os != "freebsd" and Target.os != "macos"
       return nil
     end
     if isatty(@stdin_fd) == 0

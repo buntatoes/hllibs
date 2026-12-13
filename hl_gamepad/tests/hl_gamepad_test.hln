@@ -103,12 +103,20 @@ def test_deadzone_radial_and_axial_math() -> Void
 end
 
 def test_evdev_raw_bytes_ioctl_absinfo_hats_and_rumble() -> Void
-  # Verify exact Linux ioctl numbers
-  t.assert_eq_u64(evdev.eviocgid.to_u64, 0x80084502.to_u64, "EVIOCGID ioctl")
-  t.assert_eq_u64(evdev.eviocgname(256).to_u64, 0x81004506.to_u64, "EVIOCGNAME(256) ioctl")
-  t.assert_eq_u64(evdev.eviocgabs(0).to_u64, 0x80184540.to_u64, "EVIOCGABS(ABS_X) ioctl")
-  t.assert_eq_u64(evdev.eviocgabs(0x10).to_u64, 0x80184550.to_u64, "EVIOCGABS(ABS_HAT0X) ioctl")
-  t.assert_eq_u64(evdev.eviocsff.to_u64, 0x40304580.to_u64, "EVIOCSFF ioctl")
+  # Verify exact OS evdev ioctl numbers
+  if Target.os == "freebsd"
+    t.assert_eq_u64(evdev.eviocgid.to_u64, 0x40084502.to_u64, "EVIOCGID ioctl")
+    t.assert_eq_u64(evdev.eviocgname(256).to_u64, 0x41004506.to_u64, "EVIOCGNAME(256) ioctl")
+    t.assert_eq_u64(evdev.eviocgabs(0).to_u64, 0x40184540.to_u64, "EVIOCGABS(ABS_X) ioctl")
+    t.assert_eq_u64(evdev.eviocgabs(0x10).to_u64, 0x40184550.to_u64, "EVIOCGABS(ABS_HAT0X) ioctl")
+    t.assert_eq_u64(evdev.eviocsff.to_u64, 0x80304580.to_u64, "EVIOCSFF ioctl")
+  else
+    t.assert_eq_u64(evdev.eviocgid.to_u64, 0x80084502.to_u64, "EVIOCGID ioctl")
+    t.assert_eq_u64(evdev.eviocgname(256).to_u64, 0x81004506.to_u64, "EVIOCGNAME(256) ioctl")
+    t.assert_eq_u64(evdev.eviocgabs(0).to_u64, 0x80184540.to_u64, "EVIOCGABS(ABS_X) ioctl")
+    t.assert_eq_u64(evdev.eviocgabs(0x10).to_u64, 0x80184550.to_u64, "EVIOCGABS(ABS_HAT0X) ioctl")
+    t.assert_eq_u64(evdev.eviocsff.to_u64, 0x40304580.to_u64, "EVIOCSFF ioctl")
+  end
   t.assert_eq_u64(evdev.ff_rumble.to_u64, 0x50, "FF_RUMBLE == 0x50")
 
   # AbsInfo normalization across standard signed and custom unsigned ranges

@@ -6,6 +6,7 @@
 import "types"
 import "os"
 import "backend_linux"
+import "backend_bsd"
 import "backend_win"
 
 # --- Handle Header State Helpers ---

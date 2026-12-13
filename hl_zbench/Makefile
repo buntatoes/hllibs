@@ -2,20 +2,18 @@
 
 PREFIX ?= $(HOME)/.local
 HLC ?= hlc
-UNAME_M := $(shell uname -m)
-ifeq ($(UNAME_M),x86_64)
-HLC_CPU ?= x86-64-v3
-endif
-HLC_OPT := -O3 $(if $(HLC_CPU),--cpu $(HLC_CPU),)
+HLC_CPU ?= auto
 
 all: build
 
 build:
 	mkdir -p build
-	$(HLC) build $(HLC_OPT) -o build/hl-zbench
+	cpu="$(HLC_CPU)"; if [ "$$cpu" = "auto" ]; then case "$$(uname -m)" in x86_64|amd64) cpu="x86-64-v3";; *) cpu="";; esac; fi; \
+	if [ -n "$$cpu" ]; then $(HLC) build -O3 --cpu "$$cpu" -o build/hl-zbench; else $(HLC) build -O3 -o build/hl-zbench; fi
 
 test:
-	$(HLC) test $(if $(HLC_CPU),--cpu $(HLC_CPU),) -I src tests/
+	cpu="$(HLC_CPU)"; if [ "$$cpu" = "auto" ]; then case "$$(uname -m)" in x86_64|amd64) cpu="x86-64-v3";; *) cpu="";; esac; fi; \
+	if [ -n "$$cpu" ]; then $(HLC) test --cpu "$$cpu" -I src tests/; else $(HLC) test -I src tests/; fi
 
 run: build
 	./build/hl-zbench --vs

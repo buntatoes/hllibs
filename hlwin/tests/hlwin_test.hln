@@ -213,18 +213,20 @@ def test_wayland_error_paths_no_fd_or_shm_leak() -> Void
   sock_path = "/tmp/#{sock_name}"
   _ = t_unlink(sock_path.cstr)
 
-  srv = wl_socket(1, 1 | 0x80000, 0)
+  srv = wl_socket(wl_af_unix(), wl_sock_stream() | wl_sock_cloexec(), 0)
   t.assert(srv >= 0, "mock wayland socket created")
   sa = SockAddrUn.zero()
-  sa.sun_family = 1.to_u16
   plen = sock_path.len
+  max_plen = wl_sun_path_max() - 1
   pi: Usize = 0
-  while pi < plen and pi < 107
+  while pi < plen and pi < max_plen
     sa.sun_path[pi] = sock_path[pi]
     pi += 1
   end
   sa.sun_path[pi] = 0
-  t.assert_eq(t_bind(srv, &sa, (2 + pi + 1).to_u32), 0, "mock wayland bind")
+  addr_len = (2 + pi + 1).to_u32
+  wl_set_sun_addr(&sa, addr_len)
+  t.assert_eq(t_bind(srv, &sa, addr_len), 0, "mock wayland bind")
   t.assert_eq(t_listen(srv, 4), 0, "mock wayland listen")
   defer cleanup_mock_srv(srv, sock_path)
 
@@ -255,9 +257,9 @@ def test_wayland_error_paths_no_fd_or_shm_leak() -> Void
         # Wait briefly for bind + surface creation batch, then close to trigger post-shm close path
         pfd = Pollfd.new(cfd, 1, 0)
         _ = wl_poll(&pfd, 1, 50)
-        _ = wl_recv(cfd, &rbuf[0], 512, 0x40)
+        _ = wl_recv(cfd, &rbuf[0], 512, wl_msg_dontwait())
         _ = wl_poll(&pfd, 1, 30)
-        _ = wl_recv(cfd, &rbuf[0], 512, 0x40)
+        _ = wl_recv(cfd, &rbuf[0], 512, wl_msg_dontwait())
         _ = wl_close(cfd)
       end
     end)
@@ -422,7 +424,7 @@ def test_fullscreen_xdg_toplevel_and_state() -> Void
   t.assert(!w.fullscreen, "wl_window_set_fullscreen(false) clears flag")
 
   wire = StaticArray[U8, 64].zero()
-  got = t_recv(sv[1], &wire[0], 64, 0x40)
+  got = t_recv(sv[1], &wire[0], 64, wl_msg_dontwait())
   t.assert_eq(got, 20.to_isize, "expected 12B set_fullscreen + 8B unset_fullscreen wire frames")
   t.assert_eq(wl_get_u32(&wire[0], 0), 15.to_u32, "set_fullscreen target xdg_toplevel")
   t.assert_eq((wl_get_u32(&wire[0], 4) & 0xFFFF).to_i32, 11, "opcode 11 = set_fullscreen")
@@ -445,7 +447,7 @@ def test_fullscreen_xdg_toplevel_and_state() -> Void
   t.assert(wl_window_present(&w), "wl_window_present sends map commit")
   t.assert(w.mapped_once and w.fs_retries == 1, "wl_window_present triggers post-map set_fullscreen retry")
   wire2 = StaticArray[U8, 128].zero()
-  got2 = t_recv(sv[1], &wire2[0], 128, 0x40)
+  got2 = t_recv(sv[1], &wire2[0], 128, wl_msg_dontwait())
   t.assert(got2 >= 68.to_isize, "expected attach+damage+frame+commit plus 12B set_fullscreen + 8B commit wire")
   fs_off = (got2 - 20).to_usize
   t.assert_eq(wl_get_u32(&wire2[0], fs_off), 15.to_u32, "post-map set_fullscreen targets xdg_toplevel")
@@ -488,7 +490,7 @@ def test_wayland_pointer_lock_and_relative_motion() -> Void
 
   # Drain registry.bind messages
   drain = StaticArray[U8, 256].zero()
-  _ = t_recv(sv[1], &drain[0], 256, 0x40)
+  _ = t_recv(sv[1], &drain[0], 256, wl_msg_dontwait())
 
   # Lock pointer
   t.assert(!wl_window_is_pointer_locked(&w), "pointer initially unlocked")
@@ -497,7 +499,7 @@ def test_wayland_pointer_lock_and_relative_motion() -> Void
   t.assert(w.locked_pointer_id != 0 and w.rel_pointer_id != 0, "allocated locked + relative pointer ids")
 
   wire = StaticArray[U8, 128].zero()
-  got = t_recv(sv[1], &wire[0], 128, 0x40)
+  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
   # lock_pointer = 28 bytes (8 hdr + 5*4 args), get_relative_pointer = 16 bytes (8 hdr + 2*4 args) => 44 bytes
   t.assert_eq(got, 44.to_isize, "lock_pointer + get_relative_pointer wire size")
   t.assert_eq(wl_get_u32(&wire[0], 0), w.pointer_constraints_id, "lock_pointer target")
@@ -533,7 +535,7 @@ def test_wayland_pointer_lock_and_relative_motion() -> Void
   t.assert(!wl_window_is_pointer_locked(&w), "pointer unlocked")
   t.assert(!w.pointer_lock_active, "pointer_lock_active cleared")
   wire2 = StaticArray[U8, 64].zero()
-  got2 = t_recv(sv[1], &wire2[0], 64, 0x40)
+  got2 = t_recv(sv[1], &wire2[0], 64, wl_msg_dontwait())
   t.assert_eq(got2, 16.to_isize, "unlock sends two 8-byte destroy messages")
   t.assert_eq((wl_get_u32(&wire2[0], 4) & 0xFFFF).to_i32, 0, "locked_pointer destroy opcode 0")
   t.assert_eq((wl_get_u32(&wire2[0], 12) & 0xFFFF).to_i32, 0, "rel_pointer destroy opcode 0")
@@ -574,14 +576,14 @@ def test_clipboard_wayland_wire_and_unified_api() -> Void
   t.assert(w.data_device_id != 0, "auto-created wl_data_device")
 
   drain = StaticArray[U8, 256].zero()
-  _ = t_recv(sv[1], &drain[0], 256, 0x40)
+  _ = t_recv(sv[1], &drain[0], 256, wl_msg_dontwait())
 
   clip_str = "copy-paste-utf8"
   t.assert(wl_window_set_clipboard(&w, clip_str.cstr, clip_str.len), "wl_window_set_clipboard")
   t.assert(w.data_source_id != 0, "allocated wl_data_source")
 
   wire = StaticArray[U8, 256].zero()
-  got = t_recv(sv[1], &wire[0], 256, 0x40)
+  got = t_recv(sv[1], &wire[0], 256, wl_msg_dontwait())
   t.assert(got > 40.to_isize, "set_clipboard emits create_data_source + offers + set_selection")
   t.assert_eq(wl_get_u32(&wire[0], 0), w.data_device_mgr_id, "create_data_source target")
   t.assert_eq((wl_get_u32(&wire[0], 4) & 0xFFFF).to_i32, 0, "create_data_source opcode 0")
@@ -782,7 +784,7 @@ def test_wayland_retired_source_fd_fifo_and_mime_priority() -> Void
   t.assert(wl_is_retired_data_source(&w, old_src), "old source id recorded as retired")
 
   drain = StaticArray[U8, 512].zero()
-  _ = t_recv(sv[1], &drain[0], 512, 0x40)
+  _ = t_recv(sv[1], &drain[0], 512, wl_msg_dontwait())
 
   # Compositor sends late send(old_src, fd1) followed by send(new_src, fd2).
   p1 = StaticArray[I32, 2].zero()
@@ -863,7 +865,7 @@ def test_wayland_retired_source_fd_fifo_and_mime_priority() -> Void
   w.sel_offer_id = offer1
   w.sel_offer_mime = 1
   w.sel_offer_has_utf8 = true
-  _ = t_recv(sv[1], &drain[0], 512, 0x40)
+  _ = t_recv(sv[1], &drain[0], 512, wl_msg_dontwait())
 
   peer_th = thread.spawn(fn() -> Void do
       rbuf = StaticArray[U8, 128].zero()
@@ -877,7 +879,7 @@ def test_wayland_retired_source_fd_fifo_and_mime_priority() -> Void
       pfd = Pollfd.new(sv[1], 1, 0)
       if wl_poll(&pfd, 1, 200) > 0
         _ = wl_recvmsg(sv[1], &rmsg, 0)
-        if rmsg.msg_controllen >= 20
+        if rmsg.msg_controllen.to_usize >= 20
           rfd = bitcast[I32](wl_get_u32(&ctrl[0], 16))
           if rfd >= 0
             _ = wl_close(rfd)

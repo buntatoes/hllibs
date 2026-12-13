@@ -1202,7 +1202,7 @@ def open_sink(backend: sink.AudioBackend, sample_rate: U32 = 48000, channels: U3
     end
     return Result[AudioSink, String].err("AudioToolbox probe succeeded; use null_dev for headless streaming")
   when .auto_backend
-    if Target.os == "linux"
+    if Target.os == "linux" or Target.os == "freebsd"
       match sink.open_pulse(sample_rate, channels)
       when .ok(ps)
         out = AudioSink.new(sink.AudioBackend.pulse)

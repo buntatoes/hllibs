@@ -1,7 +1,7 @@
 .PHONY: all build shared static win-dll test test-c clean
 
 HLC ?= hlc
-CC ?= gcc
+CC ?= cc
 MINGW_CC ?= x86_64-w64-mingw32-gcc
 
 all: build shared static

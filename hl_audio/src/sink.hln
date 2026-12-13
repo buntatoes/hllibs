@@ -118,10 +118,10 @@ def alsa_err_msg(fn_strerror: Ptr[Void]?, err_code: I32) -> String
 end
 
 def probe_pipewire() -> SinkProbeInfo
-  if Target.os != "linux"
-    return SinkProbeInfo.new(AudioBackend.pipewire, "libpipewire-0.3.so.0", false, false, "PipeWire probe is Linux-only")
+  if Target.os != "linux" and Target.os != "freebsd"
+    return SinkProbeInfo.new(AudioBackend.pipewire, "libpipewire-0.3.so.0", false, false, "PipeWire probe requires Linux or FreeBSD")
   end
-  cands: Array[String] = ["libpipewire-0.3.so.0", "libpipewire-0.3.so"]
+  cands: Array[String] = ["libpipewire-0.3.so.0", "libpipewire-0.3.so", "/usr/local/lib/libpipewire-0.3.so.0", "/usr/local/lib/libpipewire-0.3.so"]
   lib_opt = open_first_lib(cands.as_slice)
   if lib_opt == nil
     return SinkProbeInfo.new(AudioBackend.pipewire, "libpipewire-0.3.so.0", false, false, ffi.last_error())
@@ -141,10 +141,10 @@ def has_pipewire() -> Bool
 end
 
 def probe_pulse() -> SinkProbeInfo
-  if Target.os != "linux"
-    return SinkProbeInfo.new(AudioBackend.pulse, "libpulse-simple.so.0", false, false, "PulseAudio sink is Linux-only")
+  if Target.os != "linux" and Target.os != "freebsd"
+    return SinkProbeInfo.new(AudioBackend.pulse, "libpulse-simple.so.0", false, false, "PulseAudio sink requires Linux or FreeBSD")
   end
-  cands: Array[String] = ["libpulse-simple.so.0", "libpulse-simple.so"]
+  cands: Array[String] = ["libpulse-simple.so.0", "libpulse-simple.so", "/usr/local/lib/libpulse-simple.so.0", "/usr/local/lib/libpulse-simple.so"]
   lib_opt = open_first_lib(cands.as_slice)
   if lib_opt == nil
     return SinkProbeInfo.new(AudioBackend.pulse, "libpulse-simple.so.0", false, false, ffi.last_error())
@@ -160,10 +160,10 @@ def probe_pulse() -> SinkProbeInfo
 end
 
 def probe_alsa() -> SinkProbeInfo
-  if Target.os != "linux"
-    return SinkProbeInfo.new(AudioBackend.alsa, "libasound.so.2", false, false, "ALSA sink is Linux-only")
+  if Target.os != "linux" and Target.os != "freebsd"
+    return SinkProbeInfo.new(AudioBackend.alsa, "libasound.so.2", false, false, "ALSA sink requires Linux or FreeBSD")
   end
-  cands: Array[String] = ["libasound.so.2", "libasound.so"]
+  cands: Array[String] = ["libasound.so.2", "libasound.so", "/usr/local/lib/libasound.so.2", "/usr/local/lib/libasound.so"]
   lib_opt = open_first_lib(cands.as_slice)
   if lib_opt == nil
     return SinkProbeInfo.new(AudioBackend.alsa, "libasound.so.2", false, false, ffi.last_error())
@@ -312,14 +312,14 @@ class PulseSink
 end
 
 def open_pulse(sample_rate: U32 = 48000, channels: U32 = 2, app_name: String = "hl_audio", stream_name: String = "playback") -> Result[PulseSink, String]
-  if Target.os != "linux"
-    return Result[PulseSink, String].err("PulseAudio sink is only supported on Linux")
+  if Target.os != "linux" and Target.os != "freebsd"
+    return Result[PulseSink, String].err("PulseAudio sink is only supported on Linux and FreeBSD")
   end
   if sample_rate == 0 or sample_rate > 768000 or channels == 0 or channels > 32
     return Result[PulseSink, String].err("invalid PulseAudio sample rate or channel count")
   end
 
-  cands: Array[String] = ["libpulse-simple.so.0", "libpulse-simple.so"]
+  cands: Array[String] = ["libpulse-simple.so.0", "libpulse-simple.so", "/usr/local/lib/libpulse-simple.so.0", "/usr/local/lib/libpulse-simple.so"]
   lib_opt = open_first_lib(cands.as_slice)
   if lib_opt == nil
     return Result[PulseSink, String].err("failed to load libpulse-simple.so.0: #{ffi.last_error()}")
@@ -450,14 +450,14 @@ class AlsaSink
 end
 
 def open_alsa(sample_rate: U32 = 48000, channels: U32 = 2, device: String = "default", latency_us: U32 = 50000) -> Result[AlsaSink, String]
-  if Target.os != "linux"
-    return Result[AlsaSink, String].err("ALSA sink is only supported on Linux")
+  if Target.os != "linux" and Target.os != "freebsd"
+    return Result[AlsaSink, String].err("ALSA sink is only supported on Linux and FreeBSD")
   end
   if sample_rate == 0 or sample_rate > 768000 or channels == 0 or channels > 32
     return Result[AlsaSink, String].err("invalid ALSA sample rate or channel count")
   end
 
-  cands: Array[String] = ["libasound.so.2", "libasound.so"]
+  cands: Array[String] = ["libasound.so.2", "libasound.so", "/usr/local/lib/libasound.so.2", "/usr/local/lib/libasound.so"]
   lib_opt = open_first_lib(cands.as_slice)
   if lib_opt == nil
     return Result[AlsaSink, String].err("failed to load libasound.so.2: #{ffi.last_error()}")
