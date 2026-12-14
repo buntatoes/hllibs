@@ -161,6 +161,9 @@ def font_engine_init(fe: Ptr[FontEngine]) -> Bool
 
   dl_opt = ft_dlopen("libfreetype.so.6", ft_rtld_lazy)
   if dl_opt == nil
+    dl_opt = ft_dlopen("/usr/local/lib/libfreetype.so.6", ft_rtld_lazy)
+  end
+  if dl_opt == nil
     dl_opt = ft_dlopen("libfreetype.6.dylib", ft_rtld_lazy)
   end
   if dl_opt == nil
@@ -205,9 +208,15 @@ def font_engine_init(fe: Ptr[FontEngine]) -> Bool
     ft_copy_label(fe, "Adwaita Sans (FreeType AA)")
   elsif ft_try_open_face(fe, "/usr/share/fonts/noto/NotoSans-Regular.ttf", &reg)
     ft_copy_label(fe, "Noto Sans (FreeType AA)")
+  elsif ft_try_open_face(fe, "/usr/local/share/fonts/noto/NotoSans-Regular.ttf", &reg)
+    ft_copy_label(fe, "Noto Sans (FreeType AA)")
   elsif ft_try_open_face(fe, "/usr/share/fonts/liberation/LiberationSans-Regular.ttf", &reg)
     ft_copy_label(fe, "Liberation Sans (FreeType AA)")
+  elsif ft_try_open_face(fe, "/usr/local/share/fonts/Liberation/LiberationSans-Regular.ttf", &reg)
+    ft_copy_label(fe, "Liberation Sans (FreeType AA)")
   elsif ft_try_open_face(fe, "/usr/share/fonts/TTF/DejaVuSans.ttf", &reg)
+    ft_copy_label(fe, "DejaVu Sans (FreeType AA)")
+  elsif ft_try_open_face(fe, "/usr/local/share/fonts/dejavu/DejaVuSans.ttf", &reg)
     ft_copy_label(fe, "DejaVu Sans (FreeType AA)")
   elsif ft_try_open_face(fe, "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", &reg)
     ft_copy_label(fe, "DejaVu Sans (FreeType AA)")
@@ -231,12 +240,15 @@ def font_engine_init(fe: Ptr[FontEngine]) -> Bool
 
   # Optional bold face; falls back to regular if absent
   bold: Ptr[U8]? = nil
-  if !ft_try_open_face(fe, "/usr/share/fonts/noto/NotoSans-Bold.ttf", &bold)
-    if !ft_try_open_face(fe, "/usr/share/fonts/liberation/LiberationSans-Bold.ttf", &bold)
-      if !ft_try_open_face(fe, "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", &bold)
-        _ = ft_try_open_face(fe, "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", &bold)
-      end
-    end
+  if ft_try_open_face(fe, "/usr/share/fonts/noto/NotoSans-Bold.ttf", &bold)
+  elsif ft_try_open_face(fe, "/usr/local/share/fonts/noto/NotoSans-Bold.ttf", &bold)
+  elsif ft_try_open_face(fe, "/usr/share/fonts/liberation/LiberationSans-Bold.ttf", &bold)
+  elsif ft_try_open_face(fe, "/usr/local/share/fonts/Liberation/LiberationSans-Bold.ttf", &bold)
+  elsif ft_try_open_face(fe, "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", &bold)
+  elsif ft_try_open_face(fe, "/usr/local/share/fonts/dejavu/DejaVuSans-Bold.ttf", &bold)
+  elsif ft_try_open_face(fe, "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", &bold)
+  elsif ft_try_open_face(fe, "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", &bold)
+  elsif ft_try_open_face(fe, "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf", &bold)
   end
   fe.face_bold = bold
 

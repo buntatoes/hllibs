@@ -112,9 +112,13 @@ def try_open_sqlite_lib() -> DynLib?
   if h1 != nil
     return h1
   end
-  h2 = ffi.open("/usr/lib/libsqlite3.so.0")
+  h2 = ffi.open("/usr/local/lib/libsqlite3.so.0")
   if h2 != nil
     return h2
+  end
+  h3 = ffi.open("/usr/lib/libsqlite3.so.0")
+  if h3 != nil
+    return h3
   end
   ffi.open("/usr/lib/x86_64-linux-gnu/libsqlite3.so.0")
 end
