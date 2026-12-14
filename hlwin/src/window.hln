@@ -311,6 +311,18 @@ def window_pixel_buffer(w: Ptr[Window]) -> WinPixelBuffer
 end
 
 @[nogc]
+def window_surface_handle(w: Ptr[Window]) -> WinSurfaceHandle
+  if w.active_backend == DisplayBackend.wayland
+    return WinSurfaceHandle.new(DisplayBackend.wayland, nil, nil, w.wl.surface_id.to_u64, w.wl.width, w.wl.height)
+  elsif w.active_backend == DisplayBackend.x11
+    return WinSurfaceHandle.new(DisplayBackend.x11, w.x11.display, nil, w.x11.win_id, w.x11.width, w.x11.height)
+  elsif w.active_backend == DisplayBackend.win32
+    return WinSurfaceHandle.new(DisplayBackend.win32, w.win32.hinstance, w.win32.hwnd, 0, w.win32.width, w.win32.height)
+  end
+  WinSurfaceHandle.zero()
+end
+
+@[nogc]
 def window_input(w: Ptr[Window]) -> WinInput
   if w.active_backend == DisplayBackend.wayland
     return w.wl.input

@@ -1,0 +1,44 @@
+.TH HLFLOCK 3 "December 2026" "H 0.1.0" "H Library Manual"
+.SH NAME
+hlflock \- 100,000-bird Vulkan neon murmuration demo in H
+.SH SYNOPSIS
+.B hlflock
+[\fB\-\-count\fR \fIn\fR]
+[\fB\-\-width\fR \fIpx\fR]
+[\fB\-\-height\fR \fIpx\fR]
+[\fB\-\-fullscreen\fR]
+[\fB\-\-vsync\fR]
+[\fB\-\-seconds\fR \fIsec\fR]
+.SH DESCRIPTION
+.B hlflock
+is an interactive 100,000-boid murmuration simulation and Vulkan swapchain instanced renderer built with
+.BR hlwin (3)
+and
+.BR hlgraphics (3)
+(Apache-2.0 license, part of \fIbuntatoes/hllibs\fR).
+.SH CONTROLS
+.TP
+.B Mouse move
+Scatter nearby boids away from the cursor.
+.TP
+.B Left mouse button
+Expand the hawk scatter radius.
+.TP
+.B Right mouse button
+Attract boids toward the cursor.
+.TP
+.B F11
+Toggle fullscreen mode.
+.TP
+.B Esc
+Exit cleanly.
+.SH BUILDING
+.RS
+make -C hlflock build
+.br
+make -C hlflock test
+.br
+make -C hlflock install
+.RE
+.SH LICENSE
+Apache-2.0 (Copyright (c) 2026 buntatoes).

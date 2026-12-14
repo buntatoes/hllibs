@@ -50,6 +50,15 @@ struct WinPixelBuffer
   scale_x120: I32
 end
 
+struct WinSurfaceHandle
+  backend: DisplayBackend
+  display_ptr: Ptr[U8]?
+  surface_ptr: Ptr[U8]?
+  surface_id: U64
+  width: I32
+  height: I32
+end
+
 struct WinInput
   mouse_x: I32
   mouse_y: I32

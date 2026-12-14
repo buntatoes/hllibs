@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Offline unit and GPU capability tests for hlflock dependencies and math.
+
+import "std/test" as t
+import "hlwin/events"
+import "hlwin/window"
+import "hlgraphics/vk"
+import "hlgraphics/vk_shaders"
+import "hlgraphics/vk_swapchain"
+
+extern "C" def t_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def t_free(ptr: Ptr[U8]?) -> Void = "free"
+
+def test_glow_instance_and_spirv_modules() -> Void
+  t.assert_eq(sizeof[GlowTriInstance](), 32.to_usize, "GlowTriInstance 32-byte layout")
+  vw = vk_shader_glow_tri_vert_word_count()
+  fw = vk_shader_glow_tri_frag_word_count()
+  t.assert(vw > 100 and fw > 100, "SPIR-V glow shader word counts")
+  vb = t_calloc(vw, 4)
+  fb = t_calloc(fw, 4)
+  t.assert(vb != nil and fb != nil, "alloc shader scratch")
+  defer t_free(vb)
+  defer t_free(fb)
+  vk_shader_glow_tri_vert(bitcast[Ptr[U32]](vb))
+  vk_shader_glow_tri_frag(bitcast[Ptr[U32]](fb))
+  t.assert_eq(bitcast[Ptr[U32]](vb)[0], 0x07230203.to_u32, "vertex SPIR-V magic")
+  t.assert_eq(bitcast[Ptr[U32]](fb)[0], 0x07230203.to_u32, "fragment SPIR-V magic")
+end
+
+def test_window_surface_and_swapchain_contracts() -> Void
+  w = window_empty()
+  sh = window_surface_handle(&w)
+  t.assert(sh.backend == DisplayBackend.auto, "empty window backend")
+  t.assert_eq(sh.surface_id, 0.to_u64, "empty surface id")
+
+  sw = vk_win_empty()
+  t.assert(!vk_win_init(&sw, VkSurfaceBackend.x11, nil, nil, 0, 1600, 900, false), "null X11 rejected cleanly")
+  vk_win_destroy(&sw)
+
+  vkc = vk3d_empty()
+  if vk3d_init(&vkc, 64, 64)
+    defer vk3d_destroy(&vkc)
+    t.assert(vk3d_ensure_vertex_capacity(&vkc, 100000), "GPU vertex buffer scales >= 100000 verts")
+  end
+end

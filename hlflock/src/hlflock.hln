@@ -1,0 +1,375 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# hlflock: 100,000-bird neon murmuration toy in H (hlwin + hlgraphics Vulkan).
+
+import "std/cpu" as cpu
+import "std/process" as proc
+import "std/thread" as th
+import "std/time" as tm
+import "hlwin/events"
+import "hlwin/window"
+import "hlgraphics/vk_swapchain"
+
+extern "C" def fl_atoi(s: Ptr[U8]) -> I32 = "atoi"
+extern "C" def fl_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def fl_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def fl_memset(dst: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8] = "memset"
+extern "C" def fl_sqrtf(x: F32) -> F32 = "sqrtf"
+extern "C" def fl_sinf(x: F32) -> F32 = "sinf"
+extern "C" def fl_cosf(x: F32) -> F32 = "cosf"
+extern "C" def fl_yield() -> I32 = "sched_yield"
+
+struct Sim
+  count: I32
+  px: Ptr[F32]
+  py: Ptr[F32]
+  vx: Ptr[F32]
+  vy: Ptr[F32]
+  nx: Ptr[F32]
+  ny: Ptr[F32]
+  nvx: Ptr[F32]
+  nvy: Ptr[F32]
+  head: Ptr[I32]
+  nxt: Ptr[I32]
+  cols: I32
+  rows: I32
+  cell_sz: F32
+  w: F32
+  h: F32
+  mx: F32
+  my: F32
+  m_inside: Bool
+  m_left: Bool
+  m_right: Bool
+end
+
+struct WorkerArg
+  pool: Ptr[Pool]?
+  id: I32
+end
+
+struct Pool
+  n_workers: I32
+  gen: I32
+  done: I32
+  quit: I32
+  sim: Ptr[Sim]?
+  out: Ptr[GlowTriInstance]?
+  dt: F32
+  sim_t: F32
+  frame: U32
+  threads: StaticArray[U64, 16]
+  args: StaticArray[WorkerArg, 16]
+end
+
+@[nogc]
+def fl_clamp_i32(v: I32, lo: I32, hi: I32) -> I32
+  if v < lo
+    return lo
+  elsif v > hi
+    return hi
+  end
+  v
+end
+
+@[nogc]
+def fl_clamp_f32(v: F32, lo: F32, hi: F32) -> F32
+  if v < lo
+    return lo
+  elsif v > hi
+    return hi
+  end
+  v
+end
+
+@[nogc]
+def sim_init(s: Ptr[Sim], count: I32, w: F32, h: F32) -> Bool
+  n = count.to_usize
+  px_o = fl_calloc(n, 4); py_o = fl_calloc(n, 4)
+  vx_o = fl_calloc(n, 4); vy_o = fl_calloc(n, 4)
+  nx_o = fl_calloc(n, 4); ny_o = fl_calloc(n, 4)
+  nvx_o = fl_calloc(n, 4); nvy_o = fl_calloc(n, 4)
+  hd_o = fl_calloc(16384, 4); nxt_o = fl_calloc(n, 4)
+  if px_o == nil or py_o == nil or vx_o == nil or vy_o == nil or \
+     nx_o == nil or ny_o == nil or nvx_o == nil or nvy_o == nil or hd_o == nil or nxt_o == nil
+    return false
+  end
+  s.count = count
+  s.px = bitcast[Ptr[F32]](px_o); s.py = bitcast[Ptr[F32]](py_o)
+  s.vx = bitcast[Ptr[F32]](vx_o); s.vy = bitcast[Ptr[F32]](vy_o)
+  s.nx = bitcast[Ptr[F32]](nx_o); s.ny = bitcast[Ptr[F32]](ny_o)
+  s.nvx = bitcast[Ptr[F32]](nvx_o); s.nvy = bitcast[Ptr[F32]](nvy_o)
+  s.head = bitcast[Ptr[I32]](hd_o); s.nxt = bitcast[Ptr[I32]](nxt_o)
+  s.cell_sz = 18.0.to_f32; s.w = w; s.h = h
+  seed: U32 = 0x9E3779B9.to_u32
+  i: I32 = 0
+  while i < count
+    seed = seed * 1664525.to_u32 + 1013904223.to_u32
+    ang = ((seed & 0xFFFF).to_f32 / 65535.0.to_f32) * 6.283185.to_f32
+    seed = seed * 1664525.to_u32 + 1013904223.to_u32
+    rad = fl_sqrtf((seed & 0xFFFF).to_f32 / 65535.0.to_f32) * (h * 0.42.to_f32)
+    s.px[i] = w * 0.5.to_f32 + fl_cosf(ang) * rad * 1.45.to_f32
+    s.py[i] = h * 0.5.to_f32 + fl_sinf(ang) * rad
+    s.vx[i] = 0.0.to_f32 - fl_sinf(ang) * 230.0.to_f32
+    s.vy[i] = fl_cosf(ang) * 230.0.to_f32
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def sim_rebuild_grid(s: Ptr[Sim]) -> Void
+  cols = fl_clamp_i32((s.w / s.cell_sz).to_i32 + 1, 1, 128)
+  rows = fl_clamp_i32((s.h / s.cell_sz).to_i32 + 1, 1, 128)
+  s.cols = cols; s.rows = rows
+  _ = fl_memset(bitcast[Ptr[U8]](s.head), -1, (cols * rows).to_usize * 4)
+  inv = 1.0.to_f32 / s.cell_sz
+  i: I32 = 0
+  while i < s.count
+    gx = fl_clamp_i32((s.px[i] * inv).to_i32, 0, cols - 1)
+    gy = fl_clamp_i32((s.py[i] * inv).to_i32, 0, rows - 1)
+    c = gy * cols + gx
+    s.nxt[i] = s.head[c]
+    s.head[c] = i
+    i += 1
+  end
+end
+
+@[nogc]
+def sim_step_range(s: Ptr[Sim], out: Ptr[GlowTriInstance], lo: I32, hi: I32, dt: F32, sim_t: F32, frame: U32) -> Void
+  inv = 1.0.to_f32 / s.cell_sz
+  cols = s.cols; rows = s.rows
+  cx_mid = s.w * 0.5.to_f32; cy_mid = s.h * 0.5.to_f32
+  hawk_r2 = 52900.0.to_f32
+  if s.m_left
+    hawk_r2 = 122500.0.to_f32
+  end
+  hawk_r = fl_sqrtf(hawk_r2)
+  i = lo
+  while i < hi
+    x = s.px[i]; y = s.py[i]; vx = s.vx[i]; vy = s.vy[i]
+    gx = fl_clamp_i32((x * inv).to_i32, 0, cols - 1)
+    gy = fl_clamp_i32((y * inv).to_i32, 0, rows - 1)
+    sep_x = 0.0.to_f32; sep_y = 0.0.to_f32
+    ali_x = 0.0.to_f32; ali_y = 0.0.to_f32
+    coh_x = 0.0.to_f32; coh_y = 0.0.to_f32
+    fcnt: F32 = 0.0.to_f32
+    checks: I32 = 0
+    off0 = ((frame + i.to_u32) % 9).to_i32
+    k: I32 = 0
+    while k < 9 and checks < 20
+      kk = (off0 + k) % 9
+      nx_c = gx + (kk % 3) - 1; ny_c = gy + (kk / 3) - 1
+      if nx_c >= 0 and nx_c < cols and ny_c >= 0 and ny_c < rows
+        j = s.head[ny_c * cols + nx_c]
+        while j >= 0 and checks < 20
+          if j != i
+            dx = x - s.px[j]; dy = y - s.py[j]
+            d2 = dx * dx + dy * dy
+            if d2 < 784.0.to_f32
+              if d2 < 144.0.to_f32
+                wsep = 1.0.to_f32 / (d2 + 1.0.to_f32)
+                sep_x += dx * wsep; sep_y += dy * wsep
+              end
+              ali_x += s.vx[j]; ali_y += s.vy[j]
+              coh_x += s.px[j]; coh_y += s.py[j]
+              fcnt += 1.0.to_f32
+            end
+            checks += 1
+          end
+          j = s.nxt[j]
+        end
+      end
+      k += 1
+    end
+    ax = sep_x * 2600.0.to_f32; ay = sep_y * 2600.0.to_f32
+    if fcnt > 0.0.to_f32
+      inv_c = 1.0.to_f32 / fcnt
+      ax += (ali_x * inv_c - vx) * 1.9.to_f32 + (coh_x * inv_c - x) * 1.35.to_f32
+      ay += (ali_y * inv_c - vy) * 1.9.to_f32 + (coh_y * inv_c - y) * 1.35.to_f32
+    end
+    # Gentle orbital swirl & soft boundary curve
+    tx = cx_mid - x; ty = cy_mid - y
+    ax += (0.0.to_f32 - ty) * 0.28.to_f32 + tx * 0.08.to_f32
+    ay += tx * 0.28.to_f32 + ty * 0.08.to_f32
+    if x < 90.0.to_f32 ax += (90.0.to_f32 - x) * 14.0.to_f32 elsif x > s.w - 90.0.to_f32 ax -= (x - (s.w - 90.0.to_f32)) * 14.0.to_f32 end
+    if y < 90.0.to_f32 ay += (90.0.to_f32 - y) * 14.0.to_f32 elsif y > s.h - 90.0.to_f32 ay -= (y - (s.h - 90.0.to_f32)) * 14.0.to_f32 end
+    fear = 0.0.to_f32
+    if s.m_inside
+      hx = x - s.mx; hy = y - s.my
+      hd2 = hx * hx + hy * hy
+      if hd2 < hawk_r2 and hd2 > 0.5.to_f32
+        hd = fl_sqrtf(hd2)
+        f = 1.0.to_f32 - hd / hawk_r
+        if s.m_right
+          ax -= (hx / hd) * f * 1800.0.to_f32; ay -= (hy / hd) * f * 1800.0.to_f32
+        else
+          pwr = 4200.0.to_f32
+          if s.m_left pwr = 6800.0.to_f32 end
+          ax += (hx / hd) * f * pwr; ay += (hy / hd) * f * pwr
+          fear = fl_clamp_f32(f * 1.4.to_f32, 0.0.to_f32, 1.0.to_f32)
+        end
+      end
+    end
+    vx += ax * dt; vy += ay * dt
+    spd = fl_sqrtf(vx * vx + vy * vy + 0.001.to_f32)
+    max_s = 390.0.to_f32 + fear * 320.0.to_f32
+    nspd = fl_clamp_f32(spd, 115.0.to_f32, max_s)
+    ux = vx / spd; uy = vy / spd
+    vx = ux * nspd; vy = uy * nspd
+    x = fl_clamp_f32(x + vx * dt, 2.0.to_f32, s.w - 2.0.to_f32)
+    y = fl_clamp_f32(y + vy * dt, 2.0.to_f32, s.h - 2.0.to_f32)
+    s.nx[i] = x; s.ny[i] = y; s.nvx[i] = vx; s.nvy[i] = vy
+    ph = sim_t * 1.25.to_f32 + ux * 1.35.to_f32 + uy * 0.95.to_f32 + x * 0.0024.to_f32 + y * 0.0030.to_f32 + (i % 32).to_f32 * 0.025.to_f32
+    dens = fl_clamp_f32(fcnt * 0.06.to_f32, 0.0.to_f32, 0.45.to_f32)
+    base_r = fl_clamp_f32(0.46.to_f32 + 0.46.to_f32 * fl_cosf(ph) + dens * 0.14.to_f32, 0.02.to_f32, 0.96.to_f32)
+    base_g = fl_clamp_f32(0.46.to_f32 + 0.46.to_f32 * fl_cosf(ph + 2.0944.to_f32) + dens * 0.14.to_f32, 0.02.to_f32, 0.96.to_f32)
+    base_b = fl_clamp_f32(0.46.to_f32 + 0.46.to_f32 * fl_cosf(ph + 4.1888.to_f32) + dens * 0.14.to_f32, 0.02.to_f32, 0.96.to_f32)
+    r = base_r * (1.0.to_f32 - fear) + 1.15.to_f32 * fear
+    g = base_g * (1.0.to_f32 - fear) + 0.92.to_f32 * fear
+    b = base_b * (1.0.to_f32 - fear) + 0.35.to_f32 * fear
+    out[i] = GlowTriInstance { px: x, py: y, dx: ux, dy: uy, size: 3.9.to_f32 + fear * 2.4.to_f32, r: r, g: g, b: b }
+    i += 1
+  end
+end
+
+@[nogc]
+def worker_entry(raw: Ptr[Void]?) -> Ptr[Void]?
+  if raw == nil return nil end
+  wa = bitcast[Ptr[WorkerArg]](raw)
+  p_opt = wa.pool
+  if p_opt == nil return nil end
+  p: Ptr[Pool] = p_opt
+  seen: I32 = 0
+  while true
+    while (&p.gen).atomic_load(1) == seen
+      _ = fl_yield()
+    end
+    seen = (&p.gen).atomic_load(1)
+    if (&p.quit).atomic_load(1) != 0 return nil end
+    sim_o = p.sim; out_o = p.out
+    if sim_o != nil and out_o != nil
+      sm: Ptr[Sim] = sim_o
+      per = sm.count / p.n_workers
+      lo = wa.id * per
+      hi = (wa.id + 1) * per
+      if wa.id + 1 == p.n_workers hi = sm.count end
+      sim_step_range(sm, out_o, lo, hi, p.dt, p.sim_t, p.frame)
+    end
+    _ = (&p.done).atomic_add(1, 3)
+  end
+  nil
+end
+
+def main() -> I32
+  argv = proc.args()
+  count: I32 = 100000; req_w: I32 = 1600; req_h: I32 = 900
+  fs = false; vsync = false; max_sec = 0.0
+  ai: Usize = 1
+  while ai < argv.len
+    a = argv[ai]
+    if a == "--fullscreen" fs = true
+    elsif a == "--vsync" vsync = true
+    elsif a == "--count" and ai + 1 < argv.len ai += 1; count = fl_atoi(argv[ai].cstr)
+    elsif a == "--width" and ai + 1 < argv.len ai += 1; req_w = fl_atoi(argv[ai].cstr)
+    elsif a == "--height" and ai + 1 < argv.len ai += 1; req_h = fl_atoi(argv[ai].cstr)
+    elsif a == "--seconds" and ai + 1 < argv.len ai += 1; max_sec = fl_atoi(argv[ai].cstr).to_f64
+    end
+    ai += 1
+  end
+  win = window_empty()
+  if !window_open_mode(&win, "hlflock - 100k Neon Murmuration", req_w, req_h, DisplayBackend.auto, fs)
+    proc.eputs("hlflock: failed to open window")
+    return 1
+  end
+  defer window_close(&win)
+  surf = window_surface_handle(&win)
+  sb = VkSurfaceBackend.none
+  if surf.backend == DisplayBackend.x11 sb = VkSurfaceBackend.x11
+  elsif surf.backend == DisplayBackend.win32 sb = VkSurfaceBackend.win32 end
+  sw = vk_win_empty()
+  if !vk_win_init(&sw, sb, surf.display_ptr, surf.surface_ptr, surf.surface_id, surf.width, surf.height, vsync)
+    proc.eputs("hlflock: failed to init Vulkan swapchain")
+    return 1
+  end
+  defer vk_win_destroy(&sw)
+  pipe: U64 = 0
+  sbuf = VkStreamBuffer.zero()
+  if !vk_win_create_glow_tri_pipeline(&sw, &pipe) or \
+     !vk_win_create_stream_buffer(&sw, count.to_u64 * sizeof[GlowTriInstance]().to_u64, &sbuf)
+    proc.eputs("hlflock: failed to create Vulkan resources")
+    return 1
+  end
+  defer vk_win_destroy_stream_buffer(&sw, &sbuf)
+  defer vk_win_destroy_pipeline(&sw, pipe)
+
+  sim = Sim.zero()
+  if !sim_init(&sim, count, sw.width.to_f32, sw.height.to_f32) return 1 end
+  pool = Pool.zero()
+  nw = fl_clamp_i32(cpu.logical_count().to_i32, 1, 16)
+  pool.n_workers = nw; pool.sim = &sim
+  wi: I32 = 1
+  while wi < nw
+    pool.args[wi] = WorkerArg { pool: &pool, id: wi }
+    _ = th.hl_thread_spawn(&worker_entry, bitcast[Ptr[Void]?](&pool.args[wi]), &pool.threads[wi])
+    wi += 1
+  end
+  t0 = tm.monotonic_ns(); t_last = t0; t_fps = t0
+  frames: U64 = 0; fps_frames: U64 = 0
+  while !window_is_closed(&win)
+    window_begin_frame_input(&win)
+    _ = window_pump_events(&win, 0)
+    inp = window_input(&win)
+    if inp.escape_pressed break end
+    if inp.f11_pressed window_set_fullscreen(&win, !window_is_fullscreen(&win)) end
+    sh = window_surface_handle(&win)
+    if (sw.needs_resize or sh.width != sw.width or sh.height != sw.height) and sh.width > 0 and sh.height > 0
+      _ = vk_win_resize(&sw, sh.width, sh.height)
+    end
+    now = tm.monotonic_ns()
+    dt = fl_clamp_f32(((now - t_last).to_f64 / 1000000000.0).to_f32, 0.0005.to_f32, 0.033.to_f32)
+    t_last = now
+    sim.w = sw.width.to_f32; sim.h = sw.height.to_f32
+    sim.mx = inp.mouse_x.to_f32; sim.my = inp.mouse_y.to_f32
+    sim.m_inside = inp.mouse_inside; sim.m_left = inp.mouse_down; sim.m_right = inp.right_down
+    if vk_win_begin_frame(&sw, 0.01.to_f32, 0.012.to_f32, 0.028.to_f32)
+      out_opt = vk_win_stream_ptr(&sw, &sbuf)
+      if out_opt != nil
+        out_ptr = bitcast[Ptr[GlowTriInstance]](out_opt)
+        sim_rebuild_grid(&sim)
+        sim_t = ((now - t0).to_f64 / 1000000000.0).to_f32
+        pool.out = out_ptr; pool.dt = dt; pool.sim_t = sim_t; pool.frame = frames.to_u32
+        (&pool.done).atomic_store(0, 2)
+        next_g = (&pool.gen).atomic_load(1) + 1
+        (&pool.gen).atomic_store(next_g, 2)
+        sim_step_range(&sim, out_ptr, 0, sim.count / nw, dt, sim_t, frames.to_u32)
+        while (&pool.done).atomic_load(1) < (nw - 1)
+          _ = fl_yield()
+        end
+        tp = sim.px; sim.px = sim.nx; sim.nx = tp; tp = sim.py; sim.py = sim.ny; sim.ny = tp
+        tp = sim.vx; sim.vx = sim.nvx; sim.nvx = tp; tp = sim.vy; sim.vy = sim.nvy; sim.nvy = tp
+        pc: StaticArray[F32, 4] = [sim.w, sim.h, 0.95.to_f32, 0.0.to_f32]
+        vk_win_draw_instanced(&sw, pipe, &sbuf, 3, count.to_u32, bitcast[Ptr[U8]](&pc[0]), 16)
+      end
+      _ = vk_win_end_frame(&sw)
+      frames += 1; fps_frames += 1
+    end
+    if now - t_fps >= 1000000000
+      fps = (fps_frames.to_f64 * 1000000000.0) / (now - t_fps).to_f64
+      puts("hlflock: #{count} tris | #{fps.to_i64} fps | #{sw.width}x#{sw.height}")
+      t_fps = now; fps_frames = 0
+    end
+    if max_sec > 0.0 and ((now - t0).to_f64 / 1000000000.0) >= max_sec break end
+  end
+  (&pool.quit).atomic_store(1, 2)
+  _ = (&pool.gen).atomic_add(1, 3)
+  ji: I32 = 1
+  while ji < nw
+    _ = th.hl_thread_join(pool.threads[ji])
+    ji += 1
+  end
+  tot_s = (tm.monotonic_ns() - t0).to_f64 / 1000000000.0
+  if tot_s > 0.0 puts("hlflock: avg #{(frames.to_f64 / tot_s).to_i64} fps (#{frames} frames in #{tot_s.to_i64}s)") end
+  0
+end

@@ -10,7 +10,9 @@ import "font"
 import "canvas"
 import "gpu"
 import "render3d"
+import "vk_shaders"
 import "vk"
+import "vk_swapchain"
 
 extern "C" def t_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
 extern "C" def t_free(ptr: Ptr[U8]?) -> Void = "free"
@@ -349,4 +351,48 @@ def test_3d_cpu_viewport_canvas_oob_clipping() -> Void
     i += 1
   end
   t.assert_eq(touched, 0.to_usize, "rejected canvases touch zero pixels")
+end
+
+def test_vk_scaling_glow_shaders_and_swapchain_guards() -> Void
+  t.assert_eq(sizeof[GlowTriInstance](), 32.to_usize, "GlowTriInstance is 32-byte C struct")
+
+  vw = vk_shader_glow_tri_vert_word_count()
+  fw = vk_shader_glow_tri_frag_word_count()
+  t.assert(vw > 100 and fw > 100, "glow shader word counts non-zero")
+  vb_raw = t_calloc(vw, 4)
+  fb_raw = t_calloc(fw, 4)
+  t.assert(vb_raw != nil and fb_raw != nil, "alloc spirv scratch")
+  defer t_free(vb_raw)
+  defer t_free(fb_raw)
+  vwords = bitcast[Ptr[U32]](vb_raw)
+  fwords = bitcast[Ptr[U32]](fb_raw)
+  vk_shader_glow_tri_vert(vwords)
+  vk_shader_glow_tri_frag(fwords)
+  t.assert_eq(vwords[0], 0x07230203.to_u32, "glow vert spirv magic")
+  t.assert_eq(fwords[0], 0x07230203.to_u32, "glow frag spirv magic")
+
+  # Swapchain init gracefully rejects null/zero display/surface inputs
+  sw = vk_win_empty()
+  t.assert(!vk_win_init(&sw, VkSurfaceBackend.x11, nil, nil, 0, 640, 480, false), "rejects null x11 handles")
+  t.assert(!vk_win_init(&sw, VkSurfaceBackend.none, nil, nil, 0, 640, 480, false), "rejects none backend")
+  vk_win_destroy(&sw)
+
+  # Dynamic vertex buffer scaling + additive shader pipeline on real GPU when Vulkan ICD is available
+  vkc = vk3d_empty()
+  if vk3d_init(&vkc, 128, 128)
+    defer vk3d_destroy(&vkc)
+    t.assert_eq(vkc.vb_cap_verts, 32768.to_u32, "initial vb capacity matches default")
+    t.assert(vk3d_ensure_vertex_capacity(&vkc, 120000), "grow vertex buffer past 100k vertices")
+    t.assert(vkc.vb_cap_verts >= 120000, "vb_cap_verts grew >= 120000")
+
+    add_pipe: U64 = 0
+    t.assert(
+      vk3d_create_shader_pipeline_ex(
+        &vkc, vwords, vw, fwords, fw, 3, 0, true, false, VkBlendMode.additive, &add_pipe
+      ),
+      "create additive SPIR-V graphics pipeline"
+    )
+    t.assert(add_pipe != 0.to_u64, "additive pipeline handle non-zero")
+    vk3d_destroy_shader_pipeline(&vkc, add_pipe)
+  end
 end

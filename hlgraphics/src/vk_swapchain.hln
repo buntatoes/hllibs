@@ -1,0 +1,1454 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Cross-platform @[nogc] Vulkan swapchain WSI presenter and instanced
+# GPU renderer for hlgraphics (X11/XWayland, Wayland, and Win32 surfaces).
+
+import "vk"
+import "vk_shaders"
+
+const vks_max_frames: Usize = 2
+const vks_max_images: Usize = 8
+
+const vks_stype_xlib_surface: U32 = 1000004000
+const vks_stype_wayland_surface: U32 = 1000006000
+const vks_stype_win32_surface: U32 = 1000009000
+const vks_stype_swapchain: U32 = 1000001000
+const vks_stype_present_info: U32 = 1000001001
+const vks_layout_present_src: U32 = 1000001002
+const vks_res_suboptimal: I32 = 1000001003
+const vks_err_out_of_date: I32 = -1000001004
+
+const vks_present_immediate: U32 = 0
+const vks_present_mailbox: U32 = 1
+const vks_present_fifo: U32 = 2
+
+const vks_fmt_b8g8r8a8_unorm: U32 = 44
+const vks_fmt_r32g32_sfloat: U32 = 103
+const vks_fmt_r32g32b32_sfloat: U32 = 106
+const vks_fmt_r32g32b32a32_sfloat: U32 = 109
+
+@[repr(U32)]
+enum VkSurfaceBackend
+  none = 0
+  x11 = 1
+  win32 = 2
+  wayland = 3
+end
+
+@[repr(C)]
+struct GlowTriInstance
+  px: F32
+  py: F32
+  dx: F32
+  dy: F32
+  size: F32
+  r: F32
+  g: F32
+  b: F32
+end
+
+struct VkStreamBuffer
+  buf: U64
+  mem: U64
+  mapped: Ptr[U8]?
+  slot_bytes: U64
+end
+
+struct VkSwapchainRenderer
+  ready: Bool
+  needs_resize: Bool
+  vsync: Bool
+  backend: VkSurfaceBackend
+  dl_handle: Ptr[U8]?
+  instance: Ptr[U8]?
+  surface: U64
+  phys_dev: Ptr[U8]?
+  device: Ptr[U8]?
+  graphics_q: Ptr[U8]?
+  present_q: Ptr[U8]?
+  gfx_qf: U32
+  pres_qf: U32
+
+  swapchain: U64
+  swap_format: U32
+  swap_colorspace: U32
+  width: I32
+  height: I32
+  img_count: U32
+  cur_frame: U32
+  cur_img_idx: U32
+  frame_active: Bool
+
+  render_pass: U64
+  pipe_layout: U64
+  cmd_pool: U64
+
+  swap_imgs: StaticArray[U64, 8]
+  swap_views: StaticArray[U64, 8]
+  swap_fbs: StaticArray[U64, 8]
+  render_done_sems: StaticArray[U64, 8]
+
+  cmd_bufs: StaticArray[Ptr[U8]?, 2]
+  img_avail_sems: StaticArray[U64, 2]
+  in_flight_fences: StaticArray[U64, 2]
+
+  mem_props: StaticArray[U8, 520]
+
+  fn_destroy_instance: Ptr[U8]?
+  fn_destroy_surface: Ptr[U8]?
+  fn_get_phys_surf_support: Ptr[U8]?
+  fn_get_phys_surf_caps: Ptr[U8]?
+  fn_get_phys_surf_fmts: Ptr[U8]?
+  fn_get_phys_surf_modes: Ptr[U8]?
+
+  fn_destroy_device: Ptr[U8]?
+  fn_device_wait_idle: Ptr[U8]?
+  fn_create_swapchain: Ptr[U8]?
+  fn_destroy_swapchain: Ptr[U8]?
+  fn_get_swapchain_imgs: Ptr[U8]?
+  fn_acquire_next_img: Ptr[U8]?
+  fn_queue_present: Ptr[U8]?
+
+  fn_create_image_view: Ptr[U8]?
+  fn_destroy_image_view: Ptr[U8]?
+  fn_create_buffer: Ptr[U8]?
+  fn_destroy_buffer: Ptr[U8]?
+  fn_get_buf_mem_req: Ptr[U8]?
+  fn_bind_buf_mem: Ptr[U8]?
+  fn_alloc_mem: Ptr[U8]?
+  fn_free_mem: Ptr[U8]?
+  fn_map_mem: Ptr[U8]?
+  fn_unmap_mem: Ptr[U8]?
+  fn_create_render_pass: Ptr[U8]?
+  fn_destroy_render_pass: Ptr[U8]?
+  fn_create_framebuffer: Ptr[U8]?
+  fn_destroy_framebuffer: Ptr[U8]?
+  fn_create_shader_module: Ptr[U8]?
+  fn_destroy_shader_module: Ptr[U8]?
+  fn_create_pipeline_layout: Ptr[U8]?
+  fn_destroy_pipeline_layout: Ptr[U8]?
+  fn_create_graphics_pipelines: Ptr[U8]?
+  fn_destroy_pipeline: Ptr[U8]?
+  fn_create_cmd_pool: Ptr[U8]?
+  fn_destroy_cmd_pool: Ptr[U8]?
+  fn_alloc_cmd_bufs: Ptr[U8]?
+  fn_reset_cmd_buf: Ptr[U8]?
+  fn_begin_cmd_buf: Ptr[U8]?
+  fn_end_cmd_buf: Ptr[U8]?
+  fn_cmd_begin_rp: Ptr[U8]?
+  fn_cmd_end_rp: Ptr[U8]?
+  fn_cmd_bind_pipe: Ptr[U8]?
+  fn_cmd_set_vp: Ptr[U8]?
+  fn_cmd_set_sc: Ptr[U8]?
+  fn_cmd_push_const: Ptr[U8]?
+  fn_cmd_bind_vb: Ptr[U8]?
+  fn_cmd_draw: Ptr[U8]?
+  fn_create_semaphore: Ptr[U8]?
+  fn_destroy_semaphore: Ptr[U8]?
+  fn_create_fence: Ptr[U8]?
+  fn_destroy_fence: Ptr[U8]?
+  fn_reset_fences: Ptr[U8]?
+  fn_wait_fences: Ptr[U8]?
+  fn_queue_submit: Ptr[U8]?
+end
+
+@[nogc]
+def vk_win_empty() -> VkSwapchainRenderer
+  VkSwapchainRenderer.zero()
+end
+
+@[nogc]
+def vks_surface_ext_name(backend: VkSurfaceBackend) -> Ptr[U8]?
+  if backend == VkSurfaceBackend.x11
+    return "VK_KHR_xlib_surface"
+  elsif backend == VkSurfaceBackend.win32
+    return "VK_KHR_win32_surface"
+  elsif backend == VkSurfaceBackend.wayland
+    return "VK_KHR_wayland_surface"
+  end
+  nil
+end
+
+@[nogc]
+def vks_surface_fn_name(backend: VkSurfaceBackend) -> Ptr[U8]?
+  if backend == VkSurfaceBackend.x11
+    return "vkCreateXlibSurfaceKHR"
+  elsif backend == VkSurfaceBackend.win32
+    return "vkCreateWin32SurfaceKHR"
+  elsif backend == VkSurfaceBackend.wayland
+    return "vkCreateWaylandSurfaceKHR"
+  end
+  nil
+end
+
+@[nogc]
+def vks_surface_stype(backend: VkSurfaceBackend) -> U32
+  if backend == VkSurfaceBackend.x11
+    return vks_stype_xlib_surface
+  elsif backend == VkSurfaceBackend.win32
+    return vks_stype_win32_surface
+  elsif backend == VkSurfaceBackend.wayland
+    return vks_stype_wayland_surface
+  end
+  0
+end
+
+@[nogc]
+def vks_destroy_swapchain_targets(ctx: Ptr[VkSwapchainRenderer]) -> Void
+  dev_opt = ctx.device
+  if dev_opt == nil
+    return
+  end
+  dev: Ptr[U8] = dev_opt
+  if ctx.fn_device_wait_idle != nil
+    wi = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](ctx.fn_device_wait_idle)
+    _ = wi(dev)
+  end
+  i: Usize = 0
+  while i < vks_max_images
+    if ctx.swap_fbs[i] != 0 and ctx.fn_destroy_framebuffer != nil
+      dfb = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_destroy_framebuffer)
+      dfb(dev, ctx.swap_fbs[i], nil)
+      ctx.swap_fbs[i] = 0
+    end
+    if ctx.swap_views[i] != 0 and ctx.fn_destroy_image_view != nil
+      dv = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_destroy_image_view)
+      dv(dev, ctx.swap_views[i], nil)
+      ctx.swap_views[i] = 0
+    end
+    if ctx.render_done_sems[i] != 0 and ctx.fn_destroy_semaphore != nil
+      ds = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_destroy_semaphore)
+      ds(dev, ctx.render_done_sems[i], nil)
+      ctx.render_done_sems[i] = 0
+    end
+    ctx.swap_imgs[i] = 0
+    i += 1
+  end
+  if ctx.swapchain != 0 and ctx.fn_destroy_swapchain != nil
+    dsc = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_destroy_swapchain)
+    dsc(dev, ctx.swapchain, nil)
+    ctx.swapchain = 0
+  end
+  ctx.img_count = 0
+end
+
+@[nogc]
+def vks_create_swapchain_targets(ctx: Ptr[VkSwapchainRenderer], req_w: I32, req_h: I32) -> Bool
+  pdev_opt = ctx.phys_dev
+  dev_opt = ctx.device
+  gcaps_opt = ctx.fn_get_phys_surf_caps
+  gfmts_opt = ctx.fn_get_phys_surf_fmts
+  gmodes_opt = ctx.fn_get_phys_surf_modes
+  csc_opt = ctx.fn_create_swapchain
+  gsi_opt = ctx.fn_get_swapchain_imgs
+  civ_opt = ctx.fn_create_image_view
+  cfb_opt = ctx.fn_create_framebuffer
+  csem_opt = ctx.fn_create_semaphore
+  if pdev_opt == nil or dev_opt == nil or gcaps_opt == nil or gfmts_opt == nil or \
+     gmodes_opt == nil or csc_opt == nil or gsi_opt == nil or civ_opt == nil or \
+     cfb_opt == nil or csem_opt == nil or ctx.render_pass == 0 or ctx.surface == 0
+    return false
+  end
+  pdev: Ptr[U8] = pdev_opt
+  dev: Ptr[U8] = dev_opt
+
+  gcaps = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]) -> I32](gcaps_opt)
+  gfmts = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U32], Ptr[U8]?) -> I32](gfmts_opt)
+  gmodes = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U32], Ptr[U32]?) -> I32](gmodes_opt)
+  csc = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](csc_opt)
+  gsi = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U32], Ptr[U64]?) -> I32](gsi_opt)
+  civ = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](civ_opt)
+  cfb = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](cfb_opt)
+  csem = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](csem_opt)
+
+  caps = StaticArray[U8, 56].zero()
+  if gcaps(pdev, ctx.surface, &caps[0]) != 0
+    return false
+  end
+  min_cnt = vkr_get_u32(&caps[0], 0)
+  max_cnt = vkr_get_u32(&caps[0], 4)
+  cur_w = vkr_get_u32(&caps[0], 8)
+  cur_h = vkr_get_u32(&caps[0], 12)
+  min_w = vkr_get_u32(&caps[0], 16)
+  min_h = vkr_get_u32(&caps[0], 20)
+  max_w = vkr_get_u32(&caps[0], 24)
+  max_h = vkr_get_u32(&caps[0], 28)
+  pre_xform = vkr_get_u32(&caps[0], 40)
+
+  ext_w: U32 = cur_w
+  ext_h: U32 = cur_h
+  if ext_w == 0xFFFFFFFF.to_u32 or ext_h == 0xFFFFFFFF.to_u32
+    rw: U32 = 64
+    rh: U32 = 64
+    if req_w > 0
+      rw = req_w.to_u32
+    end
+    if req_h > 0
+      rh = req_h.to_u32
+    end
+    if rw < min_w
+      rw = min_w
+    elsif rw > max_w
+      rw = max_w
+    end
+    if rh < min_h
+      rh = min_h
+    elsif rh > max_h
+      rh = max_h
+    end
+    ext_w = rw
+    ext_h = rh
+  end
+  if ext_w == 0 or ext_h == 0
+    return false
+  end
+
+  desired_cnt = min_cnt + 1
+  if max_cnt > 0 and desired_cnt > max_cnt
+    desired_cnt = max_cnt
+  end
+  if desired_cnt > vks_max_images.to_u32
+    desired_cnt = vks_max_images.to_u32
+  end
+
+  fmt_cnt: U32 = 0
+  if gfmts(pdev, ctx.surface, &fmt_cnt, nil) != 0 or fmt_cnt == 0
+    return false
+  end
+  if fmt_cnt > 32
+    fmt_cnt = 32
+  end
+  fmts = StaticArray[U8, 256].zero()
+  if gfmts(pdev, ctx.surface, &fmt_cnt, &fmts[0]) != 0
+    return false
+  end
+  chosen_fmt = vkr_get_u32(&fmts[0], 0)
+  chosen_cs = vkr_get_u32(&fmts[0], 4)
+  fi: U32 = 0
+  while fi < fmt_cnt
+    f_id = vkr_get_u32(&fmts[0], fi.to_usize * 8)
+    cs_id = vkr_get_u32(&fmts[0], fi.to_usize * 8 + 4)
+    if f_id == vks_fmt_b8g8r8a8_unorm and cs_id == 0
+      chosen_fmt = f_id
+      chosen_cs = cs_id
+      break
+    end
+    fi += 1
+  end
+
+  pm_cnt: U32 = 0
+  chosen_pm: U32 = vks_present_fifo
+  if !ctx.vsync and gmodes(pdev, ctx.surface, &pm_cnt, nil) == 0 and pm_cnt > 0
+    if pm_cnt > 16
+      pm_cnt = 16
+    end
+    pms = StaticArray[U32, 16].zero()
+    if gmodes(pdev, ctx.surface, &pm_cnt, &pms[0]) == 0
+      has_imm = false
+      mi: U32 = 0
+      while mi < pm_cnt
+        if pms[mi.to_usize] == vks_present_mailbox
+          chosen_pm = vks_present_mailbox
+          break
+        elsif pms[mi.to_usize] == vks_present_immediate
+          has_imm = true
+        end
+        mi += 1
+      end
+      if chosen_pm != vks_present_mailbox and has_imm
+        chosen_pm = vks_present_immediate
+      end
+    end
+  end
+
+  old_sc = ctx.swapchain
+  scci = StaticArray[U8, 104].zero()
+  vkr_put_u32(&scci[0], 0, vks_stype_swapchain)
+  vkr_put_u64(&scci[0], 24, ctx.surface)
+  vkr_put_u32(&scci[0], 32, desired_cnt)
+  vkr_put_u32(&scci[0], 36, chosen_fmt)
+  vkr_put_u32(&scci[0], 40, chosen_cs)
+  vkr_put_u32(&scci[0], 44, ext_w)
+  vkr_put_u32(&scci[0], 48, ext_h)
+  vkr_put_u32(&scci[0], 52, 1)
+  vkr_put_u32(&scci[0], 56, 0x10) # COLOR_ATTACHMENT_BIT
+  qfs = StaticArray[U32, 2].zero()
+  if ctx.gfx_qf != ctx.pres_qf
+    qfs[0] = ctx.gfx_qf
+    qfs[1] = ctx.pres_qf
+    vkr_put_u32(&scci[0], 60, 1) # CONCURRENT
+    vkr_put_u32(&scci[0], 64, 2)
+    vkr_put_ptr(&scci[0], 72, bitcast[Ptr[U8]](&qfs[0]))
+  else
+    vkr_put_u32(&scci[0], 60, 0) # EXCLUSIVE
+  end
+  vkr_put_u32(&scci[0], 80, pre_xform)
+  vkr_put_u32(&scci[0], 84, 1) # OPAQUE
+  vkr_put_u32(&scci[0], 88, chosen_pm)
+  vkr_put_u32(&scci[0], 92, 1) # clipped = true
+  vkr_put_u64(&scci[0], 96, old_sc)
+
+  new_sc: U64 = 0
+  if csc(dev, &scci[0], nil, &new_sc) != 0 or new_sc == 0
+    return false
+  end
+
+  if old_sc != 0
+    vks_destroy_swapchain_targets(ctx)
+  end
+  ctx.swapchain = new_sc
+  ctx.swap_format = chosen_fmt
+  ctx.swap_colorspace = chosen_cs
+  ctx.width = ext_w.to_i32
+  ctx.height = ext_h.to_i32
+
+  sc_cnt: U32 = 0
+  if gsi(dev, new_sc, &sc_cnt, nil) != 0 or sc_cnt == 0
+    vks_destroy_swapchain_targets(ctx)
+    return false
+  end
+  if sc_cnt > vks_max_images.to_u32
+    sc_cnt = vks_max_images.to_u32
+  end
+  if gsi(dev, new_sc, &sc_cnt, &ctx.swap_imgs[0]) != 0
+    vks_destroy_swapchain_targets(ctx)
+    return false
+  end
+  ctx.img_count = sc_cnt
+
+  sci = StaticArray[U8, 24].zero()
+  vkr_put_u32(&sci[0], 0, 9) # VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO
+
+  ivci = StaticArray[U8, 80].zero()
+  vkr_put_u32(&ivci[0], 0, 15) # VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
+  vkr_put_u32(&ivci[0], 32, 1) # VK_IMAGE_VIEW_TYPE_2D
+  vkr_put_u32(&ivci[0], 36, chosen_fmt)
+  vkr_put_u32(&ivci[0], 56, 1) # COLOR_ASPECT
+  vkr_put_u32(&ivci[0], 64, 1) # levelCount
+  vkr_put_u32(&ivci[0], 72, 1) # layerCount
+
+  fbci = StaticArray[U8, 64].zero()
+  vkr_put_u32(&fbci[0], 0, 37) # VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO
+  vkr_put_u64(&fbci[0], 24, ctx.render_pass)
+  vkr_put_u32(&fbci[0], 32, 1)
+  vkr_put_u32(&fbci[0], 48, ext_w)
+  vkr_put_u32(&fbci[0], 52, ext_h)
+  vkr_put_u32(&fbci[0], 56, 1)
+
+  k: Usize = 0
+  while k < sc_cnt.to_usize
+    vkr_put_u64(&ivci[0], 24, ctx.swap_imgs[k])
+    if civ(dev, &ivci[0], nil, &ctx.swap_views[k]) != 0 or ctx.swap_views[k] == 0
+      vks_destroy_swapchain_targets(ctx)
+      return false
+    end
+    att = ctx.swap_views[k]
+    vkr_put_ptr(&fbci[0], 40, bitcast[Ptr[U8]](&att))
+    if cfb(dev, &fbci[0], nil, &ctx.swap_fbs[k]) != 0 or ctx.swap_fbs[k] == 0
+      vks_destroy_swapchain_targets(ctx)
+      return false
+    end
+    if csem(dev, &sci[0], nil, &ctx.render_done_sems[k]) != 0 or ctx.render_done_sems[k] == 0
+      vks_destroy_swapchain_targets(ctx)
+      return false
+    end
+    k += 1
+  end
+
+  ctx.needs_resize = false
+  true
+end
+
+@[nogc]
+def vk_win_init(
+  ctx: Ptr[VkSwapchainRenderer],
+  backend: VkSurfaceBackend,
+  display_ptr: Ptr[U8]?,
+  surface_ptr: Ptr[U8]?,
+  surface_id: U64,
+  width: I32,
+  height: I32,
+  vsync: Bool
+) -> Bool
+  ctx.* = VkSwapchainRenderer.zero()
+  ctx.backend = backend
+  ctx.vsync = vsync
+
+  surf_ext_opt = vks_surface_ext_name(backend)
+  surf_fn_opt = vks_surface_fn_name(backend)
+  stype = vks_surface_stype(backend)
+  if surf_ext_opt == nil or surf_fn_opt == nil or stype == 0 or display_ptr == nil
+    return false
+  end
+  if backend == VkSurfaceBackend.x11 and surface_id == 0
+    return false
+  elsif backend != VkSurfaceBackend.x11 and surface_ptr == nil
+    return false
+  end
+
+  dl_opt = vkr_dlopen("libvulkan.so.1", 1)
+  if dl_opt == nil
+    dl_opt = vkr_dlopen("libvulkan.1.dylib", 1)
+  end
+  if dl_opt == nil
+    dl_opt = vkr_dlopen("vulkan-1.dll", 1)
+  end
+  if dl_opt == nil
+    return false
+  end
+  dl: Ptr[U8] = dl_opt
+  ctx.dl_handle = dl
+
+  gipa_opt = vkr_dlsym(dl, "vkGetInstanceProcAddr")
+  if gipa_opt == nil
+    vk_win_destroy(ctx)
+    return false
+  end
+  get_iproc = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U8]) -> Ptr[U8]?](gipa_opt)
+
+  ci_opt = get_iproc(nil, "vkCreateInstance")
+  if ci_opt == nil
+    vk_win_destroy(ctx)
+    return false
+  end
+  create_inst = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32](ci_opt)
+
+  app = StaticArray[U8, 48].zero()
+  vkr_put_u32(&app[0], 0, 0)
+  vkr_put_ptr(&app[0], 16, "hlgraphics")
+  vkr_put_u32(&app[0], 24, 1)
+  vkr_put_ptr(&app[0], 32, "hlgraphics")
+  vkr_put_u32(&app[0], 40, 1)
+  vkr_put_u32(&app[0], 44, (1 << 22))
+
+  inst_exts = StaticArray[Ptr[U8]?, 2].zero()
+  inst_exts[0] = "VK_KHR_surface"
+  inst_exts[1] = surf_ext_opt
+
+  ici = StaticArray[U8, 64].zero()
+  vkr_put_u32(&ici[0], 0, 1)
+  vkr_put_ptr(&ici[0], 24, &app[0])
+  vkr_put_u32(&ici[0], 48, 2)
+  vkr_put_ptr(&ici[0], 56, bitcast[Ptr[U8]](&inst_exts[0]))
+
+  inst_opt: Ptr[U8]? = nil
+  if create_inst(&ici[0], nil, &inst_opt) != 0 or inst_opt == nil
+    vk_win_destroy(ctx)
+    return false
+  end
+  inst: Ptr[U8] = inst_opt
+  ctx.instance = inst
+  ctx.fn_destroy_instance = get_iproc(inst, "vkDestroyInstance")
+  ctx.fn_destroy_surface = get_iproc(inst, "vkDestroySurfaceKHR")
+
+  csurf_opt = get_iproc(inst, surf_fn_opt)
+  ep_opt = get_iproc(inst, "vkEnumeratePhysicalDevices")
+  gp_opt = get_iproc(inst, "vkGetPhysicalDeviceProperties")
+  gq_opt = get_iproc(inst, "vkGetPhysicalDeviceQueueFamilyProperties")
+  gm_opt = get_iproc(inst, "vkGetPhysicalDeviceMemoryProperties")
+  cd_opt = get_iproc(inst, "vkCreateDevice")
+  gdpa_opt = get_iproc(inst, "vkGetDeviceProcAddr")
+  gsup_opt = get_iproc(inst, "vkGetPhysicalDeviceSurfaceSupportKHR")
+  ctx.fn_get_phys_surf_support = gsup_opt
+  ctx.fn_get_phys_surf_caps = get_iproc(inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
+  ctx.fn_get_phys_surf_fmts = get_iproc(inst, "vkGetPhysicalDeviceSurfaceFormatsKHR")
+  ctx.fn_get_phys_surf_modes = get_iproc(inst, "vkGetPhysicalDeviceSurfacePresentModesKHR")
+
+  if csurf_opt == nil or ep_opt == nil or gp_opt == nil or gq_opt == nil or \
+     gm_opt == nil or cd_opt == nil or gdpa_opt == nil or gsup_opt == nil
+    vk_win_destroy(ctx)
+    return false
+  end
+
+  csurf = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](csurf_opt)
+  sci = StaticArray[U8, 40].zero()
+  vkr_put_u32(&sci[0], 0, stype)
+  vkr_put_ptr(&sci[0], 24, display_ptr)
+  if backend == VkSurfaceBackend.x11
+    vkr_put_u64(&sci[0], 32, surface_id)
+  else
+    vkr_put_ptr(&sci[0], 32, surface_ptr)
+  end
+  if csurf(inst, &sci[0], nil, &ctx.surface) != 0 or ctx.surface == 0
+    vk_win_destroy(ctx)
+    return false
+  end
+
+  enum_phys = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U32], Ptr[Ptr[U8]?]?) -> I32](ep_opt)
+  get_props = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> Void](gp_opt)
+  get_qprops = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U32], Ptr[U8]?) -> Void](gq_opt)
+  get_mprops = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> Void](gm_opt)
+  get_sup = bitcast[@[nogc] Fn(Ptr[U8], U32, U64, Ptr[U32]) -> I32](gsup_opt)
+  create_dev = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[Ptr[U8]?]) -> I32](cd_opt)
+  get_dproc = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> Ptr[U8]?](gdpa_opt)
+
+  dcount: U32 = 0
+  if enum_phys(inst, &dcount, nil) != 0 or dcount == 0
+    vk_win_destroy(ctx)
+    return false
+  end
+  if dcount > 8
+    dcount = 8
+  end
+  devs = StaticArray[Ptr[U8]?, 8].zero()
+  if enum_phys(inst, &dcount, &devs[0]) != 0 or dcount == 0
+    vk_win_destroy(ctx)
+    return false
+  end
+
+  best_score: I32 = -1
+  best_dev: Ptr[U8]? = nil
+  best_gqf: U32 = 0
+  best_pqf: U32 = 0
+  props = StaticArray[U8, 840].zero()
+  qbuf = StaticArray[U8, 384].zero()
+  di: U32 = 0
+  while di < dcount
+    cand_opt = devs[di.to_usize]
+    if cand_opt != nil
+      cand: Ptr[U8] = cand_opt
+      qcnt: U32 = 0
+      get_qprops(cand, &qcnt, nil)
+      if qcnt > 16
+        qcnt = 16
+      end
+      if qcnt > 0
+        get_qprops(cand, &qcnt, &qbuf[0])
+        cand_gqf: I32 = -1
+        cand_pqf: I32 = -1
+        qi: U32 = 0
+        while qi < qcnt
+          qflags = vkr_get_u32(&qbuf[0], qi.to_usize * 24)
+          has_gfx = (qflags & 1) != 0
+          sup: U32 = 0
+          has_pres = get_sup(cand, qi, ctx.surface, &sup) == 0 and sup != 0
+          if has_gfx and has_pres
+            cand_gqf = qi.to_i32
+            cand_pqf = qi.to_i32
+            break
+          end
+          if has_gfx and cand_gqf < 0
+            cand_gqf = qi.to_i32
+          end
+          if has_pres and cand_pqf < 0
+            cand_pqf = qi.to_i32
+          end
+          qi += 1
+        end
+        if cand_gqf >= 0 and cand_pqf >= 0
+          get_props(cand, &props[0])
+          dtype = vkr_get_u32(&props[0], 16)
+          score: I32 = 1
+          if dtype == 2
+            score = 4
+          elsif dtype == 1
+            score = 3
+          elsif dtype == 3
+            score = 2
+          end
+          if cand_gqf == cand_pqf
+            score += 8
+          end
+          if score > best_score
+            best_score = score
+            best_dev = cand
+            best_gqf = cand_gqf.to_u32
+            best_pqf = cand_pqf.to_u32
+          end
+        end
+      end
+    end
+    di += 1
+  end
+
+  if best_dev == nil
+    vk_win_destroy(ctx)
+    return false
+  end
+  pdev: Ptr[U8] = best_dev
+  ctx.phys_dev = pdev
+  ctx.gfx_qf = best_gqf
+  ctx.pres_qf = best_pqf
+  get_mprops(pdev, &ctx.mem_props[0])
+
+  qprio: F32 = 1.0.to_f32
+  dqcis = StaticArray[U8, 80].zero()
+  vkr_put_u32(&dqcis[0], 0, 2)
+  vkr_put_u32(&dqcis[0], 20, best_gqf)
+  vkr_put_u32(&dqcis[0], 24, 1)
+  vkr_put_ptr(&dqcis[0], 32, bitcast[Ptr[U8]](&qprio))
+  qinfo_cnt: U32 = 1
+  if best_pqf != best_gqf
+    vkr_put_u32(&dqcis[0], 40, 2)
+    vkr_put_u32(&dqcis[0], 60, best_pqf)
+    vkr_put_u32(&dqcis[0], 64, 1)
+    vkr_put_ptr(&dqcis[0], 72, bitcast[Ptr[U8]](&qprio))
+    qinfo_cnt = 2
+  end
+
+  dev_exts = StaticArray[Ptr[U8]?, 1].zero()
+  dev_exts[0] = "VK_KHR_swapchain"
+
+  dci = StaticArray[U8, 72].zero()
+  vkr_put_u32(&dci[0], 0, 3)
+  vkr_put_u32(&dci[0], 20, qinfo_cnt)
+  vkr_put_ptr(&dci[0], 24, &dqcis[0])
+  vkr_put_u32(&dci[0], 48, 1)
+  vkr_put_ptr(&dci[0], 56, bitcast[Ptr[U8]](&dev_exts[0]))
+
+  dev_opt: Ptr[U8]? = nil
+  if create_dev(pdev, &dci[0], nil, &dev_opt) != 0 or dev_opt == nil
+    vk_win_destroy(ctx)
+    return false
+  end
+  dev: Ptr[U8] = dev_opt
+  ctx.device = dev
+
+  ctx.fn_destroy_device = get_dproc(dev, "vkDestroyDevice")
+  ctx.fn_device_wait_idle = get_dproc(dev, "vkDeviceWaitIdle")
+  get_q_opt = get_dproc(dev, "vkGetDeviceQueue")
+  ctx.fn_create_swapchain = get_dproc(dev, "vkCreateSwapchainKHR")
+  ctx.fn_destroy_swapchain = get_dproc(dev, "vkDestroySwapchainKHR")
+  ctx.fn_get_swapchain_imgs = get_dproc(dev, "vkGetSwapchainImagesKHR")
+  ctx.fn_acquire_next_img = get_dproc(dev, "vkAcquireNextImageKHR")
+  ctx.fn_queue_present = get_dproc(dev, "vkQueuePresentKHR")
+
+  ctx.fn_create_image_view = get_dproc(dev, "vkCreateImageView")
+  ctx.fn_destroy_image_view = get_dproc(dev, "vkDestroyImageView")
+  ctx.fn_create_buffer = get_dproc(dev, "vkCreateBuffer")
+  ctx.fn_destroy_buffer = get_dproc(dev, "vkDestroyBuffer")
+  ctx.fn_get_buf_mem_req = get_dproc(dev, "vkGetBufferMemoryRequirements")
+  ctx.fn_bind_buf_mem = get_dproc(dev, "vkBindBufferMemory")
+  ctx.fn_alloc_mem = get_dproc(dev, "vkAllocateMemory")
+  ctx.fn_free_mem = get_dproc(dev, "vkFreeMemory")
+  ctx.fn_map_mem = get_dproc(dev, "vkMapMemory")
+  ctx.fn_unmap_mem = get_dproc(dev, "vkUnmapMemory")
+  ctx.fn_create_render_pass = get_dproc(dev, "vkCreateRenderPass")
+  ctx.fn_destroy_render_pass = get_dproc(dev, "vkDestroyRenderPass")
+  ctx.fn_create_framebuffer = get_dproc(dev, "vkCreateFramebuffer")
+  ctx.fn_destroy_framebuffer = get_dproc(dev, "vkDestroyFramebuffer")
+  ctx.fn_create_shader_module = get_dproc(dev, "vkCreateShaderModule")
+  ctx.fn_destroy_shader_module = get_dproc(dev, "vkDestroyShaderModule")
+  ctx.fn_create_pipeline_layout = get_dproc(dev, "vkCreatePipelineLayout")
+  ctx.fn_destroy_pipeline_layout = get_dproc(dev, "vkDestroyPipelineLayout")
+  ctx.fn_create_graphics_pipelines = get_dproc(dev, "vkCreateGraphicsPipelines")
+  ctx.fn_destroy_pipeline = get_dproc(dev, "vkDestroyPipeline")
+  ctx.fn_create_cmd_pool = get_dproc(dev, "vkCreateCommandPool")
+  ctx.fn_destroy_cmd_pool = get_dproc(dev, "vkDestroyCommandPool")
+  ctx.fn_alloc_cmd_bufs = get_dproc(dev, "vkAllocateCommandBuffers")
+  ctx.fn_reset_cmd_buf = get_dproc(dev, "vkResetCommandBuffer")
+  ctx.fn_begin_cmd_buf = get_dproc(dev, "vkBeginCommandBuffer")
+  ctx.fn_end_cmd_buf = get_dproc(dev, "vkEndCommandBuffer")
+  ctx.fn_cmd_begin_rp = get_dproc(dev, "vkCmdBeginRenderPass")
+  ctx.fn_cmd_end_rp = get_dproc(dev, "vkCmdEndRenderPass")
+  ctx.fn_cmd_bind_pipe = get_dproc(dev, "vkCmdBindPipeline")
+  ctx.fn_cmd_set_vp = get_dproc(dev, "vkCmdSetViewport")
+  ctx.fn_cmd_set_sc = get_dproc(dev, "vkCmdSetScissor")
+  ctx.fn_cmd_push_const = get_dproc(dev, "vkCmdPushConstants")
+  ctx.fn_cmd_bind_vb = get_dproc(dev, "vkCmdBindVertexBuffers")
+  ctx.fn_cmd_draw = get_dproc(dev, "vkCmdDraw")
+  ctx.fn_create_semaphore = get_dproc(dev, "vkCreateSemaphore")
+  ctx.fn_destroy_semaphore = get_dproc(dev, "vkDestroySemaphore")
+  ctx.fn_create_fence = get_dproc(dev, "vkCreateFence")
+  ctx.fn_destroy_fence = get_dproc(dev, "vkDestroyFence")
+  ctx.fn_reset_fences = get_dproc(dev, "vkResetFences")
+  ctx.fn_wait_fences = get_dproc(dev, "vkWaitForFences")
+  ctx.fn_queue_submit = get_dproc(dev, "vkQueueSubmit")
+
+  if get_q_opt == nil or ctx.fn_create_swapchain == nil or ctx.fn_create_render_pass == nil or \
+     ctx.fn_create_shader_module == nil or ctx.fn_create_pipeline_layout == nil or \
+     ctx.fn_create_graphics_pipelines == nil or ctx.fn_create_cmd_pool == nil or \
+     ctx.fn_alloc_cmd_bufs == nil or ctx.fn_create_semaphore == nil or ctx.fn_create_fence == nil
+    vk_win_destroy(ctx)
+    return false
+  end
+
+  get_q = bitcast[@[nogc] Fn(Ptr[U8], U32, U32, Ptr[Ptr[U8]?]) -> Void](get_q_opt)
+  get_q(dev, best_gqf, 0, &ctx.graphics_q)
+  get_q(dev, best_pqf, 0, &ctx.present_q)
+  if ctx.graphics_q == nil or ctx.present_q == nil
+    vk_win_destroy(ctx)
+    return false
+  end
+
+  # Probe surface format first so RenderPass format matches swapchain format
+  fmt_cnt: U32 = 0
+  rp_fmt: U32 = vks_fmt_b8g8r8a8_unorm
+  gfmts = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U32], Ptr[U8]?) -> I32](ctx.fn_get_phys_surf_fmts)
+  if gfmts(pdev, ctx.surface, &fmt_cnt, nil) == 0 and fmt_cnt > 0
+    if fmt_cnt > 32
+      fmt_cnt = 32
+    end
+    fmts = StaticArray[U8, 256].zero()
+    if gfmts(pdev, ctx.surface, &fmt_cnt, &fmts[0]) == 0
+      rp_fmt = vkr_get_u32(&fmts[0], 0)
+      fi: U32 = 0
+      while fi < fmt_cnt
+        if vkr_get_u32(&fmts[0], fi.to_usize * 8) == vks_fmt_b8g8r8a8_unorm and \
+           vkr_get_u32(&fmts[0], fi.to_usize * 8 + 4) == 0
+          rp_fmt = vks_fmt_b8g8r8a8_unorm
+          break
+        end
+        fi += 1
+      end
+    end
+  end
+
+  att = StaticArray[U8, 36].zero()
+  vkr_put_u32(&att[0], 4, rp_fmt)
+  vkr_put_u32(&att[0], 8, 1)
+  vkr_put_u32(&att[0], 12, 1) # LOAD_OP_CLEAR
+  vkr_put_u32(&att[0], 16, 0) # STORE_OP_STORE
+  vkr_put_u32(&att[0], 20, 2)
+  vkr_put_u32(&att[0], 24, 1)
+  vkr_put_u32(&att[0], 28, 0) # UNDEFINED
+  vkr_put_u32(&att[0], 32, vks_layout_present_src)
+
+  col_ref = StaticArray[U8, 8].zero()
+  vkr_put_u32(&col_ref[0], 0, 0)
+  vkr_put_u32(&col_ref[0], 4, 2) # COLOR_ATTACHMENT_OPTIMAL
+
+  subp = StaticArray[U8, 72].zero()
+  vkr_put_u32(&subp[0], 4, 0) # GRAPHICS
+  vkr_put_u32(&subp[0], 24, 1)
+  vkr_put_ptr(&subp[0], 32, &col_ref[0])
+
+  dep = StaticArray[U8, 28].zero()
+  vkr_put_u32(&dep[0], 0, 0xFFFFFFFF.to_u32) # VK_SUBPASS_EXTERNAL
+  vkr_put_u32(&dep[0], 4, 0)
+  vkr_put_u32(&dep[0], 8, 0x400)  # COLOR_ATTACHMENT_OUTPUT_BIT
+  vkr_put_u32(&dep[0], 12, 0x400) # COLOR_ATTACHMENT_OUTPUT_BIT
+  vkr_put_u32(&dep[0], 16, 0)
+  vkr_put_u32(&dep[0], 20, 0x100) # COLOR_ATTACHMENT_WRITE_BIT
+
+  rpci = StaticArray[U8, 64].zero()
+  vkr_put_u32(&rpci[0], 0, 38)
+  vkr_put_u32(&rpci[0], 20, 1)
+  vkr_put_ptr(&rpci[0], 24, &att[0])
+  vkr_put_u32(&rpci[0], 32, 1)
+  vkr_put_ptr(&rpci[0], 40, &subp[0])
+  vkr_put_u32(&rpci[0], 48, 1)
+  vkr_put_ptr(&rpci[0], 56, &dep[0])
+
+  crp = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](ctx.fn_create_render_pass)
+  if crp(dev, &rpci[0], nil, &ctx.render_pass) != 0
+    vk_win_destroy(ctx)
+    return false
+  end
+
+  # PipelineLayout with 128-byte PushConstants (VERTEX | FRAGMENT = 0x11)
+  pcr = StaticArray[U8, 12].zero()
+  vkr_put_u32(&pcr[0], 0, 0x11)
+  vkr_put_u32(&pcr[0], 4, 0)
+  vkr_put_u32(&pcr[0], 8, 128)
+
+  plci = StaticArray[U8, 48].zero()
+  vkr_put_u32(&plci[0], 0, 30)
+  vkr_put_u32(&plci[0], 32, 1)
+  vkr_put_ptr(&plci[0], 40, &pcr[0])
+
+  cpl = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](ctx.fn_create_pipeline_layout)
+  if cpl(dev, &plci[0], nil, &ctx.pipe_layout) != 0
+    vk_win_destroy(ctx)
+    return false
+  end
+
+  cpci = StaticArray[U8, 24].zero()
+  vkr_put_u32(&cpci[0], 0, 39)
+  vkr_put_u32(&cpci[0], 16, 2) # RESET_COMMAND_BUFFER_BIT
+  vkr_put_u32(&cpci[0], 20, best_gqf)
+  ccp = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](ctx.fn_create_cmd_pool)
+  if ccp(dev, &cpci[0], nil, &ctx.cmd_pool) != 0
+    vk_win_destroy(ctx)
+    return false
+  end
+
+  cbai = StaticArray[U8, 32].zero()
+  vkr_put_u32(&cbai[0], 0, 40)
+  vkr_put_u64(&cbai[0], 16, ctx.cmd_pool)
+  vkr_put_u32(&cbai[0], 24, 0)
+  vkr_put_u32(&cbai[0], 28, vks_max_frames.to_u32)
+  acb = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[Ptr[U8]?]) -> I32](ctx.fn_alloc_cmd_bufs)
+  if acb(dev, &cbai[0], &ctx.cmd_bufs[0]) != 0
+    vk_win_destroy(ctx)
+    return false
+  end
+
+  sci_s = StaticArray[U8, 24].zero()
+  vkr_put_u32(&sci_s[0], 0, 9)
+  fci = StaticArray[U8, 24].zero()
+  vkr_put_u32(&fci[0], 0, 8)
+  vkr_put_u32(&fci[0], 16, 1) # VK_FENCE_CREATE_SIGNALED_BIT
+
+  csem = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](ctx.fn_create_semaphore)
+  cf = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](ctx.fn_create_fence)
+  fi: Usize = 0
+  while fi < vks_max_frames
+    if ctx.cmd_bufs[fi] == nil or \
+       csem(dev, &sci_s[0], nil, &ctx.img_avail_sems[fi]) != 0 or \
+       cf(dev, &fci[0], nil, &ctx.in_flight_fences[fi]) != 0
+      vk_win_destroy(ctx)
+      return false
+    end
+    fi += 1
+  end
+
+  if !vks_create_swapchain_targets(ctx, width, height)
+    vk_win_destroy(ctx)
+    return false
+  end
+
+  ctx.ready = true
+  true
+end
+
+@[nogc]
+def vk_win_resize(ctx: Ptr[VkSwapchainRenderer], width: I32, height: I32) -> Bool
+  if !ctx.ready or width <= 0 or height <= 0
+    return false
+  end
+  vks_create_swapchain_targets(ctx, width, height)
+end
+
+@[nogc]
+def vk_win_create_pipeline(
+  ctx: Ptr[VkSwapchainRenderer],
+  vert_words: Ptr[U32],
+  vert_count: Usize,
+  frag_words: Ptr[U32],
+  frag_count: Usize,
+  stride: U32,
+  instanced: Bool,
+  attr_count: U32,
+  attr_formats: Ptr[U32]?,
+  attr_offsets: Ptr[U32]?,
+  topology: U32,
+  cull_mode: U32,
+  blend_mode: VkBlendMode,
+  out_pipe: Ptr[U64]
+) -> Bool
+  dev_opt = ctx.device
+  csm_opt = ctx.fn_create_shader_module
+  dsm_opt = ctx.fn_destroy_shader_module
+  cp_opt = ctx.fn_create_graphics_pipelines
+  if !ctx.ready or dev_opt == nil or csm_opt == nil or dsm_opt == nil or cp_opt == nil
+    return false
+  end
+  dev: Ptr[U8] = dev_opt
+  csm = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](csm_opt)
+  dsm = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](dsm_opt)
+  cp = bitcast[@[nogc] Fn(Ptr[U8], U64, U32, Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](cp_opt)
+
+  smci = StaticArray[U8, 40].zero()
+  vkr_put_u32(&smci[0], 0, 16)
+  vkr_put_u64(&smci[0], 24, (vert_count * 4).to_u64)
+  vkr_put_ptr(&smci[0], 32, bitcast[Ptr[U8]](vert_words))
+  vm: U64 = 0
+  if csm(dev, &smci[0], nil, &vm) != 0
+    return false
+  end
+  vkr_put_u64(&smci[0], 24, (frag_count * 4).to_u64)
+  vkr_put_ptr(&smci[0], 32, bitcast[Ptr[U8]](frag_words))
+  fm: U64 = 0
+  if csm(dev, &smci[0], nil, &fm) != 0
+    dsm(dev, vm, nil)
+    return false
+  end
+
+  stages = StaticArray[U8, 96].zero()
+  vkr_put_u32(&stages[0], 0, 18)
+  vkr_put_u32(&stages[0], 20, 1)
+  vkr_put_u64(&stages[0], 24, vm)
+  vkr_put_ptr(&stages[0], 32, "main")
+
+  vkr_put_u32(&stages[0], 48, 18)
+  vkr_put_u32(&stages[0], 68, 16)
+  vkr_put_u64(&stages[0], 72, fm)
+  vkr_put_ptr(&stages[0], 80, "main")
+
+  bind = StaticArray[U8, 12].zero()
+  vkr_put_u32(&bind[0], 0, 0)
+  vkr_put_u32(&bind[0], 4, stride)
+  if instanced
+    vkr_put_u32(&bind[0], 8, 1) # VK_VERTEX_INPUT_RATE_INSTANCE
+  end
+
+  attrs = StaticArray[U8, 128].zero()
+  acnt = attr_count
+  if acnt > 8
+    acnt = 8
+  end
+  if acnt > 0 and attr_formats != nil and attr_offsets != nil
+    fmts: Ptr[U32] = attr_formats
+    offs: Ptr[U32] = attr_offsets
+    ai: U32 = 0
+    while ai < acnt
+      base = ai.to_usize * 16
+      vkr_put_u32(&attrs[0], base, ai)
+      vkr_put_u32(&attrs[0], base + 4, 0)
+      vkr_put_u32(&attrs[0], base + 8, fmts[ai.to_usize])
+      vkr_put_u32(&attrs[0], base + 12, offs[ai.to_usize])
+      ai += 1
+    end
+  end
+
+  vin = StaticArray[U8, 48].zero()
+  vkr_put_u32(&vin[0], 0, 19)
+  if acnt > 0
+    vkr_put_u32(&vin[0], 20, 1)
+    vkr_put_ptr(&vin[0], 24, &bind[0])
+    vkr_put_u32(&vin[0], 32, acnt)
+    vkr_put_ptr(&vin[0], 40, &attrs[0])
+  end
+
+  ia = StaticArray[U8, 32].zero()
+  vkr_put_u32(&ia[0], 0, 20)
+  vkr_put_u32(&ia[0], 20, topology)
+
+  vp_state = StaticArray[U8, 48].zero()
+  vkr_put_u32(&vp_state[0], 0, 22)
+  vkr_put_u32(&vp_state[0], 20, 1)
+  vkr_put_u32(&vp_state[0], 32, 1)
+
+  rast = StaticArray[U8, 64].zero()
+  vkr_put_u32(&rast[0], 0, 23)
+  vkr_put_u32(&rast[0], 32, cull_mode)
+  vkr_put_f32(&rast[0], 56, 1.0.to_f32)
+
+  ms = StaticArray[U8, 48].zero()
+  vkr_put_u32(&ms[0], 0, 24)
+  vkr_put_u32(&ms[0], 20, 1)
+
+  ds = StaticArray[U8, 104].zero()
+  vkr_put_u32(&ds[0], 0, 25)
+
+  cba = StaticArray[U8, 32].zero()
+  vkr_fill_blend_attachment(&cba[0], blend_mode)
+
+  cb = StaticArray[U8, 56].zero()
+  vkr_put_u32(&cb[0], 0, 26)
+  vkr_put_u32(&cb[0], 28, 1)
+  vkr_put_ptr(&cb[0], 32, &cba[0])
+
+  dyn_states = StaticArray[U32, 2].zero()
+  dyn_states[0] = 0
+  dyn_states[1] = 1
+  dyn = StaticArray[U8, 32].zero()
+  vkr_put_u32(&dyn[0], 0, 27)
+  vkr_put_u32(&dyn[0], 20, 2)
+  vkr_put_ptr(&dyn[0], 24, bitcast[Ptr[U8]](&dyn_states[0]))
+
+  gpci = StaticArray[U8, 144].zero()
+  vkr_put_u32(&gpci[0], 0, 28)
+  vkr_put_u32(&gpci[0], 20, 2)
+  vkr_put_ptr(&gpci[0], 24, &stages[0])
+  vkr_put_ptr(&gpci[0], 32, &vin[0])
+  vkr_put_ptr(&gpci[0], 40, &ia[0])
+  vkr_put_ptr(&gpci[0], 56, &vp_state[0])
+  vkr_put_ptr(&gpci[0], 64, &rast[0])
+  vkr_put_ptr(&gpci[0], 72, &ms[0])
+  vkr_put_ptr(&gpci[0], 80, &ds[0])
+  vkr_put_ptr(&gpci[0], 88, &cb[0])
+  vkr_put_ptr(&gpci[0], 96, &dyn[0])
+  vkr_put_u64(&gpci[0], 104, ctx.pipe_layout)
+  vkr_put_u64(&gpci[0], 112, ctx.render_pass)
+
+  ok = cp(dev, 0, 1, &gpci[0], nil, out_pipe) == 0
+  dsm(dev, vm, nil)
+  dsm(dev, fm, nil)
+  ok
+end
+
+@[nogc]
+def vk_win_create_glow_tri_pipeline(ctx: Ptr[VkSwapchainRenderer], out_pipe: Ptr[U64]) -> Bool
+  vw = vk_shader_glow_tri_vert_word_count()
+  fw = vk_shader_glow_tri_frag_word_count()
+  vbuf_opt = vkr_calloc(vw, 4)
+  fbuf_opt = vkr_calloc(fw, 4)
+  if vbuf_opt == nil or fbuf_opt == nil
+    if vbuf_opt != nil
+      vkr_free(vbuf_opt)
+    end
+    if fbuf_opt != nil
+      vkr_free(fbuf_opt)
+    end
+    return false
+  end
+  vk_shader_glow_tri_vert(bitcast[Ptr[U32]](vbuf_opt))
+  vk_shader_glow_tri_frag(bitcast[Ptr[U32]](fbuf_opt))
+
+  fmts: StaticArray[U32, 2] = [vks_fmt_r32g32b32a32_sfloat, vks_fmt_r32g32b32a32_sfloat]
+  offs: StaticArray[U32, 2] = [0, 16]
+  ok = vk_win_create_pipeline(
+    ctx,
+    bitcast[Ptr[U32]](vbuf_opt), vw,
+    bitcast[Ptr[U32]](fbuf_opt), fw,
+    sizeof[GlowTriInstance]().to_u32, true,
+    2, &fmts[0], &offs[0],
+    3, 0, VkBlendMode.additive, out_pipe
+  )
+  vkr_free(vbuf_opt)
+  vkr_free(fbuf_opt)
+  ok
+end
+
+@[nogc]
+def vk_win_destroy_pipeline(ctx: Ptr[VkSwapchainRenderer], pipe: U64) -> Void
+  dev_opt = ctx.device
+  dp_opt = ctx.fn_destroy_pipeline
+  if dev_opt == nil or pipe == 0 or dp_opt == nil
+    return
+  end
+  dev: Ptr[U8] = dev_opt
+  if ctx.fn_device_wait_idle != nil
+    wi = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](ctx.fn_device_wait_idle)
+    _ = wi(dev)
+  end
+  dp = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](dp_opt)
+  dp(dev, pipe, nil)
+end
+
+@[nogc]
+def vk_win_create_stream_buffer(ctx: Ptr[VkSwapchainRenderer], slot_bytes: U64, out_buf: Ptr[VkStreamBuffer]) -> Bool
+  out_buf.* = VkStreamBuffer.zero()
+  dev_opt = ctx.device
+  cb_opt = ctx.fn_create_buffer
+  gr_opt = ctx.fn_get_buf_mem_req
+  am_opt = ctx.fn_alloc_mem
+  bm_opt = ctx.fn_bind_buf_mem
+  mm_opt = ctx.fn_map_mem
+  if !ctx.ready or slot_bytes == 0 or dev_opt == nil or cb_opt == nil or \
+     gr_opt == nil or am_opt == nil or bm_opt == nil or mm_opt == nil
+    return false
+  end
+  aligned = (slot_bytes + 255) & (0xFFFFFFFFFFFFFFFF.to_u64 - 255.to_u64)
+  total = aligned * vks_max_frames.to_u64
+  if !vkr_create_buffer_mapped_raw(
+       dev_opt, &ctx.mem_props[0], cb_opt, gr_opt, am_opt, bm_opt, mm_opt,
+       total, 0x80, false, &out_buf.buf, &out_buf.mem, &out_buf.mapped
+     )
+    return false
+  end
+  out_buf.slot_bytes = aligned
+  true
+end
+
+@[nogc]
+def vk_win_stream_ptr(ctx: Ptr[VkSwapchainRenderer], sbuf: Ptr[VkStreamBuffer]) -> Ptr[U8]?
+  m_opt = sbuf.mapped
+  if m_opt == nil
+    return nil
+  end
+  m: Ptr[U8] = m_opt
+  off = (ctx.cur_frame.to_usize) * (sbuf.slot_bytes.to_usize)
+  &m[off]
+end
+
+@[nogc]
+def vk_win_destroy_stream_buffer(ctx: Ptr[VkSwapchainRenderer], sbuf: Ptr[VkStreamBuffer]) -> Void
+  dev_opt = ctx.device
+  if dev_opt == nil
+    sbuf.* = VkStreamBuffer.zero()
+    return
+  end
+  dev: Ptr[U8] = dev_opt
+  if ctx.fn_device_wait_idle != nil
+    wi = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](ctx.fn_device_wait_idle)
+    _ = wi(dev)
+  end
+  if sbuf.mapped != nil and sbuf.mem != 0 and ctx.fn_unmap_mem != nil
+    um = bitcast[@[nogc] Fn(Ptr[U8], U64) -> Void](ctx.fn_unmap_mem)
+    um(dev, sbuf.mem)
+  end
+  if sbuf.buf != 0 and ctx.fn_destroy_buffer != nil
+    db = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_destroy_buffer)
+    db(dev, sbuf.buf, nil)
+  end
+  if sbuf.mem != 0 and ctx.fn_free_mem != nil
+    fm = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_free_mem)
+    fm(dev, sbuf.mem, nil)
+  end
+  sbuf.* = VkStreamBuffer.zero()
+end
+
+@[nogc]
+def vk_win_begin_frame(ctx: Ptr[VkSwapchainRenderer], bg_r: F32, bg_g: F32, bg_b: F32) -> Bool
+  dev_opt = ctx.device
+  wait_opt = ctx.fn_wait_fences
+  acq_opt = ctx.fn_acquire_next_img
+  reset_f_opt = ctx.fn_reset_fences
+  reset_cb_opt = ctx.fn_reset_cmd_buf
+  begin_cb_opt = ctx.fn_begin_cmd_buf
+  begin_rp_opt = ctx.fn_cmd_begin_rp
+  vp_opt = ctx.fn_cmd_set_vp
+  sc_opt = ctx.fn_cmd_set_sc
+  if !ctx.ready or ctx.swapchain == 0 or ctx.width <= 0 or ctx.height <= 0 or \
+     dev_opt == nil or wait_opt == nil or acq_opt == nil or reset_f_opt == nil or \
+     reset_cb_opt == nil or begin_cb_opt == nil or begin_rp_opt == nil or vp_opt == nil or sc_opt == nil
+    return false
+  end
+  dev: Ptr[U8] = dev_opt
+  cf = ctx.cur_frame.to_usize
+  cmd_opt = ctx.cmd_bufs[cf]
+  if cmd_opt == nil
+    return false
+  end
+  cmd: Ptr[U8] = cmd_opt
+
+  wait_f = bitcast[@[nogc] Fn(Ptr[U8], U32, Ptr[U64], U32, U64) -> I32](wait_opt)
+  acq = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, U64, Ptr[U32]) -> I32](acq_opt)
+  reset_f = bitcast[@[nogc] Fn(Ptr[U8], U32, Ptr[U64]) -> I32](reset_f_opt)
+  reset_cb = bitcast[@[nogc] Fn(Ptr[U8], U32) -> I32](reset_cb_opt)
+  begin_cb = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> I32](begin_cb_opt)
+  begin_rp = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], U32) -> Void](begin_rp_opt)
+  set_vp = bitcast[@[nogc] Fn(Ptr[U8], U32, U32, Ptr[U8]) -> Void](vp_opt)
+  set_sc = bitcast[@[nogc] Fn(Ptr[U8], U32, U32, Ptr[U8]) -> Void](sc_opt)
+
+  f_handle = ctx.in_flight_fences[cf]
+  if wait_f(dev, 1, &f_handle, 1, 0xFFFFFFFFFFFFFFFF.to_u64) != 0
+    return false
+  end
+
+  img_idx: U32 = 0
+  arc = acq(dev, ctx.swapchain, 0xFFFFFFFFFFFFFFFF.to_u64, ctx.img_avail_sems[cf], 0, &img_idx)
+  if arc == vks_err_out_of_date
+    ctx.needs_resize = true
+    return false
+  end
+  if arc != 0 and arc != vks_res_suboptimal
+    return false
+  end
+  if arc == vks_res_suboptimal
+    ctx.needs_resize = true
+  end
+  if img_idx >= ctx.img_count
+    return false
+  end
+
+  ctx.cur_img_idx = img_idx
+  _ = reset_f(dev, 1, &f_handle)
+  _ = reset_cb(cmd, 0)
+
+  cbbi = StaticArray[U8, 32].zero()
+  vkr_put_u32(&cbbi[0], 0, 42)
+  vkr_put_u32(&cbbi[0], 16, 1) # ONE_TIME_SUBMIT_BIT
+  if begin_cb(cmd, &cbbi[0]) != 0
+    return false
+  end
+
+  clr = StaticArray[U8, 16].zero()
+  vkr_put_f32(&clr[0], 0, bg_r)
+  vkr_put_f32(&clr[0], 4, bg_g)
+  vkr_put_f32(&clr[0], 8, bg_b)
+  vkr_put_f32(&clr[0], 12, 1.0.to_f32)
+
+  rpbi = StaticArray[U8, 64].zero()
+  vkr_put_u32(&rpbi[0], 0, 43)
+  vkr_put_u64(&rpbi[0], 16, ctx.render_pass)
+  vkr_put_u64(&rpbi[0], 24, ctx.swap_fbs[img_idx.to_usize])
+  vkr_put_u32(&rpbi[0], 40, ctx.width.to_u32)
+  vkr_put_u32(&rpbi[0], 44, ctx.height.to_u32)
+  vkr_put_u32(&rpbi[0], 48, 1)
+  vkr_put_ptr(&rpbi[0], 56, &clr[0])
+  begin_rp(cmd, &rpbi[0], 0)
+
+  vport = StaticArray[U8, 24].zero()
+  vkr_put_f32(&vport[0], 8, ctx.width.to_f32)
+  vkr_put_f32(&vport[0], 12, ctx.height.to_f32)
+  vkr_put_f32(&vport[0], 20, 1.0.to_f32)
+  set_vp(cmd, 0, 1, &vport[0])
+
+  sc = StaticArray[U8, 16].zero()
+  vkr_put_u32(&sc[0], 8, ctx.width.to_u32)
+  vkr_put_u32(&sc[0], 12, ctx.height.to_u32)
+  set_sc(cmd, 0, 1, &sc[0])
+
+  ctx.frame_active = true
+  true
+end
+
+@[nogc]
+def vk_win_draw_instanced(
+  ctx: Ptr[VkSwapchainRenderer],
+  pipe: U64,
+  sbuf: Ptr[VkStreamBuffer],
+  vert_count: U32,
+  inst_count: U32,
+  pc_ptr: Ptr[U8]?,
+  pc_bytes: U32
+) -> Void
+  if !ctx.frame_active or pipe == 0 or vert_count == 0 or inst_count == 0 or sbuf.buf == 0
+    return
+  end
+  cmd_opt = ctx.cmd_bufs[ctx.cur_frame.to_usize]
+  bp_opt = ctx.fn_cmd_bind_pipe
+  pc_opt = ctx.fn_cmd_push_const
+  bv_opt = ctx.fn_cmd_bind_vb
+  dr_opt = ctx.fn_cmd_draw
+  if cmd_opt == nil or bp_opt == nil or bv_opt == nil or dr_opt == nil
+    return
+  end
+  cmd: Ptr[U8] = cmd_opt
+  bind_pipe = bitcast[@[nogc] Fn(Ptr[U8], U32, U64) -> Void](bp_opt)
+  bind_vb = bitcast[@[nogc] Fn(Ptr[U8], U32, U32, Ptr[U64], Ptr[U64]) -> Void](bv_opt)
+  cmd_draw = bitcast[@[nogc] Fn(Ptr[U8], U32, U32, U32, U32) -> Void](dr_opt)
+
+  bind_pipe(cmd, 0, pipe)
+  if pc_ptr != nil and pc_bytes > 0 and pc_opt != nil
+    push_c = bitcast[@[nogc] Fn(Ptr[U8], U64, U32, U32, U32, Ptr[U8]) -> Void](pc_opt)
+    pcp: Ptr[U8] = pc_ptr
+    sz = pc_bytes
+    if sz > 128
+      sz = 128
+    end
+    push_c(cmd, ctx.pipe_layout, 0x11, 0, sz, pcp)
+  end
+  vb_h = sbuf.buf
+  vb_off = (ctx.cur_frame.to_u64) * sbuf.slot_bytes
+  bind_vb(cmd, 0, 1, &vb_h, &vb_off)
+  cmd_draw(cmd, vert_count, inst_count, 0, 0)
+end
+
+@[nogc]
+def vk_win_end_frame(ctx: Ptr[VkSwapchainRenderer]) -> Bool
+  if !ctx.frame_active
+    return false
+  end
+  ctx.frame_active = false
+  cf = ctx.cur_frame.to_usize
+  img_idx = ctx.cur_img_idx
+  cmd_opt = ctx.cmd_bufs[cf]
+  gq_opt = ctx.graphics_q
+  pq_opt = ctx.present_q
+  erp_opt = ctx.fn_cmd_end_rp
+  ecb_opt = ctx.fn_end_cmd_buf
+  qs_opt = ctx.fn_queue_submit
+  qp_opt = ctx.fn_queue_present
+  if cmd_opt == nil or gq_opt == nil or pq_opt == nil or erp_opt == nil or \
+     ecb_opt == nil or qs_opt == nil or qp_opt == nil
+    return false
+  end
+  cmd: Ptr[U8] = cmd_opt
+  gq: Ptr[U8] = gq_opt
+  pq: Ptr[U8] = pq_opt
+  end_rp = bitcast[@[nogc] Fn(Ptr[U8]) -> Void](erp_opt)
+  end_cb = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](ecb_opt)
+  q_sub = bitcast[@[nogc] Fn(Ptr[U8], U32, Ptr[U8], U64) -> I32](qs_opt)
+  q_pres = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> I32](qp_opt)
+
+  end_rp(cmd)
+  if end_cb(cmd) != 0
+    return false
+  end
+
+  wait_sem = ctx.img_avail_sems[cf]
+  wait_stage: U32 = 0x400 # COLOR_ATTACHMENT_OUTPUT_BIT
+  sig_sem = ctx.render_done_sems[img_idx.to_usize]
+
+  sub = StaticArray[U8, 72].zero()
+  vkr_put_u32(&sub[0], 0, 4)
+  vkr_put_u32(&sub[0], 16, 1)
+  vkr_put_ptr(&sub[0], 24, bitcast[Ptr[U8]](&wait_sem))
+  vkr_put_ptr(&sub[0], 32, bitcast[Ptr[U8]](&wait_stage))
+  vkr_put_u32(&sub[0], 40, 1)
+  vkr_put_ptr(&sub[0], 48, bitcast[Ptr[U8]](&cmd))
+  vkr_put_u32(&sub[0], 56, 1)
+  vkr_put_ptr(&sub[0], 64, bitcast[Ptr[U8]](&sig_sem))
+
+  if q_sub(gq, 1, &sub[0], ctx.in_flight_fences[cf]) != 0
+    return false
+  end
+
+  sc_h = ctx.swapchain
+  pres = StaticArray[U8, 64].zero()
+  vkr_put_u32(&pres[0], 0, vks_stype_present_info)
+  vkr_put_u32(&pres[0], 16, 1)
+  vkr_put_ptr(&pres[0], 24, bitcast[Ptr[U8]](&sig_sem))
+  vkr_put_u32(&pres[0], 32, 1)
+  vkr_put_ptr(&pres[0], 40, bitcast[Ptr[U8]](&sc_h))
+  vkr_put_ptr(&pres[0], 48, bitcast[Ptr[U8]](&img_idx))
+
+  prc = q_pres(pq, &pres[0])
+  ctx.cur_frame = (ctx.cur_frame + 1) & 1
+  if prc == vks_err_out_of_date or prc == vks_res_suboptimal
+    ctx.needs_resize = true
+    return true
+  end
+  prc == 0
+end
+
+@[nogc]
+def vk_win_destroy(ctx: Ptr[VkSwapchainRenderer]) -> Void
+  vks_destroy_swapchain_targets(ctx)
+  dev_opt = ctx.device
+  if dev_opt != nil
+    dev: Ptr[U8] = dev_opt
+    if ctx.fn_device_wait_idle != nil
+      wi = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](ctx.fn_device_wait_idle)
+      _ = wi(dev)
+    end
+    if ctx.fn_destroy_semaphore != nil
+      dsem = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_destroy_semaphore)
+      fi: Usize = 0
+      while fi < vks_max_frames
+        if ctx.img_avail_sems[fi] != 0
+          dsem(dev, ctx.img_avail_sems[fi], nil)
+          ctx.img_avail_sems[fi] = 0
+        end
+        fi += 1
+      end
+    end
+    if ctx.fn_destroy_fence != nil
+      df = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_destroy_fence)
+      fi: Usize = 0
+      while fi < vks_max_frames
+        if ctx.in_flight_fences[fi] != 0
+          df(dev, ctx.in_flight_fences[fi], nil)
+          ctx.in_flight_fences[fi] = 0
+        end
+        fi += 1
+      end
+    end
+    if ctx.cmd_pool != 0 and ctx.fn_destroy_cmd_pool != nil
+      dcp = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_destroy_cmd_pool)
+      dcp(dev, ctx.cmd_pool, nil)
+      ctx.cmd_pool = 0
+    end
+    if ctx.pipe_layout != 0 and ctx.fn_destroy_pipeline_layout != nil
+      dpl = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_destroy_pipeline_layout)
+      dpl(dev, ctx.pipe_layout, nil)
+      ctx.pipe_layout = 0
+    end
+    if ctx.render_pass != 0 and ctx.fn_destroy_render_pass != nil
+      drp = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_destroy_render_pass)
+      drp(dev, ctx.render_pass, nil)
+      ctx.render_pass = 0
+    end
+    if ctx.fn_destroy_device != nil
+      dd = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]?) -> Void](ctx.fn_destroy_device)
+      dd(dev, nil)
+    end
+    ctx.device = nil
+  end
+  inst_opt = ctx.instance
+  if inst_opt != nil
+    inst: Ptr[U8] = inst_opt
+    if ctx.surface != 0 and ctx.fn_destroy_surface != nil
+      ds = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_destroy_surface)
+      ds(inst, ctx.surface, nil)
+      ctx.surface = 0
+    end
+    if ctx.fn_destroy_instance != nil
+      di = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]?) -> Void](ctx.fn_destroy_instance)
+      di(inst, nil)
+    end
+    ctx.instance = nil
+  end
+  dl_opt = ctx.dl_handle
+  if dl_opt != nil
+    _ = vkr_dlclose(dl_opt)
+    ctx.dl_handle = nil
+  end
+  ctx.ready = false
+end

@@ -1070,3 +1070,30 @@ def test_win32_utf16_clipboard_and_gwlp_userdata() -> Void
   t.assert(w2.closed, "GWLP_USERDATA routed WM_CLOSE to w2")
   t.assert(!w1.closed, "g_win32_active w1 was not closed")
 end
+
+def test_window_surface_handle_routing() -> Void
+  w = window_empty()
+  w.active_backend = DisplayBackend.x11
+  w.x11.display = &g_mock_alloc_buf[0]
+  w.x11.win_id = 0x123456
+  w.x11.width = 1280
+  w.x11.height = 720
+  sx = window_surface_handle(&w)
+  t.assert(sx.backend == DisplayBackend.x11, "x11 backend")
+  t.assert(sx.display_ptr != nil, "x11 display_ptr set")
+  t.assert_eq(sx.surface_id, 0x123456.to_u64, "x11 win_id")
+  t.assert_eq(sx.width, 1280, "x11 width")
+  t.assert_eq(sx.height, 720, "x11 height")
+
+  w2 = window_empty()
+  w2.active_backend = DisplayBackend.win32
+  w2.win32.hinstance = &g_mock_alloc_buf[0]
+  w2.win32.hwnd = &g_mock_alloc_buf[1]
+  w2.win32.width = 1920
+  w2.win32.height = 1080
+  sw = window_surface_handle(&w2)
+  t.assert(sw.backend == DisplayBackend.win32, "win32 backend")
+  t.assert(sw.display_ptr != nil, "win32 hinstance")
+  t.assert(sw.surface_ptr != nil, "win32 hwnd")
+  t.assert_eq(sw.width, 1920, "win32 width")
+end

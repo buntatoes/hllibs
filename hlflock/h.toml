@@ -1,0 +1,9 @@
+[package]
+name = "hlflock"
+version = "0.1.0"
+entry = "src/hlflock.hln"
+opt = 2
+
+[dependencies]
+hlwin = "../hlwin"
+hlgraphics = "../hlgraphics"

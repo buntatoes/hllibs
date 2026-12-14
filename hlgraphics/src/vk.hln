@@ -80,6 +80,13 @@ def vkr_get_u64(b: Ptr[U8], off: Usize) -> U64
   p.*
 end
 
+@[repr(U32)]
+enum VkBlendMode
+  none = 0
+  alpha = 1
+  additive = 2
+end
+
 struct VkRenderer3D
   ready: Bool
   dl_handle: Ptr[U8]?
@@ -102,6 +109,7 @@ struct VkRenderer3D
   vb_buf: U64
   vb_mem: U64
   vb_mapped: Ptr[U8]?
+  vb_cap_verts: U32
   uploaded_tri_rev: U32
   uploaded_tri_count: U32
   uploaded_line_count: U32
@@ -177,12 +185,12 @@ def vk3d_empty() -> VkRenderer3D
 end
 
 @[nogc]
-def vkr_find_mem_type(ctx: Ptr[VkRenderer3D], type_bits: U32, req_flags: U32) -> I32
-  count = vkr_get_u32(&ctx.mem_props[0], 0)
+def vkr_find_mem_type_raw(mem_props: Ptr[U8], type_bits: U32, req_flags: U32) -> I32
+  count = vkr_get_u32(mem_props, 0)
   i: U32 = 0
   while i < count and i < 32
     if (type_bits & (1.to_u32 << i)) != 0
-      pflags = vkr_get_u32(&ctx.mem_props[0], 4 + i.to_usize * 8)
+      pflags = vkr_get_u32(mem_props, 4 + i.to_usize * 8)
       if (pflags & req_flags) == req_flags
         return i.to_i32
       end
@@ -201,8 +209,19 @@ def vkr_find_mem_type(ctx: Ptr[VkRenderer3D], type_bits: U32, req_flags: U32) ->
 end
 
 @[nogc]
-def vkr_create_buffer_mapped(
-  ctx: Ptr[VkRenderer3D],
+def vkr_find_mem_type(ctx: Ptr[VkRenderer3D], type_bits: U32, req_flags: U32) -> I32
+  vkr_find_mem_type_raw(&ctx.mem_props[0], type_bits, req_flags)
+end
+
+@[nogc]
+def vkr_create_buffer_mapped_raw(
+  dev: Ptr[U8],
+  mem_props: Ptr[U8],
+  fn_cb: Ptr[U8],
+  fn_greq: Ptr[U8],
+  fn_amem: Ptr[U8],
+  fn_bmem: Ptr[U8],
+  fn_mmem: Ptr[U8],
   size: U64,
   usage: U32,
   prefer_cached: Bool,
@@ -210,17 +229,11 @@ def vkr_create_buffer_mapped(
   out_mem: Ptr[U64],
   out_map: Ptr[Ptr[U8]?]
 ) -> Bool
-  dev_opt = ctx.device
-  if dev_opt == nil or ctx.fn_create_buffer == nil or ctx.fn_get_buf_mem_req == nil or \
-     ctx.fn_alloc_mem == nil or ctx.fn_bind_buf_mem == nil or ctx.fn_map_mem == nil
-    return false
-  end
-  dev: Ptr[U8] = dev_opt
-  cbuf = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](ctx.fn_create_buffer)
-  greq = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]) -> Void](ctx.fn_get_buf_mem_req)
-  amem = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](ctx.fn_alloc_mem)
-  bmem = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64) -> I32](ctx.fn_bind_buf_mem)
-  mmem = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, U32, Ptr[Ptr[U8]?]) -> I32](ctx.fn_map_mem)
+  cbuf = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](fn_cb)
+  greq = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]) -> Void](fn_greq)
+  amem = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[U64]) -> I32](fn_amem)
+  bmem = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64) -> I32](fn_bmem)
+  mmem = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, U64, U32, Ptr[Ptr[U8]?]) -> I32](fn_mmem)
 
   bci = StaticArray[U8, 56].zero()
   vkr_put_u32(&bci[0], 0, 12) # VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
@@ -239,22 +252,10 @@ def vkr_create_buffer_mapped(
   type_bits = vkr_get_u32(&req[0], 16)
   mtype: I32 = -1
   if prefer_cached
-    # Prefer HOST_CACHED | HOST_COHERENT | HOST_VISIBLE for fast CPU readback
-    count = vkr_get_u32(&ctx.mem_props[0], 0)
-    ci: U32 = 0
-    while ci < count and ci < 32
-      if (type_bits & (1.to_u32 << ci)) != 0
-        pf = vkr_get_u32(&ctx.mem_props[0], 4 + ci.to_usize * 8)
-        if (pf & vkr_mem_host_cached_coh) == vkr_mem_host_cached_coh
-          mtype = ci.to_i32
-          break
-        end
-      end
-      ci += 1
-    end
+    mtype = vkr_find_mem_type_raw(mem_props, type_bits, vkr_mem_host_cached_coh)
   end
   if mtype < 0
-    mtype = vkr_find_mem_type(ctx, type_bits, vkr_mem_host_vis_coh)
+    mtype = vkr_find_mem_type_raw(mem_props, type_bits, vkr_mem_host_vis_coh)
   end
   if mtype < 0
     return false
@@ -280,6 +281,29 @@ def vkr_create_buffer_mapped(
   out_mem.* = mem
   out_map.* = mapped
   true
+end
+
+@[nogc]
+def vkr_create_buffer_mapped(
+  ctx: Ptr[VkRenderer3D],
+  size: U64,
+  usage: U32,
+  prefer_cached: Bool,
+  out_buf: Ptr[U64],
+  out_mem: Ptr[U64],
+  out_map: Ptr[Ptr[U8]?]
+) -> Bool
+  dev_opt = ctx.device
+  cb_opt = ctx.fn_create_buffer
+  gr_opt = ctx.fn_get_buf_mem_req
+  am_opt = ctx.fn_alloc_mem
+  bm_opt = ctx.fn_bind_buf_mem
+  mm_opt = ctx.fn_map_mem
+  if dev_opt == nil or cb_opt == nil or gr_opt == nil or \
+     am_opt == nil or bm_opt == nil or mm_opt == nil
+    return false
+  end
+  vkr_create_buffer_mapped_raw(dev_opt, &ctx.mem_props[0], cb_opt, gr_opt, am_opt, bm_opt, mm_opt, size, usage, prefer_cached, out_buf, out_mem, out_map)
 end
 
 @[nogc]
@@ -495,7 +519,29 @@ def vk3d_resize(ctx: Ptr[VkRenderer3D], width: I32, height: I32) -> Bool
 end
 
 @[nogc]
-def vkr_build_pipeline_ex(
+def vkr_fill_blend_attachment(cba: Ptr[U8], blend_mode: VkBlendMode) -> Void
+  if blend_mode == VkBlendMode.alpha
+    vkr_put_u32(cba, 0, 1)
+    vkr_put_u32(cba, 4, 6)  # VK_BLEND_FACTOR_SRC_ALPHA
+    vkr_put_u32(cba, 8, 7)  # VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+    vkr_put_u32(cba, 12, 0) # VK_BLEND_OP_ADD
+    vkr_put_u32(cba, 16, 1) # VK_BLEND_FACTOR_ONE
+    vkr_put_u32(cba, 20, 7)
+    vkr_put_u32(cba, 24, 0)
+  elsif blend_mode == VkBlendMode.additive
+    vkr_put_u32(cba, 0, 1)
+    vkr_put_u32(cba, 4, 6)  # VK_BLEND_FACTOR_SRC_ALPHA
+    vkr_put_u32(cba, 8, 1)  # VK_BLEND_FACTOR_ONE
+    vkr_put_u32(cba, 12, 0)
+    vkr_put_u32(cba, 16, 1)
+    vkr_put_u32(cba, 20, 1)
+    vkr_put_u32(cba, 24, 0)
+  end
+  vkr_put_u32(cba, 28, 0xF)
+end
+
+@[nogc]
+def vkr_build_pipeline_blend(
   ctx: Ptr[VkRenderer3D],
   vert_mod: U64,
   frag_mod: U64,
@@ -503,6 +549,7 @@ def vkr_build_pipeline_ex(
   cull_mode: U32,
   use_vertex_input: Bool,
   depth_test: Bool,
+  blend_mode: VkBlendMode,
   out_pipe: Ptr[U64]
 ) -> Bool
   dev_opt = ctx.device
@@ -572,7 +619,7 @@ def vkr_build_pipeline_ex(
   end
 
   cba = StaticArray[U8, 32].zero()
-  vkr_put_u32(&cba[0], 28, 0xF)
+  vkr_fill_blend_attachment(&cba[0], blend_mode)
 
   cb = StaticArray[U8, 56].zero()
   vkr_put_u32(&cb[0], 0, 26)
@@ -607,13 +654,27 @@ def vkr_build_pipeline_ex(
 end
 
 @[nogc]
+def vkr_build_pipeline_ex(
+  ctx: Ptr[VkRenderer3D],
+  vert_mod: U64,
+  frag_mod: U64,
+  topology: U32,
+  cull_mode: U32,
+  use_vertex_input: Bool,
+  depth_test: Bool,
+  out_pipe: Ptr[U64]
+) -> Bool
+  vkr_build_pipeline_blend(ctx, vert_mod, frag_mod, topology, cull_mode, use_vertex_input, depth_test, VkBlendMode.none, out_pipe)
+end
+
+@[nogc]
 def vkr_build_pipeline(ctx: Ptr[VkRenderer3D], topology: U32, cull_mode: U32, out_pipe: Ptr[U64]) -> Bool
   vkr_build_pipeline_ex(ctx, ctx.sh_vert, ctx.sh_frag, topology, cull_mode, true, true, out_pipe)
 end
 
 # Create an external custom shader pipeline (e.g. from hlshaders SPIR-V packs).
 @[nogc]
-def vk3d_create_shader_pipeline(
+def vk3d_create_shader_pipeline_ex(
   ctx: Ptr[VkRenderer3D],
   vert_words: Ptr[U32],
   vert_count: Usize,
@@ -623,6 +684,7 @@ def vk3d_create_shader_pipeline(
   cull_mode: U32,
   use_vertex_input: Bool,
   depth_test: Bool,
+  blend_mode: VkBlendMode,
   out_pipe: Ptr[U64]
 ) -> Bool
   if !ctx.ready or ctx.device == nil or ctx.fn_create_shader_module == nil or ctx.fn_destroy_shader_module == nil
@@ -653,10 +715,26 @@ def vk3d_create_shader_pipeline(
     return false
   end
 
-  ok = vkr_build_pipeline_ex(ctx, vm, fm, topology, cull_mode, use_vertex_input, depth_test, out_pipe)
+  ok = vkr_build_pipeline_blend(ctx, vm, fm, topology, cull_mode, use_vertex_input, depth_test, blend_mode, out_pipe)
   dsm(dev, vm, nil)
   dsm(dev, fm, nil)
   ok
+end
+
+@[nogc]
+def vk3d_create_shader_pipeline(
+  ctx: Ptr[VkRenderer3D],
+  vert_words: Ptr[U32],
+  vert_count: Usize,
+  frag_words: Ptr[U32],
+  frag_count: Usize,
+  topology: U32,
+  cull_mode: U32,
+  use_vertex_input: Bool,
+  depth_test: Bool,
+  out_pipe: Ptr[U64]
+) -> Bool
+  vk3d_create_shader_pipeline_ex(ctx, vert_words, vert_count, frag_words, frag_count, topology, cull_mode, use_vertex_input, depth_test, VkBlendMode.none, out_pipe)
 end
 
 @[nogc]
@@ -1047,6 +1125,7 @@ def vk3d_init(ctx: Ptr[VkRenderer3D], width: I32, height: I32) -> Bool
     vk3d_destroy(ctx)
     return false
   end
+  ctx.vb_cap_verts = vkr_max_verts
 
   if !vk3d_resize(ctx, width, height)
     vk3d_destroy(ctx)
@@ -1109,6 +1188,60 @@ def vkr_blit_readback_rounded(rb_ptr: Ptr[U8], dst: Ptr[Canvas], vp: Rect) -> Vo
 end
 
 @[nogc]
+def vk3d_ensure_vertex_capacity(ctx: Ptr[VkRenderer3D], min_verts: U32) -> Bool
+  if !ctx.ready or ctx.device == nil
+    return false
+  end
+  if min_verts <= ctx.vb_cap_verts
+    return true
+  end
+  new_cap = ctx.vb_cap_verts
+  if new_cap == 0
+    new_cap = vkr_max_verts
+  end
+  while new_cap < min_verts
+    if new_cap > 0x3FFFFFFF.to_u32
+      new_cap = min_verts
+      break
+    end
+    new_cap = new_cap * 2
+  end
+  dev_opt = ctx.device
+  if dev_opt == nil
+    return false
+  end
+  dev: Ptr[U8] = dev_opt
+  if ctx.fn_device_wait_idle != nil
+    wi = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](ctx.fn_device_wait_idle)
+    _ = wi(dev)
+  end
+  new_buf: U64 = 0
+  new_mem: U64 = 0
+  new_map: Ptr[U8]? = nil
+  new_bytes = (new_cap.to_u64) * (vkr_vert_stride.to_u64)
+  if !vkr_create_buffer_mapped(ctx, new_bytes, 0x80, false, &new_buf, &new_mem, &new_map)
+    return false
+  end
+  if ctx.vb_mapped != nil and ctx.vb_mem != 0 and ctx.fn_unmap_mem != nil
+    um = bitcast[@[nogc] Fn(Ptr[U8], U64) -> Void](ctx.fn_unmap_mem)
+    um(dev, ctx.vb_mem)
+  end
+  if ctx.vb_buf != 0 and ctx.fn_destroy_buffer != nil
+    db = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_destroy_buffer)
+    db(dev, ctx.vb_buf, nil)
+  end
+  if ctx.vb_mem != 0 and ctx.fn_free_mem != nil
+    fm = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8]?) -> Void](ctx.fn_free_mem)
+    fm(dev, ctx.vb_mem, nil)
+  end
+  ctx.vb_buf = new_buf
+  ctx.vb_mem = new_mem
+  ctx.vb_mapped = new_map
+  ctx.vb_cap_verts = new_cap
+  true
+end
+
+@[nogc]
 def vk3d_render_custom_mesh(
   ctx: Ptr[VkRenderer3D],
   pipe: U64,
@@ -1144,13 +1277,23 @@ def vk3d_render_custom_mesh(
 
   if ctx.uploaded_tri_rev != mesh.revision
     t_cnt = mesh.tri_count
-    if t_cnt > vkr_max_verts
-      t_cnt = vkr_max_verts
-    end
     l_cnt = mesh.line_count
-    if t_cnt + l_cnt > vkr_max_verts
-      l_cnt = vkr_max_verts - t_cnt
+    _ = vk3d_ensure_vertex_capacity(ctx, t_cnt + l_cnt)
+    cap_v = ctx.vb_cap_verts
+    if cap_v == 0
+      cap_v = vkr_max_verts
     end
+    if t_cnt > cap_v
+      t_cnt = cap_v
+    end
+    if t_cnt + l_cnt > cap_v
+      l_cnt = cap_v - t_cnt
+    end
+    vb_opt2 = ctx.vb_mapped
+    if vb_opt2 == nil
+      return false
+    end
+    vb_ptr: Ptr[U8] = vb_opt2
     tv_opt = mesh.tri_verts
     if tv_opt != nil and t_cnt > 0
       _ = vkr_memcpy(vb_ptr, bitcast[Ptr[U8]](tv_opt), (t_cnt.to_usize) * 36)
