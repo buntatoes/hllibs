@@ -8,7 +8,7 @@ This guide covers the math, physics, ECS, audio, and controller input packages i
 | [`hl_physics`](../hl_physics) | 2D/3D collision shapes, sweeps, flat BVH, and sequential-impulse rigid-body worlds | `@[nogc]` shapes/queries; manual-free `Bvh`; GC worlds |
 | [`hl_ecs`](../hl_ecs) | Generational entities, sparse-set component stores, change ticks, queries, hierarchy, and scheduler | GC-managed stores; zero-GC `*_into` query slices |
 | [`hl_audio`](../hl_audio) | Sample DSP, WAV/QOA/FLAC codecs, biquad/delay/reverb, 3D spatial audio, ring buffer, mixer, OS sinks | `@[nogc]` DSP/spatial math; GC clips/mixer |
-| [`hl_gamepad`](../hl_gamepad) | Normalized gamepad state, deadzones, Linux `evdev`, Windows XInput probe, `GamepadManager` | GC manager; raw byte decoders |
+| [`hl_gamepad`](../hl_gamepad) | Normalized gamepad state, deadzones, Linux/FreeBSD `evdev`, Windows XInput probe, `GamepadManager` | GC manager; raw byte decoders |
 
 Each package can be pinned individually (`hlpkg pin hl_linalg`, then `import "hl_linalg" as la`) or imported through a monorepo pin (`hlpkg pin hllibs`, then `import "hllibs/hl_linalg" as la`).
 
@@ -164,7 +164,7 @@ end
 - **Ring Buffer & Mixer:** Thread-safe `AudioRing` (`write_frames`, `read_frames`, `read_frames_padded`, `peek_frames`, `skip_frames`, `clear`) and `AudioMixer` / `AudioVoice` (`add_clip`, `play`, `pause`, `stop`, `mix_interleaved_f32`, `mix_interleaved_s16`) with per-voice resampling.
 - **Output Sinks:**
   - Headless `NullAudioDevice` (`open_null`) for testing and offline rendering.
-  - Linux playback via `std/ffi`: PulseAudio (`libpulse-simple.so.0`) and ALSA (`libasound.so.2`, with S16 fallback).
+  - Linux and FreeBSD playback via `std/ffi`: PulseAudio (`libpulse-simple.so.0`) and ALSA (`libasound.so.2`, with S16 fallback), probing `/usr/local/lib/` candidates on FreeBSD alongside standard Linux paths.
   - Windows playback via `std/ffi`: `winmm.dll` (`waveOut*`).
 
 ### Example
@@ -193,7 +193,7 @@ end
 
 ### Limits and Behavior
 
-- **Probe-only OS backends:** PipeWire (`probe_pipewire` / `has_pipewire` checking `libpipewire-0.3.so.0`), Windows WASAPI (`probe_wasapi` checking `ole32.dll`/`mmdevapi.dll`), and macOS AudioToolbox (`probe_audiotoolbox` checking `AudioToolbox.framework/AudioToolbox`) are **probe-only**; native stream loop playback is not implemented for those three backends.
+- **Probe-only OS backends:** PipeWire (`probe_pipewire` / `has_pipewire` checking `libpipewire-0.3.so.0` on Linux and FreeBSD), Windows WASAPI (`probe_wasapi` checking `ole32.dll`/`mmdevapi.dll`), and macOS AudioToolbox (`probe_audiotoolbox` checking `AudioToolbox.framework/AudioToolbox`) are **probe-only**; native stream loop playback is not implemented for those three backends.
 - Missing OS audio libraries or stopped audio daemons return `Result.err(...)` without crashing.
 - `wav_decode` rejects compressed WAV formats.
 
@@ -201,12 +201,12 @@ end
 
 ## `hl_gamepad`
 
-`hl_gamepad` provides a normalized controller model, stick and trigger deadzone shaping, Linux `evdev` decoding, Windows XInput dynamic probing, and a multi-slot `GamepadManager`.
+`hl_gamepad` provides a normalized controller model, stick and trigger deadzone shaping, Linux and FreeBSD `evdev` decoding, Windows XInput dynamic probing, and a multi-slot `GamepadManager`.
 
 ### Key Features
 
 - **Controller State:** `GamepadButtons` enum and bitmask constants (`btn_a`, `btn_b`, `btn_x`, `btn_y`, `btn_lb`, `btn_rb`, `btn_back`, `btn_start`, `btn_guide`, `btn_ls`, `btn_rs`, `btn_dpad_up`/`down`/`left`/`right`), `GamepadState` (`lx`, `ly`, `rx`, `ry`, `lt`, `rt`, `buttons`, `prev_buttons`, `connected`, `vendor`, `product`, `name`), `is_down()`, `just_pressed()`, `just_released()`, and `DeadzoneConfig` (radial, axial, outer threshold, and trigger deadzones).
-- **Linux `evdev`:** Opens `/dev/input/event0..event31` (`O_RDONLY | O_NONBLOCK`), decodes 24-byte `struct input_event` records, queries device info via `EVIOCGNAME`/`EVIOCGID`/`EVIOCGABS`, normalizes axes with `AbsInfo`, maps buttons and `ABS_HAT0X`/`ABS_HAT0Y`, and builds 48-byte `ff_effect` rumble packets (`EVIOCSFF` / `FF_RUMBLE`).
+- **Linux and FreeBSD `evdev`:** Opens `/dev/input/event0..event31` (`O_RDONLY | O_NONBLOCK`) using platform-aware `errno`, `O_NONBLOCK`, `EAGAIN`, and `_IOC` constants, decodes 24-byte `struct input_event` records, queries device info via `EVIOCGNAME`/`EVIOCGID`/`EVIOCGABS`, normalizes axes with `AbsInfo`, maps buttons and `ABS_HAT0X`/`ABS_HAT0Y`, and builds 48-byte `ff_effect` rumble packets (`EVIOCSFF` / `FF_RUMBLE`).
 - **Windows XInput:** Dynamically probes `xinput1_4.dll` (falling back to `xinput9_1_1.dll`, `xinput9_1_0.dll`, `xinput1_3.dll`) via `std/ffi` (`XInputGetState`, `XInputSetState`), and decodes/encodes 16-byte `XINPUT_STATE` and 4-byte `XINPUT_VIBRATION` buffers on all platforms.
 - **`GamepadManager`:** Manages 1..16 slots (default 4) with `connect_virtual`, `feed_evdev_bytes`, `feed_xinput_bytes`, `poll`, `set_rumble`, `set_deadzone`, `set_abs_info`, and opt-in `scan_devices`.
 
@@ -231,5 +231,5 @@ end
 ### Limits and Behavior
 
 - Windows XInput dynamic loading is probe-only on Linux (missing DLLs return cleanly without crashing), while the 16-byte `XINPUT_STATE` and 4-byte `XINPUT_VIBRATION` packet encoders/decoders work on all platforms.
-- Linux `evdev` opens devices read-only (`O_RDONLY | O_NONBLOCK`) by default; writing hardware force-feedback rumble requires `O_RDWR | O_NONBLOCK` permissions on `/dev/input/event*`.
+- `evdev` on Linux and FreeBSD opens devices read-only (`O_RDONLY | O_NONBLOCK`) by default; writing hardware force-feedback rumble requires `O_RDWR | O_NONBLOCK` permissions on `/dev/input/event*`.
 - Raw `evdev` and XInput axes preserve hardware polarity (`min..max` mapped directly to `[-1.0, 1.0]`).

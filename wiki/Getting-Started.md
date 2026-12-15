@@ -5,7 +5,8 @@ This guide covers installing packages from `hllibs`, importing them in H program
 ## Prerequisites
 
 - The [H toolchain](https://github.com/buntatoes/h-lang) (`hlc` and `hlpkg`, `v0.4.0+` recommended for the full collection).
-- Most packages are pure H with no link-time C dependencies. Certain platform backends dynamically load system shared libraries at runtime via `std/ffi` (for example `libX11.so.6`, `libfreetype.so.6`, `libvulkan.so.1`, `libsqlite3`, or Windows `user32.dll` / `gdi32.dll` / `sqlite3.dll`).
+- Most packages are pure H with no link-time C dependencies. Certain platform backends dynamically load system shared libraries at runtime via `std/ffi` (for example `libX11.so.6`, `libfreetype.so.6`, `libvulkan.so.1`, `libsqlite3`, including FreeBSD `/usr/local/lib/` lookup paths, or Windows `user32.dll` / `gdi32.dll` / `sqlite3.dll`).
+- Top-level and per-package Makefiles are compatible with both GNU Make and BSD Make.
 
 ## Adding Packages to an H Project
 
@@ -37,7 +38,7 @@ import "hlgraphics/canvas"
 
 ### 2. Pin the whole `hllibs` repository
 
-To make all 28 packages available under a single dependency:
+To make all 29 packages available under a single dependency:
 
 ```sh
 hlpkg pin hllibs
@@ -104,6 +105,7 @@ make -C hl_zip install     # builds and installs hlz and hl-zip(3) into PREFIX (
 make -C hl_zbench install  # builds and installs hl-zbench and hl-zbench(3) into PREFIX
 make -C hltensor cli       # builds hltensor/build/hltensor
 make -C hlgui demo         # builds hlgui/build/hlgui-demo
+make -C hlflock build      # builds hlflock/build/hlflock (install with make -C hlflock install)
 make -C hlev shared static # builds hlev/build/libhlev.so and hlev/build/libhlev.a
 ```
 

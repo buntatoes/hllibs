@@ -1,11 +1,12 @@
 # Desktop and Graphics
 
-This guide covers the seven `hllibs` packages for desktop windowing, 2D/3D rendering, immediate-mode GUIs, GPU shaders, image codecs, glTF 2.0 assets, and terminal user interfaces:
+This guide covers the eight `hllibs` packages for desktop windowing, 2D/3D rendering, immediate-mode GUIs, GPU shaders, Vulkan demos, image codecs, glTF 2.0 assets, and terminal user interfaces:
 
 - [`hlwin`](#hlwin)
 - [`hlgraphics`](#hlgraphics)
 - [`hlgui`](#hlgui)
 - [`hlshaders`](#hlshaders)
+- [`hlflock`](#hlflock)
 - [`hl_image`](#hl_image)
 - [`hl_gltf`](#hl_gltf)
 - [`hl_tui`](#hl_tui)
@@ -29,8 +30,8 @@ Windowing and input library with a unified `@[nogc]` API across Wayland, X11/XWa
 
 ### Capabilities and Behavior
 
-- **Wayland (`hlwin/wayland`)**: Speaks the Wayland binary wire protocol directly over AF_UNIX without `libwayland-client`. Supports double-buffered `wl_shm`, `xdg-shell`, `wp_cursor_shape_v1`, `wp_fractional_scale_v1`, `wp_linux_drm_syncobj_v1` detection, `zwp_relative_pointer_manager_v1` / `zwp_pointer_constraints_v1` pointer lock, and `wl_data_device_manager` clipboard selection.
-- **X11 / XWayland (`hlwin/x11`)**: Loads `libX11.so.6` dynamically at runtime with pointer grab/warp lock and `CLIPBOARD` selection support.
+- **Wayland (`hlwin/wayland`)**: Speaks the Wayland binary wire protocol directly over AF_UNIX without `libwayland-client`, using platform-aware socket/control-message definitions across Linux, FreeBSD, and macOS. Supports double-buffered `wl_shm`, `xdg-shell`, `wp_cursor_shape_v1`, `wp_fractional_scale_v1`, `wp_linux_drm_syncobj_v1` detection, `zwp_relative_pointer_manager_v1` / `zwp_pointer_constraints_v1` pointer lock, and `wl_data_device_manager` clipboard selection.
+- **X11 / XWayland (`hlwin/x11`)**: Loads `libX11.so.6` (including FreeBSD `/usr/local/lib/libX11.so.6` and `libX11.so` fallback paths) dynamically at runtime with pointer grab/warp lock and `CLIPBOARD` selection support.
 - **Win32 (`hlwin/win32`)**: Loads `user32.dll`, `gdi32.dll`, and `kernel32.dll` via `std/ffi`. Compiles on Linux and reports unavailable via `win32_is_available` when Win32 DLLs are absent.
 - **Input (`WinInput`)**: Tracks mouse button states, pointer coordinates (`mouse_x`, `mouse_y`), per-pump deltas (`mouse_dx`, `mouse_dy`), horizontal/vertical scroll (`scroll_x`, `scroll_y`), pointer focus (`mouse_inside`), modifiers (`shift_down`, `ctrl_down`, `alt_down`, `super_down`), UTF-8 text (`text_utf8`, `text_len`), editing/navigation key edges (`key_enter`, `key_backspace`, `key_delete`, `key_tab`, `key_left`, `key_right`, `key_up`, `key_down`, `key_home`, `key_end`, `key_escape`, `f11_pressed`), and Ctrl shortcuts (`win_input_ctrl_shortcut`).
 
@@ -51,7 +52,7 @@ Low-level `@[nogc]` 2D canvas, typography, CPU/Vulkan 3D renderer, and GPU capab
 | `hlgraphics` | Package root importing all submodules |
 | `hlgraphics/color` | ARGB8888 color math, alpha blending, interpolation, and dark/light themes |
 | `hlgraphics/font8x8` | Embedded 8x8 ASCII fallback bitmap font |
-| `hlgraphics/font` | Dynamic `libfreetype.so.6` glyph rasterizer and alpha bitmap cache |
+| `hlgraphics/font` | Dynamic `libfreetype.so.6` glyph rasterizer (with FreeBSD `/usr/local/lib/` library and font lookup paths), `@[nogc]` UTF-8 codepoint decoding, 1024-entry Unicode glyph cache (2 MB alpha pool), 16 size/weight buckets (`10, 11, 12, 13, 14, 16, 18, 24` px regular and bold), and Roboto + `FT_Get_Char_Index`-based DejaVu fallback |
 | `hlgraphics/canvas` | `@[nogc]` 2D ARGB8888 framebuffer renderer (including `*_parallel` variants), SDF shapes, clip stack, gradients, shadows, anti-aliased lines and checkmarks (`canvas_draw_line_aa`, `canvas_draw_checkmark`), FreeType text (`canvas_draw_text_px`), and PPM export |
 | `hlgraphics/gpu` | Dynamic `libvulkan.so.1` device probe (`gpu_probe_system`) and WSI quirk classification for AMD, NVIDIA, Intel, Apple, and `llvmpipe` |
 | `hlgraphics/render3d` | `@[nogc]` 3D math (`Vec3`, `Mat4`), procedural meshes (`Mesh3D`, `MeshKind`), `ParticleSystem`, and CPU Z-buffer Blinn-Phong renderer (`CpuRenderer3D`) |
@@ -119,6 +120,30 @@ SPIR-V 1.0 shader packs, pure-H SPIR-V assembler, typed ABI contracts, PBR mater
 ### Limits
 
 - Targets SPIR-V 1.0 and matches the vertex/push-constant layouts used by `hlgraphics/vk`.
+
+---
+
+## `hlflock`
+
+100,000-bird neon murmuration demo built in H using sibling packages `hlwin` and `hlgraphics`. Combines a `@[nogc]` spatial-hash boids simulation across worker threads with dynamic RGB spectrum cycling and Vulkan swapchain instanced triangle rendering.
+
+### Controls and CLI Flags
+
+- **Controls**: Move mouse to scatter the flock like a hawk; hold left mouse button to widen scatter radius; hold right mouse button to draw the flock toward the cursor; `F11` toggles fullscreen; `Esc` exits.
+- **Flags**: `--count <n>` (default `100000`), `--width <px>` / `--height <px>` (default `1600x900`), `--fullscreen`, `--vsync` (FIFO vsync instead of Mailbox/Immediate), and `--seconds <sec>` (timed run printing average FPS).
+
+### Building and Running
+
+```sh
+make -C hlflock build
+./hlflock/build/hlflock
+make -C hlflock test
+make -C hlflock install    # installs ~/.local/bin/hlflock
+```
+
+### Limits
+
+- Requires sibling packages `hlwin` and `hlgraphics` plus a Vulkan-capable runtime (`libvulkan.so.1`).
 
 ---
 
@@ -229,4 +254,4 @@ end
 
 ### Limits
 
-- Raw-mode `Terminal` control uses POSIX `termios` and `TIOCGWINSZ` `ioctl` calls (falling back safely when stdout/stdin is not a TTY).
+- Raw-mode `Terminal` control uses platform-aware POSIX `termios` and `TIOCGWINSZ` `ioctl` definitions across Linux, FreeBSD, and macOS (falling back safely when stdout/stdin is not a TTY).

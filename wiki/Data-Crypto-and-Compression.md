@@ -136,7 +136,7 @@ Benchmark library and `hl-zbench` CLI for `hl_zip` and `hltensor`. Manual page: 
 
 ### Limits
 
-- Depends on sibling packages `hl_zip` and `hltensor`.
+- Depends on sibling packages `hl_zip` and `hltensor` (Makefile supports both GNU Make and BSD Make).
 - `--vs` comparisons require the corresponding external binaries (`zstd`, `lz4`, `gzip`, `bzip2`, `xz`) to be installed on `PATH`.
 
 ### CLI Installation and Usage
