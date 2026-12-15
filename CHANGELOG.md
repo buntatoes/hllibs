@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Libraries Updated
+- `hlgraphics`: Added `@[nogc]` UTF-8 codepoint decoding and a 1024-entry Unicode glyph cache (2 MB alpha pool) in `hlgraphics/src/font.hln`, expanded FreeType size/weight buckets to 16 (`10, 11, 12, 13, 14, 16, 18, 24` px regular and bold), added Roboto discovery and `FT_Get_Char_Index`-based DejaVu fallback for extended Unicode glyphs, and added UTF-8 pixel-readback and bucket-size assertions in `hlgraphics/tests/hlgraphics_test.hln`.
+
 ## 0.4.1
 
 ### Fixes & Cross-OS Compatibility

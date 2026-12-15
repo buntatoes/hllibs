@@ -90,6 +90,33 @@ def test_canvas_gradients_shadows_sdf_and_fonts() -> Void
     y += 1
   end
   t.assert(lit > 30, "text rendered visible pixels")
+
+  # UTF-8 non-ASCII glyph measurement and rendering (em-dash, accented chars, arrows)
+  utf8_s = "café — → •"
+  uw = canvas_measure_text_px(&c, utf8_s, 14, false)
+  t.assert(uw > 40, "utf8 string width positive")
+  canvas_fill_rect(&c, Rect.new(0, 118, w, 22), rgb(0, 0, 0))
+  canvas_draw_text_px(&c, 10, 120, "— → café", 14, false, rgb(255, 255, 255))
+  ulit: U32 = 0
+  uy: I32 = 118
+  while uy < 140
+    ux: I32 = 10
+    while ux < 120
+      up = argb_to_color(canvas_get_pixel(&c, ux, uy))
+      if up.r > 120 and up.g > 120 and up.b > 120
+        ulit += 1
+      end
+      ux += 1
+    end
+    uy += 1
+  end
+  t.assert(ulit > 15, "utf8 non-ascii glyphs rendered visible pixels")
+
+  # Distinct pixel size buckets (10px < 14px < 24px)
+  w10 = canvas_measure_text_px(&c, "Hello", 10, false)
+  w14 = canvas_measure_text_px(&c, "Hello", 14, false)
+  w24 = canvas_measure_text_px(&c, "Hello", 24, false)
+  t.assert(w10 > 0 and w10 < w14 and w14 < w24, "size buckets strictly increase")
 end
 
 def test_gpu_vendor_and_wsi_quirks_matrix() -> Void
