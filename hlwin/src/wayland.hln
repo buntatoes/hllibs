@@ -419,7 +419,7 @@ struct WlWindow
   recv_len: Usize
   recv_fds: StaticArray[I32, 16]
   recv_fd_count: Usize
-  clipboard_buf: StaticArray[U8, 4096]
+  clipboard_buf: Ptr[U8]?
   clipboard_len: Usize
   err_obj: U32
   err_code: U32
@@ -529,7 +529,7 @@ def wl_ensure_data_device(w: Ptr[WlWindow]) -> Void
     return
   end
   w.data_device_id = wl_alloc_id(w)
-  m = wl_msg_init()
+  m = WlMsgBuf.zero()
   # wl_data_device_manager.get_data_device(id, seat) -> opcode 1
   s = wl_msg_begin(&m, w.data_device_mgr_id, 1)
   wl_msg_u32(&m, w.data_device_id)
@@ -547,7 +547,7 @@ def wl_window_set_pointer_lock(w: Ptr[WlWindow], locked: Bool) -> Bool
     if !w.connected or w.fd < 0 or w.surface_id == 0 or w.pointer_id == 0 or w.pointer_constraints_id == 0
       return false
     end
-    m = wl_msg_init()
+    m = WlMsgBuf.zero()
     # zwp_pointer_constraints_v1.lock_pointer(id, surface, pointer, region=0, lifetime=2 persistent) -> opcode 1
     w.locked_pointer_id = wl_alloc_id(w)
     s0 = wl_msg_begin(&m, w.pointer_constraints_id, 1)
@@ -580,7 +580,7 @@ def wl_window_set_pointer_lock(w: Ptr[WlWindow], locked: Bool) -> Bool
 
   # Unlock: destroy locked_pointer and relative_pointer objects if active
   if w.connected and w.fd >= 0 and (w.locked_pointer_id != 0 or w.rel_pointer_id != 0)
-    m = wl_msg_init()
+    m = WlMsgBuf.zero()
     if w.locked_pointer_id != 0
       s0 = wl_msg_begin(&m, w.locked_pointer_id, 0)
       wl_msg_end(&m, s0, 0)
@@ -606,23 +606,36 @@ def wl_window_is_pointer_locked(w: Ptr[WlWindow]) -> Bool
 end
 
 @[nogc]
+def wl_ensure_clipboard_buf(w: Ptr[WlWindow]) -> Ptr[U8]?
+  if w.clipboard_buf == nil
+    w.clipboard_buf = wl_calloc(1, 4096)
+  end
+  w.clipboard_buf
+end
+
+@[nogc]
 def wl_window_set_clipboard(w: Ptr[WlWindow], data: Ptr[U8], len: Usize) -> Bool
+  cb_opt = wl_ensure_clipboard_buf(w)
+  if cb_opt == nil
+    return false
+  end
+  cb: Ptr[U8] = cb_opt
   n = len
   if n > 4095
     n = 4095
   end
   i: Usize = 0
   while i < n
-    w.clipboard_buf[i] = data[i]
+    cb[i] = data[i]
     i += 1
   end
-  w.clipboard_buf[n] = 0
+  cb[n] = 0
   w.clipboard_len = n
 
   if w.connected and w.fd >= 0 and w.data_device_mgr_id != 0
     wl_ensure_data_device(w)
     if w.data_device_id != 0
-      m = wl_msg_init()
+      m = WlMsgBuf.zero()
       if w.data_source_id != 0
         wl_retire_data_source(w, w.data_source_id)
         sd = wl_msg_begin(&m, w.data_source_id, 1)
@@ -656,7 +669,7 @@ def wl_window_get_clipboard(w: Ptr[WlWindow], out: Ptr[U8], cap: Usize) -> Usize
   if w.connected and w.fd >= 0 and w.sel_offer_id != 0 and w.sel_offer_has_utf8 and w.data_source_id == 0
     pfds = StaticArray[I32, 2].zero()
     if wl_pipe(&pfds[0]) == 0
-      m = wl_msg_init()
+      m = WlMsgBuf.zero()
       # wl_data_offer.receive(mime_type, fd) -> opcode 1
       s = wl_msg_begin(&m, w.sel_offer_id, 1)
       wl_msg_str(&m, wl_mime_for_priority(w.sel_offer_mime))
@@ -664,41 +677,50 @@ def wl_window_get_clipboard(w: Ptr[WlWindow], out: Ptr[U8], cap: Usize) -> Usize
       sent = wl_send_msg(w.fd, &m, pfds[1])
       _ = wl_close(pfds[1])
       if sent
-        got: Usize = 0
-        polls: I32 = 0
-        eof = false
-        while got < 4095 and polls < 5
-          pfd = Pollfd.new(pfds[0], pollin, 0)
-          pr = wl_poll(&pfd, 1, 15)
-          if pr <= 0
-            break
+        cb_opt = wl_ensure_clipboard_buf(w)
+        if cb_opt != nil
+          cb: Ptr[U8] = cb_opt
+          got: Usize = 0
+          polls: I32 = 0
+          eof = false
+          while got < 4095 and polls < 5
+            pfd = Pollfd.new(pfds[0], pollin, 0)
+            pr = wl_poll(&pfd, 1, 15)
+            if pr <= 0
+              break
+            end
+            nr = wl_read(pfds[0], &cb[got], 4095 - got)
+            if nr == 0
+              eof = true
+              break
+            elsif nr < 0
+              break
+            end
+            got = got + nr.to_usize
+            polls += 1
           end
-          nr = wl_read(pfds[0], &w.clipboard_buf[got], 4095 - got)
-          if nr == 0
-            eof = true
-            break
-          elsif nr < 0
-            break
+          if got > 0 or eof
+            cb[got] = 0
+            w.clipboard_len = got
           end
-          got = got + nr.to_usize
-          polls += 1
-        end
-        if got > 0 or eof
-          w.clipboard_buf[got] = 0
-          w.clipboard_len = got
         end
       end
       _ = wl_close(pfds[0])
     end
   end
 
+  cb_read_opt = w.clipboard_buf
+  if cb_read_opt == nil
+    return 0
+  end
+  cb_read: Ptr[U8] = cb_read_opt
   copy_n = w.clipboard_len
   if copy_n > cap
     copy_n = cap
   end
   ci: Usize = 0
   while ci < copy_n
-    out[ci] = w.clipboard_buf[ci]
+    out[ci] = cb_read[ci]
     ci += 1
   end
   copy_n
@@ -734,7 +756,7 @@ def wl_recreate_shm(w: Ptr[WlWindow], width: I32, height: I32) -> Bool
     return false
   end
 
-  m = wl_msg_init()
+  m = WlMsgBuf.zero()
   bi: Usize = 0
   while bi < 2
     if w.buf_ids[bi] != 0
@@ -791,7 +813,7 @@ def wl_recreate_shm(w: Ptr[WlWindow], width: I32, height: I32) -> Bool
   w.buf_busy[1] = false
 
   # wl_shm.create_pool (opcode 0) with attached memfd
-  mp = wl_msg_init()
+  mp = WlMsgBuf.zero()
   sp = wl_msg_begin(&mp, w.shm_id, 0)
   wl_msg_u32(&mp, pool_id)
   wl_msg_u32(&mp, total_sz.to_u32)
@@ -807,7 +829,7 @@ def wl_recreate_shm(w: Ptr[WlWindow], width: I32, height: I32) -> Bool
   end
 
   # Create two XRGB8888 wl_buffers in the shared pool for tear-free double-buffering
-  mb = wl_msg_init()
+  mb = WlMsgBuf.zero()
   s0 = wl_msg_begin(&mb, pool_id, 0)
   wl_msg_u32(&mb, b0_id)
   wl_msg_u32(&mb, 0)
@@ -850,7 +872,7 @@ def wl_apply_cursor_shape(w: Ptr[WlWindow], shape: CursorShape) -> Void
   end
   w.current_cursor = shape
   # wp_cursor_shape_device_v1.set_shape(serial, shape) -> opcode 1
-  m = wl_msg_init()
+  m = WlMsgBuf.zero()
   s = wl_msg_begin(&m, w.cursor_shape_dev_id, 1)
   wl_msg_u32(&m, w.pointer_enter_serial)
   wl_msg_u32(&m, win_cursor_wayland_shape(shape))
@@ -932,7 +954,7 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
     end
 
     if bind_id != 0
-      m = wl_msg_init()
+      m = WlMsgBuf.zero()
       s = wl_msg_begin(&m, w.registry_id, 0)
       wl_msg_u32(&m, name)
       wl_msg_str(&m, iface_ptr)
@@ -993,7 +1015,7 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
 
   if obj_id == w.xdg_wm_base_id and w.xdg_wm_base_id != 0 and opcode == 0 and plen >= 4
     serial = wl_get_u32(payload, 0)
-    m = wl_msg_init()
+    m = WlMsgBuf.zero()
     s = wl_msg_begin(&m, w.xdg_wm_base_id, 3)
     wl_msg_u32(&m, serial)
     wl_msg_end(&m, s, 3)
@@ -1032,7 +1054,7 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
 
   if obj_id == w.xdg_surface_id and w.xdg_surface_id != 0 and opcode == 0 and plen >= 4
     serial = wl_get_u32(payload, 0)
-    m = wl_msg_init()
+    m = WlMsgBuf.zero()
     s = wl_msg_begin(&m, w.xdg_surface_id, 4)
     wl_msg_u32(&m, serial)
     wl_msg_end(&m, s, 4)
@@ -1050,7 +1072,7 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
     caps = wl_get_u32(payload, 0)
     if (caps & 1) != 0 and w.pointer_id == 0
       w.pointer_id = wl_alloc_id(w)
-      m = wl_msg_init()
+      m = WlMsgBuf.zero()
       s = wl_msg_begin(&m, w.seat_id, 0)
       wl_msg_u32(&m, w.pointer_id)
       wl_msg_end(&m, s, 0)
@@ -1065,7 +1087,7 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
     end
     if (caps & 2) != 0 and w.keyboard_id == 0
       w.keyboard_id = wl_alloc_id(w)
-      m = wl_msg_init()
+      m = WlMsgBuf.zero()
       s = wl_msg_begin(&m, w.seat_id, 1)
       wl_msg_u32(&m, w.keyboard_id)
       wl_msg_end(&m, s, 1)
@@ -1167,7 +1189,7 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
     elsif opcode == 5 and plen >= 4
       offer_id = wl_get_u32(payload, 0)
       if w.sel_offer_id != 0 and w.sel_offer_id != offer_id and w.connected and w.fd >= 0
-        md = wl_msg_init()
+        md = WlMsgBuf.zero()
         sd = wl_msg_begin(&md, w.sel_offer_id, 2)
         wl_msg_end(&md, sd, 2)
         _ = wl_send_msg(w.fd, &md, -1)
@@ -1211,19 +1233,23 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
     if opcode == 1
       send_fd = wl_pop_recv_fd(w)
       if send_fd >= 0
-        written: Usize = 0
-        while written < w.clipboard_len
-          nw = wl_write(send_fd, &w.clipboard_buf[written], w.clipboard_len - written)
-          if nw <= 0
-            break
+        cb_send_opt = w.clipboard_buf
+        if cb_send_opt != nil
+          cb_send: Ptr[U8] = cb_send_opt
+          written: Usize = 0
+          while written < w.clipboard_len
+            nw = wl_write(send_fd, &cb_send[written], w.clipboard_len - written)
+            if nw <= 0
+              break
+            end
+            written = written + nw.to_usize
           end
-          written = written + nw.to_usize
         end
         _ = wl_close(send_fd)
       end
     elsif opcode == 2
       if w.connected and w.fd >= 0
-        md = wl_msg_init()
+        md = WlMsgBuf.zero()
         sd = wl_msg_begin(&md, w.data_source_id, 1)
         wl_msg_end(&md, sd, 1)
         _ = wl_send_msg(w.fd, &md, -1)
@@ -1391,7 +1417,7 @@ def wl_send_fullscreen_req(w: Ptr[WlWindow], enable: Bool) -> Void
   if !w.connected or w.fd < 0 or w.xdg_toplevel_id == 0
     return
   end
-  m = wl_msg_init()
+  m = WlMsgBuf.zero()
   if enable
     # xdg_toplevel.set_fullscreen(output=NULL) -> opcode 11
     s = wl_msg_begin(&m, w.xdg_toplevel_id, 11)
@@ -1472,7 +1498,7 @@ def wl_window_open_mode(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I3
 
   w.registry_id = wl_alloc_id(w)
   sync_id = wl_alloc_id(w)
-  m = wl_msg_init()
+  m = WlMsgBuf.zero()
   s0 = wl_msg_begin(&m, wl_display_id, 1)
   wl_msg_u32(&m, w.registry_id)
   wl_msg_end(&m, s0, 1)
@@ -1496,7 +1522,7 @@ def wl_window_open_mode(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I3
 
   # Allocate and emit Wayland new_ids in strict sequential wire order.
   w.surface_id = wl_alloc_id(w)
-  mc = wl_msg_init()
+  mc = WlMsgBuf.zero()
   c0 = wl_msg_begin(&mc, w.compositor_id, 0)
   wl_msg_u32(&mc, w.surface_id)
   wl_msg_end(&mc, c0, 0)
@@ -1591,7 +1617,7 @@ def wl_window_present(w: Ptr[WlWindow]) -> Bool
     return false
   end
 
-  m = wl_msg_init()
+  m = WlMsgBuf.zero()
   # wl_surface.attach(buffer, 0, 0) (opcode 1)
   s0 = wl_msg_begin(&m, w.surface_id, 1)
   wl_msg_u32(&m, buf_id)
@@ -1650,6 +1676,13 @@ def wl_window_close(w: Ptr[WlWindow]) -> Void
     w.recv_buf = nil
   end
   w.recv_len = 0
+  cb_opt = w.clipboard_buf
+  if cb_opt != nil
+    cb_ptr: Ptr[U8] = cb_opt
+    wl_free(cb_ptr)
+    w.clipboard_buf = nil
+  end
+  w.clipboard_len = 0
   if w.fd >= 0
     _ = wl_close(w.fd)
     w.fd = -1

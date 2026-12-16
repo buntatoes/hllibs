@@ -1,19 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.4.2
 
 ### New Packages
-- `hlgpu`: Added the standalone pure-H Vulkan 1.1+ compute runtime, SPIR-V 1.3 `KernelBuilder`, structural verifier, pure-H disassembler, slab/free-list `VkDeviceMemory` sub-allocator, `VkPipelineCache` persistence, external Vulkan interop, and built-in math/ML/quantized compute kernels (`hlgpu/src/`).
+- `hlgpu`: Added the standalone pure-H Vulkan 1.1+ compute runtime (BSD 3-Clause), SPIR-V 1.3 `KernelBuilder`, structural verifier, pure-H disassembler, slab/free-list `VkDeviceMemory` sub-allocator, `VkPipelineCache` persistence, external Vulkan interop, and built-in math/ML/quantized compute kernels (`hlgpu/src/`).
+- `hlflock`: Added the 100,000-bird murmuration demo (`hlflock/src/`) with both multi-threaded `@[nogc]` CPU spatial-hash boids (`--cpu`) and zero-copy `hlgpu` Vulkan compute boids (`--gpu`) writing `GlowTriInstance` directly into `hlgraphics`'s `VkStreamBuffer`.
 
 ### Libraries Updated
 - `hltensor`: Added `TensorGpu` Vulkan compute backend (`hltensor/src/gpu.hln`, re-exported via `open_tensor_gpu`) built on `hlgpu` with VRAM-resident FP32/Q8_0/Q4_0 GEMV (matching `hltensor/src/quant.hln` block layouts with zero repacking), register-tiled FP32 GEMM, batched GEMM, RMSNorm, Softmax, SwiGLU, and RoPE, plus live GPU-vs-CPU parity tests.
 - `hl_zbench`: Wired `hltensor` `TensorGpu` benchmarks into the `--tensor` suite (`hl_zbench/src/tensor_bench.hln`, `src/main.hln`) to report VRAM-resident GPU FP32/Q8_0/Q4_0 GEMV and FP32 register-tiled GEMM alongside CPU `QuantPool` results.
-- `hlgraphics`: Added `STORAGE_BUFFER_BIT` alongside `VERTEX_BUFFER_BIT` on `VkStreamBuffer` and `VkRenderer3D` vertex buffers and introduced zero-copy shared-device compute interop (`hlgraphics/src/vk_compute_interop.hln`: `vk_win_attach_compute`, `vk_win_wrap_stream_buffer`, `vk_win_stream_slot_binding`, `vk3d_attach_compute`, `vk3d_wrap_vertex_buffer`), plus live GPU zero-copy interop tests. Also updated nullable pointer unwraps in `gpu.hln`, `vk.hln`, and `vk_swapchain.hln` for `hlc 0.4.2`.
+- `hlgraphics`: Added cross-platform `@[nogc]` Vulkan WSI swapchain presenter (`hlgraphics/src/vk_swapchain.hln`: `VkSwapchainRenderer`, `VkStreamBuffer`), added `STORAGE_BUFFER_BIT` alongside `VERTEX_BUFFER_BIT` on `VkStreamBuffer` and `VkRenderer3D` vertex buffers, and introduced zero-copy shared-device compute interop (`hlgraphics/src/vk_compute_interop.hln`: `vk_win_attach_compute`, `vk_win_wrap_stream_buffer`, `vk_win_stream_slot_binding`, `vk3d_attach_compute`, `vk3d_wrap_vertex_buffer`), plus live GPU zero-copy interop tests. Added `@[nogc]` UTF-8 codepoint decoding and a 1024-entry Unicode glyph cache (2 MB alpha pool) in `hlgraphics/src/font.hln`, expanded FreeType size/weight buckets to 16 (`10, 11, 12, 13, 14, 16, 18, 24` px regular and bold), added Roboto discovery, DejaVu fallback, and FreeBSD `/usr/local/lib/` library and font lookup paths.
 - `hlshaders`: Added SPIR-V 1.3 GPU compute simulation kernels (`hlshaders/src/gpu_sim.hln`: `kernel_ocean_gerstner_f32` writing `Vertex3D` 9-float stride with analytic normals and `kernel_cloth_verlet_step_f32` Verlet cloth integrator with wind/gravity/pinning) and live GPU tests. Updated `spv_pack.hln` static arrays for `hlc 0.4.2`.
-- `hlflock`: Added zero-copy GPU compute boid simulation (`hlflock/src/gpu_flock.hln`: `kernel_flock_step_f32`, `GpuFlock`, `gpu_flock_attach`) writing `GlowTriInstance` directly into `hlgraphics`'s `VkStreamBuffer`, wired `--gpu` / `--cpu` CLI flags in `src/hlflock.hln`, and added live 4,096-boid GPU compute tests.
 - `hl_image`: Added optional `ImageGpu` Vulkan compute filters (`hl_image/src/gpu_ops.hln`: bit-exact RGBA8 `grayscale` and `invert`, plus 2-pass separable `box_blur`) with live GPU-vs-CPU parity tests.
 - `hl_physics`: Added optional `PhysicsGpu` batched ray-sphere intersection queries (`hl_physics/src/gpu_batch.hln`: `kernel_ray_sphere_batch_f32_builder`, `raycast_spheres_batch`) with live GPU-vs-CPU parity tests.
-- `hlgraphics`: Added `@[nogc]` UTF-8 codepoint decoding and a 1024-entry Unicode glyph cache (2 MB alpha pool) in `hlgraphics/src/font.hln`, expanded FreeType size/weight buckets to 16 (`10, 11, 12, 13, 14, 16, 18, 24` px regular and bold), added Roboto discovery and `FT_Get_Char_Index`-based DejaVu fallback for extended Unicode glyphs, and added UTF-8 pixel-readback and bucket-size assertions in `hlgraphics/tests/hlgraphics_test.hln`.
+- `hl_sqlite`: Added FreeBSD `/usr/local/lib/libsqlite3.so` lookup paths.
+
+### Fixes & Tooling Compatibility
+- `hl_crypto`: Updated `StaticArray` `.as_slice` call sites in `src/{blake3,ed25519,aes_gcm}.hln` and `tests/{ed25519_test,hl_crypto_test}.hln` for `hlc 0.4.2` immutability rules.
+- `hlwin`: Moved 4 KiB clipboard buffers in `WlWindow`, `X11Window`, `Win32Window`, and `Window` onto lazily allocated heap buffers freed on close and used `WlMsgBuf.zero()` directly in `wayland.hln` to eliminate large aggregate copies and speed up `-O2` compilation across `hlwin`, `hlgui`, and `hlflock`.
+- `wiki/`: Updated all wiki guides for the 30-package collection (`hlgpu`, `hlflock`, and Vulkan compute backends).
 
 ## 0.4.1
 

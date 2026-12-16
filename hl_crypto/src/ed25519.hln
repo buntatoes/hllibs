@@ -434,7 +434,8 @@ end
 # Derives the 32-byte Ed25519 public key from a 32-byte seed.
 @[nogc]
 def ed25519_public_key(seed: StaticArray[U8, 32]) -> StaticArray[U8, 32]
-  h = sha512.hash_bytes(seed.as_slice)
+  sbuf = seed
+  h = sha512.hash_bytes(sbuf.as_slice)
   a = ed25519_clamp_scalar(h.as_slice)
   pk_pt = ge_scalarmult_base(a.as_slice)
   ge_pack(&pk_pt)
@@ -472,7 +473,8 @@ end
 # Produces a deterministic 64-byte RFC 8032 pure Ed25519 signature.
 @[nogc]
 def ed25519_sign(seed: StaticArray[U8, 32], msg: Slice[U8]) -> StaticArray[U8, 64]
-  h = sha512.hash_bytes(seed.as_slice)
+  sbuf = seed
+  h = sha512.hash_bytes(sbuf.as_slice)
   a = ed25519_clamp_scalar(h.as_slice)
   pk_pt = ge_scalarmult_base(a.as_slice)
   pk = ge_pack(&pk_pt)

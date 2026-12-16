@@ -176,7 +176,8 @@ def test_ed25519_tamper_and_random_keypair() -> Void
   # Slice wrapper re-exports in lib.hln
   match crypto.ed25519_public_key_slice(seed.as_slice)
   when .ok(pk_s)
-    t.assert_eq_str(hex.encode(pk_s.as_slice), hex.encode(pk.as_slice), "ed25519_public_key_slice matches")
+    pk_sb = pk_s
+    t.assert_eq_str(hex.encode(pk_sb.as_slice), hex.encode(pk.as_slice), "ed25519_public_key_slice matches")
   when .err(e)
     t.fail("ed25519_public_key_slice failed: #{e}")
   end
@@ -184,7 +185,8 @@ def test_ed25519_tamper_and_random_keypair() -> Void
 
   match crypto.ed25519_sign_slice(seed.as_slice, msg.slice(0, msg.len))
   when .ok(sig_s)
-    t.assert_eq_str(hex.encode(sig_s.as_slice), hex.encode(sig.as_slice), "ed25519_sign_slice matches")
+    sig_sb = sig_s
+    t.assert_eq_str(hex.encode(sig_sb.as_slice), hex.encode(sig.as_slice), "ed25519_sign_slice matches")
   when .err(e)
     t.fail("ed25519_sign_slice failed: #{e}")
   end
@@ -194,7 +196,8 @@ def test_ed25519_tamper_and_random_keypair() -> Void
   match crypto.ed25519_keypair()
   when .ok(kp)
     rsig = crypto.ed25519_sign(kp.seed, msg.slice(0, msg.len))
-    t.assert(crypto.ed25519_verify(kp.public_key.as_slice, msg.slice(0, msg.len), rsig.as_slice), "random keypair sign/verify")
+    rpk = kp.public_key
+    t.assert(crypto.ed25519_verify(rpk.as_slice, msg.slice(0, msg.len), rsig.as_slice), "random keypair sign/verify")
   when .err(e)
     t.fail("ed25519_keypair failed: #{e}")
   end

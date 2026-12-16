@@ -76,7 +76,7 @@ struct X11Window
   warp_ignore_y: I32
   owns_clipboard: Bool
   clipboard_notify_done: Bool
-  clipboard_buf: StaticArray[U8, 4096]
+  clipboard_buf: Ptr[U8]?
   clipboard_len: Usize
 
   fn_open_display: Ptr[U8]?
@@ -580,17 +580,30 @@ def x11_window_is_pointer_locked(w: Ptr[X11Window]) -> Bool
 end
 
 @[nogc]
+def x11_ensure_clipboard_buf(w: Ptr[X11Window]) -> Ptr[U8]?
+  if w.clipboard_buf == nil
+    w.clipboard_buf = x11_calloc(1, 4096)
+  end
+  w.clipboard_buf
+end
+
+@[nogc]
 def x11_window_set_clipboard(w: Ptr[X11Window], data: Ptr[U8], len: Usize) -> Bool
+  cb_opt = x11_ensure_clipboard_buf(w)
+  if cb_opt == nil
+    return false
+  end
+  cb: Ptr[U8] = cb_opt
   n = len
   if n > 4095
     n = 4095
   end
   i: Usize = 0
   while i < n
-    w.clipboard_buf[i] = data[i]
+    cb[i] = data[i]
     i += 1
   end
-  w.clipboard_buf[n] = 0
+  cb[n] = 0
   w.clipboard_len = n
   w.owns_clipboard = true
 
@@ -628,7 +641,14 @@ def x11_handle_selection_request(w: Ptr[X11Window], dpy: Ptr[U8], ev: Ptr[U8]) -
       _ = chg_prop(dpy, requestor, prop, 4, 32, 0, bitcast[Ptr[U8]](&atoms[0]), 2)
       reply_prop = prop
     elsif (target == w.utf8_string_atom and w.utf8_string_atom != 0) or target == 31
-      _ = chg_prop(dpy, requestor, prop, target, 8, 0, &w.clipboard_buf[0], w.clipboard_len.to_i32)
+      cb_opt = w.clipboard_buf
+      if cb_opt != nil
+        cb: Ptr[U8] = cb_opt
+        _ = chg_prop(dpy, requestor, prop, target, 8, 0, cb, w.clipboard_len.to_i32)
+      else
+        empty: U8 = 0
+        _ = chg_prop(dpy, requestor, prop, target, 8, 0, &empty, 0)
+      end
       reply_prop = prop
     end
   end
@@ -675,13 +695,17 @@ def x11_handle_selection_notify(w: Ptr[X11Window], dpy: Ptr[U8], ev: Ptr[U8]) ->
     if n > 4095
       n = 4095
     end
-    i: Usize = 0
-    while i < n
-      w.clipboard_buf[i] = dp[i]
-      i += 1
+    cb_opt = x11_ensure_clipboard_buf(w)
+    if cb_opt != nil
+      cb: Ptr[U8] = cb_opt
+      i: Usize = 0
+      while i < n
+        cb[i] = dp[i]
+        i += 1
+      end
+      cb[n] = 0
+      w.clipboard_len = n
     end
-    w.clipboard_buf[n] = 0
-    w.clipboard_len = n
     xf_opt = w.fn_xfree
     if xf_opt != nil
       xf = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](xf_opt)
@@ -855,13 +879,18 @@ def x11_window_get_clipboard(w: Ptr[X11Window], out: Ptr[U8], cap: Usize) -> Usi
     end
   end
 
+  cb_read_opt = w.clipboard_buf
+  if cb_read_opt == nil
+    return 0
+  end
+  cb_read: Ptr[U8] = cb_read_opt
   copy_n = w.clipboard_len
   if copy_n > cap
     copy_n = cap
   end
   ci: Usize = 0
   while ci < copy_n
-    out[ci] = w.clipboard_buf[ci]
+    out[ci] = cb_read[ci]
     ci += 1
   end
   copy_n
@@ -871,6 +900,12 @@ end
 def x11_window_close(w: Ptr[X11Window]) -> Void
   _ = x11_window_set_pointer_lock(w, false)
   x11_destroy_buffer(w)
+  cb_opt = w.clipboard_buf
+  if cb_opt != nil
+    x11_free(cb_opt)
+    w.clipboard_buf = nil
+  end
+  w.clipboard_len = 0
   dpy_opt = w.display
   if dpy_opt != nil
     dpy: Ptr[U8] = dpy_opt

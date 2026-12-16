@@ -171,7 +171,7 @@ struct Win32Window
   fn_global_lock: Ptr[Void]?
   fn_global_unlock: Ptr[Void]?
 
-  clipboard_buf: StaticArray[U8, 4096]
+  clipboard_buf: Ptr[U8]?
   clipboard_len: Usize
   input: WinInput
 end
@@ -220,6 +220,11 @@ def win32_recreate_buffer(w: Ptr[Win32Window], width: I32, height: I32) -> Bool
     w32_free(w.pixels)
     w.pixels = nil
   end
+  if w.clipboard_buf != nil
+    w32_free(w.clipboard_buf)
+    w.clipboard_buf = nil
+  end
+  w.clipboard_len = 0
   raw = w32_calloc(width.to_usize * height.to_usize, 4)
   if raw == nil
     return false
@@ -636,17 +641,30 @@ def win32_window_set_fullscreen(w: Ptr[Win32Window], enable: Bool) -> Void
 end
 
 @[nogc]
+def win32_ensure_clipboard_buf(w: Ptr[Win32Window]) -> Ptr[U8]?
+  if w.clipboard_buf == nil
+    w.clipboard_buf = w32_calloc(1, 4096)
+  end
+  w.clipboard_buf
+end
+
+@[nogc]
 def win32_window_set_clipboard(w: Ptr[Win32Window], data: Ptr[U8], len: Usize) -> Bool
+  cb_opt = win32_ensure_clipboard_buf(w)
+  if cb_opt == nil
+    return false
+  end
+  cb: Ptr[U8] = cb_opt
   n = len
   if n > 4095
     n = 4095
   end
   i: Usize = 0
   while i < n
-    w.clipboard_buf[i] = data[i]
+    cb[i] = data[i]
     i += 1
   end
-  w.clipboard_buf[n] = 0
+  cb[n] = 0
   w.clipboard_len = n
 
   if w.connected and w.hwnd != nil and w.fn_open_clipboard != nil and w.fn_close_clipboard != nil and \
@@ -662,7 +680,7 @@ def win32_window_set_clipboard(w: Ptr[Win32Window], data: Ptr[U8], len: Usize) -
     if open_cb(w.hwnd) != 0
       _ = empty_cb()
       u16_tmp = StaticArray[U16, 4096].zero()
-      u16_len = win32_utf8_to_utf16(&w.clipboard_buf[0], n, &u16_tmp[0], 4095)
+      u16_len = win32_utf8_to_utf16(cb, n, &u16_tmp[0], 4095)
       u16_tmp[u16_len] = 0
       hmem_opt = galloc(gmem_moveable, (u16_len + 1) * 2)
       if hmem_opt != nil
@@ -707,9 +725,13 @@ def win32_window_get_clipboard(w: Ptr[Win32Window], out: Ptr[U8], cap: Usize) ->
         src_opt = glock(hmem)
         if src_opt != nil
           src = bitcast[Ptr[U16]](src_opt)
-          n = win32_utf16_to_utf8(src, &w.clipboard_buf[0], 4095)
-          w.clipboard_buf[n] = 0
-          w.clipboard_len = n
+          cb_opt = win32_ensure_clipboard_buf(w)
+          if cb_opt != nil
+            cb: Ptr[U8] = cb_opt
+            n = win32_utf16_to_utf8(src, cb, 4095)
+            cb[n] = 0
+            w.clipboard_len = n
+          end
           _ = gunlock(hmem)
         end
       end
@@ -717,13 +739,18 @@ def win32_window_get_clipboard(w: Ptr[Win32Window], out: Ptr[U8], cap: Usize) ->
     end
   end
 
+  cb_read_opt = w.clipboard_buf
+  if cb_read_opt == nil
+    return 0
+  end
+  cb_read: Ptr[U8] = cb_read_opt
   copy_n = w.clipboard_len
   if copy_n > cap
     copy_n = cap
   end
   ci: Usize = 0
   while ci < copy_n
-    out[ci] = w.clipboard_buf[ci]
+    out[ci] = cb_read[ci]
     ci += 1
   end
   copy_n
@@ -761,6 +788,11 @@ def win32_window_close(w: Ptr[Win32Window]) -> Void
     w32_free(w.pixels)
     w.pixels = nil
   end
+  if w.clipboard_buf != nil
+    w32_free(w.clipboard_buf)
+    w.clipboard_buf = nil
+  end
+  w.clipboard_len = 0
   hdc_opt = w.hdc
   hwnd_opt = w.hwnd
   if hdc_opt != nil and hwnd_opt != nil and w.fn_release_dc != nil

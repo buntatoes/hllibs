@@ -361,10 +361,11 @@ end
 
 @[nogc]
 def new_keyed_hasher(key: StaticArray[U8, 32]) -> Blake3Hasher
+  kbuf = key
   kw = StaticArray[U32, 8].zero()
   i: Usize = 0
   while i < 8
-    kw[i] = binary.get_u32_le(key.as_slice, i * 4)
+    kw[i] = binary.get_u32_le(kbuf.as_slice, i * 4)
     i += 1
   end
   h = Blake3Hasher.zero()

@@ -177,14 +177,18 @@ end
 
 @[nogc]
 def aes128_encrypt_block(key: StaticArray[U8, 16], block: StaticArray[U8, 16]) -> StaticArray[U8, 16]
-  rk = aes_expand_key(key.as_slice)
-  aes_encrypt_block_rk(&rk, block.as_slice)
+  kbuf = key
+  bbuf = block
+  rk = aes_expand_key(kbuf.as_slice)
+  aes_encrypt_block_rk(&rk, bbuf.as_slice)
 end
 
 @[nogc]
 def aes256_encrypt_block(key: StaticArray[U8, 32], block: StaticArray[U8, 16]) -> StaticArray[U8, 16]
-  rk = aes_expand_key(key.as_slice)
-  aes_encrypt_block_rk(&rk, block.as_slice)
+  kbuf = key
+  bbuf = block
+  rk = aes_expand_key(kbuf.as_slice)
+  aes_encrypt_block_rk(&rk, bbuf.as_slice)
 end
 
 # Constant-time GF(2^128) multiplication for GHASH (NIST SP 800-38D Algorithm 1).
@@ -305,7 +309,8 @@ priv def gcm_compute_tag(
   binary.put_u64_be(s.as_slice, 0, y.hi)
   binary.put_u64_be(s.as_slice, 8, y.lo)
 
-  e_j0 = aes_encrypt_block_rk(rk, j0.as_slice)
+  j0_buf = j0
+  e_j0 = aes_encrypt_block_rk(rk, j0_buf.as_slice)
   tag = StaticArray[U8, 16].zero()
   i: Usize = 0
   while i < 16

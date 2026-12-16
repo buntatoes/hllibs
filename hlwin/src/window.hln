@@ -9,6 +9,8 @@ import "x11"
 import "win32"
 
 extern "C" def win_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
+extern "C" def win_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def win_free(ptr: Ptr[U8]?) -> Void = "free"
 
 # Deterministic backend selection helper.
 @[nogc]
@@ -54,8 +56,16 @@ struct Window
   wl: WlWindow
   x11: X11Window
   win32: Win32Window
-  fallback_clip: StaticArray[U8, 4096]
+  fallback_clip: Ptr[U8]?
   fallback_clip_len: Usize
+end
+
+@[nogc]
+def win_ensure_fallback_clip(win: Ptr[Window]) -> Ptr[U8]?
+  if win.fallback_clip == nil
+    win.fallback_clip = win_calloc(1, 4096)
+  end
+  win.fallback_clip
 end
 
 @[nogc]
@@ -176,16 +186,21 @@ def window_set_clipboard_bytes(win: Ptr[Window], data: Ptr[U8], len: Usize) -> B
   elsif win.active_backend == DisplayBackend.win32
     return win32_window_set_clipboard(&win.win32, data, len)
   end
+  cb_opt = win_ensure_fallback_clip(win)
+  if cb_opt == nil
+    return false
+  end
+  cb: Ptr[U8] = cb_opt
   n = len
   if n > 4095
     n = 4095
   end
   i: Usize = 0
   while i < n
-    win.fallback_clip[i] = data[i]
+    cb[i] = data[i]
     i += 1
   end
-  win.fallback_clip[n] = 0
+  cb[n] = 0
   win.fallback_clip_len = n
   true
 end
@@ -199,13 +214,18 @@ def window_get_clipboard_bytes(win: Ptr[Window], out: Ptr[U8], cap: Usize) -> Us
   elsif win.active_backend == DisplayBackend.win32
     return win32_window_get_clipboard(&win.win32, out, cap)
   end
+  cb_opt = win.fallback_clip
+  if cb_opt == nil
+    return 0
+  end
+  cb: Ptr[U8] = cb_opt
   n = win.fallback_clip_len
   if n > cap
     n = cap
   end
   i: Usize = 0
   while i < n
-    out[i] = win.fallback_clip[i]
+    out[i] = cb[i]
     i += 1
   end
   n
@@ -389,6 +409,11 @@ def window_close(w: Ptr[Window]) -> Void
   elsif w.active_backend == DisplayBackend.win32
     win32_window_close(&w.win32)
   end
+  if w.fallback_clip != nil
+    win_free(w.fallback_clip)
+    w.fallback_clip = nil
+  end
+  w.fallback_clip_len = 0
   w.active_backend = DisplayBackend.auto
 end
 

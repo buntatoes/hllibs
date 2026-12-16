@@ -249,7 +249,7 @@ def test_wayland_error_paths_no_fd_or_shm_leak() -> Void
       if cfd >= 0
         rbuf = StaticArray[U8, 512].zero()
         _ = wl_recv(cfd, &rbuf[0], 512, 0)
-        gmsg = wl_msg_init()
+        gmsg = WlMsgBuf.zero()
         push_wl_global(&gmsg, 2, 1, "wl_compositor", 4)
         push_wl_global(&gmsg, 2, 2, "wl_shm", 1)
         push_wl_global(&gmsg, 2, 3, "xdg_wm_base", 2)
@@ -279,7 +279,7 @@ def test_wayland_error_paths_no_fd_or_shm_leak() -> Void
       if cfd >= 0
         rbuf = StaticArray[U8, 512].zero()
         _ = wl_recv(cfd, &rbuf[0], 512, 0)
-        gmsg = wl_msg_init()
+        gmsg = WlMsgBuf.zero()
         push_wl_global(&gmsg, 2, 1, "wl_compositor", 4)
         push_wl_global(&gmsg, 2, 2, "wl_shm", 1)
         push_wl_global(&gmsg, 2, 3, "xdg_wm_base", 2)
@@ -472,7 +472,7 @@ def test_wayland_pointer_lock_and_relative_motion() -> Void
   w.pointer_id = 11
 
   # Advertise zwp_relative_pointer_manager_v1 and zwp_pointer_constraints_v1 via registry
-  gmsg = wl_msg_init()
+  gmsg = WlMsgBuf.zero()
   push_wl_global(&gmsg, 2, 20, "zwp_relative_pointer_manager_v1", 1)
   push_wl_global(&gmsg, 2, 21, "zwp_pointer_constraints_v1", 1)
   # Dispatch the two registry.global events directly
@@ -569,7 +569,7 @@ def test_clipboard_wayland_wire_and_unified_api() -> Void
   w.seat_id = 9
   w.last_input_serial = 77
 
-  gmsg = wl_msg_init()
+  gmsg = WlMsgBuf.zero()
   push_wl_global(&gmsg, 2, 30, "wl_data_device_manager", 3)
   wl_handle_event(&w, 2, 0, &gmsg.data[8], gmsg.len - 8)
   t.assert(w.data_device_mgr_id != 0, "bound wl_data_device_manager")
@@ -592,7 +592,7 @@ def test_clipboard_wayland_wire_and_unified_api() -> Void
   # Simulate compositor sending wl_data_source.send(mime, fd) over SCM_RIGHTS
   pfds = StaticArray[I32, 2].zero()
   t.assert_eq(wl_pipe(&pfds[0]), 0, "pipe for wl_data_source.send")
-  smsg = wl_msg_init()
+  smsg = WlMsgBuf.zero()
   s0 = wl_msg_begin(&smsg, w.data_source_id, 1)
   wl_msg_str(&smsg, "text/plain;charset=utf-8")
   wl_msg_end(&smsg, s0, 1)
@@ -611,7 +611,7 @@ def test_clipboard_wayland_wire_and_unified_api() -> Void
   opl = StaticArray[U8, 64].zero()
   wl_put_u32(&opl[0], 0, offer_id)
   wl_handle_event(&w, w.data_device_id, 0, &opl[0], 4)
-  mmsg = wl_msg_init()
+  mmsg = WlMsgBuf.zero()
   ms = wl_msg_begin(&mmsg, offer_id, 0)
   wl_msg_str(&mmsg, "text/plain;charset=utf-8")
   wl_msg_end(&mmsg, ms, 0)
@@ -792,14 +792,14 @@ def test_wayland_retired_source_fd_fifo_and_mime_priority() -> Void
   t.assert_eq(wl_pipe(&p1[0]), 0, "pipe 1")
   t.assert_eq(wl_pipe(&p2[0]), 0, "pipe 2")
 
-  m1 = wl_msg_init()
+  m1 = WlMsgBuf.zero()
   b1 = wl_msg_begin(&m1, old_src, 1)
   wl_msg_str(&m1, "text/plain;charset=utf-8")
   wl_msg_end(&m1, b1, 1)
   t.assert(wl_send_msg(sv[1], &m1, p1[1]), "send late old_src.send")
   _ = wl_close(p1[1])
 
-  m2 = wl_msg_init()
+  m2 = WlMsgBuf.zero()
   b2 = wl_msg_begin(&m2, new_src, 1)
   wl_msg_str(&m2, "text/plain;charset=utf-8")
   wl_msg_end(&m2, b2, 1)
@@ -825,7 +825,7 @@ def test_wayland_retired_source_fd_fifo_and_mime_priority() -> Void
   opl = StaticArray[U8, 8].zero()
   wl_put_u32(&opl[0], 0, offer1)
   wl_handle_event(&w, w.data_device_id, 0, &opl[0], 4)
-  om1 = wl_msg_init()
+  om1 = WlMsgBuf.zero()
   ob1 = wl_msg_begin(&om1, offer1, 0)
   wl_msg_str(&om1, "text/plain")
   wl_msg_end(&om1, ob1, 0)
@@ -838,18 +838,18 @@ def test_wayland_retired_source_fd_fifo_and_mime_priority() -> Void
   offer2: U32 = 902
   wl_put_u32(&opl[0], 0, offer2)
   wl_handle_event(&w, w.data_device_id, 0, &opl[0], 4)
-  om2 = wl_msg_init()
+  om2 = WlMsgBuf.zero()
   ob2 = wl_msg_begin(&om2, offer2, 0)
   wl_msg_str(&om2, "text/plain")
   wl_msg_end(&om2, ob2, 0)
   wl_handle_event(&w, offer2, 0, &om2.data[8], om2.len - 8)
-  om3 = wl_msg_init()
+  om3 = WlMsgBuf.zero()
   ob3 = wl_msg_begin(&om3, offer2, 0)
   wl_msg_str(&om3, "UTF8_STRING")
   wl_msg_end(&om3, ob3, 0)
   wl_handle_event(&w, offer2, 0, &om3.data[8], om3.len - 8)
   t.assert_eq(w.pending_offer_mime, 2.to_u8, "UTF8_STRING upgrades priority to 2")
-  om4 = wl_msg_init()
+  om4 = WlMsgBuf.zero()
   ob4 = wl_msg_begin(&om4, offer2, 0)
   wl_msg_str(&om4, "text/plain;charset=utf-8")
   wl_msg_end(&om4, ob4, 0)
