@@ -5,7 +5,7 @@ This guide covers the math, physics, ECS, audio, and controller input packages i
 | Package | Purpose | Memory Model |
 | :--- | :--- | :--- |
 | [`hl_linalg`](../hl_linalg) | 2D/3D/4D vectors, `Mat3`/`Mat4`, quaternions, rays, planes, frustums, AABBs, and `F64` variants | `@[nogc]` `@[repr(C)]` value structs |
-| [`hl_physics`](../hl_physics) | 2D/3D collision shapes, sweeps, flat BVH, and sequential-impulse rigid-body worlds | `@[nogc]` shapes/queries; manual-free `Bvh`; GC worlds |
+| [`hl_physics`](../hl_physics) | 2D/3D collision shapes, sweeps, flat BVH, sequential-impulse rigid-body worlds, and optional GPU batched ray-sphere queries | `@[nogc]` shapes/queries; manual-free `Bvh`; GC worlds; optional `hlgpu` batch |
 | [`hl_ecs`](../hl_ecs) | Generational entities, sparse-set component stores, change ticks, queries, hierarchy, and scheduler | GC-managed stores; zero-GC `*_into` query slices |
 | [`hl_audio`](../hl_audio) | Sample DSP, WAV/QOA/FLAC codecs, biquad/delay/reverb, 3D spatial audio, ring buffer, mixer, OS sinks | `@[nogc]` DSP/spatial math; GC clips/mixer |
 | [`hl_gamepad`](../hl_gamepad) | Normalized gamepad state, deadzones, Linux/FreeBSD `evdev`, Windows XInput probe, `GamepadManager` | GC manager; raw byte decoders |
@@ -57,6 +57,7 @@ end
 - **Flat BVH (`Bvh`):** `bvh_new`, `build`, `query_aabb`, `query_aabb_into`, `raycast`, `raycast_with`, `raycast_all_into`, and idempotent `destroy`.
 - **Rigid-Body Worlds:** `PhysicsWorld2D` (`RigidBody2D`) and `PhysicsWorld3D` (`RigidBody3D`) with static and dynamic bodies, collision layers/bitmasks, sensor/trigger overlap lists (`sensor_overlaps()`), automatic sleeping and waking (`wake()`, `set_sleeping()`), restitution with velocity threshold, Coulomb friction, and Baumgarte positional stabilization.
 - **3D Constraints & World Sweeps:** `DistanceJoint3D` (fixed or min/max range with compliance), `SpringJoint3D` (Hooke spring and damping), `HingeJoint3D` (anchor point and hinge axis alignment), and `PhysicsWorld3D.sweep_sphere` / `sweep_capsule`.
+- **Optional GPU Batched Raycasts (`hl_physics/gpu_batch`):** `PhysicsGpu` (`open_physics_gpu`, `raycast_spheres_batch`, `destroy`), `BatchRayHit`, and `kernel_ray_sphere_batch_f32_builder` built on `hlgpu` SPIR-V 1.3 for closest-hit ray-vs-sphere batches on Vulkan 1.1+ GPUs.
 
 ### Example
 
@@ -92,6 +93,7 @@ end
 - `Bvh` allocates its node, index, and AABB buffers via `Heap.alloc_slice`; call `bvh.destroy()` (or `defer bvh.destroy()`) when finished. `build()` frees prior buffers before rebuilding. BVH traversal uses a fixed 64-entry stack.
 - `PhysicsWorld2D` checks pairs with brute-force iteration and supports circles and `Obb2D` boxes.
 - `PhysicsWorld3D` uses BVH broadphase and discrete fixed-step integration without continuous collision detection (CCD). `PhysicsWorld3D.raycast` tests exact `Sphere`, `Obb3D`, and `Capsule3D` shapes while skipping sensor bodies. `PhysicsWorld3D.sweep_capsule` tests capsule-vs-capsule against the target's world AABB and uses exact sweeps for spheres and boxes.
+- `hl_physics/gpu_batch` depends on sibling `hlgpu` and requires a Vulkan 1.1+ compute driver (`open_physics_gpu()` returns `nil` when unavailable); GPU acceleration covers batched ray-sphere queries only.
 
 ---
 
