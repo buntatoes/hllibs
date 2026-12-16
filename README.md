@@ -1,5 +1,7 @@
 # hllibs
 
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 Official library collection for the [H programming language](https://github.com/buntatoes/h-lang). It provides 28 packages for desktop graphics, game simulation, networking, cryptography, compression, data formats, concurrency, and tensor inference.
 
 > [!NOTE]
