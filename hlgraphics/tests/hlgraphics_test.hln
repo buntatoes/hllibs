@@ -13,6 +13,9 @@ import "render3d"
 import "vk_shaders"
 import "vk"
 import "vk_swapchain"
+import "vk_compute_interop"
+import "hlgpu/device"
+import "hlgpu/kernels"
 
 extern "C" def t_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
 extern "C" def t_free(ptr: Ptr[U8]?) -> Void = "free"
@@ -421,5 +424,66 @@ def test_vk_scaling_glow_shaders_and_swapchain_guards() -> Void
     )
     t.assert(add_pipe != 0.to_u64, "additive pipeline handle non-zero")
     vk3d_destroy_shader_pipeline(&vkc, add_pipe)
+  end
+end
+
+def test_vk3d_hlgpu_shared_device_interop() -> Void
+  vkc = vk3d_empty()
+  if !vk3d_init(&vkc, 128, 128)
+    return
+  end
+  defer vk3d_destroy(&vkc)
+
+  # Attach hlgpu directly onto hlgraphics' live VkRenderer3D logical device & queue
+  gdev_opt = vk3d_attach_compute(&vkc)
+  t.assert(gdev_opt != nil, "vk3d_attach_compute succeeded on live VkRenderer3D")
+  if gdev_opt == nil
+    return
+  end
+  gdev = gdev_opt
+
+  # Wrap VkRenderer3D's persistently mapped vertex buffer zero-copy as a storage buffer
+  wvb_opt = vk3d_wrap_vertex_buffer(gdev, &vkc)
+  t.assert(wvb_opt != nil, "vk3d_wrap_vertex_buffer succeeded")
+  if wvb_opt == nil
+    gdev.destroy()
+    return
+  end
+  wvb = wvb_opt
+
+  # Run an hlgpu vec_add_f32 compute shader writing directly into vkc.vb_buf
+  a_vals: Array[F32] = [1.25.to_f32, 2.5.to_f32, 3.75.to_f32, 5.0.to_f32]
+  b_vals: Array[F32] = [10.0.to_f32, 20.0.to_f32, 30.0.to_f32, 40.0.to_f32]
+  ba_opt = gdev.create_buffer_f32(a_vals.as_slice, true)
+  bb_opt = gdev.create_buffer_f32(b_vals.as_slice, true)
+  pipe_opt = gdev.create_pipeline_from_builder(kernel_vec_add_f32_builder(64))
+  t.assert(ba_opt != nil and bb_opt != nil and pipe_opt != nil, "interop buffers and pipeline created")
+  if ba_opt != nil and bb_opt != nil and pipe_opt != nil
+    ba = ba_opt
+    bb = bb_opt
+    pipe = pipe_opt
+    pk = PushPacker.new()
+    _ = pk.push_u32(4)
+    bufs: Array[GpuBuffer] = [ba, bb, wvb]
+    t.assert(gdev.dispatch(pipe, bufs.as_slice, pk.as_slice(), 1), "compute dispatch into hlgraphics VB ok")
+    ba.destroy()
+    bb.destroy()
+    pipe.destroy()
+  end
+
+  wvb.destroy()
+  gdev.destroy()
+
+  # Verify mapped VkRenderer3D vertex buffer directly reflects GPU-computed values with zero CPU copy
+  m_opt = vkc.vb_mapped
+  t.assert(m_opt != nil, "vkc.vb_mapped still intact after external compute teardown")
+  if m_opt != nil
+    fp = bitcast[Ptr[F32]](m_opt)
+    d0 = fp[0] - 11.25.to_f32
+    if d0 < 0.0.to_f32 d0 = 0.0.to_f32 - d0 end
+    d3 = fp[3] - 45.0.to_f32
+    if d3 < 0.0.to_f32 d3 = 0.0.to_f32 - d3 end
+    t.assert(d0 < 0.001.to_f32, "zero-copy VB[0] == 11.25")
+    t.assert(d3 < 0.001.to_f32, "zero-copy VB[3] == 45.0")
   end
 end

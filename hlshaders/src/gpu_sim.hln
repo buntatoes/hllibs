@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# GPU compute simulation kernels for hlshaders built on hlgpu SPIR-V 1.3:
+#   - Gerstner ocean wave vertex & analytic normal evaluator (Vertex3D 9-float stride)
+#   - Verlet cloth particle integrator with wind, gravity, pinning, and floor collision
+
+import "hlgpu/kernel"
+import "hlgpu/device"
+
+# Evaluates 2 superposed directional Gerstner waves over an ocean grid in Vertex3D layout
+# (9 F32 per vertex: px, py, pz, nx, ny, nz, cr, cg, cb).
+# Bindings: 0=base_verts (F32), 1=out_verts (F32).
+# Push constants: vertex_count (U32), time (F32), amp (F32), base_y (F32).
+def kernel_ocean_gerstner_f32_builder(local_x: U32 = 64) -> KernelBuilder
+  kb = KernelBuilder.new(local_x, 1, 1)
+  buf_in = kb.storage_buffer_f32(0)
+  buf_out = kb.storage_buffer_f32(1)
+  p_n = kb.push_u32()
+  p_time = kb.push_f32()
+  p_amp = kb.push_f32()
+  p_base_y = kb.push_f32()
+
+  gid = kb.global_id_x()
+  n = kb.load_push(p_n)
+  t = kb.load_push(p_time)
+  amp = kb.load_push(p_amp)
+  base_y = kb.load_push(p_base_y)
+
+  c_9 = kb.const_u32(9)
+  c_1 = kb.const_u32(1)
+  c_2 = kb.const_u32(2)
+  c_3 = kb.const_u32(3)
+  c_4 = kb.const_u32(4)
+  c_5 = kb.const_u32(5)
+  c_6 = kb.const_u32(6)
+  c_7 = kb.const_u32(7)
+  c_8 = kb.const_u32(8)
+
+  kb.begin_if(kb.lt(gid, n))
+  base = kb.mul(gid, c_9)
+  bx = kb.load_buffer(buf_in, base)
+  bz = kb.load_buffer(buf_in, kb.add(base, c_2))
+  cr = kb.load_buffer(buf_in, kb.add(base, c_6))
+  cg = kb.load_buffer(buf_in, kb.add(base, c_7))
+  cb = kb.load_buffer(buf_in, kb.add(base, c_8))
+
+  # Wave 1: dir=(0.8, 0.6), freq=1.6, speed=1.9
+  k1x = kb.const_f32(1.28.to_f32)
+  k1z = kb.const_f32(0.96.to_f32)
+  ph1 = kb.add(kb.add(kb.mul(bx, k1x), kb.mul(bz, k1z)), kb.mul(t, kb.const_f32(1.9.to_f32)))
+  s1 = kb.sin(ph1)
+  c1 = kb.cos(ph1)
+
+  # Wave 2: dir=(-0.45, 0.89), freq=2.7, speed=2.4, half amplitude
+  k2x = kb.const_f32(-1.215.to_f32)
+  k2z = kb.const_f32(2.403.to_f32)
+  ph2 = kb.add(kb.add(kb.mul(bx, k2x), kb.mul(bz, k2z)), kb.mul(t, kb.const_f32(2.4.to_f32)))
+  s2 = kb.sin(ph2)
+  c2 = kb.cos(ph2)
+  amp2 = kb.mul(amp, kb.const_f32(0.55.to_f32))
+
+  # Displaced position
+  dy = kb.add(kb.mul(amp, s1), kb.mul(amp2, s2))
+  px = kb.add(bx, kb.mul(kb.mul(amp, kb.const_f32(0.35.to_f32)), c1))
+  py = kb.add(base_y, dy)
+  pz = kb.add(bz, kb.mul(kb.mul(amp2, kb.const_f32(0.30.to_f32)), c2))
+
+  # Analytic normal from height derivatives
+  dhdx = kb.add(kb.mul(kb.mul(amp, k1x), c1), kb.mul(kb.mul(amp2, k2x), c2))
+  dhdz = kb.add(kb.mul(kb.mul(amp, k1z), c1), kb.mul(kb.mul(amp2, k2z), c2))
+  nx_raw = kb.neg(dhdx)
+  ny_raw = kb.const_f32(1.0.to_f32)
+  nz_raw = kb.neg(dhdz)
+  inv_len = kb.inv_sqrt(kb.add(kb.add(kb.mul(nx_raw, nx_raw), kb.const_f32(1.0.to_f32)), kb.mul(nz_raw, nz_raw)))
+  nx = kb.mul(nx_raw, inv_len)
+  ny = kb.mul(ny_raw, inv_len)
+  nz = kb.mul(nz_raw, inv_len)
+
+  # Subtle foam brightening on wave crests
+  foam = kb.fclamp(kb.mul(dy, kb.const_f32(1.8.to_f32)), kb.const_f32(0.0.to_f32), kb.const_f32(0.45.to_f32))
+  or_v = kb.fmin(kb.const_f32(1.0.to_f32), kb.add(cr, foam))
+  og_v = kb.fmin(kb.const_f32(1.0.to_f32), kb.add(cg, foam))
+  ob_v = kb.fmin(kb.const_f32(1.0.to_f32), kb.add(cb, kb.mul(foam, kb.const_f32(0.8.to_f32))))
+
+  kb.store_buffer(buf_out, base, px)
+  kb.store_buffer(buf_out, kb.add(base, c_1), py)
+  kb.store_buffer(buf_out, kb.add(base, c_2), pz)
+  kb.store_buffer(buf_out, kb.add(base, c_3), nx)
+  kb.store_buffer(buf_out, kb.add(base, c_4), ny)
+  kb.store_buffer(buf_out, kb.add(base, c_5), nz)
+  kb.store_buffer(buf_out, kb.add(base, c_6), or_v)
+  kb.store_buffer(buf_out, kb.add(base, c_7), og_v)
+  kb.store_buffer(buf_out, kb.add(base, c_8), ob_v)
+  kb.end_if()
+  kb
+end
+
+def kernel_ocean_gerstner_f32(local_x: U32 = 64) -> Array[U32]
+  kernel_ocean_gerstner_f32_builder(local_x).build()
+end
+
+# GPU Verlet cloth particle step (4 F32 per particle: x, y, z, inv_mass; inv_mass == 0 is pinned).
+# Bindings: 0=pos (F32, in-place), 1=old_pos (F32, in-place).
+# Push constants: count (U32), dt (F32), time (F32), wind_strength (F32).
+def kernel_cloth_verlet_step_f32_builder(local_x: U32 = 64) -> KernelBuilder
+  kb = KernelBuilder.new(local_x, 1, 1)
+  buf_pos = kb.storage_buffer_f32(0)
+  buf_old = kb.storage_buffer_f32(1)
+  p_n = kb.push_u32()
+  p_dt = kb.push_f32()
+  p_time = kb.push_f32()
+  p_wind = kb.push_f32()
+
+  gid = kb.global_id_x()
+  n = kb.load_push(p_n)
+  dt = kb.load_push(p_dt)
+  t = kb.load_push(p_time)
+  wind = kb.load_push(p_wind)
+
+  c_4 = kb.const_u32(4)
+  c_1 = kb.const_u32(1)
+  c_2 = kb.const_u32(2)
+  c_3 = kb.const_u32(3)
+  c_zero = kb.const_f32(0.0.to_f32)
+  c_damp = kb.const_f32(0.985.to_f32)
+  c_grav = kb.const_f32(-4.2.to_f32)
+  c_floor = kb.const_f32(-1.2.to_f32)
+
+  kb.begin_if(kb.lt(gid, n))
+  base = kb.mul(gid, c_4)
+  inv_m = kb.load_buffer(buf_pos, kb.add(base, c_3))
+  kb.begin_if(kb.gt(inv_m, c_zero))
+  px = kb.load_buffer(buf_pos, base)
+  py = kb.load_buffer(buf_pos, kb.add(base, c_1))
+  pz = kb.load_buffer(buf_pos, kb.add(base, c_2))
+
+  ox = kb.load_buffer(buf_old, base)
+  oy = kb.load_buffer(buf_old, kb.add(base, c_1))
+  oz = kb.load_buffer(buf_old, kb.add(base, c_2))
+
+  dt2 = kb.mul(dt, dt)
+  w_ph = kb.add(kb.mul(t, kb.const_f32(2.3.to_f32)), kb.mul(px, kb.const_f32(1.7.to_f32)))
+  wz = kb.mul(wind, kb.add(kb.const_f32(0.65.to_f32), kb.mul(kb.const_f32(0.35.to_f32), kb.sin(w_ph))))
+
+  vx = kb.mul(kb.sub(px, ox), c_damp)
+  vy = kb.mul(kb.sub(py, oy), c_damp)
+  vz = kb.mul(kb.sub(pz, oz), c_damp)
+
+  nx = kb.add(px, vx)
+  ny = kb.fmax(c_floor, kb.add(kb.add(py, vy), kb.mul(c_grav, dt2)))
+  nz = kb.add(kb.add(pz, vz), kb.mul(wz, dt2))
+
+  kb.store_buffer(buf_old, base, px)
+  kb.store_buffer(buf_old, kb.add(base, c_1), py)
+  kb.store_buffer(buf_old, kb.add(base, c_2), pz)
+
+  kb.store_buffer(buf_pos, base, nx)
+  kb.store_buffer(buf_pos, kb.add(base, c_1), ny)
+  kb.store_buffer(buf_pos, kb.add(base, c_2), nz)
+  kb.end_if()
+  kb.end_if()
+  kb
+end
+
+def kernel_cloth_verlet_step_f32(local_x: U32 = 64) -> Array[U32]
+  kernel_cloth_verlet_step_f32_builder(local_x).build()
+end

@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# GPU batched ray-sphere intersection queries for hl_physics built on hlgpu SPIR-V 1.3.
+
+import "hl_linalg" as la
+import "lib" as phys
+import "hlgpu/kernel"
+import "hlgpu/device"
+
+struct BatchRayHit
+  hit: Bool
+  sphere_index: I32
+  t: F32
+end
+
+# Batched closest-hit ray vs sphere array kernel.
+# Bindings:
+#   0 = rays    (F32, 8 floats/ray: ox, oy, oz, max_t, dx, dy, dz, pad)
+#   1 = spheres (F32, 4 floats/sphere: cx, cy, cz, radius)
+#   2 = out_t   (F32, n_rays; closest hit t or -1.0 on miss)
+#   3 = out_idx (I32, n_rays; closest sphere index or -1 on miss)
+# Push constants: n_rays (U32), n_spheres (U32).
+def kernel_ray_sphere_batch_f32_builder(local_x: U32 = 64) -> KernelBuilder
+  kb = KernelBuilder.new(local_x, 1, 1)
+  buf_rays = kb.storage_buffer_f32(0)
+  buf_sph = kb.storage_buffer_f32(1)
+  buf_ot = kb.storage_buffer_f32(2)
+  buf_oi = kb.storage_buffer_i32(3)
+  p_nr = kb.push_u32()
+  p_ns = kb.push_u32()
+
+  gid = kb.global_id_x()
+  nr = kb.load_push(p_nr)
+  ns = kb.load_push(p_ns)
+
+  c_1u = kb.const_u32(1)
+  c_2u = kb.const_u32(2)
+  c_3u = kb.const_u32(3)
+  c_4u = kb.const_u32(4)
+  c_5u = kb.const_u32(5)
+  c_6u = kb.const_u32(6)
+  c_8u = kb.const_u32(8)
+  c_zero = kb.const_f32(0.0.to_f32)
+  c_eps = kb.const_f32(0.000001.to_f32)
+  c_neg1_f = kb.const_f32(-1.0.to_f32)
+  c_neg1_i = kb.const_i32(-1)
+
+  kb.begin_if(kb.lt(gid, nr))
+  rb = kb.mul(gid, c_8u)
+  ox = kb.load_buffer(buf_rays, rb)
+  oy = kb.load_buffer(buf_rays, kb.add(rb, c_1u))
+  oz = kb.load_buffer(buf_rays, kb.add(rb, c_2u))
+  max_t = kb.load_buffer(buf_rays, kb.add(rb, c_3u))
+  dx = kb.load_buffer(buf_rays, kb.add(rb, c_4u))
+  dy = kb.load_buffer(buf_rays, kb.add(rb, c_5u))
+  dz = kb.load_buffer(buf_rays, kb.add(rb, c_6u))
+
+  a = kb.add(kb.add(kb.mul(dx, dx), kb.mul(dy, dy)), kb.mul(dz, dz))
+  best_t = kb.local_var(max_t)
+  best_idx = kb.local_i32(-1)
+
+  kb.begin_if(kb.gt(a, c_eps))
+  si_var = kb.local_u32(0)
+  kb.begin_loop()
+  si = kb.load_local(si_var)
+  kb.loop_break_if(kb.ge(si, ns))
+
+  sb = kb.mul(si, c_4u)
+  cx = kb.load_buffer(buf_sph, sb)
+  cy = kb.load_buffer(buf_sph, kb.add(sb, c_1u))
+  cz = kb.load_buffer(buf_sph, kb.add(sb, c_2u))
+  rad = kb.load_buffer(buf_sph, kb.add(sb, c_3u))
+
+  ocx = kb.sub(ox, cx)
+  ocy = kb.sub(oy, cy)
+  ocz = kb.sub(oz, cz)
+  half_b = kb.add(kb.add(kb.mul(ocx, dx), kb.mul(ocy, dy)), kb.mul(ocz, dz))
+  c_val = kb.sub(kb.add(kb.add(kb.mul(ocx, ocx), kb.mul(ocy, ocy)), kb.mul(ocz, ocz)), kb.mul(rad, rad))
+  disc = kb.sub(kb.mul(half_b, half_b), kb.mul(a, c_val))
+
+  kb.begin_if(kb.ge(disc, c_zero))
+  sq = kb.sqrt(disc)
+  t0 = kb.div(kb.sub(kb.neg(half_b), sq), a)
+  t1 = kb.div(kb.add(kb.neg(half_b), sq), a)
+  t_cand = kb.local_var(t0)
+  kb.begin_if(kb.lt(t0, c_zero))
+  kb.store_local(t_cand, t1)
+  kb.end_if()
+  tc = kb.load_local(t_cand)
+  kb.begin_if(kb.log_and(kb.ge(tc, c_zero), kb.lt(tc, kb.load_local(best_t))))
+  kb.store_local(best_t, tc)
+  kb.store_local(best_idx, kb.bitcast_val(si, ScalarType.i32))
+  kb.end_if()
+  kb.end_if()
+
+  kb.store_local(si_var, kb.add(si, c_1u))
+  kb.end_loop()
+  kb.end_if()
+
+  bi = kb.load_local(best_idx)
+  kb.begin_if(kb.eq(bi, c_neg1_i))
+  kb.store_buffer(buf_ot, gid, c_neg1_f)
+  kb.begin_else()
+  kb.store_buffer(buf_ot, gid, kb.load_local(best_t))
+  kb.end_if()
+  kb.store_buffer(buf_oi, gid, bi)
+  kb.end_if()
+  kb
+end
+
+class PhysicsGpu
+  dev: GpuDevice
+  valid: Bool
+
+  def initialize(@dev: GpuDevice)
+    @valid = @dev.is_valid()
+  end
+
+  def is_valid() -> Bool
+    @valid and @dev.is_valid()
+  end
+
+  def raycast_spheres_batch(rays: Slice[phys.Ray], spheres: Slice[phys.Sphere], max_t: F32 = 1000000.0.to_f32) -> Array[BatchRayHit]
+    out = Array[BatchRayHit].new()
+    if !self.is_valid() or rays.len == 0
+      return out
+    end
+    r_data = Array[F32].new()
+    i: Usize = 0
+    while i < rays.len
+      r = rays[i]
+      r_data.push(r.origin.x)
+      r_data.push(r.origin.y)
+      r_data.push(r.origin.z)
+      r_data.push(max_t)
+      r_data.push(r.dir.x)
+      r_data.push(r.dir.y)
+      r_data.push(r.dir.z)
+      r_data.push(0.0.to_f32)
+      i += 1
+    end
+    s_data = Array[F32].new()
+    if spheres.len == 0
+      s_data.push(0.0.to_f32); s_data.push(0.0.to_f32); s_data.push(0.0.to_f32); s_data.push(0.0.to_f32)
+    else
+      j: Usize = 0
+      while j < spheres.len
+        s = spheres[j]
+        s_data.push(s.center.x)
+        s_data.push(s.center.y)
+        s_data.push(s.center.z)
+        s_data.push(s.radius)
+        j += 1
+      end
+    end
+
+    br_opt = @dev.create_buffer_f32(r_data.as_slice, true)
+    bs_opt = @dev.create_buffer_f32(s_data.as_slice, true)
+    bot_opt = @dev.create_storage_buffer((rays.len * 4).to_u64, true)
+    boi_opt = @dev.create_storage_buffer((rays.len * 4).to_u64, true)
+    pipe_opt = @dev.get_or_create_pipeline("phys_ray_sph_64", kernel_ray_sphere_batch_f32_builder(64))
+    if br_opt == nil or bs_opt == nil or bot_opt == nil or boi_opt == nil or pipe_opt == nil
+      if br_opt != nil br_opt.destroy() end
+      if bs_opt != nil bs_opt.destroy() end
+      if bot_opt != nil bot_opt.destroy() end
+      if boi_opt != nil boi_opt.destroy() end
+      return out
+    end
+    br = br_opt
+    bs = bs_opt
+    bot = bot_opt
+    boi = boi_opt
+    pipe = pipe_opt
+    defer br.destroy()
+    defer bs.destroy()
+    defer bot.destroy()
+    defer boi.destroy()
+
+    pk = PushPacker.new()
+    _ = pk.push_u32(rays.len.to_u32).push_u32(spheres.len.to_u32)
+    bufs: Array[GpuBuffer] = [br, bs, bot, boi]
+    if !@dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), div_ceil_u32(rays.len.to_u32, 64))
+      return out
+    end
+    ts = bot.download_f32(rays.len)
+    idxs = boi.download_i32(rays.len)
+    k: Usize = 0
+    while k < rays.len
+      idx = idxs[k]
+      out.push(BatchRayHit.new(idx >= 0, idx, ts[k]))
+      k += 1
+    end
+    out
+  end
+
+  def destroy() -> Void
+    if @valid
+      @dev.destroy()
+      @valid = false
+    end
+  end
+end
+
+def open_physics_gpu(device_index: I32 = -1) -> PhysicsGpu?
+  dev_opt = gpu_create_device(device_index)
+  if dev_opt == nil
+    return nil
+  end
+  PhysicsGpu.new(dev_opt)
+end

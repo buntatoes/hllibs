@@ -7,3 +7,4 @@ opt = 3
 [dependencies]
 hl_zip = "../hl_zip"
 hltensor = "../hltensor"
+hlgpu = "../hlgpu"

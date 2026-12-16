@@ -10,6 +10,7 @@ import "std/time" as tm
 import "hlwin/events"
 import "hlwin/window"
 import "hlgraphics/vk_swapchain"
+import "gpu_flock"
 
 extern "C" def fl_atoi(s: Ptr[U8]) -> I32 = "atoi"
 extern "C" def fl_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
@@ -265,12 +266,14 @@ end
 def main() -> I32
   argv = proc.args()
   count: I32 = 100000; req_w: I32 = 1600; req_h: I32 = 900
-  fs = false; vsync = false; max_sec = 0.0
+  fs = false; vsync = false; use_gpu = false; max_sec = 0.0
   ai: Usize = 1
   while ai < argv.len
     a = argv[ai]
     if a == "--fullscreen" fs = true
     elsif a == "--vsync" vsync = true
+    elsif a == "--gpu" use_gpu = true
+    elsif a == "--cpu" use_gpu = false
     elsif a == "--count" and ai + 1 < argv.len ai += 1; count = fl_atoi(argv[ai].cstr)
     elsif a == "--width" and ai + 1 < argv.len ai += 1; req_w = fl_atoi(argv[ai].cstr)
     elsif a == "--height" and ai + 1 < argv.len ai += 1; req_h = fl_atoi(argv[ai].cstr)
@@ -306,6 +309,15 @@ def main() -> I32
 
   sim = Sim.zero()
   if !sim_init(&sim, count, sw.width.to_f32, sw.height.to_f32) return 1 end
+  gpu_sim_opt: GpuFlock? = nil
+  if use_gpu
+    gpu_sim_opt = gpu_flock_attach(&sw, &sbuf, sim.px, sim.py, sim.vx, sim.vy, count.to_u32)
+    if gpu_sim_opt != nil
+      puts("hlflock: GPU compute mode enabled (hlgpu zero-copy -> VkStreamBuffer)")
+    else
+      puts("hlflock: GPU compute attach unavailable, falling back to CPU threads")
+    end
+  end
   pool = Pool.zero()
   nw = fl_clamp_i32(cpu.logical_count().to_i32, 1, 16)
   pool.n_workers = nw; pool.sim = &sim
@@ -334,23 +346,35 @@ def main() -> I32
     sim.mx = inp.mouse_x.to_f32; sim.my = inp.mouse_y.to_f32
     sim.m_inside = inp.mouse_inside; sim.m_left = inp.mouse_down; sim.m_right = inp.right_down
     if vk_win_begin_frame(&sw, 0.01.to_f32, 0.012.to_f32, 0.028.to_f32)
-      out_opt = vk_win_stream_ptr(&sw, &sbuf)
-      if out_opt != nil
-        out_ptr = bitcast[Ptr[GlowTriInstance]](out_opt)
-        sim_rebuild_grid(&sim)
-        sim_t = ((now - t0).to_f64 / 1000000000.0).to_f32
-        pool.out = out_ptr; pool.dt = dt; pool.sim_t = sim_t; pool.frame = frames.to_u32
-        (&pool.done).atomic_store(0, 2)
-        next_g = (&pool.gen).atomic_load(1) + 1
-        (&pool.gen).atomic_store(next_g, 2)
-        sim_step_range(&sim, out_ptr, 0, sim.count / nw, dt, sim_t, frames.to_u32)
-        while (&pool.done).atomic_load(1) < (nw - 1)
-          _ = fl_yield()
-        end
-        tp = sim.px; sim.px = sim.nx; sim.nx = tp; tp = sim.py; sim.py = sim.ny; sim.ny = tp
-        tp = sim.vx; sim.vx = sim.nvx; sim.nvx = tp; tp = sim.vy; sim.vy = sim.nvy; sim.nvy = tp
+      sim_t = ((now - t0).to_f64 / 1000000000.0).to_f32
+      did_gpu = false
+      if gpu_sim_opt != nil
+        gs = gpu_sim_opt
+        did_gpu = gs.step_into_swapchain(
+          &sw, &sbuf, dt, sim_t, sim.w, sim.h, sim.mx, sim.my, sim.m_inside, sim.m_left, sim.m_right
+        )
+      end
+      if did_gpu
         pc: StaticArray[F32, 4] = [sim.w, sim.h, 0.95.to_f32, 0.0.to_f32]
         vk_win_draw_instanced(&sw, pipe, &sbuf, 3, count.to_u32, bitcast[Ptr[U8]](&pc[0]), 16)
+      else
+        out_opt = vk_win_stream_ptr(&sw, &sbuf)
+        if out_opt != nil
+          out_ptr = bitcast[Ptr[GlowTriInstance]](out_opt)
+          sim_rebuild_grid(&sim)
+          pool.out = out_ptr; pool.dt = dt; pool.sim_t = sim_t; pool.frame = frames.to_u32
+          (&pool.done).atomic_store(0, 2)
+          next_g = (&pool.gen).atomic_load(1) + 1
+          (&pool.gen).atomic_store(next_g, 2)
+          sim_step_range(&sim, out_ptr, 0, sim.count / nw, dt, sim_t, frames.to_u32)
+          while (&pool.done).atomic_load(1) < (nw - 1)
+            _ = fl_yield()
+          end
+          tp = sim.px; sim.px = sim.nx; sim.nx = tp; tp = sim.py; sim.py = sim.ny; sim.ny = tp
+          tp = sim.vx; sim.vx = sim.nvx; sim.nvx = tp; tp = sim.vy; sim.vy = sim.nvy; sim.nvy = tp
+          pc: StaticArray[F32, 4] = [sim.w, sim.h, 0.95.to_f32, 0.0.to_f32]
+          vk_win_draw_instanced(&sw, pipe, &sbuf, 3, count.to_u32, bitcast[Ptr[U8]](&pc[0]), 16)
+        end
       end
       _ = vk_win_end_frame(&sw)
       frames += 1; fps_frames += 1
@@ -368,6 +392,10 @@ def main() -> I32
   while ji < nw
     _ = th.hl_thread_join(pool.threads[ji])
     ji += 1
+  end
+  if gpu_sim_opt != nil
+    gs_done = gpu_sim_opt
+    gs_done.destroy()
   end
   tot_s = (tm.monotonic_ns() - t0).to_f64 / 1000000000.0
   if tot_s > 0.0 puts("hlflock: avg #{(frames.to_f64 / tot_s).to_i64} fps (#{frames} frames in #{tot_s.to_i64}s)") end

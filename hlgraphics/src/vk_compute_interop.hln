@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Zero-copy Vulkan compute interop between hlgraphics renderers and hlgpu.
+# Attaches an hlgpu GpuDevice directly onto an existing hlgraphics VkRenderer3D
+# or VkSwapchainRenderer logical device/queue and wraps vertex/instance stream
+# buffers as storage-writable GpuBuffers without CPU readback or staging copies.
+
+import "vk"
+import "vk_swapchain"
+import "hlgpu/device"
+
+# Attach an hlgpu compute device onto a live VkSwapchainRenderer without taking ownership.
+def vk_win_attach_compute(ctx: Ptr[VkSwapchainRenderer]) -> GpuDevice?
+  if !ctx.ready
+    return nil
+  end
+  inst_opt = ctx.instance
+  pd_opt = ctx.phys_dev
+  dev_opt = ctx.device
+  q_opt = ctx.graphics_q
+  if inst_opt == nil or pd_opt == nil or dev_opt == nil or q_opt == nil
+    return nil
+  end
+  gpu_create_device_from_vulkan(inst_opt, pd_opt, dev_opt, q_opt, ctx.gfx_qf)
+end
+
+# Wrap an entire double-buffered VkStreamBuffer as a non-owning GpuBuffer.
+def vk_win_wrap_stream_buffer(gdev: GpuDevice, sbuf: Ptr[VkStreamBuffer]) -> GpuBuffer?
+  if !gdev.is_valid() or sbuf.buf == 0 or sbuf.slot_bytes == 0
+    return nil
+  end
+  total_bytes = sbuf.slot_bytes * 2
+  gdev.wrap_external_buffer(sbuf.buf, total_bytes)
+end
+
+# Build a BufferBinding targeting the currently active frame slot of a wrapped VkStreamBuffer.
+def vk_win_stream_slot_binding(
+  ctx: Ptr[VkSwapchainRenderer],
+  sbuf: Ptr[VkStreamBuffer],
+  wrapped: GpuBuffer
+) -> BufferBinding
+  off = ctx.cur_frame.to_u64 * sbuf.slot_bytes
+  wrapped.binding(off, sbuf.slot_bytes)
+end
+
+# Attach an hlgpu compute device onto a live headless VkRenderer3D without taking ownership.
+def vk3d_attach_compute(ctx: Ptr[VkRenderer3D]) -> GpuDevice?
+  if !ctx.ready
+    return nil
+  end
+  inst_opt = ctx.instance
+  pd_opt = ctx.phys_dev
+  dev_opt = ctx.device
+  q_opt = ctx.queue
+  if inst_opt == nil or pd_opt == nil or dev_opt == nil or q_opt == nil
+    return nil
+  end
+  gpu_create_device_from_vulkan(inst_opt, pd_opt, dev_opt, q_opt, ctx.queue_family)
+end
+
+# Wrap a VkRenderer3D vertex buffer as a non-owning storage-writable GpuBuffer.
+def vk3d_wrap_vertex_buffer(gdev: GpuDevice, ctx: Ptr[VkRenderer3D]) -> GpuBuffer?
+  if !gdev.is_valid() or !ctx.ready or ctx.vb_buf == 0 or ctx.vb_cap_verts == 0
+    return nil
+  end
+  total_bytes = ctx.vb_cap_verts.to_u64 * 36
+  gdev.wrap_external_buffer(ctx.vb_buf, total_bytes)
+end

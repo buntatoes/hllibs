@@ -427,6 +427,26 @@ def run_tensor_suite(sz_bytes: Usize, rows: Usize, cols: Usize, batch: Usize, th
     di += 1
   end
 
+  # GPU compute comparison via hltensor + hlgpu (VRAM-resident Vulkan compute)
+  gpu_rows = tensor_bench.run_gpu_tensor_suite(rows, cols, batch)
+  if gpu_rows.len > 0
+    puts("")
+    puts("GPU compute (hlgpu / #{gpu_rows[0].device_name}, #{rows}x#{cols}, warmup=3, runs=10):")
+    puts("Kernel                        Bytes       Time (ms)    Eff. BW       Compute")
+    puts("-------------------------------------------------------------------------------")
+    gi: Usize = 0
+    while gi < gpu_rows.len
+      gr = gpu_rows[gi]
+      glbl = lib.pad_right(gr.label, 26)
+      gsz = lib.pad_left("#{gr.bytes}", 10)
+      gms = lib.pad_left("#{lib.fmt_fixed2(gr.avg_ms)} ms", 12)
+      gbw = lib.pad_left("#{lib.fmt_fixed2(gr.gbs)} GB/s", 13)
+      ggf = lib.pad_left("#{lib.fmt_fixed2(gr.gflops)} GF/s", 13)
+      puts("#{glbl} #{gsz} #{gms} #{gbw} #{ggf}")
+      gi += 1
+    end
+  end
+
   true
 end
 

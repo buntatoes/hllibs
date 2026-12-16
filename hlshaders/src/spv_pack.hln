@@ -13,7 +13,7 @@ def hlsh_copy_u32(dst: Ptr[U32], src: Ptr[U32], count: Usize) -> Void
   end
 end
 
-const spv_pbr_vert_words: StaticArray[U32, 426] = [
+spv_pbr_vert_words: StaticArray[U32, 426] = [
   0x07230203, 0x00010000, 0x000D000B, 0x00000051, 0x00000000, 0x00020011, 0x00000001, 0x0006000B,
   0x00000001, 0x4C534C47, 0x6474732E, 0x3035342E, 0x00000000, 0x0003000E, 0x00000000, 0x00000001,
   0x000D000F, 0x00000000, 0x00000004, 0x6E69616D, 0x00000000, 0x0000000D, 0x00000019, 0x00000024,
@@ -90,7 +90,7 @@ def hlsh_fill_pbr_vert(out: Ptr[U32]) -> Void
   hlsh_copy_u32(out, &spv_pbr_vert_words[0], 426)
 end
 
-const spv_pbr_frag_words: StaticArray[U32, 8877] = [
+spv_pbr_frag_words: StaticArray[U32, 8877] = [
   0x07230203, 0x00010000, 0x000D000B, 0x00000F9F, 0x00000000, 0x00020011, 0x00000001, 0x0006000B,
   0x00000001, 0x4C534C47, 0x6474732E, 0x3035342E, 0x00000000, 0x0003000E, 0x00000000, 0x00000001,
   0x000B000F, 0x00000004, 0x00000004, 0x6E69616D, 0x00000000, 0x0000013A, 0x0000013E, 0x00000147,
@@ -1223,7 +1223,7 @@ def hlsh_fill_pbr_frag(out: Ptr[U32]) -> Void
   hlsh_copy_u32(out, &spv_pbr_frag_words[0], 8877)
 end
 
-const spv_fullscreen_vert_words: StaticArray[U32, 258] = [
+spv_fullscreen_vert_words: StaticArray[U32, 258] = [
   0x07230203, 0x00010000, 0x000D000B, 0x00000032, 0x00000000, 0x00020011, 0x00000001, 0x0006000B,
   0x00000001, 0x4C534C47, 0x6474732E, 0x3035342E, 0x00000000, 0x0003000E, 0x00000000, 0x00000001,
   0x0008000F, 0x00000000, 0x00000004, 0x6E69616D, 0x00000000, 0x00000018, 0x0000001C, 0x00000029,
@@ -1279,7 +1279,7 @@ def hlsh_fill_fullscreen_vert(out: Ptr[U32]) -> Void
   hlsh_copy_u32(out, &spv_fullscreen_vert_words[0], 258)
 end
 
-const spv_fluid_frag_words: StaticArray[U32, 13788] = [
+spv_fluid_frag_words: StaticArray[U32, 13788] = [
   0x07230203, 0x00010000, 0x000D000B, 0x000014BA, 0x00000000, 0x00020011, 0x00000001, 0x0006000B,
   0x00000001, 0x4C534C47, 0x6474732E, 0x3035342E, 0x00000000, 0x0003000E, 0x00000000, 0x00000001,
   0x0007000F, 0x00000004, 0x00000004, 0x6E69616D, 0x00000000, 0x000002AE, 0x0000044A, 0x00030010,
@@ -3026,7 +3026,7 @@ def hlsh_fill_fluid_frag(out: Ptr[U32]) -> Void
   hlsh_copy_u32(out, &spv_fluid_frag_words[0], 13788)
 end
 
-const spv_ocean_vert_words: StaticArray[U32, 1371] = [
+spv_ocean_vert_words: StaticArray[U32, 1371] = [
   0x07230203, 0x00010000, 0x000D000B, 0x00000401, 0x00000000, 0x00020011, 0x00000001, 0x0006000B,
   0x00000001, 0x4C534C47, 0x6474732E, 0x3035342E, 0x00000000, 0x0003000E, 0x00000000, 0x00000001,
   0x000B000F, 0x00000000, 0x00000004, 0x6E69616D, 0x00000000, 0x000000A8, 0x00000124, 0x00000132,
@@ -3221,7 +3221,7 @@ def hlsh_fill_ocean_vert(out: Ptr[U32]) -> Void
   hlsh_copy_u32(out, &spv_ocean_vert_words[0], 1371)
 end
 
-const spv_ocean_frag_words: StaticArray[U32, 3319] = [
+spv_ocean_frag_words: StaticArray[U32, 3319] = [
   0x07230203, 0x00010000, 0x000D000B, 0x00000569, 0x00000000, 0x00020011, 0x00000001, 0x0006000B,
   0x00000001, 0x4C534C47, 0x6474732E, 0x3035342E, 0x00000000, 0x0003000E, 0x00000000, 0x00000001,
   0x000B000F, 0x00000004, 0x00000004, 0x6E69616D, 0x00000000, 0x0000010D, 0x00000111, 0x0000011C,

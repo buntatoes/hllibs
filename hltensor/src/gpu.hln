@@ -1,0 +1,588 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Vulkan compute backend for hltensor built on hlgpu.
+# Executes FP32 register-tiled GEMM, batched GEMM, FP32/Q8_0/Q4_0 GEMV
+# (matching hltensor/src/quant.hln block layouts directly with zero repacking),
+# RMSNorm, Softmax, SwiGLU, and RoPE directly on the GPU.
+
+import "std/time" as time
+import "hlgpu/device"
+import "hlgpu/kernels"
+import quant
+
+class GpuWeightBuffer
+  buf: GpuBuffer
+  rows: Usize
+  cols: Usize
+  mode: I32
+  valid: Bool
+
+  def initialize(@buf: GpuBuffer, @rows: Usize, @cols: Usize, @mode: I32)
+    @valid = @buf.is_valid()
+  end
+
+  def is_valid() -> Bool
+    @valid and @buf.is_valid()
+  end
+
+  def destroy() -> Void
+    if @valid
+      @buf.destroy()
+      @valid = false
+    end
+  end
+end
+
+class TensorGpu
+  dev: GpuDevice
+  valid: Bool
+
+  def initialize(@dev: GpuDevice)
+    @valid = @dev.is_valid()
+  end
+
+  def is_valid() -> Bool
+    @valid and @dev.is_valid()
+  end
+
+  def device_name() -> String
+    if !self.is_valid()
+      return "Unavailable"
+    end
+    @dev.info().name
+  end
+
+  def raw_device() -> GpuDevice
+    @dev
+  end
+
+  def upload_weights_f32(w: Ptr[F32], rows: Usize, cols: Usize) -> GpuWeightBuffer?
+    if !self.is_valid() or rows == 0 or cols == 0
+      return nil
+    end
+    bytes = (rows * cols * 4).to_u64
+    b_opt = @dev.create_storage_buffer(bytes, false)
+    if b_opt == nil
+      return nil
+    end
+    b = b_opt
+    if !b.upload_raw(bitcast[Ptr[U8]](w), bytes, 0)
+      b.destroy()
+      return nil
+    end
+    GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_f32)
+  end
+
+  def upload_weights_q8_0(q_bytes: Ptr[U8], rows: Usize, cols: Usize) -> GpuWeightBuffer?
+    if !self.is_valid() or rows == 0 or cols == 0 or (cols & 31) != 0
+      return nil
+    end
+    n_blocks = rows * (cols >> 5)
+    bytes = (n_blocks * quant.q8_block_bytes).to_u64
+    b_opt = @dev.create_storage_buffer(bytes, false)
+    if b_opt == nil
+      return nil
+    end
+    b = b_opt
+    if !b.upload_raw(q_bytes, bytes, 0)
+      b.destroy()
+      return nil
+    end
+    GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q8)
+  end
+
+  def upload_weights_q4_0(q_bytes: Ptr[U8], rows: Usize, cols: Usize) -> GpuWeightBuffer?
+    if !self.is_valid() or rows == 0 or cols == 0 or (cols & 31) != 0
+      return nil
+    end
+    n_blocks = rows * (cols >> 5)
+    bytes = (n_blocks * quant.q4_block_bytes).to_u64
+    b_opt = @dev.create_storage_buffer(bytes, false)
+    if b_opt == nil
+      return nil
+    end
+    b = b_opt
+    if !b.upload_raw(q_bytes, bytes, 0)
+      b.destroy()
+      return nil
+    end
+    GpuWeightBuffer.new(b, rows, cols, quant.gemv_mode_q4)
+  end
+
+  def gemv_resident(w: GpuWeightBuffer, x: Ptr[F32], y: Ptr[F32]) -> Bool
+    if !self.is_valid() or !w.is_valid()
+      return false
+    end
+    x_bytes = (w.cols * 4).to_u64
+    y_bytes = (w.rows * 4).to_u64
+    bx_opt = @dev.create_storage_buffer(x_bytes, true)
+    by_opt = @dev.create_storage_buffer(y_bytes, true)
+    if bx_opt == nil or by_opt == nil
+      if bx_opt != nil
+        bx_opt.destroy()
+      end
+      if by_opt != nil
+        by_opt.destroy()
+      end
+      return false
+    end
+    bx = bx_opt
+    by = by_opt
+    defer bx.destroy()
+    defer by.destroy()
+
+    if !bx.upload_raw(bitcast[Ptr[U8]](x), x_bytes, 0)
+      return false
+    end
+
+    pipe_opt: ComputePipeline? = nil
+    if w.mode == quant.gemv_mode_q8
+      pipe_opt = @dev.get_or_create_pipeline("hlt_gemv_q8_0", kernel_gemv_q8_0_f32_builder(64))
+    elsif w.mode == quant.gemv_mode_q4
+      pipe_opt = @dev.get_or_create_pipeline("hlt_gemv_q4_0", kernel_gemv_q4_0_f32_builder(64))
+    else
+      pipe_opt = @dev.get_or_create_pipeline("hlt_gemv_f32", kernel_gemv_f32_builder(64))
+    end
+    if pipe_opt == nil
+      return false
+    end
+    pipe = pipe_opt
+
+    pk = PushPacker.new()
+    _ = pk.push_u32(w.rows.to_u32).push_u32(w.cols.to_u32)
+    bufs: Array[GpuBuffer] = [w.buf, bx, by]
+    if !@dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), w.rows.to_u32)
+      return false
+    end
+    by.download_raw(bitcast[Ptr[U8]](y), y_bytes, 0)
+  end
+
+  def gemv_resident_bench_ms(w: GpuWeightBuffer, x: Ptr[F32], warmup: U32, runs: U32) -> F64
+    if !self.is_valid() or !w.is_valid() or runs == 0
+      return 0.0
+    end
+    x_bytes = (w.cols * 4).to_u64
+    y_bytes = (w.rows * 4).to_u64
+    bx_opt = @dev.create_storage_buffer(x_bytes, false)
+    by_opt = @dev.create_storage_buffer(y_bytes, false)
+    if bx_opt == nil or by_opt == nil
+      if bx_opt != nil
+        bx_opt.destroy()
+      end
+      if by_opt != nil
+        by_opt.destroy()
+      end
+      return 0.0
+    end
+    bx = bx_opt
+    by = by_opt
+    defer bx.destroy()
+    defer by.destroy()
+    if !bx.upload_raw(bitcast[Ptr[U8]](x), x_bytes, 0)
+      return 0.0
+    end
+
+    pipe_opt: ComputePipeline? = nil
+    if w.mode == quant.gemv_mode_q8
+      pipe_opt = @dev.get_or_create_pipeline("hlt_gemv_q8_0", kernel_gemv_q8_0_f32_builder(64))
+    elsif w.mode == quant.gemv_mode_q4
+      pipe_opt = @dev.get_or_create_pipeline("hlt_gemv_q4_0", kernel_gemv_q4_0_f32_builder(64))
+    else
+      pipe_opt = @dev.get_or_create_pipeline("hlt_gemv_f32", kernel_gemv_f32_builder(64))
+    end
+    if pipe_opt == nil
+      return 0.0
+    end
+    pipe = pipe_opt
+
+    pk = PushPacker.new()
+    _ = pk.push_u32(w.rows.to_u32).push_u32(w.cols.to_u32)
+    bufs: Array[GpuBuffer] = [w.buf, bx, by]
+    use_ts = @dev.info().timestamp_valid_bits > 0
+
+    wi: U32 = 0
+    while wi < warmup
+      _ = @dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), w.rows.to_u32)
+      wi += 1
+    end
+
+    total_ms: F64 = 0.0
+    ri: U32 = 0
+    while ri < runs
+      if use_ts
+        enc_opt = @dev.begin_compute()
+        if enc_opt != nil
+          enc = enc_opt
+          t0 = enc.write_timestamp()
+          _ = enc.dispatch(pipe, bufs.as_slice, pk.as_slice(), w.rows.to_u32)
+          t1 = enc.write_timestamp()
+          _ = enc.submit()
+          total_ms += @dev.timestamp_ms(t0, t1)
+        end
+      else
+        s0 = time.monotonic_ns()
+        _ = @dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), w.rows.to_u32)
+        s1 = time.monotonic_ns()
+        total_ms += (s1 - s0).to_f64 / 1000000.0
+      end
+      ri += 1
+    end
+    total_ms / runs.to_f64
+  end
+
+  def gemv_f32(w: Ptr[F32], x: Ptr[F32], y: Ptr[F32], rows: Usize, cols: Usize) -> Bool
+    wb_opt = self.upload_weights_f32(w, rows, cols)
+    if wb_opt == nil
+      return false
+    end
+    wb = wb_opt
+    defer wb.destroy()
+    self.gemv_resident(wb, x, y)
+  end
+
+  def gemv_q8_0(q_bytes: Ptr[U8], x: Ptr[F32], y: Ptr[F32], rows: Usize, cols: Usize) -> Bool
+    wb_opt = self.upload_weights_q8_0(q_bytes, rows, cols)
+    if wb_opt == nil
+      return false
+    end
+    wb = wb_opt
+    defer wb.destroy()
+    self.gemv_resident(wb, x, y)
+  end
+
+  def gemv_q4_0(q_bytes: Ptr[U8], x: Ptr[F32], y: Ptr[F32], rows: Usize, cols: Usize) -> Bool
+    wb_opt = self.upload_weights_q4_0(q_bytes, rows, cols)
+    if wb_opt == nil
+      return false
+    end
+    wb = wb_opt
+    defer wb.destroy()
+    self.gemv_resident(wb, x, y)
+  end
+
+  # C[M x N] = A[M x K] * B[K x N] using 2D 4x4 register-tiled GEMM.
+  def matmul_f32(a: Ptr[F32], b: Ptr[F32], c: Ptr[F32], m: Usize, n: Usize, k: Usize) -> Bool
+    if !self.is_valid() or m == 0 or n == 0 or k == 0
+      return false
+    end
+    ab = (m * k * 4).to_u64
+    bb = (k * n * 4).to_u64
+    cb = (m * n * 4).to_u64
+    ba_opt = @dev.create_storage_buffer(ab, false)
+    b_b_opt = @dev.create_storage_buffer(bb, false)
+    bc_opt = @dev.create_storage_buffer(cb, false)
+    pipe_opt = @dev.get_or_create_pipeline("hlt_matmul_reg_f32", kernel_matmul_reg_f32_builder())
+    if ba_opt == nil or b_b_opt == nil or bc_opt == nil or pipe_opt == nil
+      if ba_opt != nil
+        ba_opt.destroy()
+      end
+      if b_b_opt != nil
+        b_b_opt.destroy()
+      end
+      if bc_opt != nil
+        bc_opt.destroy()
+      end
+      return false
+    end
+    ba = ba_opt
+    b_b = b_b_opt
+    bc = bc_opt
+    pipe = pipe_opt
+    defer ba.destroy()
+    defer b_b.destroy()
+    defer bc.destroy()
+
+    if !ba.upload_raw(bitcast[Ptr[U8]](a), ab, 0) or !b_b.upload_raw(bitcast[Ptr[U8]](b), bb, 0)
+      return false
+    end
+    pk = PushPacker.new()
+    _ = pk.push_u32(m.to_u32).push_u32(n.to_u32).push_u32(k.to_u32)
+    bufs: Array[GpuBuffer] = [ba, b_b, bc]
+    gx = div_ceil_u32(n.to_u32, 64)
+    gy = div_ceil_u32(m.to_u32, 64)
+    if !@dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), gx, gy, 1)
+      return false
+    end
+    bc.download_raw(bitcast[Ptr[U8]](c), cb, 0)
+  end
+
+  def matmul_f32_bench_ms(a: Ptr[F32], b: Ptr[F32], m: Usize, n: Usize, k: Usize, warmup: U32, runs: U32) -> F64
+    if !self.is_valid() or m == 0 or n == 0 or k == 0 or runs == 0
+      return 0.0
+    end
+    ab = (m * k * 4).to_u64
+    bb = (k * n * 4).to_u64
+    cb = (m * n * 4).to_u64
+    ba_opt = @dev.create_storage_buffer(ab, false)
+    b_b_opt = @dev.create_storage_buffer(bb, false)
+    bc_opt = @dev.create_storage_buffer(cb, false)
+    pipe_opt = @dev.get_or_create_pipeline("hlt_matmul_reg_f32", kernel_matmul_reg_f32_builder())
+    if ba_opt == nil or b_b_opt == nil or bc_opt == nil or pipe_opt == nil
+      if ba_opt != nil
+        ba_opt.destroy()
+      end
+      if b_b_opt != nil
+        b_b_opt.destroy()
+      end
+      if bc_opt != nil
+        bc_opt.destroy()
+      end
+      return 0.0
+    end
+    ba = ba_opt
+    b_b = b_b_opt
+    bc = bc_opt
+    pipe = pipe_opt
+    defer ba.destroy()
+    defer b_b.destroy()
+    defer bc.destroy()
+
+    if !ba.upload_raw(bitcast[Ptr[U8]](a), ab, 0) or !b_b.upload_raw(bitcast[Ptr[U8]](b), bb, 0)
+      return 0.0
+    end
+    pk = PushPacker.new()
+    _ = pk.push_u32(m.to_u32).push_u32(n.to_u32).push_u32(k.to_u32)
+    bufs: Array[GpuBuffer] = [ba, b_b, bc]
+    gx = div_ceil_u32(n.to_u32, 64)
+    gy = div_ceil_u32(m.to_u32, 64)
+    use_ts = @dev.info().timestamp_valid_bits > 0
+
+    wi: U32 = 0
+    while wi < warmup
+      _ = @dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), gx, gy, 1)
+      wi += 1
+    end
+
+    total_ms: F64 = 0.0
+    ri: U32 = 0
+    while ri < runs
+      if use_ts
+        enc_opt = @dev.begin_compute()
+        if enc_opt != nil
+          enc = enc_opt
+          t0 = enc.write_timestamp()
+          _ = enc.dispatch(pipe, bufs.as_slice, pk.as_slice(), gx, gy, 1)
+          t1 = enc.write_timestamp()
+          _ = enc.submit()
+          total_ms += @dev.timestamp_ms(t0, t1)
+        end
+      else
+        s0 = time.monotonic_ns()
+        _ = @dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), gx, gy, 1)
+        s1 = time.monotonic_ns()
+        total_ms += (s1 - s0).to_f64 / 1000000.0
+      end
+      ri += 1
+    end
+    total_ms / runs.to_f64
+  end
+
+  def batched_matmul_f32(a: Ptr[F32], b: Ptr[F32], c: Ptr[F32], batch: Usize, m: Usize, n: Usize, k: Usize) -> Bool
+    if !self.is_valid() or batch == 0 or m == 0 or n == 0 or k == 0
+      return false
+    end
+    ab = (batch * m * k * 4).to_u64
+    bb = (batch * k * n * 4).to_u64
+    cb = (batch * m * n * 4).to_u64
+    ba_opt = @dev.create_storage_buffer(ab, false)
+    b_b_opt = @dev.create_storage_buffer(bb, false)
+    bc_opt = @dev.create_storage_buffer(cb, false)
+    pipe_opt = @dev.get_or_create_pipeline("hlt_batched_matmul_16", kernel_batched_matmul_f32_builder(16))
+    if ba_opt == nil or b_b_opt == nil or bc_opt == nil or pipe_opt == nil
+      if ba_opt != nil
+        ba_opt.destroy()
+      end
+      if b_b_opt != nil
+        b_b_opt.destroy()
+      end
+      if bc_opt != nil
+        bc_opt.destroy()
+      end
+      return false
+    end
+    ba = ba_opt
+    b_b = b_b_opt
+    bc = bc_opt
+    pipe = pipe_opt
+    defer ba.destroy()
+    defer b_b.destroy()
+    defer bc.destroy()
+
+    if !ba.upload_raw(bitcast[Ptr[U8]](a), ab, 0) or !b_b.upload_raw(bitcast[Ptr[U8]](b), bb, 0)
+      return false
+    end
+    pk = PushPacker.new()
+    _ = pk.push_u32(batch.to_u32).push_u32(m.to_u32).push_u32(n.to_u32).push_u32(k.to_u32)
+    bufs: Array[GpuBuffer] = [ba, b_b, bc]
+    gx = div_ceil_u32(n.to_u32, 16)
+    gy = div_ceil_u32(m.to_u32, 16)
+    if !@dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), gx, gy, batch.to_u32)
+      return false
+    end
+    bc.download_raw(bitcast[Ptr[U8]](c), cb, 0)
+  end
+
+  def rmsnorm(x: Ptr[F32], weight: Ptr[F32], out: Ptr[F32], rows: Usize, cols: Usize, eps: F32) -> Bool
+    if !self.is_valid() or rows == 0 or cols == 0
+      return false
+    end
+    xb = (rows * cols * 4).to_u64
+    wb = (cols * 4).to_u64
+    bx_opt = @dev.create_storage_buffer(xb, true)
+    bw_opt = @dev.create_storage_buffer(wb, true)
+    bo_opt = @dev.create_storage_buffer(xb, true)
+    pipe_opt = @dev.get_or_create_pipeline("hlt_rmsnorm_64", kernel_rmsnorm_f32_builder(64))
+    if bx_opt == nil or bw_opt == nil or bo_opt == nil or pipe_opt == nil
+      if bx_opt != nil
+        bx_opt.destroy()
+      end
+      if bw_opt != nil
+        bw_opt.destroy()
+      end
+      if bo_opt != nil
+        bo_opt.destroy()
+      end
+      return false
+    end
+    bx = bx_opt
+    bw = bw_opt
+    bo = bo_opt
+    pipe = pipe_opt
+    defer bx.destroy()
+    defer bw.destroy()
+    defer bo.destroy()
+
+    if !bx.upload_raw(bitcast[Ptr[U8]](x), xb, 0) or !bw.upload_raw(bitcast[Ptr[U8]](weight), wb, 0)
+      return false
+    end
+    pk = PushPacker.new()
+    _ = pk.push_u32(rows.to_u32).push_u32(cols.to_u32).push_f32(eps)
+    bufs: Array[GpuBuffer] = [bx, bw, bo]
+    if !@dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), rows.to_u32)
+      return false
+    end
+    bo.download_raw(bitcast[Ptr[U8]](out), xb, 0)
+  end
+
+  def softmax(x: Ptr[F32], out: Ptr[F32], rows: Usize, cols: Usize) -> Bool
+    if !self.is_valid() or rows == 0 or cols == 0
+      return false
+    end
+    xb = (rows * cols * 4).to_u64
+    bx_opt = @dev.create_storage_buffer(xb, true)
+    bo_opt = @dev.create_storage_buffer(xb, true)
+    pipe_opt = @dev.get_or_create_pipeline("hlt_softmax_64", kernel_softmax_f32_builder(64))
+    if bx_opt == nil or bo_opt == nil or pipe_opt == nil
+      if bx_opt != nil
+        bx_opt.destroy()
+      end
+      if bo_opt != nil
+        bo_opt.destroy()
+      end
+      return false
+    end
+    bx = bx_opt
+    bo = bo_opt
+    pipe = pipe_opt
+    defer bx.destroy()
+    defer bo.destroy()
+
+    if !bx.upload_raw(bitcast[Ptr[U8]](x), xb, 0)
+      return false
+    end
+    pk = PushPacker.new()
+    _ = pk.push_u32(rows.to_u32).push_u32(cols.to_u32)
+    bufs: Array[GpuBuffer] = [bx, bo]
+    if !@dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), rows.to_u32)
+      return false
+    end
+    bo.download_raw(bitcast[Ptr[U8]](out), xb, 0)
+  end
+
+  def swiglu(gate: Ptr[F32], up: Ptr[F32], out: Ptr[F32], n: Usize) -> Bool
+    if !self.is_valid() or n == 0
+      return false
+    end
+    nb = (n * 4).to_u64
+    bg_opt = @dev.create_storage_buffer(nb, true)
+    bu_opt = @dev.create_storage_buffer(nb, true)
+    bo_opt = @dev.create_storage_buffer(nb, true)
+    pipe_opt = @dev.get_or_create_pipeline("hlt_swiglu_256", kernel_swiglu_f32_builder(256))
+    if bg_opt == nil or bu_opt == nil or bo_opt == nil or pipe_opt == nil
+      if bg_opt != nil
+        bg_opt.destroy()
+      end
+      if bu_opt != nil
+        bu_opt.destroy()
+      end
+      if bo_opt != nil
+        bo_opt.destroy()
+      end
+      return false
+    end
+    bg = bg_opt
+    bu = bu_opt
+    bo = bo_opt
+    pipe = pipe_opt
+    defer bg.destroy()
+    defer bu.destroy()
+    defer bo.destroy()
+
+    if !bg.upload_raw(bitcast[Ptr[U8]](gate), nb, 0) or !bu.upload_raw(bitcast[Ptr[U8]](up), nb, 0)
+      return false
+    end
+    pk = PushPacker.new()
+    _ = pk.push_u32(n.to_u32)
+    bufs: Array[GpuBuffer] = [bg, bu, bo]
+    if !@dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), div_ceil_u32(n.to_u32, 256))
+      return false
+    end
+    bo.download_raw(bitcast[Ptr[U8]](out), nb, 0)
+  end
+
+  def apply_rope(qk: Ptr[F32], n_heads: Usize, head_dim: Usize, pos: Usize, theta: F32) -> Bool
+    if !self.is_valid() or n_heads == 0 or head_dim < 2
+      return false
+    end
+    nb = (n_heads * head_dim * 4).to_u64
+    bq_opt = @dev.create_storage_buffer(nb, true)
+    pipe_opt = @dev.get_or_create_pipeline("hlt_rope_64", kernel_rope_f32_builder(64))
+    if bq_opt == nil or pipe_opt == nil
+      if bq_opt != nil
+        bq_opt.destroy()
+      end
+      return false
+    end
+    bq = bq_opt
+    pipe = pipe_opt
+    defer bq.destroy()
+
+    if !bq.upload_raw(bitcast[Ptr[U8]](qk), nb, 0)
+      return false
+    end
+    pk = PushPacker.new()
+    _ = pk.push_u32(n_heads.to_u32).push_u32(head_dim.to_u32).push_u32(pos.to_u32).push_f32(theta)
+    bufs: Array[GpuBuffer] = [bq]
+    total_pairs = (n_heads * (head_dim >> 1)).to_u32
+    if !@dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), div_ceil_u32(total_pairs, 64))
+      return false
+    end
+    bq.download_raw(bitcast[Ptr[U8]](qk), nb, 0)
+  end
+
+  def destroy() -> Void
+    if @valid
+      @dev.destroy()
+      @valid = false
+    end
+  end
+end
+
+def open_tensor_gpu(device_index: I32 = -1) -> TensorGpu?
+  dev_opt = gpu_create_device(device_index)
+  if dev_opt == nil
+    return nil
+  end
+  TensorGpu.new(dev_opt)
+end

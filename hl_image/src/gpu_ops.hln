@@ -1,0 +1,317 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Optional Vulkan compute image filters for hl_image built on hlgpu SPIR-V 1.3.
+# Operates directly on packed RGBA8 (U32) pixel buffers with bit-exact parity
+# against CPU grayscale and invert filters plus 2-pass separable GPU box blur.
+
+import "std/result"
+import "image"
+import "hlgpu/kernel"
+import "hlgpu/device"
+
+# Bit-exact RGBA8 grayscale: luma = ((r*77 + g*150 + b*29 + 128) >> 8), alpha preserved.
+# Bindings: 0=src (U32 packed RGBA8), 1=dst (U32 packed RGBA8). Push constants: n_pixels (U32).
+def kernel_rgba8_grayscale_builder(local_x: U32 = 256) -> KernelBuilder
+  kb = KernelBuilder.new(local_x, 1, 1)
+  buf_src = kb.storage_buffer_u32(0)
+  buf_dst = kb.storage_buffer_u32(1)
+  p_n = kb.push_u32()
+
+  gid = kb.global_id_x()
+  n = kb.load_push(p_n)
+  c_ff = kb.const_u32(255)
+  c_8 = kb.const_u32(8)
+  c_16 = kb.const_u32(16)
+  c_24 = kb.const_u32(24)
+
+  kb.begin_if(kb.lt(gid, n))
+  px = kb.load_buffer(buf_src, gid)
+  r = kb.bit_and(px, c_ff)
+  g = kb.bit_and(kb.shr(px, c_8), c_ff)
+  b = kb.bit_and(kb.shr(px, c_16), c_ff)
+  a_shifted = kb.bit_and(px, kb.const_u32(0xFF000000))
+
+  sum = kb.add(
+    kb.add(kb.mul(r, kb.const_u32(77)), kb.mul(g, kb.const_u32(150))),
+    kb.add(kb.mul(b, kb.const_u32(29)), kb.const_u32(128))
+  )
+  luma = kb.shr(sum, c_8)
+  out_px = kb.bit_or(
+    kb.bit_or(luma, kb.shl(luma, c_8)),
+    kb.bit_or(kb.shl(luma, c_16), a_shifted)
+  )
+  kb.store_buffer(buf_dst, gid, out_px)
+  kb.end_if()
+  _ = c_24
+  kb
+end
+
+# Bit-exact RGBA8 invert: (255-r, 255-g, 255-b, a).
+# Bindings: 0=src (U32), 1=dst (U32). Push constants: n_pixels (U32).
+def kernel_rgba8_invert_builder(local_x: U32 = 256) -> KernelBuilder
+  kb = KernelBuilder.new(local_x, 1, 1)
+  buf_src = kb.storage_buffer_u32(0)
+  buf_dst = kb.storage_buffer_u32(1)
+  p_n = kb.push_u32()
+
+  gid = kb.global_id_x()
+  n = kb.load_push(p_n)
+  c_rgb_mask = kb.const_u32(0x00FFFFFF)
+
+  kb.begin_if(kb.lt(gid, n))
+  px = kb.load_buffer(buf_src, gid)
+  kb.store_buffer(buf_dst, gid, kb.bit_xor(px, c_rgb_mask))
+  kb.end_if()
+  kb
+end
+
+# Separable 1D RGBA8 box blur pass (axis=0 horizontal, axis=1 vertical).
+# Bindings: 0=src (U32), 1=dst (U32). Push constants: w (U32), h (U32), radius (U32), axis (U32).
+def kernel_rgba8_box_blur_pass_builder(local_x: U32 = 256) -> KernelBuilder
+  kb = KernelBuilder.new(local_x, 1, 1)
+  buf_src = kb.storage_buffer_u32(0)
+  buf_dst = kb.storage_buffer_u32(1)
+  p_w = kb.push_u32()
+  p_h = kb.push_u32()
+  p_rad = kb.push_u32()
+  p_axis = kb.push_u32()
+
+  gid = kb.global_id_x()
+  w = kb.load_push(p_w)
+  h = kb.load_push(p_h)
+  rad = kb.load_push(p_rad)
+  axis = kb.load_push(p_axis)
+  total = kb.mul(w, h)
+
+  c_0u = kb.const_u32(0)
+  c_1u = kb.const_u32(1)
+  c_8 = kb.const_u32(8)
+  c_16 = kb.const_u32(16)
+  c_24 = kb.const_u32(24)
+  c_ff = kb.const_u32(255)
+
+  kb.begin_if(kb.lt(gid, total))
+  x = kb.rem(gid, w)
+  y = kb.div(gid, w)
+
+  sr = kb.local_u32(0)
+  sg = kb.local_u32(0)
+  sb = kb.local_u32(0)
+  sa = kb.local_u32(0)
+  cnt = kb.local_u32(0)
+
+  wi = kb.bitcast_val(w, ScalarType.i32)
+  hi = kb.bitcast_val(h, ScalarType.i32)
+  xi = kb.bitcast_val(x, ScalarType.i32)
+  yi = kb.bitcast_val(y, ScalarType.i32)
+  ri = kb.bitcast_val(rad, ScalarType.i32)
+  c_0i = kb.const_i32(0)
+  c_1i = kb.const_i32(1)
+
+  d_var = kb.local_var(kb.neg(ri))
+  kb.begin_loop()
+  d = kb.load_local(d_var)
+  kb.loop_break_if(kb.gt(d, ri))
+
+  sx_v = kb.local_var(xi)
+  sy_v = kb.local_var(yi)
+  kb.begin_if(kb.eq(axis, c_0u))
+  kb.store_local(sx_v, kb.sclamp(kb.add(xi, d), c_0i, kb.sub(wi, c_1i)))
+  kb.begin_else()
+  kb.store_local(sy_v, kb.sclamp(kb.add(yi, d), c_0i, kb.sub(hi, c_1i)))
+  kb.end_if()
+
+  sx = kb.bitcast_val(kb.load_local(sx_v), ScalarType.u32)
+  sy = kb.bitcast_val(kb.load_local(sy_v), ScalarType.u32)
+  px = kb.load_buffer(buf_src, kb.add(kb.mul(sy, w), sx))
+
+  kb.store_local(sr, kb.add(kb.load_local(sr), kb.bit_and(px, c_ff)))
+  kb.store_local(sg, kb.add(kb.load_local(sg), kb.bit_and(kb.shr(px, c_8), c_ff)))
+  kb.store_local(sb, kb.add(kb.load_local(sb), kb.bit_and(kb.shr(px, c_16), c_ff)))
+  kb.store_local(sa, kb.add(kb.load_local(sa), kb.bit_and(kb.shr(px, c_24), c_ff)))
+  kb.store_local(cnt, kb.add(kb.load_local(cnt), c_1u))
+
+  kb.store_local(d_var, kb.add(d, c_1i))
+  kb.end_loop()
+
+  c = kb.load_local(cnt)
+  half = kb.shr(c, c_1u)
+  or_v = kb.div(kb.add(kb.load_local(sr), half), c)
+  og_v = kb.div(kb.add(kb.load_local(sg), half), c)
+  ob_v = kb.div(kb.add(kb.load_local(sb), half), c)
+  oa_v = kb.div(kb.add(kb.load_local(sa), half), c)
+
+  out_px = kb.bit_or(
+    kb.bit_or(or_v, kb.shl(og_v, c_8)),
+    kb.bit_or(kb.shl(ob_v, c_16), kb.shl(oa_v, c_24))
+  )
+  kb.store_buffer(buf_dst, gid, out_px)
+  kb.end_if()
+  kb
+end
+
+class ImageGpu
+  dev: GpuDevice
+  valid: Bool
+
+  def initialize(@dev: GpuDevice)
+    @valid = @dev.is_valid()
+  end
+
+  def is_valid() -> Bool
+    @valid and @dev.is_valid()
+  end
+
+  def grayscale(img: Image) -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("GPU image device is not valid")
+    end
+    if !img.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    dst = create_image(img.width, img.height)?
+    n_px = img.width * img.height
+    bytes = (n_px.to_u64) * 4
+    bsrc_opt = @dev.create_storage_buffer(bytes, true)
+    bdst_opt = @dev.create_storage_buffer(bytes, true)
+    pipe_opt = @dev.get_or_create_pipeline("img_gray_256", kernel_rgba8_grayscale_builder(256))
+    if bsrc_opt == nil or bdst_opt == nil or pipe_opt == nil
+      if bsrc_opt != nil bsrc_opt.destroy() end
+      if bdst_opt != nil bdst_opt.destroy() end
+      return Result[Image, String].err("failed to allocate GPU resources")
+    end
+    bsrc = bsrc_opt
+    bdst = bdst_opt
+    pipe = pipe_opt
+    defer bsrc.destroy()
+    defer bdst.destroy()
+
+    if !bsrc.upload_raw(img.pixels.as_slice.ptr, bytes, 0)
+      return Result[Image, String].err("GPU upload failed")
+    end
+    pk = PushPacker.new()
+    _ = pk.push_u32(n_px)
+    bufs: Array[GpuBuffer] = [bsrc, bdst]
+    if !@dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), div_ceil_u32(n_px, 256))
+      return Result[Image, String].err("GPU grayscale dispatch failed")
+    end
+    if !bdst.download_raw(dst.pixels.as_slice.ptr, bytes, 0)
+      return Result[Image, String].err("GPU download failed")
+    end
+    Result[Image, String].ok(dst)
+  end
+
+  def invert(img: Image) -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("GPU image device is not valid")
+    end
+    if !img.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    dst = create_image(img.width, img.height)?
+    n_px = img.width * img.height
+    bytes = (n_px.to_u64) * 4
+    bsrc_opt = @dev.create_storage_buffer(bytes, true)
+    bdst_opt = @dev.create_storage_buffer(bytes, true)
+    pipe_opt = @dev.get_or_create_pipeline("img_inv_256", kernel_rgba8_invert_builder(256))
+    if bsrc_opt == nil or bdst_opt == nil or pipe_opt == nil
+      if bsrc_opt != nil bsrc_opt.destroy() end
+      if bdst_opt != nil bdst_opt.destroy() end
+      return Result[Image, String].err("failed to allocate GPU resources")
+    end
+    bsrc = bsrc_opt
+    bdst = bdst_opt
+    pipe = pipe_opt
+    defer bsrc.destroy()
+    defer bdst.destroy()
+
+    if !bsrc.upload_raw(img.pixels.as_slice.ptr, bytes, 0)
+      return Result[Image, String].err("GPU upload failed")
+    end
+    pk = PushPacker.new()
+    _ = pk.push_u32(n_px)
+    bufs: Array[GpuBuffer] = [bsrc, bdst]
+    if !@dev.dispatch(pipe, bufs.as_slice, pk.as_slice(), div_ceil_u32(n_px, 256))
+      return Result[Image, String].err("GPU invert dispatch failed")
+    end
+    if !bdst.download_raw(dst.pixels.as_slice.ptr, bytes, 0)
+      return Result[Image, String].err("GPU download failed")
+    end
+    Result[Image, String].ok(dst)
+  end
+
+  def box_blur(img: Image, radius: U32) -> Result[Image, String]
+    if !self.is_valid()
+      return Result[Image, String].err("GPU image device is not valid")
+    end
+    if !img.is_valid()
+      return Result[Image, String].err("invalid source image")
+    end
+    if radius == 0
+      return Result[Image, String].ok(img.clone())
+    end
+    dst = create_image(img.width, img.height)?
+    n_px = img.width * img.height
+    bytes = (n_px.to_u64) * 4
+    ba_opt = @dev.create_storage_buffer(bytes, true)
+    bb_opt = @dev.create_storage_buffer(bytes, false)
+    bc_opt = @dev.create_storage_buffer(bytes, true)
+    pipe_opt = @dev.get_or_create_pipeline("img_blur_256", kernel_rgba8_box_blur_pass_builder(256))
+    if ba_opt == nil or bb_opt == nil or bc_opt == nil or pipe_opt == nil
+      if ba_opt != nil ba_opt.destroy() end
+      if bb_opt != nil bb_opt.destroy() end
+      if bc_opt != nil bc_opt.destroy() end
+      return Result[Image, String].err("failed to allocate GPU blur resources")
+    end
+    ba = ba_opt
+    bb = bb_opt
+    bc = bc_opt
+    pipe = pipe_opt
+    defer ba.destroy()
+    defer bb.destroy()
+    defer bc.destroy()
+
+    if !ba.upload_raw(img.pixels.as_slice.ptr, bytes, 0)
+      return Result[Image, String].err("GPU upload failed")
+    end
+    enc_opt = @dev.begin_compute()
+    if enc_opt == nil
+      return Result[Image, String].err("failed to begin compute pass")
+    end
+    enc = enc_opt
+    gx = div_ceil_u32(n_px, 256)
+    pk_h = PushPacker.new()
+    _ = pk_h.push_u32(img.width).push_u32(img.height).push_u32(radius).push_u32(0)
+    b1: Array[GpuBuffer] = [ba, bb]
+    pk_v = PushPacker.new()
+    _ = pk_v.push_u32(img.width).push_u32(img.height).push_u32(radius).push_u32(1)
+    b2: Array[GpuBuffer] = [bb, bc]
+    if !enc.dispatch(pipe, b1.as_slice, pk_h.as_slice(), gx)
+      enc.release_sets()
+      return Result[Image, String].err("GPU horizontal box blur dispatch failed")
+    end
+    if !enc.barrier() or !enc.dispatch(pipe, b2.as_slice, pk_v.as_slice(), gx) or !enc.submit()
+      return Result[Image, String].err("GPU vertical box blur dispatch failed")
+    end
+    if !bc.download_raw(dst.pixels.as_slice.ptr, bytes, 0)
+      return Result[Image, String].err("GPU download failed")
+    end
+    Result[Image, String].ok(dst)
+  end
+
+  def destroy() -> Void
+    if @valid
+      @dev.destroy()
+      @valid = false
+    end
+  end
+end
+
+def open_image_gpu(device_index: I32 = -1) -> ImageGpu?
+  dev_opt = gpu_create_device(device_index)
+  if dev_opt == nil
+    return nil
+  end
+  ImageGpu.new(dev_opt)
+end

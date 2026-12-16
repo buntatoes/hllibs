@@ -393,7 +393,11 @@ def gpu_probe_system(wayland_has_syncobj: Bool) -> GpuInfo
   gpu_put_ptr(&inst_ci[0], 24, &app_info[0])
 
   inst_opt: Ptr[U8]? = nil
-  if create_inst(&inst_ci[0], nil, &inst_opt) != 0 or inst_opt == nil
+  if create_inst(&inst_ci[0], nil, &inst_opt) != 0
+    _ = vk_dlclose(dl)
+    return fallback
+  end
+  if inst_opt == nil
     _ = vk_dlclose(dl)
     return fallback
   end

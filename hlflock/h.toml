@@ -7,3 +7,4 @@ opt = 2
 [dependencies]
 hlwin = "../hlwin"
 hlgraphics = "../hlgraphics"
+hlgpu = "../hlgpu"

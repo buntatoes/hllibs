@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Live GPU vs CPU parity tests for hl_image hlgpu filters.
+
+import "std/test" as t
+import "lib" as imglib
+import "image"
+import "gpu_ops"
+import "hlgpu/kernel"
+
+def test_hlgpu_image_filters_parity() -> Void
+  t.assert(verify_spirv(kernel_rgba8_grayscale_builder(256).build().as_slice).valid, "grayscale SPIR-V valid")
+  t.assert(verify_spirv(kernel_rgba8_invert_builder(256).build().as_slice).valid, "invert SPIR-V valid")
+  t.assert(verify_spirv(kernel_rgba8_box_blur_pass_builder(256).build().as_slice).valid, "box_blur SPIR-V valid")
+
+  gpu_opt = imglib.open_image_gpu()
+  if gpu_opt == nil
+    return
+  end
+  gpu = gpu_opt
+  defer gpu.destroy()
+
+  w: U32 = 48
+  h: U32 = 32
+  src_res = imglib.new_image(w, h)
+  match src_res
+  when .err(_)
+    t.assert(false, "create test image")
+    return
+  when .ok(src)
+    y: U32 = 0
+    while y < h
+      x: U32 = 0
+      while x < w
+        _ = src.set_pixel(x, y, ((x * 5 + y * 3) & 255).to_u8, ((x * 7 + y * 11) & 255).to_u8, ((x * 13 + y * 2) & 255).to_u8, (128 + (x & 127)).to_u8)
+        x += 1
+      end
+      y += 1
+    end
+
+    # 1. Bit-exact grayscale parity
+    match imglib.grayscale(src)
+    when .ok(cpu_g)
+      match gpu.grayscale(src)
+      when .ok(gpu_g)
+        i: Usize = 0
+        while i < cpu_g.pixels.len
+          t.assert_eq_u64(gpu_g.pixels[i].to_u64, cpu_g.pixels[i].to_u64, "GPU grayscale bit-exact byte match")
+          i += 1
+        end
+      when .err(_)
+        t.assert(false, "gpu.grayscale ok")
+      end
+    when .err(_)
+      t.assert(false, "cpu grayscale ok")
+    end
+
+    # 2. Bit-exact invert parity
+    match imglib.invert(src)
+    when .ok(cpu_i)
+      match gpu.invert(src)
+      when .ok(gpu_i)
+        i: Usize = 0
+        while i < cpu_i.pixels.len
+          t.assert_eq_u64(gpu_i.pixels[i].to_u64, cpu_i.pixels[i].to_u64, "GPU invert bit-exact byte match")
+          i += 1
+        end
+      when .err(_)
+        t.assert(false, "gpu.invert ok")
+      end
+    when .err(_)
+      t.assert(false, "cpu invert ok")
+    end
+
+    # 3. Separable GPU box blur parity (+/- 1 LSB rounding tolerance vs CPU box_blur)
+    match imglib.box_blur(src, 2)
+    when .ok(cpu_b)
+      match gpu.box_blur(src, 2)
+      when .ok(gpu_b)
+        i: Usize = 0
+        while i < cpu_b.pixels.len
+          d = gpu_b.pixels[i].to_i32 - cpu_b.pixels[i].to_i32
+          if d < 0 d = 0 - d end
+          t.assert(d <= 1, "GPU box_blur matches CPU within 1 LSB")
+          i += 1
+        end
+      when .err(_)
+        t.assert(false, "gpu.box_blur ok")
+      end
+    when .err(_)
+      t.assert(false, "cpu box_blur ok")
+    end
+  end
+end

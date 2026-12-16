@@ -637,3 +637,125 @@ def run_dram_gemv_suite(rows: Usize, cols: Usize, n_layers: Usize, threads: I32,
   end
   out
 end
+
+struct GpuBenchRow
+  label: String
+  device_name: String
+  bytes: Usize
+  avg_ms: F64
+  gbs: F64
+  gflops: F64
+end
+
+# Run VRAM-resident hlgpu compute benchmarks (FP32/Q8_0/Q4_0 GEMV + FP32 register-tiled GEMM)
+# through hltensor's TensorGpu backend for direct comparison with CPU QuantPool.
+def run_gpu_tensor_suite(rows: Usize, cols: Usize, batch: Usize) -> Array[GpuBenchRow]
+  out = Array[GpuBenchRow].new()
+  gpu_opt = hlt.open_tensor_gpu()
+  if gpu_opt == nil
+    return out
+  end
+  gpu = gpu_opt
+  defer gpu.destroy()
+
+  dev_name = gpu.device_name()
+  aligned = rows * cols
+  f32_w = Heap.alloc_slice[F32](aligned)
+  x_vec = Heap.alloc_slice[F32](cols)
+  defer Heap.free_slice(f32_w)
+  defer Heap.free_slice(x_vec)
+
+  fill_f32_synthetic(f32_w, aligned, 0x243F6A8885A308D3.to_u64)
+  st_rng: U64 = 0x13198A2E03707344.to_u64
+  i: Usize = 0
+  while i < cols
+    r = fmt.next_xorshift64(&st_rng)
+    x_vec[i] = ((((r >> 11).to_f64 / 9007199254740992.0) - 0.5) * 2.0).to_f32
+    i += 1
+  end
+
+  warmup: U32 = 3
+  runs: U32 = 10
+
+  # 1. FP32 GEMV (VRAM resident)
+  wf_opt = gpu.upload_weights_f32(f32_w.ptr, rows, cols)
+  if wf_opt != nil
+    wf = wf_opt
+    ms = gpu.gemv_resident_bench_ms(wf, x_vec.ptr, warmup, runs)
+    wf.destroy()
+    if ms > 0.0
+      bytes = aligned * 4
+      gbs = (bytes.to_f64 / 1000000000.0) / (ms / 1000.0)
+      gflops = (2.0 * rows.to_f64 * cols.to_f64 / 1000000000.0) / (ms / 1000.0)
+      out.push(GpuBenchRow.new("GPU FP32 GEMV", dev_name, bytes, ms, gbs, gflops))
+    end
+  end
+
+  # 2. Q8_0 GEMV (direct hltensor 36-byte block ABI, VRAM resident)
+  if (cols & 31) == 0
+    q8_bytes = quant.quant_byte_count(hlt.gemv_mode_q8, aligned)
+    q8_buf = Heap.alloc_slice[U8](q8_bytes)
+    _ = quant.quantize_q8(f32_w.ptr, aligned, q8_buf.ptr)
+    wq8_opt = gpu.upload_weights_q8_0(q8_buf.ptr, rows, cols)
+    Heap.free_slice(q8_buf)
+    if wq8_opt != nil
+      wq8 = wq8_opt
+      ms = gpu.gemv_resident_bench_ms(wq8, x_vec.ptr, warmup, runs)
+      wq8.destroy()
+      if ms > 0.0
+        gbs = (q8_bytes.to_f64 / 1000000000.0) / (ms / 1000.0)
+        gflops = (2.0 * rows.to_f64 * cols.to_f64 / 1000000000.0) / (ms / 1000.0)
+        out.push(GpuBenchRow.new("GPU Q8_0 GEMV", dev_name, q8_bytes, ms, gbs, gflops))
+      end
+    end
+
+    # 3. Q4_0 GEMV (direct hltensor 20-byte block ABI, VRAM resident)
+    q4_bytes = quant.quant_byte_count(hlt.gemv_mode_q4, aligned)
+    q4_buf = Heap.alloc_slice[U8](q4_bytes)
+    _ = quant.quantize_q4(f32_w.ptr, aligned, q4_buf.ptr)
+    wq4_opt = gpu.upload_weights_q4_0(q4_buf.ptr, rows, cols)
+    Heap.free_slice(q4_buf)
+    if wq4_opt != nil
+      wq4 = wq4_opt
+      ms = gpu.gemv_resident_bench_ms(wq4, x_vec.ptr, warmup, runs)
+      wq4.destroy()
+      if ms > 0.0
+        gbs = (q4_bytes.to_f64 / 1000000000.0) / (ms / 1000.0)
+        gflops = (2.0 * rows.to_f64 * cols.to_f64 / 1000000000.0) / (ms / 1000.0)
+        out.push(GpuBenchRow.new("GPU Q4_0 GEMV", dev_name, q4_bytes, ms, gbs, gflops))
+      end
+    end
+  end
+
+  # 4. FP32 Register-Tiled GEMM (M=batch*64 clamped to >= 512 for meaningful GPU occupancy)
+  mm_m: Usize = batch * 64
+  if mm_m < 512
+    mm_m = 512
+  end
+  if mm_m > 1024
+    mm_m = 1024
+  end
+  mm_n: Usize = rows
+  if mm_n > 1024
+    mm_n = 1024
+  end
+  mm_k: Usize = cols
+  if mm_k > 1024
+    mm_k = 1024
+  end
+  a_mat = Heap.alloc_slice[F32](mm_m * mm_k)
+  b_mat = Heap.alloc_slice[F32](mm_k * mm_n)
+  defer Heap.free_slice(a_mat)
+  defer Heap.free_slice(b_mat)
+  fill_f32_synthetic(a_mat, mm_m * mm_k, 0x1122334455667788.to_u64)
+  fill_f32_synthetic(b_mat, mm_k * mm_n, 0x8877665544332211.to_u64)
+  ms_mm = gpu.matmul_f32_bench_ms(a_mat.ptr, b_mat.ptr, mm_m, mm_n, mm_k, warmup, runs)
+  if ms_mm > 0.0
+    bytes_mm = (mm_m * mm_k + mm_k * mm_n + mm_m * mm_n) * 4
+    gbs = (bytes_mm.to_f64 / 1000000000.0) / (ms_mm / 1000.0)
+    gflops = (2.0 * mm_m.to_f64 * mm_n.to_f64 * mm_k.to_f64 / 1000000000.0) / (ms_mm / 1000.0)
+    out.push(GpuBenchRow.new("GPU FP32 GEMM #{mm_m}x#{mm_n}x#{mm_k}", dev_name, bytes_mm, ms_mm, gbs, gflops))
+  end
+
+  out
+end

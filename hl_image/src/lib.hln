@@ -12,6 +12,7 @@ import "png"
 import "bmp"
 import "tga"
 import "jpeg"
+import "gpu_ops"
 
 def new_image(width: U32, height: U32) -> Result[Image, String]
   image.create_image(width, height)
@@ -199,4 +200,8 @@ end
 
 def encode_jpeg_ex(img: Image, quality: I32 = 85, mode: I32 = 0, restart_interval: U16 = 0) -> Result[Array[U8], String]
   jpeg.encode_ex(img, quality, mode, restart_interval)
+end
+
+def open_image_gpu(device_index: I32 = -1) -> ImageGpu?
+  gpu_ops.open_image_gpu(device_index)
 end

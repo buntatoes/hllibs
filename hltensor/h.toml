@@ -5,3 +5,6 @@ version = "0.2.0"
 [build]
 entry = "src/lib.hln"
 opt = 3
+
+[dependencies]
+hlgpu = "../hlgpu"

@@ -1,0 +1,339 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Live Vulkan compute benchmark suite for hlgpu.
+# Measures GPU kernel execution time using hardware VkQueryPool timestamps
+# across memory bandwidth, GEMM, ML activations/norms, transpose, reductions,
+# and histograms.
+
+import "std/time" as time
+import "kernel"
+import "vk_compute"
+import "device"
+import "kernels"
+
+def fmt_2dp(v: F64) -> String
+  scaled = (v * 100.0 + 0.5).to_i64
+  whole = scaled / 100
+  frac = scaled % 100
+  if frac < 0
+    frac = 0 - frac
+  end
+  fstr = "#{frac}"
+  if frac < 10
+    fstr = "0#{frac}"
+  end
+  "#{whole}.#{fstr}"
+end
+
+def fmt_3dp(v: F64) -> String
+  scaled = (v * 1000.0 + 0.5).to_i64
+  whole = scaled / 1000
+  frac = scaled % 1000
+  if frac < 0
+    frac = 0 - frac
+  end
+  fstr = "#{frac}"
+  if frac < 10
+    fstr = "00#{frac}"
+  elsif frac < 100
+    fstr = "0#{frac}"
+  end
+  "#{whole}.#{fstr}"
+end
+
+def bench_kernel_ms(
+  dev: GpuDevice,
+  pipe: ComputePipeline,
+  bufs: Slice[GpuBuffer],
+  push: Slice[U8],
+  gx: U32,
+  gy: U32,
+  gz: U32,
+  warmup: U32,
+  runs: U32,
+  use_timestamps: Bool
+) -> F64
+  w: U32 = 0
+  while w < warmup
+    _ = dev.dispatch(pipe, bufs, push, gx, gy, gz)
+    w += 1
+  end
+
+  total_ms: F64 = 0.0
+  r: U32 = 0
+  while r < runs
+    if use_timestamps
+      enc_opt = dev.begin_compute()
+      if enc_opt != nil
+        enc = enc_opt
+        t0 = enc.write_timestamp()
+        _ = enc.dispatch(pipe, bufs, push, gx, gy, gz)
+        t1 = enc.write_timestamp()
+        _ = enc.submit()
+        total_ms += dev.timestamp_ms(t0, t1)
+      end
+    else
+      s0 = time.monotonic_ns()
+      _ = dev.dispatch(pipe, bufs, push, gx, gy, gz)
+      s1 = time.monotonic_ns()
+      total_ms += (s1 - s0).to_f64 / 1000000.0
+    end
+    r += 1
+  end
+  total_ms / runs.to_f64
+end
+
+def print_bw_row(label: String, avg_ms: F64, traffic_bytes: F64) -> Void
+  gb_s = (traffic_bytes / 1000000000.0) / (avg_ms / 1000.0)
+  puts("  #{label}: #{fmt_3dp(avg_ms)} ms  |  #{fmt_2dp(gb_s)} GB/s")
+end
+
+def print_gflops_row(label: String, avg_ms: F64, flops: F64) -> Void
+  gf = (flops / 1000000000.0) / (avg_ms / 1000.0)
+  puts("  #{label}: #{fmt_3dp(avg_ms)} ms  |  #{fmt_2dp(gf)} GFLOPS")
+end
+
+def main() -> Void
+  dev_opt = gpu_create_device()
+  if dev_opt == nil
+    puts("No Vulkan compute GPU available.")
+    return
+  end
+  dev = dev_opt
+  defer dev.destroy()
+
+  info = dev.info()
+  vram_mib = info.vram_bytes / (1024 * 1024)
+  use_ts = info.timestamp_valid_bits > 0
+
+  warmup: U32 = 5
+  runs: U32 = 20
+
+  puts("=== hlgpu Compute Benchmark ===")
+  puts("Device        : #{info.name} (#{info.device_type_name})")
+  puts("Vulkan API    : #{info.api_major}.#{info.api_minor}.#{info.api_patch}")
+  puts("VRAM          : #{vram_mib} MiB")
+  puts("Subgroup size : #{info.subgroup_size} (ops=#{info.subgroup_ops})")
+  puts("Features      : F64=#{info.supports_f64}, I64=#{info.supports_i64}, F16=#{info.supports_f16}")
+  puts("Timing        : GPU timestamps=#{use_ts} (period=#{fmt_2dp(info.timestamp_period.to_f64)} ns), warmup=#{warmup}, runs=#{runs}")
+  puts("")
+
+  # 1. Elementwise / Memory Bandwidth (4,194,304 F32 elements = 16 MiB per buffer, device-local)
+  n_elem: U32 = 4194304
+  n_bytes: U64 = n_elem.to_u64 * 4
+  init_f = Array[F32].new()
+  i: U32 = 0
+  while i < n_elem
+    init_f.push(((i & 1023).to_f32) * 0.001.to_f32 + 0.1.to_f32)
+    i += 1
+  end
+
+  ba_opt = dev.create_buffer_f32(init_f.as_slice, false)
+  bb_opt = dev.create_buffer_f32(init_f.as_slice, false)
+  bo_opt = dev.create_storage_buffer(n_bytes, false)
+  if ba_opt == nil or bb_opt == nil or bo_opt == nil
+    puts("Failed to allocate device-local benchmark buffers.")
+    return
+  end
+  ba = ba_opt
+  bb = bb_opt
+  bo = bo_opt
+  defer ba.destroy()
+  defer bb.destroy()
+  defer bo.destroy()
+
+  p_va_opt = dev.create_pipeline_from_builder(kernel_vec_add_f32_builder(256))
+  p_sx_opt = dev.create_pipeline_from_builder(kernel_saxpy_f32_builder(256))
+  p_gl_opt = dev.create_pipeline_from_builder(kernel_gelu_f32_builder(256))
+  p_sl_opt = dev.create_pipeline_from_builder(kernel_silu_f32_builder(256))
+  if p_va_opt != nil and p_sx_opt != nil and p_gl_opt != nil and p_sl_opt != nil
+    p_va = p_va_opt
+    p_sx = p_sx_opt
+    p_gl = p_gl_opt
+    p_sl = p_sl_opt
+    defer p_va.destroy()
+    defer p_sx.destroy()
+    defer p_gl.destroy()
+    defer p_sl.destroy()
+
+    pk_n = PushPacker.new()
+    _ = pk_n.push_u32(n_elem)
+    gx_n = div_ceil_u32(n_elem, 256)
+
+    va_bufs: Array[GpuBuffer] = [ba, bb, bo]
+    t_va = bench_kernel_ms(dev, p_va, va_bufs.as_slice, pk_n.as_slice(), gx_n, 1, 1, warmup, runs, use_ts)
+    print_bw_row("vec_add_f32 (4M, 3x16MB)       ", t_va, (n_bytes * 3).to_f64)
+
+    pk_sx = PushPacker.new()
+    _ = pk_sx.push_u32(n_elem).push_f32(1.5.to_f32)
+    sx_bufs: Array[GpuBuffer] = [ba, bo]
+    t_sx = bench_kernel_ms(dev, p_sx, sx_bufs.as_slice, pk_sx.as_slice(), gx_n, 1, 1, warmup, runs, use_ts)
+    print_bw_row("saxpy_f32   (4M, 3x16MB)       ", t_sx, (n_bytes * 3).to_f64)
+
+    t_gl = bench_kernel_ms(dev, p_gl, sx_bufs.as_slice, pk_n.as_slice(), gx_n, 1, 1, warmup, runs, use_ts)
+    print_bw_row("gelu_f32    (4M, 2x16MB)       ", t_gl, (n_bytes * 2).to_f64)
+
+    t_sl = bench_kernel_ms(dev, p_sl, sx_bufs.as_slice, pk_n.as_slice(), gx_n, 1, 1, warmup, runs, use_ts)
+    print_bw_row("silu_f32    (4M, 2x16MB)       ", t_sl, (n_bytes * 2).to_f64)
+  end
+
+  # Fused SwiGLU & In-place RoPE (4M F32 elements)
+  p_sw_opt = dev.create_pipeline_from_builder(kernel_swiglu_f32_builder(256))
+  p_rp_opt = dev.create_pipeline_from_builder(kernel_rope_f32_builder(256))
+  if p_sw_opt != nil and p_rp_opt != nil
+    p_sw = p_sw_opt
+    p_rp = p_rp_opt
+    defer p_sw.destroy()
+    defer p_rp.destroy()
+
+    pk_n2 = PushPacker.new()
+    _ = pk_n2.push_u32(n_elem)
+    sw_bufs: Array[GpuBuffer] = [ba, bb, bo]
+    t_sw = bench_kernel_ms(dev, p_sw, sw_bufs.as_slice, pk_n2.as_slice(), div_ceil_u32(n_elem, 256), 1, 1, warmup, runs, use_ts)
+    print_bw_row("swiglu_f32  (4M, 3x16MB)       ", t_sw, (n_bytes * 3).to_f64)
+
+    # 32768 heads x 128 head_dim = 4,194,304 F32 elements (2,097,152 pairs)
+    pk_rp = PushPacker.new()
+    _ = pk_rp.push_u32(32768).push_u32(128).push_u32(42).push_f32(10000.0.to_f32)
+    rp_bufs: Array[GpuBuffer] = [bo]
+    t_rp = bench_kernel_ms(dev, p_rp, rp_bufs.as_slice, pk_rp.as_slice(), div_ceil_u32(n_elem >> 1, 256), 1, 1, warmup, runs, use_ts)
+    print_bw_row("rope_f32    (32Kx128, in-place)", t_rp, (n_bytes * 2).to_f64)
+  end
+
+  # 2. Reductions: shared-memory tree vs hardware subgroup (4M F32 elements)
+  bpart_opt = dev.create_storage_buffer(div_ceil_u32(n_elem, 256).to_u64 * 4, false)
+  p_rd_opt = dev.create_pipeline_from_builder(kernel_reduce_sum_f32_builder(256))
+  if bpart_opt != nil and p_rd_opt != nil
+    bpart = bpart_opt
+    p_rd = p_rd_opt
+    defer bpart.destroy()
+    defer p_rd.destroy()
+    pk_n = PushPacker.new()
+    _ = pk_n.push_u32(n_elem)
+    rd_bufs: Array[GpuBuffer] = [ba, bpart]
+    gx_rd = div_ceil_u32(n_elem, 256)
+    t_rd = bench_kernel_ms(dev, p_rd, rd_bufs.as_slice, pk_n.as_slice(), gx_rd, 1, 1, warmup, runs, use_ts)
+    print_bw_row("reduce_sum_f32      (4M, shmem)", t_rd, n_bytes.to_f64)
+
+    if info.subgroup_size > 0 and (info.subgroup_ops & 4) != 0
+      p_sgr_opt = dev.create_pipeline_from_builder(kernel_reduce_sum_subgroup_f32_builder(256))
+      if p_sgr_opt != nil
+        p_sgr = p_sgr_opt
+        defer p_sgr.destroy()
+        t_sgr = bench_kernel_ms(dev, p_sgr, rd_bufs.as_slice, pk_n.as_slice(), gx_rd, 1, 1, warmup, runs, use_ts)
+        print_bw_row("reduce_sum_subgroup (4M, wave) ", t_sgr, n_bytes.to_f64)
+      end
+    end
+  end
+
+  # 3. Tiled 2D Transpose (2048 x 2048 = 16 MiB -> 32 MiB traffic)
+  p_tr_opt = dev.create_pipeline_from_builder(kernel_transpose_f32_builder(16))
+  if p_tr_opt != nil
+    p_tr = p_tr_opt
+    defer p_tr.destroy()
+    pk_tr = PushPacker.new()
+    _ = pk_tr.push_u32(2048).push_u32(2048)
+    tr_bufs: Array[GpuBuffer] = [ba, bo]
+    t_tr = bench_kernel_ms(dev, p_tr, tr_bufs.as_slice, pk_tr.as_slice(), 128, 128, 1, warmup, runs, use_ts)
+    print_bw_row("transpose_f32 (2048x2048)      ", t_tr, (n_bytes * 2).to_f64)
+  end
+
+  # 4. Row-wise Softmax & RMSNorm (1024 x 1024)
+  p_sm_opt = dev.create_pipeline_from_builder(kernel_softmax_f32_builder(256))
+  p_rms_opt = dev.create_pipeline_from_builder(kernel_rmsnorm_f32_builder(256))
+  if p_sm_opt != nil and p_rms_opt != nil
+    p_sm = p_sm_opt
+    p_rms = p_rms_opt
+    defer p_sm.destroy()
+    defer p_rms.destroy()
+    pk_sm = PushPacker.new()
+    _ = pk_sm.push_u32(1024).push_u32(1024)
+    sm_bufs: Array[GpuBuffer] = [ba, bo]
+    t_sm = bench_kernel_ms(dev, p_sm, sm_bufs.as_slice, pk_sm.as_slice(), 1024, 1, 1, warmup, runs, use_ts)
+    print_bw_row("softmax_f32 (1024x1024)        ", t_sm, (1024.0 * 1024.0 * 4.0 * 2.0))
+
+    pk_rms = PushPacker.new()
+    _ = pk_rms.push_u32(1024).push_u32(1024).push_f32(0.00001.to_f32)
+    rms_bufs: Array[GpuBuffer] = [ba, bb, bo]
+    t_rms = bench_kernel_ms(dev, p_rms, rms_bufs.as_slice, pk_rms.as_slice(), 1024, 1, 1, warmup, runs, use_ts)
+    print_bw_row("rmsnorm_f32 (1024x1024)        ", t_rms, (1024.0 * 1024.0 * 4.0 * 2.0))
+  end
+
+  # 5. GEMV: F32 (2048x2048) vs Direct Quantized Q8_0 / Q4_0 (4096x4096)
+  p_gv_opt = dev.create_pipeline_from_builder(kernel_gemv_f32_builder(256))
+  if p_gv_opt != nil
+    p_gv = p_gv_opt
+    defer p_gv.destroy()
+    pk_gv = PushPacker.new()
+    _ = pk_gv.push_u32(2048).push_u32(2048)
+    gv_bufs: Array[GpuBuffer] = [ba, bb, bo]
+    t_gv = bench_kernel_ms(dev, p_gv, gv_bufs.as_slice, pk_gv.as_slice(), 2048, 1, 1, warmup, runs, use_ts)
+    print_bw_row("gemv_f32    (2048x2048)        ", t_gv, (2048.0 * 2048.0 * 4.0))
+  end
+
+  # Q8_0 (4096x4096 = 524,288 blocks * 36B = 18.87 MB) and Q4_0 (524,288 blocks * 20B = 10.49 MB)
+  bq_w_opt = dev.create_storage_buffer(4096 * 128 * 36, false)
+  p_q8_opt = dev.create_pipeline_from_builder(kernel_gemv_q8_0_f32_builder(64))
+  p_q4_opt = dev.create_pipeline_from_builder(kernel_gemv_q4_0_f32_builder(64))
+  if bq_w_opt != nil and p_q8_opt != nil and p_q4_opt != nil
+    bq_w = bq_w_opt
+    p_q8 = p_q8_opt
+    p_q4 = p_q4_opt
+    defer bq_w.destroy()
+    defer p_q8.destroy()
+    defer p_q4.destroy()
+    pk_q4k = PushPacker.new()
+    _ = pk_q4k.push_u32(4096).push_u32(4096)
+    q_bufs: Array[GpuBuffer] = [bq_w, bb, bo]
+    t_q8 = bench_kernel_ms(dev, p_q8, q_bufs.as_slice, pk_q4k.as_slice(), 4096, 1, 1, warmup, runs, use_ts)
+    print_bw_row("gemv_q8_0   (4096x4096, 18.9MB)", t_q8, 4096.0 * 128.0 * 36.0)
+    t_q4 = bench_kernel_ms(dev, p_q4, q_bufs.as_slice, pk_q4k.as_slice(), 4096, 1, 1, warmup, runs, use_ts)
+    print_bw_row("gemv_q4_0   (4096x4096, 10.5MB)", t_q4, 4096.0 * 128.0 * 20.0)
+  end
+
+  # 6. 256-bin privatized histogram (4M U32 elements)
+  bhist_opt = dev.create_storage_buffer(256 * 4, false)
+  p_hi_opt = dev.create_pipeline_from_builder(kernel_histogram_u32_builder())
+  if bhist_opt != nil and p_hi_opt != nil
+    bhist = bhist_opt
+    p_hi = p_hi_opt
+    defer bhist.destroy()
+    defer p_hi.destroy()
+    pk_h = PushPacker.new()
+    _ = pk_h.push_u32(n_elem)
+    h_bufs: Array[GpuBuffer] = [ba, bhist]
+    t_hi = bench_kernel_ms(dev, p_hi, h_bufs.as_slice, pk_h.as_slice(), div_ceil_u32(n_elem, 256), 1, 1, warmup, runs, use_ts)
+    print_bw_row("histogram_u32 (4M, 256 bins)   ", t_hi, n_bytes.to_f64)
+  end
+
+  # 7. Tiled 16x16 MatMul vs 2D 4x4 Register-Tiled MatMul (512, 1024, 2048)
+  p_mm_opt = dev.create_pipeline_from_builder(kernel_matmul_f32_builder(16))
+  p_mmr_opt = dev.create_pipeline_from_builder(kernel_matmul_reg_f32_builder())
+  if p_mm_opt != nil and p_mmr_opt != nil
+    p_mm = p_mm_opt
+    p_mmr = p_mmr_opt
+    defer p_mm.destroy()
+    defer p_mmr.destroy()
+    mm_bufs: Array[GpuBuffer] = [ba, bb, bo]
+
+    pk_512 = PushPacker.new()
+    _ = pk_512.push_u32(512).push_u32(512).push_u32(512)
+    t_512 = bench_kernel_ms(dev, p_mm, mm_bufs.as_slice, pk_512.as_slice(), 32, 32, 1, warmup, runs, use_ts)
+    print_gflops_row("matmul_f32     (512x512x512)   ", t_512, 2.0 * 512.0 * 512.0 * 512.0)
+    t_512r = bench_kernel_ms(dev, p_mmr, mm_bufs.as_slice, pk_512.as_slice(), 8, 8, 1, warmup, runs, use_ts)
+    print_gflops_row("matmul_reg_f32 (512x512x512)   ", t_512r, 2.0 * 512.0 * 512.0 * 512.0)
+
+    pk_1024 = PushPacker.new()
+    _ = pk_1024.push_u32(1024).push_u32(1024).push_u32(1024)
+    t_1024 = bench_kernel_ms(dev, p_mm, mm_bufs.as_slice, pk_1024.as_slice(), 64, 64, 1, warmup, runs, use_ts)
+    print_gflops_row("matmul_f32     (1024x1024x1024)", t_1024, 2.0 * 1024.0 * 1024.0 * 1024.0)
+    t_1024r = bench_kernel_ms(dev, p_mmr, mm_bufs.as_slice, pk_1024.as_slice(), 16, 16, 1, warmup, runs, use_ts)
+    print_gflops_row("matmul_reg_f32 (1024x1024x1024)", t_1024r, 2.0 * 1024.0 * 1024.0 * 1024.0)
+
+    pk_2048 = PushPacker.new()
+    _ = pk_2048.push_u32(2048).push_u32(2048).push_u32(2048)
+    t_2048r = bench_kernel_ms(dev, p_mmr, mm_bufs.as_slice, pk_2048.as_slice(), 32, 32, 1, warmup, runs, use_ts)
+    print_gflops_row("matmul_reg_f32 (2048x2048x2048)", t_2048r, 2.0 * 2048.0 * 2048.0 * 2048.0)
+  end
+end

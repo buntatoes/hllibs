@@ -6,10 +6,10 @@ all: build
 
 build:
 	mkdir -p build
-	$(HLC) build -c -O2 -I src -I ../hl_linalg/src -o build/hl_physics.o
+	$(HLC) build -c -O2 -I src -I ../hl_linalg/src -I ../hlgpu/src -o build/hl_physics.o
 
 test:
-	$(HLC) test -I src -I ../hl_linalg/src tests/
+	$(HLC) test -I src -I ../hl_linalg/src -I ../hlgpu/src tests/
 
 clean:
 	rm -rf build

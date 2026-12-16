@@ -1854,3 +1854,194 @@ def test_tokenizer_vocab_id_bounds() -> Void
   when .err(_)
   end
 end
+
+def test_hlgpu_tensor_backend_parity() -> Void
+  gpu_opt = hlt.open_tensor_gpu()
+  if gpu_opt == nil
+    return
+  end
+  gpu = gpu_opt
+  defer gpu.destroy()
+  test.assert(gpu.is_valid(), "TensorGpu device is valid")
+
+  # 1. Q8_0 and Q4_0 quantized GEMV parity against hltensor's own quantize_q8/q4 + dot_q8/q4_f32
+  rows: Usize = 24
+  cols: Usize = 128
+  w_f32 = Heap.alloc_slice[F32](rows * cols)
+  x_f32 = Heap.alloc_slice[F32](cols)
+  y_gpu = Heap.alloc_slice[F32](rows)
+  q8_buf = Heap.alloc_slice[U8](rows * (cols / 32) * quant.q8_block_bytes)
+  q4_buf = Heap.alloc_slice[U8](rows * (cols / 32) * quant.q4_block_bytes)
+  defer Heap.free_slice(w_f32)
+  defer Heap.free_slice(x_f32)
+  defer Heap.free_slice(y_gpu)
+  defer Heap.free_slice(q8_buf)
+  defer Heap.free_slice(q4_buf)
+
+  rng: U64 = 0xDEADBEEFCAFE1234.to_u64
+  i: Usize = 0
+  while i < rows * cols
+    rv = next_rng(&rng)
+    w_f32[i] = (((rv & 255).to_i32 - 128).to_f32) * 0.015.to_f32
+    i += 1
+  end
+  i = 0
+  while i < cols
+    rv = next_rng(&rng)
+    x_f32[i] = (((rv & 255).to_i32 - 128).to_f32) * 0.02.to_f32
+    i += 1
+  end
+
+  _ = quant.quantize_q8(w_f32.ptr, rows * cols, q8_buf.ptr)
+  _ = quant.quantize_q4(w_f32.ptr, rows * cols, q4_buf.ptr)
+
+  test.assert(gpu.gemv_q8_0(q8_buf.ptr, x_f32.ptr, y_gpu.ptr, rows, cols), "gpu.gemv_q8_0 ok")
+  r: Usize = 0
+  while r < rows
+    row_q = &q8_buf.ptr[r * (cols / 32) * quant.q8_block_bytes]
+    cpu_v = quant.dot_q8_f32(row_q, x_f32.ptr, cols)
+    diff = y_gpu[r] - cpu_v
+    if diff < 0.0.to_f32
+      diff = 0.0.to_f32 - diff
+    end
+    test.assert(diff < 0.005.to_f32, "gpu Q8_0 GEMV matches CPU dot_q8_f32")
+    r += 1
+  end
+
+  test.assert(gpu.gemv_q4_0(q4_buf.ptr, x_f32.ptr, y_gpu.ptr, rows, cols), "gpu.gemv_q4_0 ok")
+  r = 0
+  while r < rows
+    row_q = &q4_buf.ptr[r * (cols / 32) * quant.q4_block_bytes]
+    cpu_v = quant.dot_q4_f32(row_q, x_f32.ptr, cols)
+    diff = y_gpu[r] - cpu_v
+    if diff < 0.0.to_f32
+      diff = 0.0.to_f32 - diff
+    end
+    test.assert(diff < 0.005.to_f32, "gpu Q4_0 GEMV matches CPU dot_q4_f32")
+    r += 1
+  end
+
+  # 2. Register-tiled FP32 matmul_f32 parity (33 x 29 = (33 x 41) * (41 x 29))
+  mm: Usize = 33
+  mn: Usize = 29
+  mk: Usize = 41
+  ma = Heap.alloc_slice[F32](mm * mk)
+  mb = Heap.alloc_slice[F32](mk * mn)
+  mc = Heap.alloc_slice[F32](mm * mn)
+  defer Heap.free_slice(ma)
+  defer Heap.free_slice(mb)
+  defer Heap.free_slice(mc)
+  i = 0
+  while i < mm * mk
+    ma[i] = (((i % 11).to_i32 - 5).to_f32) * 0.25.to_f32
+    i += 1
+  end
+  i = 0
+  while i < mk * mn
+    mb[i] = (((i % 7).to_i32 - 3).to_f32) * 0.25.to_f32
+    i += 1
+  end
+  test.assert(gpu.matmul_f32(ma.ptr, mb.ptr, mc.ptr, mm, mn, mk), "gpu.matmul_f32 ok")
+  r = 0
+  while r < mm
+    c: Usize = 0
+    while c < mn
+      acc: F32 = 0.0.to_f32
+      k: Usize = 0
+      while k < mk
+        acc += ma[r * mk + k] * mb[k * mn + c]
+        k += 1
+      end
+      diff = mc[r * mn + c] - acc
+      if diff < 0.0.to_f32
+        diff = 0.0.to_f32 - diff
+      end
+      test.assert(diff < 0.005.to_f32, "gpu matmul_f32 cell match")
+      c += 1
+    end
+    r += 1
+  end
+
+  # 3. RMSNorm, Softmax, SwiGLU, RoPE parity against hltensor/src/model.hln
+  dim: Usize = 64
+  rn_x = Heap.alloc_slice[F32](dim)
+  rn_w = Heap.alloc_slice[F32](dim)
+  rn_cpu = Heap.alloc_slice[F32](dim)
+  rn_gpu = Heap.alloc_slice[F32](dim)
+  defer Heap.free_slice(rn_x)
+  defer Heap.free_slice(rn_w)
+  defer Heap.free_slice(rn_cpu)
+  defer Heap.free_slice(rn_gpu)
+  i = 0
+  while i < dim
+    rn_x[i] = (((i % 13).to_i32 - 6).to_f32) * 0.35.to_f32
+    rn_w[i] = 0.8.to_f32 + (i % 5).to_f32 * 0.1.to_f32
+    i += 1
+  end
+  model.rmsnorm(rn_x.ptr, rn_w.ptr, rn_cpu.ptr, dim, 0.00001.to_f32)
+  test.assert(gpu.rmsnorm(rn_x.ptr, rn_w.ptr, rn_gpu.ptr, 1, dim, 0.00001.to_f32), "gpu.rmsnorm ok")
+  i = 0
+  while i < dim
+    d = rn_gpu[i] - rn_cpu[i]
+    if d < 0.0.to_f32
+      d = 0.0.to_f32 - d
+    end
+    test.assert(d < 0.002.to_f32, "gpu rmsnorm matches model.rmsnorm")
+    i += 1
+  end
+
+  # Softmax
+  i = 0
+  while i < dim
+    rn_cpu[i] = rn_x[i]
+    i += 1
+  end
+  model.softmax_inplace(rn_cpu.ptr, dim)
+  test.assert(gpu.softmax(rn_x.ptr, rn_gpu.ptr, 1, dim), "gpu.softmax ok")
+  i = 0
+  while i < dim
+    d = rn_gpu[i] - rn_cpu[i]
+    if d < 0.0.to_f32
+      d = 0.0.to_f32 - d
+    end
+    test.assert(d < 0.001.to_f32, "gpu softmax matches model.softmax_inplace")
+    i += 1
+  end
+
+  # SwiGLU
+  i = 0
+  while i < dim
+    rn_cpu[i] = rn_x[i]
+    i += 1
+  end
+  model.swiglu_inplace(rn_cpu.ptr, rn_w.ptr, dim)
+  test.assert(gpu.swiglu(rn_x.ptr, rn_w.ptr, rn_gpu.ptr, dim), "gpu.swiglu ok")
+  i = 0
+  while i < dim
+    d = rn_gpu[i] - rn_cpu[i]
+    if d < 0.0.to_f32
+      d = 0.0.to_f32 - d
+    end
+    test.assert(d < 0.002.to_f32, "gpu swiglu matches model.swiglu_inplace")
+    i += 1
+  end
+
+  # RoPE (4 heads x 16 head_dim at pos=5)
+  i = 0
+  while i < dim
+    rn_cpu[i] = rn_x[i]
+    rn_gpu[i] = rn_x[i]
+    i += 1
+  end
+  model.apply_rope(rn_cpu.ptr, rn_w.ptr, 4, 0, 16, 5, 10000.0)
+  test.assert(gpu.apply_rope(rn_gpu.ptr, 4, 16, 5, 10000.0.to_f32), "gpu.apply_rope ok")
+  i = 0
+  while i < dim
+    d = rn_gpu[i] - rn_cpu[i]
+    if d < 0.0.to_f32
+      d = 0.0.to_f32 - d
+    end
+    test.assert(d < 0.002.to_f32, "gpu rope matches model.apply_rope")
+    i += 1
+  end
+end

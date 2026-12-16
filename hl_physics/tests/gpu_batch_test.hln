@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Live GPU vs CPU parity test for hl_physics hlgpu batched ray-sphere queries.
+
+import "std/test" as t
+import "hl_linalg" as la
+import "lib" as phys
+import "gpu_batch"
+import "hlgpu/kernel"
+
+def test_hlgpu_batched_ray_sphere_parity() -> Void
+  t.assert(verify_spirv(kernel_ray_sphere_batch_f32_builder(64).build().as_slice).valid, "ray_sphere_batch SPIR-V valid")
+
+  gpu_opt = open_physics_gpu()
+  if gpu_opt == nil
+    return
+  end
+  gpu = gpu_opt
+  defer gpu.destroy()
+
+  spheres = Array[phys.Sphere].new()
+  spheres.push(phys.Sphere.new(la.Vec3.new(0.0.to_f32, 0.0.to_f32, 5.0.to_f32), 1.0.to_f32))
+  spheres.push(phys.Sphere.new(la.Vec3.new(0.0.to_f32, 0.0.to_f32, 10.0.to_f32), 1.5.to_f32))
+  spheres.push(phys.Sphere.new(la.Vec3.new(4.0.to_f32, 0.0.to_f32, 8.0.to_f32), 1.0.to_f32))
+
+  rays = Array[phys.Ray].new()
+  # Ray 0: straight down +Z -> hits sphere 0 at t=4.0 (closer than sphere 1 at t=8.5)
+  rays.push(phys.Ray.new(la.Vec3.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.Vec3.new(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)))
+  # Ray 1: aims at sphere 2 (x=4, z=8) -> hits sphere 2 at t=7.0
+  rays.push(phys.Ray.new(la.Vec3.new(4.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.Vec3.new(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)))
+  # Ray 2: misses all spheres
+  rays.push(phys.Ray.new(la.Vec3.new(-10.0.to_f32, 5.0.to_f32, 0.0.to_f32), la.Vec3.new(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)))
+  # Ray 3: starts past sphere 0 at z=7 -> hits sphere 1 at t=1.5
+  rays.push(phys.Ray.new(la.Vec3.new(0.0.to_f32, 0.0.to_f32, 7.0.to_f32), la.Vec3.new(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)))
+
+  hits = gpu.raycast_spheres_batch(rays.as_slice, spheres.as_slice)
+  t.assert_eq_u64(hits.len.to_u64, 4, "batch returned 4 hits")
+
+  # Verify exact match against CPU phys.ray_sphere closest hit
+  ri: Usize = 0
+  while ri < rays.len
+    best_t: F32 = 1000000.0.to_f32
+    best_i: I32 = -1
+    si: Usize = 0
+    while si < spheres.len
+      ch = phys.ray_sphere(rays[ri], spheres[si])
+      if ch.hit and ch.t < best_t
+        best_t = ch.t
+        best_i = si.to_i32
+      end
+      si += 1
+    end
+    t.assert_eq_u64((hits[ri].sphere_index + 1).to_u64, (best_i + 1).to_u64, "GPU closest sphere index matches CPU")
+    if best_i >= 0
+      d = hits[ri].t - best_t
+      if d < 0.0.to_f32 d = 0.0.to_f32 - d end
+      t.assert(d < 0.002.to_f32, "GPU hit distance matches CPU")
+    end
+    ri += 1
+  end
+end

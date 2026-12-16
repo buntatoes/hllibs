@@ -8,3 +8,4 @@ opt = 2
 
 [dependencies]
 hl_linalg = "../hl_linalg"
+hlgpu = "../hlgpu"

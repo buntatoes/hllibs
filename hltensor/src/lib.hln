@@ -11,6 +11,7 @@ import model
 import tokenizer
 import weights
 import sample
+import gpu
 
 const quant_block_size: Usize = quant.quant_block_size
 const q8_block_bytes: Usize = quant.q8_block_bytes
@@ -352,4 +353,8 @@ def generate_from_session(
   stream_stdout: Bool = false
 ) -> Result[GenerationResult, String]
   sample.generate_from_session(sess, tok, prompt_ids, max_new_tokens, sampler, stream_stdout)
+end
+
+def open_tensor_gpu(device_index: I32 = -1) -> TensorGpu?
+  gpu.open_tensor_gpu(device_index)
 end

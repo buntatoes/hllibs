@@ -533,7 +533,11 @@ def vk_win_init(
   vkr_put_ptr(&ici[0], 56, bitcast[Ptr[U8]](&inst_exts[0]))
 
   inst_opt: Ptr[U8]? = nil
-  if create_inst(&ici[0], nil, &inst_opt) != 0 or inst_opt == nil
+  if create_inst(&ici[0], nil, &inst_opt) != 0
+    vk_win_destroy(ctx)
+    return false
+  end
+  if inst_opt == nil
     vk_win_destroy(ctx)
     return false
   end
@@ -698,7 +702,11 @@ def vk_win_init(
   vkr_put_ptr(&dci[0], 56, bitcast[Ptr[U8]](&dev_exts[0]))
 
   dev_opt: Ptr[U8]? = nil
-  if create_dev(pdev, &dci[0], nil, &dev_opt) != 0 or dev_opt == nil
+  if create_dev(pdev, &dci[0], nil, &dev_opt) != 0
+    vk_win_destroy(ctx)
+    return false
+  end
+  if dev_opt == nil
     vk_win_destroy(ctx)
     return false
   end
@@ -1124,9 +1132,10 @@ def vk_win_create_stream_buffer(ctx: Ptr[VkSwapchainRenderer], slot_bytes: U64, 
   end
   aligned = (slot_bytes + 255) & (0xFFFFFFFFFFFFFFFF.to_u64 - 255.to_u64)
   total = aligned * vks_max_frames.to_u64
+  # VERTEX_BUFFER_BIT (0x80) | STORAGE_BUFFER_BIT (0x20) = 0xA0 for zero-copy hlgpu compute interop
   if !vkr_create_buffer_mapped_raw(
        dev_opt, &ctx.mem_props[0], cb_opt, gr_opt, am_opt, bm_opt, mm_opt,
-       total, 0x80, false, &out_buf.buf, &out_buf.mem, &out_buf.mapped
+       total, 0xA0, false, &out_buf.buf, &out_buf.mem, &out_buf.mapped
      )
     return false
   end

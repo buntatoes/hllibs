@@ -1,0 +1,283 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# GPU compute boid simulation and zero-copy GlowTriInstance generator for hlflock.
+# Steps boid positions/velocities in VRAM and writes GlowTriInstance (8 F32/boid)
+# directly into hlgraphics' VkStreamBuffer via shared Vulkan device interop.
+
+import "hlgpu/kernel"
+import "hlgpu/device"
+import "hlgraphics/vk_swapchain"
+import "hlgraphics/vk_compute_interop"
+
+# SPIR-V 1.3 boid step + GlowTriInstance emitter kernel.
+# Bindings:
+#   0 = state (F32, 4 floats/boid: px, py, vx, vy, updated in-place)
+#   1 = instances (F32, 8 floats/boid: GlowTriInstance px, py, dx, dy, size, r, g, b)
+# Push constants (32 bytes):
+#   count (U32), dt (F32), sim_t (F32), w (F32), h (F32), mx (F32), my (F32), m_flags (U32)
+def kernel_flock_step_f32_builder(local_x: U32 = 256) -> KernelBuilder
+  kb = KernelBuilder.new(local_x, 1, 1)
+  buf_st = kb.storage_buffer_f32(0)
+  buf_out = kb.storage_buffer_f32(1)
+  p_n = kb.push_u32()
+  p_dt = kb.push_f32()
+  p_t = kb.push_f32()
+  p_w = kb.push_f32()
+  p_h = kb.push_f32()
+  p_mx = kb.push_f32()
+  p_my = kb.push_f32()
+  p_flags = kb.push_u32()
+
+  gid = kb.global_id_x()
+  n = kb.load_push(p_n)
+  dt = kb.load_push(p_dt)
+  sim_t = kb.load_push(p_t)
+  w = kb.load_push(p_w)
+  h = kb.load_push(p_h)
+  mx = kb.load_push(p_mx)
+  my = kb.load_push(p_my)
+  m_flags = kb.load_push(p_flags)
+
+  c_0u = kb.const_u32(0)
+  c_1u = kb.const_u32(1)
+  c_2u = kb.const_u32(2)
+  c_3u = kb.const_u32(3)
+  c_4u = kb.const_u32(4)
+  c_5u = kb.const_u32(5)
+  c_6u = kb.const_u32(6)
+  c_7u = kb.const_u32(7)
+  c_8u = kb.const_u32(8)
+
+  kb.begin_if(kb.lt(gid, n))
+  sb = kb.mul(gid, c_4u)
+  x = kb.load_buffer(buf_st, sb)
+  y = kb.load_buffer(buf_st, kb.add(sb, c_1u))
+  vx_v = kb.local_var(kb.load_buffer(buf_st, kb.add(sb, c_2u)))
+  vy_v = kb.local_var(kb.load_buffer(buf_st, kb.add(sb, c_3u)))
+
+  # Multi-vortex murmuration flow field + gentle drift toward center
+  ang1 = kb.add(kb.add(kb.mul(x, kb.const_f32(0.0045.to_f32)), kb.mul(y, kb.const_f32(0.0038.to_f32))), kb.mul(sim_t, kb.const_f32(0.85.to_f32)))
+  ang2 = kb.sub(kb.mul(x, kb.const_f32(0.0029.to_f32)), kb.add(kb.mul(y, kb.const_f32(0.0041.to_f32)), kb.mul(sim_t, kb.const_f32(0.62.to_f32))))
+  ax_v = kb.local_var(kb.add(kb.mul(kb.cos(ang1), kb.const_f32(220.0.to_f32)), kb.mul(kb.sin(ang2), kb.const_f32(150.0.to_f32))))
+  ay_v = kb.local_var(kb.add(kb.mul(kb.sin(ang1), kb.const_f32(220.0.to_f32)), kb.mul(kb.cos(ang2), kb.const_f32(150.0.to_f32))))
+
+  # Soft border margins (90 px)
+  margin = kb.const_f32(90.0.to_f32)
+  turn_f = kb.const_f32(9.0.to_f32)
+  kb.begin_if(kb.lt(x, margin))
+  kb.store_local(ax_v, kb.add(kb.load_local(ax_v), kb.mul(kb.sub(margin, x), turn_f)))
+  kb.end_if()
+  kb.begin_if(kb.gt(x, kb.sub(w, margin)))
+  kb.store_local(ax_v, kb.sub(kb.load_local(ax_v), kb.mul(kb.sub(x, kb.sub(w, margin)), turn_f)))
+  kb.end_if()
+  kb.begin_if(kb.lt(y, margin))
+  kb.store_local(ay_v, kb.add(kb.load_local(ay_v), kb.mul(kb.sub(margin, y), turn_f)))
+  kb.end_if()
+  kb.begin_if(kb.gt(y, kb.sub(h, margin)))
+  kb.store_local(ay_v, kb.sub(kb.load_local(ay_v), kb.mul(kb.sub(y, kb.sub(h, margin)), turn_f)))
+  kb.end_if()
+
+  # Optional mouse hawk/attractor interaction (m_flags bit 0 = inside, bit 1 = left, bit 2 = right)
+  fear_v = kb.local_f32(0.0.to_f32)
+  kb.begin_if(kb.ne(kb.bit_and(m_flags, c_1u), c_0u))
+  hx = kb.sub(x, mx)
+  hy = kb.sub(y, my)
+  hd2 = kb.add(kb.mul(hx, hx), kb.mul(hy, hy))
+  hawk_r = kb.const_f32(210.0.to_f32)
+  hawk_r2 = kb.const_f32(44100.0.to_f32)
+  kb.begin_if(kb.log_and(kb.lt(hd2, hawk_r2), kb.gt(hd2, kb.const_f32(0.5.to_f32))))
+  hd = kb.sqrt(hd2)
+  f = kb.sub(kb.const_f32(1.0.to_f32), kb.div(hd, hawk_r))
+  inv_hd = kb.div(kb.const_f32(1.0.to_f32), hd)
+  kb.begin_if(kb.ne(kb.bit_and(m_flags, c_4u), c_0u))
+  pull = kb.mul(f, kb.const_f32(1800.0.to_f32))
+  kb.store_local(ax_v, kb.sub(kb.load_local(ax_v), kb.mul(kb.mul(hx, inv_hd), pull)))
+  kb.store_local(ay_v, kb.sub(kb.load_local(ay_v), kb.mul(kb.mul(hy, inv_hd), pull)))
+  kb.begin_else()
+  pwr_v = kb.local_f32(4200.0.to_f32)
+  kb.begin_if(kb.ne(kb.bit_and(m_flags, c_2u), c_0u))
+  kb.store_local(pwr_v, kb.const_f32(6800.0.to_f32))
+  kb.end_if()
+  push = kb.mul(f, kb.load_local(pwr_v))
+  kb.store_local(ax_v, kb.add(kb.load_local(ax_v), kb.mul(kb.mul(hx, inv_hd), push)))
+  kb.store_local(ay_v, kb.add(kb.load_local(ay_v), kb.mul(kb.mul(hy, inv_hd), push)))
+  kb.store_local(fear_v, kb.fclamp(kb.mul(f, kb.const_f32(1.4.to_f32)), kb.const_f32(0.0.to_f32), kb.const_f32(1.0.to_f32)))
+  kb.end_if()
+  kb.end_if()
+  kb.end_if()
+
+  # Integrate velocity, clamp speed, update position
+  nvx = kb.add(kb.load_local(vx_v), kb.mul(kb.load_local(ax_v), dt))
+  nvy = kb.add(kb.load_local(vy_v), kb.mul(kb.load_local(ay_v), dt))
+  spd = kb.sqrt(kb.add(kb.add(kb.mul(nvx, nvx), kb.mul(nvy, nvy)), kb.const_f32(0.001.to_f32)))
+  fear = kb.load_local(fear_v)
+  max_s = kb.add(kb.const_f32(390.0.to_f32), kb.mul(fear, kb.const_f32(320.0.to_f32)))
+  nspd = kb.fclamp(spd, kb.const_f32(115.0.to_f32), max_s)
+  ux = kb.div(nvx, spd)
+  uy = kb.div(nvy, spd)
+  fvx = kb.mul(ux, nspd)
+  fvy = kb.mul(uy, nspd)
+  nx = kb.fclamp(kb.add(x, kb.mul(fvx, dt)), kb.const_f32(2.0.to_f32), kb.sub(w, kb.const_f32(2.0.to_f32)))
+  ny = kb.fclamp(kb.add(y, kb.mul(fvy, dt)), kb.const_f32(2.0.to_f32), kb.sub(h, kb.const_f32(2.0.to_f32)))
+
+  kb.store_buffer(buf_st, sb, nx)
+  kb.store_buffer(buf_st, kb.add(sb, c_1u), ny)
+  kb.store_buffer(buf_st, kb.add(sb, c_2u), fvx)
+  kb.store_buffer(buf_st, kb.add(sb, c_3u), fvy)
+
+  # Iridescent murmuration coloring -> GlowTriInstance (8 F32 stride)
+  gid_mod = kb.cast_u32_to_f32(kb.bit_and(gid, kb.const_u32(31)))
+  ph = kb.add(
+    kb.add(
+      kb.add(kb.mul(sim_t, kb.const_f32(1.25.to_f32)), kb.mul(ux, kb.const_f32(1.35.to_f32))),
+      kb.add(kb.mul(uy, kb.const_f32(0.95.to_f32)), kb.mul(nx, kb.const_f32(0.0024.to_f32)))
+    ),
+    kb.add(kb.mul(ny, kb.const_f32(0.0030.to_f32)), kb.mul(gid_mod, kb.const_f32(0.025.to_f32)))
+  )
+  c_half = kb.const_f32(0.46.to_f32)
+  c_lo = kb.const_f32(0.02.to_f32)
+  c_hi = kb.const_f32(0.96.to_f32)
+  br = kb.fclamp(kb.add(c_half, kb.mul(c_half, kb.cos(ph))), c_lo, c_hi)
+  bg = kb.fclamp(kb.add(c_half, kb.mul(c_half, kb.cos(kb.add(ph, kb.const_f32(2.0944.to_f32))))), c_lo, c_hi)
+  bb = kb.fclamp(kb.add(c_half, kb.mul(c_half, kb.cos(kb.add(ph, kb.const_f32(4.1888.to_f32))))), c_lo, c_hi)
+
+  one_m_f = kb.sub(kb.const_f32(1.0.to_f32), fear)
+  col_r = kb.add(kb.mul(br, one_m_f), kb.mul(kb.const_f32(1.15.to_f32), fear))
+  col_g = kb.add(kb.mul(bg, one_m_f), kb.mul(kb.const_f32(0.92.to_f32), fear))
+  col_b = kb.add(kb.mul(bb, one_m_f), kb.mul(kb.const_f32(0.35.to_f32), fear))
+  sz = kb.add(kb.const_f32(3.9.to_f32), kb.mul(fear, kb.const_f32(2.4.to_f32)))
+
+  ob = kb.mul(gid, c_8u)
+  kb.store_buffer(buf_out, ob, nx)
+  kb.store_buffer(buf_out, kb.add(ob, c_1u), ny)
+  kb.store_buffer(buf_out, kb.add(ob, c_2u), ux)
+  kb.store_buffer(buf_out, kb.add(ob, c_3u), uy)
+  kb.store_buffer(buf_out, kb.add(ob, c_4u), sz)
+  kb.store_buffer(buf_out, kb.add(ob, c_5u), col_r)
+  kb.store_buffer(buf_out, kb.add(ob, c_6u), col_g)
+  kb.store_buffer(buf_out, kb.add(ob, c_7u), col_b)
+  kb.end_if()
+  kb
+end
+
+def kernel_flock_step_f32(local_x: U32 = 256) -> Array[U32]
+  kernel_flock_step_f32_builder(local_x).build()
+end
+
+class GpuFlock
+  dev: GpuDevice
+  state_buf: GpuBuffer
+  inst_buf: GpuBuffer
+  pipe: ComputePipeline
+  count: U32
+  valid: Bool
+
+  def initialize(
+    @dev: GpuDevice,
+    @state_buf: GpuBuffer,
+    @inst_buf: GpuBuffer,
+    @pipe: ComputePipeline,
+    @count: U32
+  )
+    @valid = @dev.is_valid() and @state_buf.is_valid() and @inst_buf.is_valid() and @pipe.is_valid()
+  end
+
+  def is_valid() -> Bool
+    @valid
+  end
+
+  def step_into_swapchain(
+    sw: Ptr[VkSwapchainRenderer],
+    sbuf: Ptr[VkStreamBuffer],
+    dt: F32,
+    sim_t: F32,
+    w: F32,
+    h: F32,
+    mx: F32,
+    my: F32,
+    m_inside: Bool,
+    m_left: Bool,
+    m_right: Bool
+  ) -> Bool
+    if !@valid
+      return false
+    end
+    flags: U32 = 0
+    if m_inside flags |= 1 end
+    if m_left flags |= 2 end
+    if m_right flags |= 4 end
+    pk = PushPacker.new()
+    _ = pk.push_u32(@count).push_f32(dt).push_f32(sim_t).push_f32(w).push_f32(h).push_f32(mx).push_f32(my).push_u32(flags)
+
+    enc_opt = @dev.begin_compute()
+    if enc_opt == nil
+      return false
+    end
+    enc = enc_opt
+    st_bind = @state_buf.binding(0, @state_buf.size_bytes())
+    out_bind = vk_win_stream_slot_binding(sw, sbuf, @inst_buf)
+    binds: Array[BufferBinding] = [st_bind, out_bind]
+    if !enc.dispatch_ranges(@pipe, binds.as_slice, pk.as_slice(), div_ceil_u32(@count, 256))
+      enc.release_sets()
+      return false
+    end
+    enc.submit()
+  end
+
+  def destroy() -> Void
+    if @valid
+      @pipe.destroy()
+      @inst_buf.destroy()
+      @state_buf.destroy()
+      @dev.destroy()
+      @valid = false
+    end
+  end
+end
+
+# Attach a zero-copy GPU boid simulator onto an active hlgraphics VkSwapchainRenderer + VkStreamBuffer.
+def gpu_flock_attach(
+  sw: Ptr[VkSwapchainRenderer],
+  sbuf: Ptr[VkStreamBuffer],
+  px: Ptr[F32],
+  py: Ptr[F32],
+  vx: Ptr[F32],
+  vy: Ptr[F32],
+  count: U32
+) -> GpuFlock?
+  if count == 0
+    return nil
+  end
+  gdev_opt = vk_win_attach_compute(sw)
+  if gdev_opt == nil
+    return nil
+  end
+  gdev = gdev_opt
+  inst_opt = vk_win_wrap_stream_buffer(gdev, sbuf)
+  if inst_opt == nil
+    gdev.destroy()
+    return nil
+  end
+  inst = inst_opt
+
+  init_st = Array[F32].new()
+  i: Usize = 0
+  while i < count.to_usize
+    init_st.push(px[i])
+    init_st.push(py[i])
+    init_st.push(vx[i])
+    init_st.push(vy[i])
+    i += 1
+  end
+  st_opt = gdev.create_buffer_f32(init_st.as_slice, false)
+  pipe_opt = gdev.create_pipeline_from_builder(kernel_flock_step_f32_builder(256))
+  if st_opt == nil or pipe_opt == nil
+    if st_opt != nil st_opt.destroy() end
+    if pipe_opt != nil pipe_opt.destroy() end
+    inst.destroy()
+    gdev.destroy()
+    return nil
+  end
+  GpuFlock.new(gdev, st_opt, inst, pipe_opt, count)
+end

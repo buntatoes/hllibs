@@ -7,13 +7,13 @@ all: build
 
 build:
 	mkdir -p build
-	$(HLC) build -O2 -I src -o build/hlflock
+	$(HLC) build -O2 -I src -I ../hlgpu/src -o build/hlflock
 
 run: build
 	./build/hlflock
 
 test:
-	$(HLC) test -I src tests/
+	$(HLC) test -I src -I ../hlgpu/src tests/
 
 install: build
 	mkdir -p $(PREFIX)/bin $(PREFIX)/share/man/man3
