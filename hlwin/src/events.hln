@@ -10,6 +10,7 @@ enum DisplayBackend
   wayland = 1
   x11 = 2
   win32 = 3
+  cocoa = 4
 end
 
 @[repr(U32)]
@@ -17,6 +18,7 @@ enum CursorShape
   default = 0
   pointer = 1
   text = 2
+  hidden = 3
 end
 
 @[repr(U32)]
@@ -101,7 +103,101 @@ struct WinInput
   key_end: Bool
   key_escape: Bool
   ctrl_key: U8
+  keys_down: StaticArray[U64, 4]
+  window_focused: Bool
 end
+
+# Portable U8 key codes for WinInput.keys_down (256-bit held-key bitset).
+# Printable letters use lowercase ASCII ('a'..'z' = 97..122), digits use ASCII ('0'..'9' = 48..57),
+# common symbols use their unshifted ASCII codes, and navigation/control/function keys occupy 128..199.
+const win_key_none: U8 = 0
+
+const win_key_space: U8 = 32
+const win_key_apostrophe: U8 = 39
+const win_key_comma: U8 = 44
+const win_key_minus: U8 = 45
+const win_key_period: U8 = 46
+const win_key_slash: U8 = 47
+
+const win_key_0: U8 = 48
+const win_key_1: U8 = 49
+const win_key_2: U8 = 50
+const win_key_3: U8 = 51
+const win_key_4: U8 = 52
+const win_key_5: U8 = 53
+const win_key_6: U8 = 54
+const win_key_7: U8 = 55
+const win_key_8: U8 = 56
+const win_key_9: U8 = 57
+
+const win_key_semicolon: U8 = 59
+const win_key_equal: U8 = 61
+const win_key_bracket_left: U8 = 91
+const win_key_backslash: U8 = 92
+const win_key_bracket_right: U8 = 93
+const win_key_grave: U8 = 96
+
+const win_key_a: U8 = 97
+const win_key_b: U8 = 98
+const win_key_c: U8 = 99
+const win_key_d: U8 = 100
+const win_key_e: U8 = 101
+const win_key_f: U8 = 102
+const win_key_g: U8 = 103
+const win_key_h: U8 = 104
+const win_key_i: U8 = 105
+const win_key_j: U8 = 106
+const win_key_k: U8 = 107
+const win_key_l: U8 = 108
+const win_key_m: U8 = 109
+const win_key_n: U8 = 110
+const win_key_o: U8 = 111
+const win_key_p: U8 = 112
+const win_key_q: U8 = 113
+const win_key_r: U8 = 114
+const win_key_s: U8 = 115
+const win_key_t: U8 = 116
+const win_key_u: U8 = 117
+const win_key_v: U8 = 118
+const win_key_w: U8 = 119
+const win_key_x: U8 = 120
+const win_key_y: U8 = 121
+const win_key_z: U8 = 122
+
+const win_key_escape: U8 = 128
+const win_key_enter: U8 = 129
+const win_key_tab: U8 = 130
+const win_key_backspace: U8 = 131
+const win_key_delete: U8 = 132
+const win_key_left: U8 = 133
+const win_key_right: U8 = 134
+const win_key_up: U8 = 135
+const win_key_down: U8 = 136
+const win_key_home: U8 = 137
+const win_key_end: U8 = 138
+const win_key_page_up: U8 = 139
+const win_key_page_down: U8 = 140
+const win_key_lshift: U8 = 141
+const win_key_rshift: U8 = 142
+const win_key_lctrl: U8 = 143
+const win_key_rctrl: U8 = 144
+const win_key_lalt: U8 = 145
+const win_key_ralt: U8 = 146
+const win_key_lsuper: U8 = 147
+const win_key_rsuper: U8 = 148
+
+const win_key_f1: U8 = 160
+const win_key_f2: U8 = 161
+const win_key_f3: U8 = 162
+const win_key_f4: U8 = 163
+const win_key_f5: U8 = 164
+const win_key_f6: U8 = 165
+const win_key_f7: U8 = 166
+const win_key_f8: U8 = 167
+const win_key_f9: U8 = 168
+const win_key_f10: U8 = 169
+const win_key_f11: U8 = 170
+const win_key_f12: U8 = 171
 
 @[nogc]
 def win_input_empty() -> WinInput
@@ -357,6 +453,618 @@ end
 @[nogc]
 def win_input_ctrl_shortcut(inp: Ptr[WinInput], ch: U8) -> Bool
   inp.ctrl_down and inp.ctrl_key == win_ascii_lower(ch)
+end
+
+@[nogc]
+def win_input_set_key_down(inp: Ptr[WinInput], key: U8, down: Bool) -> Void
+  if key == win_key_none
+    return
+  end
+  word = (key >> 6).to_usize
+  bit = (key & 63).to_u64
+  mask: U64 = 1.to_u64 << bit
+  if down
+    inp.keys_down[word] = inp.keys_down[word] | mask
+  else
+    inp.keys_down[word] = inp.keys_down[word] & (0xFFFFFFFFFFFFFFFF.to_u64 ^ mask)
+  end
+end
+
+@[nogc]
+def win_input_key_down(inp: Ptr[WinInput], key: U8) -> Bool
+  if key == win_key_none
+    return false
+  end
+  word = (key >> 6).to_usize
+  bit = (key & 63).to_u64
+  mask: U64 = 1.to_u64 << bit
+  (inp.keys_down[word] & mask) != 0
+end
+
+@[nogc]
+def win_input_clear_keys_down(inp: Ptr[WinInput]) -> Void
+  inp.keys_down[0] = 0
+  inp.keys_down[1] = 0
+  inp.keys_down[2] = 0
+  inp.keys_down[3] = 0
+end
+
+@[nogc]
+def evdev_to_win_key(keycode: U32) -> U8
+  match keycode
+  when 1
+    return win_key_escape
+  when 2
+    return win_key_1
+  when 3
+    return win_key_2
+  when 4
+    return win_key_3
+  when 5
+    return win_key_4
+  when 6
+    return win_key_5
+  when 7
+    return win_key_6
+  when 8
+    return win_key_7
+  when 9
+    return win_key_8
+  when 10
+    return win_key_9
+  when 11
+    return win_key_0
+  when 12
+    return win_key_minus
+  when 13
+    return win_key_equal
+  when 14
+    return win_key_backspace
+  when 15
+    return win_key_tab
+  when 16
+    return win_key_q
+  when 17
+    return win_key_w
+  when 18
+    return win_key_e
+  when 19
+    return win_key_r
+  when 20
+    return win_key_t
+  when 21
+    return win_key_y
+  when 22
+    return win_key_u
+  when 23
+    return win_key_i
+  when 24
+    return win_key_o
+  when 25
+    return win_key_p
+  when 26
+    return win_key_bracket_left
+  when 27
+    return win_key_bracket_right
+  when 28
+    return win_key_enter
+  when 29
+    return win_key_lctrl
+  when 30
+    return win_key_a
+  when 31
+    return win_key_s
+  when 32
+    return win_key_d
+  when 33
+    return win_key_f
+  when 34
+    return win_key_g
+  when 35
+    return win_key_h
+  when 36
+    return win_key_j
+  when 37
+    return win_key_k
+  when 38
+    return win_key_l
+  when 39
+    return win_key_semicolon
+  when 40
+    return win_key_apostrophe
+  when 41
+    return win_key_grave
+  when 42
+    return win_key_lshift
+  when 43
+    return win_key_backslash
+  when 44
+    return win_key_z
+  when 45
+    return win_key_x
+  when 46
+    return win_key_c
+  when 47
+    return win_key_v
+  when 48
+    return win_key_b
+  when 49
+    return win_key_n
+  when 50
+    return win_key_m
+  when 51
+    return win_key_comma
+  when 52
+    return win_key_period
+  when 53
+    return win_key_slash
+  when 54
+    return win_key_rshift
+  when 56
+    return win_key_lalt
+  when 57
+    return win_key_space
+  when 59
+    return win_key_f1
+  when 60
+    return win_key_f2
+  when 61
+    return win_key_f3
+  when 62
+    return win_key_f4
+  when 63
+    return win_key_f5
+  when 64
+    return win_key_f6
+  when 65
+    return win_key_f7
+  when 66
+    return win_key_f8
+  when 67
+    return win_key_f9
+  when 68
+    return win_key_f10
+  when 87
+    return win_key_f11
+  when 88
+    return win_key_f12
+  when 96
+    return win_key_enter
+  when 97
+    return win_key_rctrl
+  when 100
+    return win_key_ralt
+  when 102
+    return win_key_home
+  when 103
+    return win_key_up
+  when 104
+    return win_key_page_up
+  when 105
+    return win_key_left
+  when 106
+    return win_key_right
+  when 107
+    return win_key_end
+  when 108
+    return win_key_down
+  when 109
+    return win_key_page_down
+  when 111
+    return win_key_delete
+  when 125
+    return win_key_lsuper
+  when 126
+    return win_key_rsuper
+  else
+    return win_key_none
+  end
+end
+
+@[nogc]
+def x11_keysym_to_win_key(keysym: U64) -> U8
+  if keysym >= 65 and keysym <= 90
+    return (keysym + 32).to_u8
+  elsif keysym >= 97 and keysym <= 122
+    return keysym.to_u8
+  elsif keysym >= 48 and keysym <= 57
+    return keysym.to_u8
+  elsif keysym >= 0xFFBE and keysym <= 0xFFC9
+    return (win_key_f1.to_u64 + (keysym - 0xFFBE)).to_u8
+  end
+  match keysym
+  when 32
+    return win_key_space
+  when 33
+    return win_key_1
+  when 34
+    return win_key_apostrophe
+  when 35
+    return win_key_3
+  when 36
+    return win_key_4
+  when 37
+    return win_key_5
+  when 38
+    return win_key_7
+  when 39
+    return win_key_apostrophe
+  when 40
+    return win_key_9
+  when 41
+    return win_key_0
+  when 42
+    return win_key_8
+  when 43
+    return win_key_equal
+  when 44
+    return win_key_comma
+  when 45
+    return win_key_minus
+  when 46
+    return win_key_period
+  when 47
+    return win_key_slash
+  when 58
+    return win_key_semicolon
+  when 59
+    return win_key_semicolon
+  when 60
+    return win_key_comma
+  when 61
+    return win_key_equal
+  when 62
+    return win_key_period
+  when 63
+    return win_key_slash
+  when 64
+    return win_key_2
+  when 91
+    return win_key_bracket_left
+  when 92
+    return win_key_backslash
+  when 93
+    return win_key_bracket_right
+  when 94
+    return win_key_6
+  when 95
+    return win_key_minus
+  when 96
+    return win_key_grave
+  when 123
+    return win_key_bracket_left
+  when 124
+    return win_key_backslash
+  when 125
+    return win_key_bracket_right
+  when 126
+    return win_key_grave
+  when 0xFE20
+    return win_key_tab
+  when 0xFF08
+    return win_key_backspace
+  when 0xFF09
+    return win_key_tab
+  when 0xFF0D
+    return win_key_enter
+  when 0xFF1B
+    return win_key_escape
+  when 0xFF50
+    return win_key_home
+  when 0xFF51
+    return win_key_left
+  when 0xFF52
+    return win_key_up
+  when 0xFF53
+    return win_key_right
+  when 0xFF54
+    return win_key_down
+  when 0xFF55
+    return win_key_page_up
+  when 0xFF56
+    return win_key_page_down
+  when 0xFF57
+    return win_key_end
+  when 0xFF8D
+    return win_key_enter
+  when 0xFF95
+    return win_key_home
+  when 0xFF96
+    return win_key_left
+  when 0xFF97
+    return win_key_up
+  when 0xFF98
+    return win_key_right
+  when 0xFF99
+    return win_key_down
+  when 0xFF9A
+    return win_key_page_up
+  when 0xFF9B
+    return win_key_page_down
+  when 0xFF9C
+    return win_key_end
+  when 0xFF9F
+    return win_key_delete
+  when 0xFFE1
+    return win_key_lshift
+  when 0xFFE2
+    return win_key_rshift
+  when 0xFFE3
+    return win_key_lctrl
+  when 0xFFE4
+    return win_key_rctrl
+  when 0xFFE9
+    return win_key_lalt
+  when 0xFFEA
+    return win_key_ralt
+  when 0xFFEB
+    return win_key_lsuper
+  when 0xFFEC
+    return win_key_rsuper
+  when 0xFFFF
+    return win_key_delete
+  else
+    return win_key_none
+  end
+end
+
+@[nogc]
+def win32_vk_to_win_key(vk: U32) -> U8
+  if vk >= 0x41 and vk <= 0x5A
+    return (vk + 32).to_u8
+  elsif vk >= 0x30 and vk <= 0x39
+    return vk.to_u8
+  elsif vk >= 0x70 and vk <= 0x7B
+    return (win_key_f1.to_u32 + (vk - 0x70)).to_u8
+  end
+  match vk
+  when 0x08
+    return win_key_backspace
+  when 0x09
+    return win_key_tab
+  when 0x0D
+    return win_key_enter
+  when 0x10
+    return win_key_lshift
+  when 0x11
+    return win_key_lctrl
+  when 0x12
+    return win_key_lalt
+  when 0x1B
+    return win_key_escape
+  when 0x20
+    return win_key_space
+  when 0x21
+    return win_key_page_up
+  when 0x22
+    return win_key_page_down
+  when 0x23
+    return win_key_end
+  when 0x24
+    return win_key_home
+  when 0x25
+    return win_key_left
+  when 0x26
+    return win_key_up
+  when 0x27
+    return win_key_right
+  when 0x28
+    return win_key_down
+  when 0x2E
+    return win_key_delete
+  when 0x5B
+    return win_key_lsuper
+  when 0x5C
+    return win_key_rsuper
+  when 0xA0
+    return win_key_lshift
+  when 0xA1
+    return win_key_rshift
+  when 0xA2
+    return win_key_lctrl
+  when 0xA3
+    return win_key_rctrl
+  when 0xA4
+    return win_key_lalt
+  when 0xA5
+    return win_key_ralt
+  when 0xBA
+    return win_key_semicolon
+  when 0xBB
+    return win_key_equal
+  when 0xBC
+    return win_key_comma
+  when 0xBD
+    return win_key_minus
+  when 0xBE
+    return win_key_period
+  when 0xBF
+    return win_key_slash
+  when 0xC0
+    return win_key_grave
+  when 0xDB
+    return win_key_bracket_left
+  when 0xDC
+    return win_key_backslash
+  when 0xDD
+    return win_key_bracket_right
+  when 0xDE
+    return win_key_apostrophe
+  else
+    return win_key_none
+  end
+end
+
+@[nogc]
+def macos_vk_to_win_key(keycode: U16) -> U8
+  match keycode
+  when 0
+    return win_key_a
+  when 1
+    return win_key_s
+  when 2
+    return win_key_d
+  when 3
+    return win_key_f
+  when 4
+    return win_key_h
+  when 5
+    return win_key_g
+  when 6
+    return win_key_z
+  when 7
+    return win_key_x
+  when 8
+    return win_key_c
+  when 9
+    return win_key_v
+  when 11
+    return win_key_b
+  when 12
+    return win_key_q
+  when 13
+    return win_key_w
+  when 14
+    return win_key_e
+  when 15
+    return win_key_r
+  when 16
+    return win_key_y
+  when 17
+    return win_key_t
+  when 18
+    return win_key_1
+  when 19
+    return win_key_2
+  when 20
+    return win_key_3
+  when 21
+    return win_key_4
+  when 22
+    return win_key_6
+  when 23
+    return win_key_5
+  when 24
+    return win_key_equal
+  when 25
+    return win_key_9
+  when 26
+    return win_key_7
+  when 27
+    return win_key_minus
+  when 28
+    return win_key_8
+  when 29
+    return win_key_0
+  when 30
+    return win_key_bracket_right
+  when 31
+    return win_key_o
+  when 32
+    return win_key_u
+  when 33
+    return win_key_bracket_left
+  when 34
+    return win_key_i
+  when 35
+    return win_key_p
+  when 36
+    return win_key_enter
+  when 37
+    return win_key_l
+  when 38
+    return win_key_j
+  when 39
+    return win_key_apostrophe
+  when 40
+    return win_key_k
+  when 41
+    return win_key_semicolon
+  when 42
+    return win_key_backslash
+  when 43
+    return win_key_comma
+  when 44
+    return win_key_slash
+  when 45
+    return win_key_n
+  when 46
+    return win_key_m
+  when 47
+    return win_key_period
+  when 48
+    return win_key_tab
+  when 49
+    return win_key_space
+  when 50
+    return win_key_grave
+  when 51
+    return win_key_backspace
+  when 53
+    return win_key_escape
+  when 54
+    return win_key_rsuper
+  when 55
+    return win_key_lsuper
+  when 56
+    return win_key_lshift
+  when 58
+    return win_key_lalt
+  when 59
+    return win_key_lctrl
+  when 60
+    return win_key_rshift
+  when 61
+    return win_key_ralt
+  when 62
+    return win_key_rctrl
+  when 76
+    return win_key_enter
+  when 96
+    return win_key_f5
+  when 97
+    return win_key_f6
+  when 98
+    return win_key_f7
+  when 99
+    return win_key_f3
+  when 100
+    return win_key_f8
+  when 101
+    return win_key_f9
+  when 103
+    return win_key_f11
+  when 109
+    return win_key_f10
+  when 111
+    return win_key_f12
+  when 115
+    return win_key_home
+  when 116
+    return win_key_page_up
+  when 117
+    return win_key_delete
+  when 118
+    return win_key_f4
+  when 119
+    return win_key_end
+  when 120
+    return win_key_f2
+  when 121
+    return win_key_page_down
+  when 122
+    return win_key_f1
+  when 123
+    return win_key_left
+  when 124
+    return win_key_right
+  when 125
+    return win_key_down
+  when 126
+    return win_key_up
+  else
+    return win_key_none
+  end
 end
 
 @[nogc]
@@ -705,12 +1413,48 @@ def win_vk_to_edit_key(vk: U32) -> EditKey
 end
 
 @[nogc]
+def win_macos_vk_to_edit_key(keycode: U16) -> EditKey
+  match keycode
+  when 36
+    return EditKey.enter
+  when 48
+    return EditKey.tab
+  when 51
+    return EditKey.backspace
+  when 53
+    return EditKey.escape
+  when 76
+    return EditKey.enter
+  when 103
+    return EditKey.f11
+  when 115
+    return EditKey.home
+  when 117
+    return EditKey.delete_key
+  when 119
+    return EditKey.end_key
+  when 123
+    return EditKey.left
+  when 124
+    return EditKey.right
+  when 125
+    return EditKey.down
+  when 126
+    return EditKey.up
+  else
+    return EditKey.none
+  end
+end
+
+@[nogc]
 def win_cursor_wayland_shape(shape: CursorShape) -> U32
   match shape
   when .pointer
     4
   when .text
     9
+  when .hidden
+    0
   else
     1
   end
@@ -723,6 +1467,8 @@ def win_cursor_x11_glyph(shape: CursorShape) -> U32
     60
   when .text
     152
+  when .hidden
+    0
   else
     68
   end

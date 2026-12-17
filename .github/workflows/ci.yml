@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main, testing, unstable]
+  pull_request:
+    branches: [main, testing]
+  workflow_dispatch:
+
+concurrency:
+  group: hllibs-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install runtime and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc g++ make \
+            libsqlite3-0 libsqlite3-dev \
+            libfreetype6 fonts-dejavu-core \
+            libvulkan1 mesa-vulkan-drivers \
+            libssl3 zlib1g
+
+      - name: Install latest H toolchain (hlc & hlcheck)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$HOME/.local" /tmp/h-release
+          if gh release download --repo buntatoes/h-lang --pattern "h-*-linux-x86_64.tar.gz" --dir /tmp/h-release; then
+            tar -xzf /tmp/h-release/h-*-linux-x86_64.tar.gz -C /tmp/h-release
+            TOP_DIR="$(find /tmp/h-release -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+            cp -a "$TOP_DIR"/. "$HOME/.local/"
+          else
+            git clone --depth 1 https://github.com/buntatoes/h-lang.git /tmp/h-lang
+            sudo apt-get install -y llvm-dev lld
+            make -C /tmp/h-lang bootstrap
+            (cd /tmp/h-lang && ./scripts/install.sh --prefix="$HOME/.local" --no-build)
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/hlc" --version
+
+      - name: Run hlcheck hygiene gate
+        run: hlcheck .
+
+      - name: Run full 31-package test suite
+        run: make test
+
+      - name: Run hlev C ABI test
+        run: make test-c
+
+      - name: Cross-compile OS-specific packages (FreeBSD, macOS, Windows MSVC)
+        run: |
+          mkdir -p /tmp/hl-xc
+          for target in x86_64-unknown-freebsd aarch64-apple-darwin x86_64-pc-windows-msvc; do
+            for pkg in hlev hlwin hl_datetime hl_gamepad hl_tui hl_sqlite hl_audio hl_nogc_io; do
+              echo "Cross-compiling $pkg -> $target"
+              hlc -c --target "$target" -I "$pkg/src" "$pkg/src/lib.hln" -o "/tmp/hl-xc/${pkg}_${target}.o"
+            done
+          done
+          rm -rf /tmp/hl-xc
+
+      - name: Verify clean build tree
+        run: make clean
+
+  windows-x86_64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install latest Windows H toolchain
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:TEMP\h-release" | Out-Null
+          gh release download --repo buntatoes/h-lang --pattern "h-*-windows-x86_64.zip" --dir "$env:TEMP\h-release"
+          $zip = Get-ChildItem "$env:TEMP\h-release\h-*-windows-x86_64.zip" | Select-Object -First 1
+          Expand-Archive -Path $zip.FullName -DestinationPath "$env:TEMP\h-release\extracted" -Force
+          $top = Get-ChildItem "$env:TEMP\h-release\extracted" -Directory | Select-Object -First 1
+          $binDir = Join-Path $top.FullName "bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
+          & (Join-Path $binDir "hlc.exe") --version
+
+      - name: Run hlcheck on Windows
+        shell: pwsh
+        run: hlcheck.exe .
+
+      - name: Run cross-platform package tests on Windows
+        shell: pwsh
+        run: |
+          $pkgs = @(
+            "hl_cli", "hl_crypto", "hl_datetime", "hl_ecs", "hl_gamepad",
+            "hl_linalg", "hl_markdown", "hl_nogc_io", "hl_physics", "hl_pool",
+            "hl_wire", "hl_xml", "hl_yaml", "hl_zip"
+          )
+          foreach ($pkg in $pkgs) {
+            Write-Host "=== Testing $pkg on Windows ==="
+            Push-Location $pkg
+            hlc.exe test -I src tests/
+            if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
+            Pop-Location
+          }

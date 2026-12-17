@@ -1,0 +1,1252 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Low-level @[nogc] native macOS AppKit / Cocoa windowing backend loaded
+# dynamically via std/ffi (libobjc.A.dylib, AppKit.framework,
+# CoreGraphics.framework). Provides zero-overhead stubs on non-macOS targets.
+
+import "events"
+import "std/ffi" as ffi
+
+@[cfg(not(macos))]
+struct CocoaWindow
+  connected: Bool
+  closed: Bool
+  fullscreen: Bool
+  needs_redraw: Bool
+  pointer_locked: Bool
+  width: I32
+  height: I32
+  scale_x120: I32
+  ns_window: Ptr[U8]?
+  ns_layer: Ptr[U8]?
+  current_cursor: CursorShape
+  input: WinInput
+end
+
+@[cfg(not(macos))]
+@[nogc]
+def cocoa_is_available() -> Bool
+  false
+end
+
+@[cfg(not(macos))]
+@[nogc]
+def cocoa_window_empty() -> CocoaWindow
+  w = CocoaWindow.zero()
+  w.scale_x120 = 120
+  w
+end
+
+@[cfg(not(macos))]
+@[nogc]
+def cocoa_window_open_mode(w: Ptr[CocoaWindow], title: Ptr[U8], width: I32, height: I32, fullscreen: Bool) -> Bool
+  _ = title
+  _ = width
+  _ = height
+  _ = fullscreen
+  w.* = cocoa_window_empty()
+  w.closed = true
+  false
+end
+
+@[cfg(not(macos))]
+@[nogc]
+def cocoa_window_open(w: Ptr[CocoaWindow], title: Ptr[U8], width: I32, height: I32) -> Bool
+  cocoa_window_open_mode(w, title, width, height, false)
+end
+
+@[cfg(not(macos))]
+@[nogc]
+def cocoa_window_set_fullscreen(w: Ptr[CocoaWindow], enable: Bool) -> Void
+  _ = w
+  _ = enable
+end
+
+@[cfg(not(macos))]
+@[nogc]
+def cocoa_window_set_pointer_lock(w: Ptr[CocoaWindow], locked: Bool) -> Bool
+  _ = w
+  _ = locked
+  false
+end
+
+@[cfg(not(macos))]
+@[nogc]
+def cocoa_window_is_pointer_locked(w: Ptr[CocoaWindow]) -> Bool
+  _ = w
+  false
+end
+
+@[cfg(not(macos))]
+@[nogc]
+def cocoa_window_set_clipboard(w: Ptr[CocoaWindow], data: Ptr[U8], len: Usize) -> Bool
+  _ = w
+  _ = data
+  _ = len
+  false
+end
+
+@[cfg(not(macos))]
+@[nogc]
+def cocoa_window_get_clipboard(w: Ptr[CocoaWindow], out: Ptr[U8], cap: Usize) -> Usize
+  _ = w
+  _ = out
+  _ = cap
+  0
+end
+
+@[cfg(not(macos))]
+@[nogc]
+def cocoa_window_pixel_buffer(w: Ptr[CocoaWindow]) -> WinPixelBuffer
+  _ = w
+  WinPixelBuffer.new(nil, 0, 0, 120)
+end
+
+@[cfg(not(macos))]
+@[nogc]
+def cocoa_set_cursor(w: Ptr[CocoaWindow], shape: CursorShape) -> Void
+  w.current_cursor = shape
+end
+
+@[cfg(not(macos))]
+@[nogc]
+def cocoa_window_present(w: Ptr[CocoaWindow]) -> Bool
+  _ = w
+  false
+end
+
+@[cfg(not(macos))]
+@[nogc]
+def cocoa_begin_frame_input(w: Ptr[CocoaWindow]) -> Void
+  win_input_clear_edges(&w.input)
+end
+
+@[cfg(not(macos))]
+@[nogc]
+def cocoa_pump_events(w: Ptr[CocoaWindow], timeout_ms: I32) -> Bool
+  _ = w
+  _ = timeout_ms
+  false
+end
+
+@[cfg(not(macos))]
+@[nogc]
+def cocoa_window_close(w: Ptr[CocoaWindow]) -> Void
+  w.connected = false
+  w.closed = true
+end
+
+# ---------------------------------------------------------------------------
+# Native macOS AppKit / CoreGraphics / Objective-C Runtime implementation
+# ---------------------------------------------------------------------------
+
+@[cfg(macos)]
+extern "C" def cocoa_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+@[cfg(macos)]
+extern "C" def cocoa_free(ptr: Ptr[U8]?) -> Void = "free"
+
+# AppKit / CoreGraphics constants
+@[cfg(macos)]
+const cocoa_style_mask_windowed: U64 = 15 # Titled | Closable | Miniaturizable | Resizable
+@[cfg(macos)]
+const cocoa_backing_buffered: U64 = 2
+@[cfg(macos)]
+const cocoa_event_mask_any: U64 = 0xFFFFFFFFFFFFFFFF
+@[cfg(macos)]
+const cocoa_bitmap_info_xrgb32: U32 = 0x2006 # kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst
+
+@[cfg(macos)]
+const cocoa_ev_left_mouse_down: U64 = 1
+@[cfg(macos)]
+const cocoa_ev_left_mouse_up: U64 = 2
+@[cfg(macos)]
+const cocoa_ev_right_mouse_down: U64 = 3
+@[cfg(macos)]
+const cocoa_ev_right_mouse_up: U64 = 4
+@[cfg(macos)]
+const cocoa_ev_mouse_moved: U64 = 5
+@[cfg(macos)]
+const cocoa_ev_left_mouse_dragged: U64 = 6
+@[cfg(macos)]
+const cocoa_ev_right_mouse_dragged: U64 = 7
+@[cfg(macos)]
+const cocoa_ev_key_down: U64 = 10
+@[cfg(macos)]
+const cocoa_ev_key_up: U64 = 11
+@[cfg(macos)]
+const cocoa_ev_flags_changed: U64 = 12
+@[cfg(macos)]
+const cocoa_ev_scroll_wheel: U64 = 22
+@[cfg(macos)]
+const cocoa_ev_other_mouse_down: U64 = 25
+@[cfg(macos)]
+const cocoa_ev_other_mouse_up: U64 = 26
+@[cfg(macos)]
+const cocoa_ev_other_mouse_dragged: U64 = 27
+
+@[cfg(macos)]
+const cocoa_mod_shift: U64 = 131072   # 1 << 17
+@[cfg(macos)]
+const cocoa_mod_control: U64 = 262144 # 1 << 18
+@[cfg(macos)]
+const cocoa_mod_option: U64 = 524288  # 1 << 19
+@[cfg(macos)]
+const cocoa_mod_command: U64 = 1048576 # 1 << 20
+
+@[cfg(macos)]
+@[repr(C)]
+struct CocoaPoint
+  x: F64
+  y: F64
+end
+
+@[cfg(macos)]
+@[repr(C)]
+struct CocoaSize
+  width: F64
+  height: F64
+end
+
+@[cfg(macos)]
+@[repr(C)]
+struct CocoaRect
+  origin: CocoaPoint
+  size: CocoaSize
+end
+
+@[cfg(macos)]
+struct CocoaWindow
+  connected: Bool
+  closed: Bool
+  fullscreen: Bool
+  needs_redraw: Bool
+  pointer_locked: Bool
+  cursor_hidden: Bool
+  owns_run_loop_mode: Bool
+
+  objc_lib: ffi.DynLib
+  appkit_lib: ffi.DynLib
+  cg_lib: ffi.DynLib
+
+  ns_app: Ptr[U8]?
+  ns_window: Ptr[U8]?
+  ns_view: Ptr[U8]?
+  ns_layer: Ptr[U8]?
+  run_loop_mode: Ptr[U8]?
+  cg_colorspace: Ptr[U8]?
+  pixels: Ptr[U8]?
+
+  width: I32
+  height: I32
+  scale_x120: I32
+  rel_frac_x: F64
+  rel_frac_y: F64
+  current_cursor: CursorShape
+
+  fn_get_class: Ptr[Void]?
+  fn_sel_register: Ptr[Void]?
+  fn_msg_send: Ptr[Void]?
+  fn_msg_send_stret: Ptr[Void]?
+
+  fn_cg_colorspace_rgb: Ptr[Void]?
+  fn_cg_colorspace_release: Ptr[Void]?
+  fn_cg_bitmap_ctx_create: Ptr[Void]?
+  fn_cg_bitmap_ctx_create_image: Ptr[Void]?
+  fn_cg_ctx_release: Ptr[Void]?
+  fn_cg_image_release: Ptr[Void]?
+  fn_cg_associate_mouse: Ptr[Void]?
+  fn_cg_hide_cursor: Ptr[Void]?
+  fn_cg_show_cursor: Ptr[Void]?
+  fn_cg_main_display_id: Ptr[Void]?
+
+  cls_ns_string: Ptr[U8]?
+  cls_ns_date: Ptr[U8]?
+  cls_ns_cursor: Ptr[U8]?
+  cls_ns_pasteboard: Ptr[U8]?
+  cls_ns_autorelease_pool: Ptr[U8]?
+
+  sel_alloc: Ptr[U8]?
+  sel_init: Ptr[U8]?
+  sel_drain: Ptr[U8]?
+  sel_release: Ptr[U8]?
+  sel_close: Ptr[U8]?
+  sel_is_visible: Ptr[U8]?
+  sel_is_key_window: Ptr[U8]?
+  sel_bounds: Ptr[U8]?
+  sel_backing_scale: Ptr[U8]?
+  sel_set_contents: Ptr[U8]?
+  sel_toggle_fullscreen: Ptr[U8]?
+  sel_next_event: Ptr[U8]?
+  sel_send_event: Ptr[U8]?
+  sel_update_windows: Ptr[U8]?
+  sel_date_with_interval: Ptr[U8]?
+  sel_type: Ptr[U8]?
+  sel_key_code: Ptr[U8]?
+  sel_modifier_flags: Ptr[U8]?
+  sel_characters: Ptr[U8]?
+  sel_utf8_string: Ptr[U8]?
+  sel_location_in_window: Ptr[U8]?
+  sel_delta_x: Ptr[U8]?
+  sel_delta_y: Ptr[U8]?
+  sel_scrolling_delta_x: Ptr[U8]?
+  sel_scrolling_delta_y: Ptr[U8]?
+  sel_string_with_utf8: Ptr[U8]?
+  sel_general_pasteboard: Ptr[U8]?
+  sel_clear_contents: Ptr[U8]?
+  sel_set_string_for_type: Ptr[U8]?
+  sel_string_for_type: Ptr[U8]?
+  sel_arrow_cursor: Ptr[U8]?
+  sel_pointing_hand_cursor: Ptr[U8]?
+  sel_ibeam_cursor: Ptr[U8]?
+  sel_set: Ptr[U8]?
+
+  clipboard_buf: Ptr[U8]?
+  clipboard_len: Usize
+  input: WinInput
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_is_available() -> Bool
+  o_opt = ffi.open_cstr("/usr/lib/libobjc.A.dylib", 0)
+  if o_opt == nil
+    return false
+  end
+  o: ffi.DynLib = o_opt
+  a_opt = ffi.open_cstr("/System/Library/Frameworks/AppKit.framework/AppKit", 0)
+  if a_opt == nil
+    _ = o.close()
+    return false
+  end
+  a: ffi.DynLib = a_opt
+  c_opt = ffi.open_cstr("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", 0)
+  if c_opt == nil
+    _ = a.close()
+    _ = o.close()
+    return false
+  end
+  c: ffi.DynLib = c_opt
+  _ = c.close()
+  _ = a.close()
+  _ = o.close()
+  true
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_window_empty() -> CocoaWindow
+  w = CocoaWindow.zero()
+  w.scale_x120 = 120
+  w
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_get_class(w: Ptr[CocoaWindow], name: Ptr[U8]) -> Ptr[U8]?
+  if w.fn_get_class == nil
+    return nil
+  end
+  f = bitcast[@[nogc] Fn(Ptr[U8]) -> Ptr[U8]?](w.fn_get_class)
+  f(name)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_sel(w: Ptr[CocoaWindow], name: Ptr[U8]) -> Ptr[U8]?
+  if w.fn_sel_register == nil
+    return nil
+  end
+  f = bitcast[@[nogc] Fn(Ptr[U8]) -> Ptr[U8]?](w.fn_sel_register)
+  f(name)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_msg_ptr(w: Ptr[CocoaWindow], obj: Ptr[U8]?, sel: Ptr[U8]?) -> Ptr[U8]?
+  if obj == nil or sel == nil or w.fn_msg_send == nil
+    return nil
+  end
+  o: Ptr[U8] = obj
+  s: Ptr[U8] = sel
+  f = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> Ptr[U8]?](w.fn_msg_send)
+  f(o, s)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_msg_void(w: Ptr[CocoaWindow], obj: Ptr[U8]?, sel: Ptr[U8]?) -> Void
+  if obj == nil or sel == nil or w.fn_msg_send == nil
+    return
+  end
+  o: Ptr[U8] = obj
+  s: Ptr[U8] = sel
+  f = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> Void](w.fn_msg_send)
+  f(o, s)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_msg_void_ptr(w: Ptr[CocoaWindow], obj: Ptr[U8]?, sel: Ptr[U8]?, arg: Ptr[U8]?) -> Void
+  if obj == nil or sel == nil or w.fn_msg_send == nil
+    return
+  end
+  o: Ptr[U8] = obj
+  s: Ptr[U8] = sel
+  f = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?) -> Void](w.fn_msg_send)
+  f(o, s, arg)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_msg_void_bool(w: Ptr[CocoaWindow], obj: Ptr[U8]?, sel: Ptr[U8]?, arg: U8) -> Void
+  if obj == nil or sel == nil or w.fn_msg_send == nil
+    return
+  end
+  o: Ptr[U8] = obj
+  s: Ptr[U8] = sel
+  f = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], U8) -> Void](w.fn_msg_send)
+  f(o, s, arg)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_msg_bool(w: Ptr[CocoaWindow], obj: Ptr[U8]?, sel: Ptr[U8]?) -> Bool
+  if obj == nil or sel == nil or w.fn_msg_send == nil
+    return false
+  end
+  o: Ptr[U8] = obj
+  s: Ptr[U8] = sel
+  f = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> U8](w.fn_msg_send)
+  f(o, s) != 0
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_msg_u64(w: Ptr[CocoaWindow], obj: Ptr[U8]?, sel: Ptr[U8]?) -> U64
+  if obj == nil or sel == nil or w.fn_msg_send == nil
+    return 0
+  end
+  o: Ptr[U8] = obj
+  s: Ptr[U8] = sel
+  f = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> U64](w.fn_msg_send)
+  f(o, s)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_msg_u16(w: Ptr[CocoaWindow], obj: Ptr[U8]?, sel: Ptr[U8]?) -> U16
+  if obj == nil or sel == nil or w.fn_msg_send == nil
+    return 0
+  end
+  o: Ptr[U8] = obj
+  s: Ptr[U8] = sel
+  f = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> U16](w.fn_msg_send)
+  f(o, s)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_msg_f64(w: Ptr[CocoaWindow], obj: Ptr[U8]?, sel: Ptr[U8]?) -> F64
+  if obj == nil or sel == nil or w.fn_msg_send == nil
+    return 0.0
+  end
+  o: Ptr[U8] = obj
+  s: Ptr[U8] = sel
+  f = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> F64](w.fn_msg_send)
+  f(o, s)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_msg_point(w: Ptr[CocoaWindow], obj: Ptr[U8]?, sel: Ptr[U8]?) -> CocoaPoint
+  if obj == nil or sel == nil or w.fn_msg_send == nil
+    return CocoaPoint.zero()
+  end
+  o: Ptr[U8] = obj
+  s: Ptr[U8] = sel
+  f = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> CocoaPoint](w.fn_msg_send)
+  f(o, s)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_msg_rect(w: Ptr[CocoaWindow], obj: Ptr[U8]?, sel: Ptr[U8]?) -> CocoaRect
+  if obj == nil or sel == nil
+    return CocoaRect.zero()
+  end
+  fn_ptr = w.fn_msg_send
+  if w.fn_msg_send_stret != nil
+    fn_ptr = w.fn_msg_send_stret
+  end
+  if fn_ptr == nil
+    return CocoaRect.zero()
+  end
+  o: Ptr[U8] = obj
+  s: Ptr[U8] = sel
+  f = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> CocoaRect](fn_ptr)
+  f(o, s)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_pool_push(w: Ptr[CocoaWindow]) -> Ptr[U8]?
+  raw = cocoa_msg_ptr(w, w.cls_ns_autorelease_pool, w.sel_alloc)
+  cocoa_msg_ptr(w, raw, w.sel_init)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_pool_pop(w: Ptr[CocoaWindow], pool: Ptr[U8]?) -> Void
+  cocoa_msg_void(w, pool, w.sel_drain)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_nsstring(w: Ptr[CocoaWindow], cstr: Ptr[U8]) -> Ptr[U8]?
+  cls_opt = w.cls_ns_string
+  sel_opt = w.sel_string_with_utf8
+  if cls_opt == nil or sel_opt == nil or w.fn_msg_send == nil
+    return nil
+  end
+  cls: Ptr[U8] = cls_opt
+  sel: Ptr[U8] = sel_opt
+  f = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]) -> Ptr[U8]?](w.fn_msg_send)
+  f(cls, sel, cstr)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_recreate_buffer(w: Ptr[CocoaWindow], width: I32, height: I32) -> Bool
+  if width <= 0 or height <= 0
+    return false
+  end
+  total = width.to_u64 * height.to_u64
+  if total == 0 or total > 0x1FFFFFFF.to_u64
+    return false
+  end
+  raw = cocoa_calloc(total.to_usize, 4)
+  if raw == nil
+    return false
+  end
+  if w.pixels != nil
+    cocoa_free(w.pixels)
+  end
+  w.pixels = raw
+  w.width = width
+  w.height = height
+  true
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_ensure_clipboard_buf(w: Ptr[CocoaWindow]) -> Ptr[U8]?
+  if w.clipboard_buf == nil
+    w.clipboard_buf = cocoa_calloc(1, 4096)
+  end
+  w.clipboard_buf
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_main_display(w: Ptr[CocoaWindow]) -> U32
+  if w.fn_cg_main_display_id == nil
+    return 0
+  end
+  f = bitcast[@[nogc] Fn() -> U32](w.fn_cg_main_display_id)
+  f()
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_sync_cursor_visibility(w: Ptr[CocoaWindow], hide: Bool) -> Void
+  if hide == w.cursor_hidden
+    return
+  end
+  disp = cocoa_main_display(w)
+  if hide
+    if w.fn_cg_hide_cursor != nil
+      f = bitcast[@[nogc] Fn(U32) -> I32](w.fn_cg_hide_cursor)
+      _ = f(disp)
+    end
+    w.cursor_hidden = true
+  else
+    if w.fn_cg_show_cursor != nil
+      f = bitcast[@[nogc] Fn(U32) -> I32](w.fn_cg_show_cursor)
+      _ = f(disp)
+    end
+    w.cursor_hidden = false
+  end
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_apply_cursor(w: Ptr[CocoaWindow], shape: CursorShape) -> Void
+  w.current_cursor = shape
+  if !w.connected
+    return
+  end
+  if shape == CursorShape.hidden or w.pointer_locked
+    cocoa_sync_cursor_visibility(w, true)
+    return
+  end
+  cocoa_sync_cursor_visibility(w, false)
+  cur_sel = w.sel_arrow_cursor
+  match shape
+  when .pointer
+    cur_sel = w.sel_pointing_hand_cursor
+  when .text
+    cur_sel = w.sel_ibeam_cursor
+  else
+    cur_sel = w.sel_arrow_cursor
+  end
+  cur = cocoa_msg_ptr(w, w.cls_ns_cursor, cur_sel)
+  cocoa_msg_void(w, cur, w.sel_set)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_set_cursor(w: Ptr[CocoaWindow], shape: CursorShape) -> Void
+  if shape == w.current_cursor and !w.pointer_locked
+    return
+  end
+  cocoa_apply_cursor(w, shape)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_window_set_fullscreen(w: Ptr[CocoaWindow], enable: Bool) -> Void
+  if !w.connected or w.ns_window == nil
+    return
+  end
+  if enable != w.fullscreen
+    cocoa_msg_void_ptr(w, w.ns_window, w.sel_toggle_fullscreen, nil)
+    w.fullscreen = enable
+    w.needs_redraw = true
+  end
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_window_set_pointer_lock(w: Ptr[CocoaWindow], locked: Bool) -> Bool
+  if !w.connected
+    w.pointer_locked = false
+    return !locked
+  end
+  if locked
+    if w.pointer_locked
+      return true
+    end
+    if w.fn_cg_associate_mouse != nil
+      assoc = bitcast[@[nogc] Fn(I32) -> I32](w.fn_cg_associate_mouse)
+      _ = assoc(0)
+    end
+    w.pointer_locked = true
+    w.rel_frac_x = 0.0
+    w.rel_frac_y = 0.0
+    cocoa_sync_cursor_visibility(w, true)
+    return true
+  end
+
+  if w.pointer_locked and w.fn_cg_associate_mouse != nil
+    assoc = bitcast[@[nogc] Fn(I32) -> I32](w.fn_cg_associate_mouse)
+    _ = assoc(1)
+  end
+  w.pointer_locked = false
+  w.rel_frac_x = 0.0
+  w.rel_frac_y = 0.0
+  if w.current_cursor != CursorShape.hidden
+    cocoa_apply_cursor(w, w.current_cursor)
+  end
+  true
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_window_is_pointer_locked(w: Ptr[CocoaWindow]) -> Bool
+  w.pointer_locked
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_window_set_clipboard(w: Ptr[CocoaWindow], data: Ptr[U8], len: Usize) -> Bool
+  cb_opt = cocoa_ensure_clipboard_buf(w)
+  if cb_opt == nil
+    return false
+  end
+  cb: Ptr[U8] = cb_opt
+  n = len
+  if n > 4095
+    n = 4095
+  end
+  i: Usize = 0
+  while i < n
+    cb[i] = data[i]
+    i += 1
+  end
+  cb[n] = 0
+  w.clipboard_len = n
+
+  if w.connected and w.fn_msg_send != nil
+    pool = cocoa_pool_push(w)
+    pb = cocoa_msg_ptr(w, w.cls_ns_pasteboard, w.sel_general_pasteboard)
+    if pb != nil
+      _ = cocoa_msg_u64(w, pb, w.sel_clear_contents)
+      ns_val = cocoa_nsstring(w, cb)
+      ns_type = cocoa_nsstring(w, "public.utf8-plain-text")
+      sel_opt = w.sel_set_string_for_type
+      if ns_val != nil and ns_type != nil and sel_opt != nil
+        pb_p: Ptr[U8] = pb
+        sel_p: Ptr[U8] = sel_opt
+        val_p: Ptr[U8] = ns_val
+        typ_p: Ptr[U8] = ns_type
+        f = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8], Ptr[U8]) -> U8](w.fn_msg_send)
+        _ = f(pb_p, sel_p, val_p, typ_p)
+      end
+    end
+    cocoa_pool_pop(w, pool)
+  end
+  true
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_window_get_clipboard(w: Ptr[CocoaWindow], out: Ptr[U8], cap: Usize) -> Usize
+  if w.connected and w.fn_msg_send != nil
+    pool = cocoa_pool_push(w)
+    pb = cocoa_msg_ptr(w, w.cls_ns_pasteboard, w.sel_general_pasteboard)
+    sel_opt = w.sel_string_for_type
+    if pb != nil and sel_opt != nil
+      ns_type = cocoa_nsstring(w, "public.utf8-plain-text")
+      if ns_type != nil
+        pb_p: Ptr[U8] = pb
+        sel_p: Ptr[U8] = sel_opt
+        typ_p: Ptr[U8] = ns_type
+        f = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]) -> Ptr[U8]?](w.fn_msg_send)
+        ns_str = f(pb_p, sel_p, typ_p)
+        if ns_str != nil
+          utf8_opt = cocoa_msg_ptr(w, ns_str, w.sel_utf8_string)
+          if utf8_opt != nil
+            utf8: Ptr[U8] = utf8_opt
+            cb_opt = cocoa_ensure_clipboard_buf(w)
+            if cb_opt != nil
+              cb: Ptr[U8] = cb_opt
+              n: Usize = 0
+              while n < 4095 and utf8[n] != 0
+                cb[n] = utf8[n]
+                n += 1
+              end
+              cb[n] = 0
+              w.clipboard_len = n
+            end
+          end
+        end
+      end
+    end
+    cocoa_pool_pop(w, pool)
+  end
+
+  cb_read_opt = w.clipboard_buf
+  if cb_read_opt == nil
+    return 0
+  end
+  cb_read: Ptr[U8] = cb_read_opt
+  copy_n = w.clipboard_len
+  if copy_n > cap
+    copy_n = cap
+  end
+  ci: Usize = 0
+  while ci < copy_n
+    out[ci] = cb_read[ci]
+    ci += 1
+  end
+  copy_n
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_window_pixel_buffer(w: Ptr[CocoaWindow]) -> WinPixelBuffer
+  p_opt = w.pixels
+  if p_opt == nil
+    return WinPixelBuffer.new(nil, 0, 0, w.scale_x120)
+  end
+  WinPixelBuffer.new(bitcast[Ptr[U32]](p_opt), w.width, w.height, w.scale_x120)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_window_present(w: Ptr[CocoaWindow]) -> Bool
+  pix_opt = w.pixels
+  cs_opt = w.cg_colorspace
+  layer_opt = w.ns_layer
+  if !w.connected or pix_opt == nil or cs_opt == nil or layer_opt == nil or w.width <= 0 or w.height <= 0
+    return false
+  end
+  if w.fn_cg_bitmap_ctx_create == nil or w.fn_cg_bitmap_ctx_create_image == nil or \
+     w.fn_cg_ctx_release == nil or w.fn_cg_image_release == nil
+    return false
+  end
+  pix: Ptr[U8] = pix_opt
+  cs: Ptr[U8] = cs_opt
+  mk_ctx = bitcast[@[nogc] Fn(Ptr[U8], Usize, Usize, Usize, Usize, Ptr[U8], U32) -> Ptr[U8]?](w.fn_cg_bitmap_ctx_create)
+  mk_img = bitcast[@[nogc] Fn(Ptr[U8]) -> Ptr[U8]?](w.fn_cg_bitmap_ctx_create_image)
+  rel_ctx = bitcast[@[nogc] Fn(Ptr[U8]) -> Void](w.fn_cg_ctx_release)
+  rel_img = bitcast[@[nogc] Fn(Ptr[U8]) -> Void](w.fn_cg_image_release)
+
+  stride = w.width.to_usize * 4
+  ctx_opt = mk_ctx(pix, w.width.to_usize, w.height.to_usize, 8, stride, cs, cocoa_bitmap_info_xrgb32)
+  if ctx_opt == nil
+    return false
+  end
+  ctx: Ptr[U8] = ctx_opt
+  img_opt = mk_img(ctx)
+  if img_opt != nil
+    img: Ptr[U8] = img_opt
+    cocoa_msg_void_ptr(w, layer_opt, w.sel_set_contents, img)
+    rel_img(img)
+  end
+  rel_ctx(ctx)
+  w.needs_redraw = false
+  true
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_begin_frame_input(w: Ptr[CocoaWindow]) -> Void
+  win_input_clear_edges(&w.input)
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_update_modifiers(w: Ptr[CocoaWindow], flags: U64) -> Void
+  w.input.shift_down = (flags & cocoa_mod_shift) != 0
+  w.input.ctrl_down = (flags & cocoa_mod_control) != 0
+  w.input.alt_down = (flags & cocoa_mod_option) != 0
+  w.input.super_down = (flags & cocoa_mod_command) != 0
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_pump_events(w: Ptr[CocoaWindow], timeout_ms: I32) -> Bool
+  app_opt = w.ns_app
+  next_sel_opt = w.sel_next_event
+  mode_opt = w.run_loop_mode
+  if !w.connected or app_opt == nil or w.ns_window == nil or next_sel_opt == nil or mode_opt == nil or w.fn_msg_send == nil
+    return false
+  end
+
+  pool = cocoa_pool_push(w)
+
+  # Check whether the user closed the window
+  if !cocoa_msg_bool(w, w.ns_window, w.sel_is_visible)
+    w.closed = true
+    cocoa_pool_pop(w, pool)
+    return false
+  end
+
+  # Track window focus and clear held keys cleanly on focus loss
+  is_key = cocoa_msg_bool(w, w.ns_window, w.sel_is_key_window)
+  if is_key
+    w.input.window_focused = true
+  elsif w.input.window_focused
+    w.input.window_focused = false
+    win_input_clear_keys_down(&w.input)
+    w.input.shift_down = false
+    w.input.ctrl_down = false
+    w.input.alt_down = false
+    w.input.super_down = false
+  end
+
+  # Check live content view resize & HiDPI backing scale
+  if w.ns_view != nil
+    rc = cocoa_msg_rect(w, w.ns_view, w.sel_bounds)
+    nw = rc.size.width.to_i32
+    nh = rc.size.height.to_i32
+    if nw > 0 and nh > 0 and (nw != w.width or nh != w.height)
+      _ = cocoa_recreate_buffer(w, nw, nh)
+      w.needs_redraw = true
+    end
+  end
+  sc = cocoa_msg_f64(w, w.ns_window, w.sel_backing_scale)
+  if sc >= 0.5 and sc <= 4.0
+    w.scale_x120 = (sc * 120.0).to_i32
+  end
+
+  app_p: Ptr[U8] = app_opt
+  next_sel: Ptr[U8] = next_sel_opt
+  mode_p: Ptr[U8] = mode_opt
+  next_ev_fn = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], U64, Ptr[U8]?, Ptr[U8], U8) -> Ptr[U8]?](w.fn_msg_send)
+
+  until_date: Ptr[U8]? = nil
+  date_cls_opt = w.cls_ns_date
+  date_sel_opt = w.sel_date_with_interval
+  if timeout_ms > 0 and date_cls_opt != nil and date_sel_opt != nil
+    date_cls: Ptr[U8] = date_cls_opt
+    date_sel: Ptr[U8] = date_sel_opt
+    mk_date = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], F64) -> Ptr[U8]?](w.fn_msg_send)
+    until_date = mk_date(date_cls, date_sel, timeout_ms.to_f64 / 1000.0)
+  end
+
+  while true
+    ev_opt = next_ev_fn(app_p, next_sel, cocoa_event_mask_any, until_date, mode_p, 1)
+    until_date = nil
+    if ev_opt == nil
+      break
+    end
+    ev_p: Ptr[U8] = ev_opt
+    ev_type = cocoa_msg_u64(w, ev_p, w.sel_type)
+    forward = true
+
+    if ev_type == cocoa_ev_left_mouse_down or ev_type == cocoa_ev_left_mouse_up
+      win_input_set_button(&w.input, MouseButton.left, ev_type == cocoa_ev_left_mouse_down)
+      w.needs_redraw = true
+    elsif ev_type == cocoa_ev_right_mouse_down or ev_type == cocoa_ev_right_mouse_up
+      win_input_set_button(&w.input, MouseButton.right, ev_type == cocoa_ev_right_mouse_down)
+      w.needs_redraw = true
+    elsif ev_type == cocoa_ev_other_mouse_down or ev_type == cocoa_ev_other_mouse_up
+      win_input_set_button(&w.input, MouseButton.middle, ev_type == cocoa_ev_other_mouse_down)
+      w.needs_redraw = true
+    elsif ev_type == cocoa_ev_mouse_moved or ev_type == cocoa_ev_left_mouse_dragged or \
+          ev_type == cocoa_ev_right_mouse_dragged or ev_type == cocoa_ev_other_mouse_dragged
+      if w.pointer_locked
+        dx_f = cocoa_msg_f64(w, ev_p, w.sel_delta_x) + w.rel_frac_x
+        dy_f = cocoa_msg_f64(w, ev_p, w.sel_delta_y) + w.rel_frac_y
+        ix = dx_f.to_i32
+        iy = dy_f.to_i32
+        w.rel_frac_x = dx_f - ix.to_f64
+        w.rel_frac_y = dy_f - iy.to_f64
+        if ix != 0 or iy != 0
+          win_input_add_rel_motion(&w.input, ix, iy)
+          w.needs_redraw = true
+        end
+      else
+        pt = cocoa_msg_point(w, ev_p, w.sel_location_in_window)
+        mx = pt.x.to_i32
+        my = w.height - 1 - pt.y.to_i32
+        w.input.mouse_inside = (mx >= 0 and mx < w.width and my >= 0 and my < w.height)
+        win_input_set_pos(&w.input, mx, my)
+        w.needs_redraw = true
+      end
+    elsif ev_type == cocoa_ev_scroll_wheel
+      sx = cocoa_msg_f64(w, ev_p, w.sel_scrolling_delta_x)
+      sy = cocoa_msg_f64(w, ev_p, w.sel_scrolling_delta_y)
+      if sy > 0.0
+        w.input.scroll_y = w.input.scroll_y - 1
+        w.needs_redraw = true
+      elsif sy < 0.0
+        w.input.scroll_y = w.input.scroll_y + 1
+        w.needs_redraw = true
+      end
+      if sx > 0.0
+        w.input.scroll_x = w.input.scroll_x - 1
+        w.needs_redraw = true
+      elsif sx < 0.0
+        w.input.scroll_x = w.input.scroll_x + 1
+        w.needs_redraw = true
+      end
+    elsif ev_type == cocoa_ev_key_down or ev_type == cocoa_ev_key_up
+      kc = cocoa_msg_u16(w, ev_p, w.sel_key_code)
+      flags = cocoa_msg_u64(w, ev_p, w.sel_modifier_flags)
+      cocoa_update_modifiers(w, flags)
+      down = (ev_type == cocoa_ev_key_down)
+      win_input_set_key_down(&w.input, macos_vk_to_win_key(kc), down)
+      if down
+        ek = win_macos_vk_to_edit_key(kc)
+        if ek != EditKey.none
+          win_input_press_key(&w.input, ek)
+        else
+          chars = cocoa_msg_ptr(w, ev_p, w.sel_characters)
+          utf8_opt = cocoa_msg_ptr(w, chars, w.sel_utf8_string)
+          if utf8_opt != nil
+            utf8: Ptr[U8] = utf8_opt
+            ulen: Usize = 0
+            while ulen < 64 and utf8[ulen] != 0
+              ulen += 1
+            end
+            if (w.input.ctrl_down or w.input.super_down) and ulen == 1
+              win_input_record_ctrl_key(&w.input, utf8[0])
+            elsif !w.input.ctrl_down and !w.input.super_down and ulen > 0
+              # Skip AppKit Private Use Area function-key codes (U+F700..U+F8FF)
+              is_pua = (ulen == 3 and utf8[0] == 0xEF and utf8[1] >= 0x9C and utf8[1] <= 0xA3)
+              if !is_pua
+                if ulen == 1
+                  win_input_push_char(&w.input, utf8[0])
+                else
+                  win_input_push_utf8(&w.input, utf8, ulen)
+                end
+              end
+            end
+          end
+        end
+        w.needs_redraw = true
+        # Suppress AppKit responder error beep for non-Command key presses
+        if !w.input.super_down
+          forward = false
+        end
+      end
+    elsif ev_type == cocoa_ev_flags_changed
+      kc = cocoa_msg_u16(w, ev_p, w.sel_key_code)
+      flags = cocoa_msg_u64(w, ev_p, w.sel_modifier_flags)
+      cocoa_update_modifiers(w, flags)
+      mod_down = false
+      if kc == 56 or kc == 60
+        mod_down = w.input.shift_down
+      elsif kc == 59 or kc == 62
+        mod_down = w.input.ctrl_down
+      elsif kc == 58 or kc == 61
+        mod_down = w.input.alt_down
+      elsif kc == 55 or kc == 54
+        mod_down = w.input.super_down
+      end
+      win_input_set_key_down(&w.input, macos_vk_to_win_key(kc), mod_down)
+    end
+
+    if forward
+      cocoa_msg_void_ptr(w, app_p, w.sel_send_event, ev_p)
+    end
+  end
+
+  cocoa_msg_void(w, app_p, w.sel_update_windows)
+  if !cocoa_msg_bool(w, w.ns_window, w.sel_is_visible)
+    w.closed = true
+  end
+
+  cocoa_pool_pop(w, pool)
+  !w.closed
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_window_close(w: Ptr[CocoaWindow]) -> Void
+  _ = cocoa_window_set_pointer_lock(w, false)
+  cocoa_sync_cursor_visibility(w, false)
+  if w.pixels != nil
+    cocoa_free(w.pixels)
+    w.pixels = nil
+  end
+  if w.clipboard_buf != nil
+    cocoa_free(w.clipboard_buf)
+    w.clipboard_buf = nil
+  end
+  w.clipboard_len = 0
+  cs_opt = w.cg_colorspace
+  if cs_opt != nil and w.fn_cg_colorspace_release != nil
+    cs: Ptr[U8] = cs_opt
+    rel_cs = bitcast[@[nogc] Fn(Ptr[U8]) -> Void](w.fn_cg_colorspace_release)
+    rel_cs(cs)
+    w.cg_colorspace = nil
+  end
+  if w.ns_window != nil
+    cocoa_msg_void(w, w.ns_window, w.sel_close)
+    cocoa_msg_void(w, w.ns_window, w.sel_release)
+    w.ns_window = nil
+  end
+  if w.owns_run_loop_mode and w.run_loop_mode != nil
+    cocoa_msg_void(w, w.run_loop_mode, w.sel_release)
+  end
+  w.run_loop_mode = nil
+  w.owns_run_loop_mode = false
+  w.ns_view = nil
+  w.ns_layer = nil
+  w.ns_app = nil
+  _ = w.cg_lib.close()
+  _ = w.appkit_lib.close()
+  _ = w.objc_lib.close()
+  w.connected = false
+  w.closed = true
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_window_open_mode(w: Ptr[CocoaWindow], title: Ptr[U8], width: I32, height: I32, fullscreen: Bool) -> Bool
+  w.* = cocoa_window_empty()
+  o_opt = ffi.open_cstr("/usr/lib/libobjc.A.dylib", 0)
+  if o_opt == nil
+    w.closed = true
+    return false
+  end
+  w.objc_lib = o_opt
+
+  a_opt = ffi.open_cstr("/System/Library/Frameworks/AppKit.framework/AppKit", 0)
+  if a_opt == nil
+    cocoa_window_close(w)
+    return false
+  end
+  w.appkit_lib = a_opt
+
+  c_opt = ffi.open_cstr("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", 0)
+  if c_opt == nil
+    cocoa_window_close(w)
+    return false
+  end
+  w.cg_lib = c_opt
+
+  w.fn_get_class = w.objc_lib.sym_cstr("objc_getClass")
+  w.fn_sel_register = w.objc_lib.sym_cstr("sel_registerName")
+  w.fn_msg_send = w.objc_lib.sym_cstr("objc_msgSend")
+  w.fn_msg_send_stret = w.objc_lib.sym_cstr("objc_msgSend_stret")
+
+  w.fn_cg_colorspace_rgb = w.cg_lib.sym_cstr("CGColorSpaceCreateDeviceRGB")
+  w.fn_cg_colorspace_release = w.cg_lib.sym_cstr("CGColorSpaceRelease")
+  w.fn_cg_bitmap_ctx_create = w.cg_lib.sym_cstr("CGBitmapContextCreate")
+  w.fn_cg_bitmap_ctx_create_image = w.cg_lib.sym_cstr("CGBitmapContextCreateImage")
+  w.fn_cg_ctx_release = w.cg_lib.sym_cstr("CGContextRelease")
+  w.fn_cg_image_release = w.cg_lib.sym_cstr("CGImageRelease")
+  w.fn_cg_associate_mouse = w.cg_lib.sym_cstr("CGAssociateMouseAndMouseCursorPosition")
+  w.fn_cg_hide_cursor = w.cg_lib.sym_cstr("CGDisplayHideCursor")
+  w.fn_cg_show_cursor = w.cg_lib.sym_cstr("CGDisplayShowCursor")
+  w.fn_cg_main_display_id = w.cg_lib.sym_cstr("CGMainDisplayID")
+
+  if w.fn_get_class == nil or w.fn_sel_register == nil or w.fn_msg_send == nil or \
+     w.fn_cg_colorspace_rgb == nil or w.fn_cg_bitmap_ctx_create == nil or w.fn_cg_bitmap_ctx_create_image == nil
+    cocoa_window_close(w)
+    return false
+  end
+
+  w.cls_ns_string = cocoa_get_class(w, "NSString")
+  w.cls_ns_date = cocoa_get_class(w, "NSDate")
+  w.cls_ns_cursor = cocoa_get_class(w, "NSCursor")
+  w.cls_ns_pasteboard = cocoa_get_class(w, "NSPasteboard")
+  w.cls_ns_autorelease_pool = cocoa_get_class(w, "NSAutoreleasePool")
+
+  w.sel_alloc = cocoa_sel(w, "alloc")
+  w.sel_init = cocoa_sel(w, "init")
+  w.sel_drain = cocoa_sel(w, "drain")
+  w.sel_release = cocoa_sel(w, "release")
+  w.sel_close = cocoa_sel(w, "close")
+  w.sel_is_visible = cocoa_sel(w, "isVisible")
+  w.sel_is_key_window = cocoa_sel(w, "isKeyWindow")
+  w.sel_bounds = cocoa_sel(w, "bounds")
+  w.sel_backing_scale = cocoa_sel(w, "backingScaleFactor")
+  w.sel_set_contents = cocoa_sel(w, "setContents:")
+  w.sel_toggle_fullscreen = cocoa_sel(w, "toggleFullScreen:")
+  w.sel_next_event = cocoa_sel(w, "nextEventMatchingMask:untilDate:inMode:dequeue:")
+  w.sel_send_event = cocoa_sel(w, "sendEvent:")
+  w.sel_update_windows = cocoa_sel(w, "updateWindows")
+  w.sel_date_with_interval = cocoa_sel(w, "dateWithTimeIntervalSinceNow:")
+  w.sel_type = cocoa_sel(w, "type")
+  w.sel_key_code = cocoa_sel(w, "keyCode")
+  w.sel_modifier_flags = cocoa_sel(w, "modifierFlags")
+  w.sel_characters = cocoa_sel(w, "characters")
+  w.sel_utf8_string = cocoa_sel(w, "UTF8String")
+  w.sel_location_in_window = cocoa_sel(w, "locationInWindow")
+  w.sel_delta_x = cocoa_sel(w, "deltaX")
+  w.sel_delta_y = cocoa_sel(w, "deltaY")
+  w.sel_scrolling_delta_x = cocoa_sel(w, "scrollingDeltaX")
+  w.sel_scrolling_delta_y = cocoa_sel(w, "scrollingDeltaY")
+  w.sel_string_with_utf8 = cocoa_sel(w, "stringWithUTF8String:")
+  w.sel_general_pasteboard = cocoa_sel(w, "generalPasteboard")
+  w.sel_clear_contents = cocoa_sel(w, "clearContents")
+  w.sel_set_string_for_type = cocoa_sel(w, "setString:forType:")
+  w.sel_string_for_type = cocoa_sel(w, "stringForType:")
+  w.sel_arrow_cursor = cocoa_sel(w, "arrowCursor")
+  w.sel_pointing_hand_cursor = cocoa_sel(w, "pointingHandCursor")
+  w.sel_ibeam_cursor = cocoa_sel(w, "IBeamCursor")
+  w.sel_set = cocoa_sel(w, "set")
+
+  pool = cocoa_pool_push(w)
+
+  # Initialize shared NSApplication
+  cls_app = cocoa_get_class(w, "NSApplication")
+  sel_shared = cocoa_sel(w, "sharedApplication")
+  app_opt = cocoa_msg_ptr(w, cls_app, sel_shared)
+  if app_opt == nil
+    cocoa_pool_pop(w, pool)
+    cocoa_window_close(w)
+    return false
+  end
+  w.ns_app = app_opt
+  app_p: Ptr[U8] = app_opt
+  sel_policy = cocoa_sel(w, "setActivationPolicy:")
+  if sel_policy != nil
+    sp: Ptr[U8] = sel_policy
+    set_pol = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I64) -> U8](w.fn_msg_send)
+    _ = set_pol(app_p, sp, 0)
+  end
+  cocoa_msg_void(w, app_p, cocoa_sel(w, "finishLaunching"))
+
+  # Resolve NSDefaultRunLoopMode (or retain a persistent NSString fallback)
+  rlm_sym = w.appkit_lib.sym_cstr("NSDefaultRunLoopMode")
+  if rlm_sym != nil
+    w.run_loop_mode = bitcast[Ptr[Ptr[U8]?]](rlm_sym).*
+  end
+  if w.run_loop_mode == nil and w.cls_ns_string != nil
+    raw_str = cocoa_msg_ptr(w, w.cls_ns_string, w.sel_alloc)
+    sel_init_utf8 = cocoa_sel(w, "initWithUTF8String:")
+    if raw_str != nil and sel_init_utf8 != nil
+      rs: Ptr[U8] = raw_str
+      su: Ptr[U8] = sel_init_utf8
+      init_s = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]) -> Ptr[U8]?](w.fn_msg_send)
+      w.run_loop_mode = init_s(rs, su, "kCFRunLoopDefaultMode")
+      w.owns_run_loop_mode = true
+    end
+  end
+
+  # Create NSWindow with content rect
+  cls_win = cocoa_get_class(w, "NSWindow")
+  raw_win = cocoa_msg_ptr(w, cls_win, w.sel_alloc)
+  sel_init_win = cocoa_sel(w, "initWithContentRect:styleMask:backing:defer:")
+  if raw_win == nil or sel_init_win == nil
+    cocoa_pool_pop(w, pool)
+    cocoa_window_close(w)
+    return false
+  end
+  rw: Ptr[U8] = raw_win
+  siw: Ptr[U8] = sel_init_win
+  init_win = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], CocoaRect, U64, U64, U8) -> Ptr[U8]?](w.fn_msg_send)
+  rect = CocoaRect.new(CocoaPoint.new(100.0, 100.0), CocoaSize.new(width.to_f64, height.to_f64))
+  w.ns_window = init_win(rw, siw, rect, cocoa_style_mask_windowed, cocoa_backing_buffered, 0)
+  if w.ns_window == nil
+    cocoa_pool_pop(w, pool)
+    cocoa_window_close(w)
+    return false
+  end
+
+  cocoa_msg_void_bool(w, w.ns_window, cocoa_sel(w, "setReleasedWhenClosed:"), 0)
+  cocoa_msg_void_bool(w, w.ns_window, cocoa_sel(w, "setAcceptsMouseMovedEvents:"), 1)
+
+  ns_title = cocoa_nsstring(w, title)
+  if ns_title != nil
+    cocoa_msg_void_ptr(w, w.ns_window, cocoa_sel(w, "setTitle:"), ns_title)
+  end
+
+  w.ns_view = cocoa_msg_ptr(w, w.ns_window, cocoa_sel(w, "contentView"))
+  if w.ns_view != nil
+    cocoa_msg_void_bool(w, w.ns_view, cocoa_sel(w, "setWantsLayer:"), 1)
+    w.ns_layer = cocoa_msg_ptr(w, w.ns_view, cocoa_sel(w, "layer"))
+  end
+
+  cocoa_msg_void(w, w.ns_window, cocoa_sel(w, "center"))
+  cocoa_msg_void_ptr(w, w.ns_window, cocoa_sel(w, "makeKeyAndOrderFront:"), nil)
+  cocoa_msg_void_bool(w, app_p, cocoa_sel(w, "activateIgnoringOtherApps:"), 1)
+
+  mk_cs = bitcast[@[nogc] Fn() -> Ptr[U8]?](w.fn_cg_colorspace_rgb)
+  w.cg_colorspace = mk_cs()
+  if w.cg_colorspace == nil or !cocoa_recreate_buffer(w, width, height)
+    cocoa_pool_pop(w, pool)
+    cocoa_window_close(w)
+    return false
+  end
+
+  sc = cocoa_msg_f64(w, w.ns_window, w.sel_backing_scale)
+  if sc >= 0.5 and sc <= 4.0
+    w.scale_x120 = (sc * 120.0).to_i32
+  end
+
+  w.connected = true
+  w.closed = false
+  w.needs_redraw = true
+  w.input.window_focused = true
+  if fullscreen
+    cocoa_window_set_fullscreen(w, true)
+  end
+
+  cocoa_pool_pop(w, pool)
+  true
+end
+
+@[cfg(macos)]
+@[nogc]
+def cocoa_window_open(w: Ptr[CocoaWindow], title: Ptr[U8], width: I32, height: I32) -> Bool
+  cocoa_window_open_mode(w, title, width, height, false)
+end

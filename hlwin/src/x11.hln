@@ -28,13 +28,15 @@ const x11_ev_button_release: I32 = 5
 const x11_ev_motion_notify: I32 = 6
 const x11_ev_enter_notify: I32 = 7
 const x11_ev_leave_notify: I32 = 8
+const x11_ev_focus_in: I32 = 9
+const x11_ev_focus_out: I32 = 10
 const x11_ev_expose: I32 = 12
 const x11_ev_configure_notify: I32 = 22
 const x11_ev_selection_clear: I32 = 29
 const x11_ev_selection_request: I32 = 30
 const x11_ev_selection_notify: I32 = 31
 const x11_ev_client_message: I32 = 33
-const x11_event_mask: I64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x8000 | 0x20000
+const x11_event_mask: I64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x8000 | 0x20000 | 0x200000
 const x11_grab_pointer_mask: U32 = 0x4 | 0x8 | 0x40
 
 @[repr(C)]
@@ -70,6 +72,7 @@ struct X11Window
   height: I32
   current_cursor: CursorShape
   active_xcursor: U64
+  hidden_xcursor: U64
   pointer_locked: Bool
   warp_pending: Bool
   warp_ignore_x: I32
@@ -101,8 +104,12 @@ struct X11Window
   fn_conn_number: Ptr[U8]?
   fn_pending: Ptr[U8]?
   fn_next_event: Ptr[U8]?
+  fn_peek_event: Ptr[U8]?
   fn_lookup_string: Ptr[U8]?
   fn_create_font_cursor: Ptr[U8]?
+  fn_create_bitmap_from_data: Ptr[U8]?
+  fn_create_pixmap_cursor: Ptr[U8]?
+  fn_free_pixmap: Ptr[U8]?
   fn_define_cursor: Ptr[U8]?
   fn_free_cursor: Ptr[U8]?
   fn_xfree: Ptr[U8]?
@@ -221,20 +228,66 @@ def x11_recreate_buffer(w: Ptr[X11Window], width: I32, height: I32) -> Bool
 end
 
 @[nogc]
-def x11_set_cursor(w: Ptr[X11Window], shape: CursorShape) -> Void
-  if !w.connected or shape == w.current_cursor
+def x11_ensure_hidden_cursor(w: Ptr[X11Window]) -> U64
+  if w.hidden_xcursor != 0
+    return w.hidden_xcursor
+  end
+  dpy_opt = w.display
+  cb_opt = w.fn_create_bitmap_from_data
+  cp_opt = w.fn_create_pixmap_cursor
+  if dpy_opt == nil or w.win_id == 0 or cb_opt == nil or cp_opt == nil
+    return 0
+  end
+  dpy: Ptr[U8] = dpy_opt
+  create_bmp = bitcast[@[nogc] Fn(Ptr[U8], U64, Ptr[U8], U32, U32) -> U64](cb_opt)
+  create_pcur = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, Ptr[U8], Ptr[U8], U32, U32) -> U64](cp_opt)
+  zero_bit: U8 = 0
+  pix = create_bmp(dpy, w.win_id, &zero_bit, 1, 1)
+  if pix == 0
+    return 0
+  end
+  xcol = StaticArray[U8, 16].zero()
+  cur = create_pcur(dpy, pix, pix, &xcol[0], &xcol[0], 0, 0)
+  fp_opt = w.fn_free_pixmap
+  if fp_opt != nil
+    free_pix = bitcast[@[nogc] Fn(Ptr[U8], U64) -> I32](fp_opt)
+    _ = free_pix(dpy, pix)
+  end
+  w.hidden_xcursor = cur
+  cur
+end
+
+@[nogc]
+def x11_apply_cursor(w: Ptr[X11Window], shape: CursorShape) -> Void
+  w.current_cursor = shape
+  if !w.connected
     return
   end
   dpy_opt = w.display
-  cc_opt = w.fn_create_font_cursor
   dc_opt = w.fn_define_cursor
-  fc_opt = w.fn_free_cursor
-  if dpy_opt == nil or cc_opt == nil or dc_opt == nil
+  if dpy_opt == nil or dc_opt == nil or w.win_id == 0
     return
   end
   dpy: Ptr[U8] = dpy_opt
-  create_cur = bitcast[@[nogc] Fn(Ptr[U8], U32) -> U64](cc_opt)
   define_cur = bitcast[@[nogc] Fn(Ptr[U8], U64, U64) -> I32](dc_opt)
+  if shape == CursorShape.hidden or w.pointer_locked
+    hcur = x11_ensure_hidden_cursor(w)
+    if hcur != 0
+      _ = define_cur(dpy, w.win_id, hcur)
+      fl_opt = w.fn_flush
+      if fl_opt != nil
+        flush = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](fl_opt)
+        _ = flush(dpy)
+      end
+    end
+    return
+  end
+  cc_opt = w.fn_create_font_cursor
+  fc_opt = w.fn_free_cursor
+  if cc_opt == nil
+    return
+  end
+  create_cur = bitcast[@[nogc] Fn(Ptr[U8], U32) -> U64](cc_opt)
   new_cur = create_cur(dpy, win_cursor_x11_glyph(shape))
   if new_cur != 0
     _ = define_cur(dpy, w.win_id, new_cur)
@@ -243,8 +296,20 @@ def x11_set_cursor(w: Ptr[X11Window], shape: CursorShape) -> Void
       _ = free_cur(dpy, w.active_xcursor)
     end
     w.active_xcursor = new_cur
-    w.current_cursor = shape
+    fl_opt = w.fn_flush
+    if fl_opt != nil
+      flush = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](fl_opt)
+      _ = flush(dpy)
+    end
   end
+end
+
+@[nogc]
+def x11_set_cursor(w: Ptr[X11Window], shape: CursorShape) -> Void
+  if shape == w.current_cursor
+    return
+  end
+  x11_apply_cursor(w, shape)
 end
 
 @[nogc]
@@ -331,8 +396,12 @@ def x11_window_open_mode(w: Ptr[X11Window], title: Ptr[U8], width: I32, height: 
   w.fn_conn_number = x11_dlsym(dl, "XConnectionNumber")
   w.fn_pending = x11_dlsym(dl, "XPending")
   w.fn_next_event = x11_dlsym(dl, "XNextEvent")
+  w.fn_peek_event = x11_dlsym(dl, "XPeekEvent")
   w.fn_lookup_string = x11_dlsym(dl, "XLookupString")
   w.fn_create_font_cursor = x11_dlsym(dl, "XCreateFontCursor")
+  w.fn_create_bitmap_from_data = x11_dlsym(dl, "XCreateBitmapFromData")
+  w.fn_create_pixmap_cursor = x11_dlsym(dl, "XCreatePixmapCursor")
+  w.fn_free_pixmap = x11_dlsym(dl, "XFreePixmap")
   w.fn_define_cursor = x11_dlsym(dl, "XDefineCursor")
   w.fn_free_cursor = x11_dlsym(dl, "XFreeCursor")
   w.fn_xfree = x11_dlsym(dl, "XFree")
@@ -531,10 +600,16 @@ def x11_window_set_pointer_lock(w: Ptr[X11Window], locked: Bool) -> Bool
       return false
     end
     dpy: Ptr[U8] = dpy_opt
+    hcur = x11_ensure_hidden_cursor(w)
     grab_ptr = bitcast[@[nogc] Fn(Ptr[U8], U64, I32, U32, I32, I32, U64, U64, U64) -> I32](gp_opt)
-    # GrabModeAsync=1, confine_to=w.win_id, CurrentTime=0; GrabSuccess==0
-    if grab_ptr(dpy, w.win_id, 1, x11_grab_pointer_mask, 1, 1, w.win_id, 0, 0) != 0
+    # GrabModeAsync=1, confine_to=w.win_id, cursor=hcur (or None=0), CurrentTime=0; GrabSuccess==0
+    if grab_ptr(dpy, w.win_id, 1, x11_grab_pointer_mask, 1, 1, w.win_id, hcur, 0) != 0
       return false
+    end
+    dc_opt = w.fn_define_cursor
+    if hcur != 0 and dc_opt != nil
+      define_cur = bitcast[@[nogc] Fn(Ptr[U8], U64, U64) -> I32](dc_opt)
+      _ = define_cur(dpy, w.win_id, hcur)
     end
     wp_opt = w.fn_warp_pointer
     if wp_opt != nil and w.width > 0 and w.height > 0
@@ -555,7 +630,8 @@ def x11_window_set_pointer_lock(w: Ptr[X11Window], locked: Bool) -> Bool
     return true
   end
 
-  if w.pointer_locked
+  was_locked = w.pointer_locked
+  if was_locked
     dpy_opt = w.display
     ug_opt = w.fn_ungrab_pointer
     if dpy_opt != nil and ug_opt != nil
@@ -571,6 +647,9 @@ def x11_window_set_pointer_lock(w: Ptr[X11Window], locked: Bool) -> Bool
   end
   w.pointer_locked = false
   w.warp_pending = false
+  if was_locked and w.current_cursor != CursorShape.hidden
+    x11_apply_cursor(w, w.current_cursor)
+  end
   true
 end
 
@@ -727,6 +806,133 @@ def x11_handle_selection_notify(w: Ptr[X11Window], dpy: Ptr[U8], ev: Ptr[U8]) ->
 end
 
 @[nogc]
+def x11_dispatch_event(w: Ptr[X11Window], dpy: Ptr[U8]?, ev: Ptr[U8]) -> Void
+  etype = x11_read_i32(ev, 0)
+  if etype == x11_ev_enter_notify
+    win_input_enter(&w.input, x11_read_i32(ev, 64), x11_read_i32(ev, 68))
+    x11_update_mods(&w.input, x11_read_u32(ev, 96))
+    w.needs_redraw = true
+  elsif etype == x11_ev_leave_notify
+    win_input_leave(&w.input)
+    w.needs_redraw = true
+  elsif etype == x11_ev_focus_in
+    w.input.window_focused = true
+  elsif etype == x11_ev_focus_out
+    w.input.window_focused = false
+    win_input_clear_keys_down(&w.input)
+    w.input.shift_down = false
+    w.input.ctrl_down = false
+    w.input.alt_down = false
+    w.input.super_down = false
+  elsif etype == x11_ev_motion_notify
+    mx = x11_read_i32(ev, 64)
+    my = x11_read_i32(ev, 68)
+    if w.pointer_locked and w.width > 0 and w.height > 0
+      cx = w.width / 2
+      cy = w.height / 2
+      if w.warp_pending and mx == w.warp_ignore_x and my == w.warp_ignore_y
+        w.warp_pending = false
+      else
+        dx = mx - cx
+        dy = my - cy
+        if dx != 0 or dy != 0
+          win_input_add_rel_motion(&w.input, dx, dy)
+          wp_opt = w.fn_warp_pointer
+          if dpy != nil and wp_opt != nil
+            dpy_p: Ptr[U8] = dpy
+            warp_ptr = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, I32, I32, U32, U32, I32, I32) -> I32](wp_opt)
+            _ = warp_ptr(dpy_p, 0, w.win_id, 0, 0, 0, 0, cx, cy)
+            w.warp_pending = true
+            w.warp_ignore_x = cx
+            w.warp_ignore_y = cy
+          end
+        end
+      end
+    else
+      win_input_set_pos(&w.input, mx, my)
+    end
+    x11_update_mods(&w.input, x11_read_u32(ev, 80))
+    w.needs_redraw = true
+  elsif etype == x11_ev_button_press or etype == x11_ev_button_release
+    down = etype == x11_ev_button_press
+    win_input_set_pos(&w.input, x11_read_i32(ev, 64), x11_read_i32(ev, 68))
+    x11_update_mods(&w.input, x11_read_u32(ev, 80))
+    btn = x11_read_u32(ev, 84)
+    if btn == 1
+      win_input_set_button(&w.input, MouseButton.left, down)
+    elsif btn == 2
+      win_input_set_button(&w.input, MouseButton.middle, down)
+    elsif btn == 3
+      win_input_set_button(&w.input, MouseButton.right, down)
+    elsif down and btn == 4
+      w.input.scroll_y = w.input.scroll_y - 1
+    elsif down and btn == 5
+      w.input.scroll_y = w.input.scroll_y + 1
+    elsif down and btn == 6
+      w.input.scroll_x = w.input.scroll_x - 1
+    elsif down and btn == 7
+      w.input.scroll_x = w.input.scroll_x + 1
+    end
+    w.needs_redraw = true
+  elsif etype == x11_ev_key_press or etype == x11_ev_key_release
+    is_press = etype == x11_ev_key_press
+    x11_update_mods(&w.input, x11_read_u32(ev, 80))
+    ls_opt = w.fn_lookup_string
+    if ls_opt != nil
+      lookup = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I32, Ptr[U64]?, Ptr[U8]?) -> I32](ls_opt)
+      kbuf = StaticArray[U8, 16].zero()
+      ksym: U64 = 0
+      kn = lookup(ev, &kbuf[0], 16, &ksym, nil)
+      win_input_set_key_down(&w.input, x11_keysym_to_win_key(ksym), is_press)
+      if is_press
+        ek = win_x11_keysym_to_edit_key(ksym)
+        if ek != EditKey.none
+          win_input_press_key(&w.input, ek)
+        elsif w.input.ctrl_down and ksym >= 32 and ksym <= 126
+          win_input_record_ctrl_key(&w.input, ksym.to_u8)
+        elsif kn > 0
+          x11_push_lookup_bytes(&w.input, &kbuf[0], kn.to_usize)
+        end
+        w.needs_redraw = true
+      end
+    end
+  elsif etype == x11_ev_expose
+    w.needs_redraw = true
+  elsif etype == x11_ev_configure_notify
+    nw = x11_read_i32(ev, 56)
+    nh = x11_read_i32(ev, 60)
+    if nw > 0 and nh > 0 and (nw != w.width or nh != w.height)
+      _ = x11_recreate_buffer(w, nw, nh)
+      w.needs_redraw = true
+    end
+  elsif etype == x11_ev_selection_clear
+    w.owns_clipboard = false
+  elsif etype == x11_ev_selection_request and dpy != nil
+    dpy_p: Ptr[U8] = dpy
+    x11_handle_selection_request(w, dpy_p, ev)
+  elsif etype == x11_ev_selection_notify and dpy != nil
+    dpy_p: Ptr[U8] = dpy
+    x11_handle_selection_notify(w, dpy_p, ev)
+  elsif etype == x11_ev_client_message
+    atom = x11_read_u64(ev, 56)
+    if w.wm_delete_atom != 0 and atom == w.wm_delete_atom
+      w.closed = true
+    end
+  end
+end
+
+@[nogc]
+def x11_events_are_autorepeat(rel_ev: Ptr[U8], next_ev: Ptr[U8]) -> Bool
+  if x11_read_i32(rel_ev, 0) != x11_ev_key_release
+    return false
+  end
+  if x11_read_i32(next_ev, 0) != x11_ev_key_press
+    return false
+  end
+  x11_read_u64(rel_ev, 56) == x11_read_u64(next_ev, 56) and x11_read_u32(rel_ev, 84) == x11_read_u32(next_ev, 84)
+end
+
+@[nogc]
 def x11_pump_events(w: Ptr[X11Window], timeout_ms: I32) -> Bool
   if !w.connected
     return false
@@ -747,106 +953,20 @@ def x11_pump_events(w: Ptr[X11Window], timeout_ms: I32) -> Bool
   end
 
   ev = StaticArray[U8, 192].zero()
+  nev = StaticArray[U8, 192].zero()
   while pending(dpy) > 0
     _ = next_ev(dpy, &ev[0])
-    etype = x11_read_i32(&ev[0], 0)
-    if etype == x11_ev_enter_notify
-      win_input_enter(&w.input, x11_read_i32(&ev[0], 64), x11_read_i32(&ev[0], 68))
-      x11_update_mods(&w.input, x11_read_u32(&ev[0], 96))
-      w.needs_redraw = true
-    elsif etype == x11_ev_leave_notify
-      win_input_leave(&w.input)
-      w.needs_redraw = true
-    elsif etype == x11_ev_motion_notify
-      mx = x11_read_i32(&ev[0], 64)
-      my = x11_read_i32(&ev[0], 68)
-      if w.pointer_locked and w.width > 0 and w.height > 0
-        cx = w.width / 2
-        cy = w.height / 2
-        if w.warp_pending and mx == w.warp_ignore_x and my == w.warp_ignore_y
-          w.warp_pending = false
-        else
-          dx = mx - cx
-          dy = my - cy
-          if dx != 0 or dy != 0
-            win_input_add_rel_motion(&w.input, dx, dy)
-            wp_opt = w.fn_warp_pointer
-            if wp_opt != nil
-              warp_ptr = bitcast[@[nogc] Fn(Ptr[U8], U64, U64, I32, I32, U32, U32, I32, I32) -> I32](wp_opt)
-              _ = warp_ptr(dpy, 0, w.win_id, 0, 0, 0, 0, cx, cy)
-              w.warp_pending = true
-              w.warp_ignore_x = cx
-              w.warp_ignore_y = cy
-            end
-          end
+    if x11_read_i32(&ev[0], 0) == x11_ev_key_release and pending(dpy) > 0
+      pe_opt = w.fn_peek_event
+      if pe_opt != nil
+        peek_ev = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8]) -> I32](pe_opt)
+        _ = peek_ev(dpy, &nev[0])
+        if x11_events_are_autorepeat(&ev[0], &nev[0])
+          next
         end
-      else
-        win_input_set_pos(&w.input, mx, my)
-      end
-      x11_update_mods(&w.input, x11_read_u32(&ev[0], 80))
-      w.needs_redraw = true
-    elsif etype == x11_ev_button_press or etype == x11_ev_button_release
-      down = etype == x11_ev_button_press
-      win_input_set_pos(&w.input, x11_read_i32(&ev[0], 64), x11_read_i32(&ev[0], 68))
-      x11_update_mods(&w.input, x11_read_u32(&ev[0], 80))
-      btn = x11_read_u32(&ev[0], 84)
-      if btn == 1
-        win_input_set_button(&w.input, MouseButton.left, down)
-      elsif btn == 2
-        win_input_set_button(&w.input, MouseButton.middle, down)
-      elsif btn == 3
-        win_input_set_button(&w.input, MouseButton.right, down)
-      elsif down and btn == 4
-        w.input.scroll_y = w.input.scroll_y - 1
-      elsif down and btn == 5
-        w.input.scroll_y = w.input.scroll_y + 1
-      elsif down and btn == 6
-        w.input.scroll_x = w.input.scroll_x - 1
-      elsif down and btn == 7
-        w.input.scroll_x = w.input.scroll_x + 1
-      end
-      w.needs_redraw = true
-    elsif etype == x11_ev_key_press
-      x11_update_mods(&w.input, x11_read_u32(&ev[0], 80))
-      ls_opt = w.fn_lookup_string
-      if ls_opt != nil
-        lookup = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I32, Ptr[U64]?, Ptr[U8]?) -> I32](ls_opt)
-        kbuf = StaticArray[U8, 16].zero()
-        ksym: U64 = 0
-        kn = lookup(&ev[0], &kbuf[0], 16, &ksym, nil)
-        ek = win_x11_keysym_to_edit_key(ksym)
-        if ek != EditKey.none
-          win_input_press_key(&w.input, ek)
-        elsif w.input.ctrl_down and ksym >= 32 and ksym <= 126
-          win_input_record_ctrl_key(&w.input, ksym.to_u8)
-        elsif kn > 0
-          x11_push_lookup_bytes(&w.input, &kbuf[0], kn.to_usize)
-        end
-        w.needs_redraw = true
-      end
-    elsif etype == x11_ev_key_release
-      x11_update_mods(&w.input, x11_read_u32(&ev[0], 80))
-    elsif etype == x11_ev_expose
-      w.needs_redraw = true
-    elsif etype == x11_ev_configure_notify
-      nw = x11_read_i32(&ev[0], 56)
-      nh = x11_read_i32(&ev[0], 60)
-      if nw > 0 and nh > 0 and (nw != w.width or nh != w.height)
-        _ = x11_recreate_buffer(w, nw, nh)
-        w.needs_redraw = true
-      end
-    elsif etype == x11_ev_selection_clear
-      w.owns_clipboard = false
-    elsif etype == x11_ev_selection_request
-      x11_handle_selection_request(w, dpy, &ev[0])
-    elsif etype == x11_ev_selection_notify
-      x11_handle_selection_notify(w, dpy, &ev[0])
-    elsif etype == x11_ev_client_message
-      atom = x11_read_u64(&ev[0], 56)
-      if w.wm_delete_atom != 0 and atom == w.wm_delete_atom
-        w.closed = true
       end
     end
+    x11_dispatch_event(w, dpy, &ev[0])
   end
 
   !w.closed
@@ -913,6 +1033,11 @@ def x11_window_close(w: Ptr[X11Window]) -> Void
       fc = bitcast[@[nogc] Fn(Ptr[U8], U64) -> I32](w.fn_free_cursor)
       _ = fc(dpy, w.active_xcursor)
       w.active_xcursor = 0
+    end
+    if w.hidden_xcursor != 0 and w.fn_free_cursor != nil
+      fc = bitcast[@[nogc] Fn(Ptr[U8], U64) -> I32](w.fn_free_cursor)
+      _ = fc(dpy, w.hidden_xcursor)
+      w.hidden_xcursor = 0
     end
     gc_opt = w.gc
     if gc_opt != nil and w.fn_free_gc != nil

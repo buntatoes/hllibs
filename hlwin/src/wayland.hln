@@ -6,7 +6,8 @@
 #   - Double-buffered memfd_create wl_shm swapchain + wl_buffer.release tracking
 #   - wl_surface.frame compositor vsync callback pacing
 #   - xdg_wm_base / xdg_toplevel window lifecycle and live resize
-#   - wp_cursor_shape_v1 pointer cursor switching (default / pointer / text)
+#   - optional zxdg_decoration_manager_v1 server-side decorations (KDE KWin / Hyprland)
+#   - wp_cursor_shape_v1 pointer cursor switching (default / pointer / text / hidden)
 #   - wp_fractional_scale_v1 HiDPI scale detection
 #   - wp_linux_drm_syncobj_v1 explicit-sync availability detection
 #   - wl_seat pointer motion, click, scroll axis, and keyboard events
@@ -395,6 +396,8 @@ struct WlWindow
   surface_id: U32
   xdg_surface_id: U32
   xdg_toplevel_id: U32
+  xdg_decoration_mgr_id: U32
+  toplevel_decoration_id: U32
   frame_cb_id: U32
   frame_pending: Bool
 
@@ -414,6 +417,7 @@ struct WlWindow
   scale_x120: I32
   pointer_enter_serial: U32
   current_cursor: CursorShape
+  cursor_pending: Bool
 
   recv_buf: Ptr[U8]?
   recv_len: Usize
@@ -539,6 +543,80 @@ def wl_ensure_data_device(w: Ptr[WlWindow]) -> Void
 end
 
 @[nogc]
+def wl_ensure_cursor_shape_device(w: Ptr[WlWindow]) -> Void
+  if !w.connected or w.fd < 0 or w.cursor_shape_mgr_id == 0 or w.pointer_id == 0 or w.cursor_shape_dev_id != 0
+    return
+  end
+  w.cursor_shape_dev_id = wl_alloc_id(w)
+  m = WlMsgBuf.zero()
+  # wp_cursor_shape_manager_v1.get_pointer(id, pointer) -> opcode 1
+  cs = wl_msg_begin(&m, w.cursor_shape_mgr_id, 1)
+  wl_msg_u32(&m, w.cursor_shape_dev_id)
+  wl_msg_u32(&m, w.pointer_id)
+  wl_msg_end(&m, cs, 1)
+  _ = wl_send_msg(w.fd, &m, -1)
+end
+
+@[nogc]
+def wl_send_hide_cursor(w: Ptr[WlWindow]) -> Void
+  if !w.connected or w.fd < 0
+    return
+  end
+  if w.pointer_id == 0 or w.pointer_enter_serial == 0
+    w.cursor_pending = true
+    return
+  end
+  # wl_pointer.set_cursor(serial, surface=0, hotspot_x=0, hotspot_y=0) -> opcode 0
+  m = WlMsgBuf.zero()
+  s = wl_msg_begin(&m, w.pointer_id, 0)
+  wl_msg_u32(&m, w.pointer_enter_serial)
+  wl_msg_u32(&m, 0)
+  wl_msg_u32(&m, 0)
+  wl_msg_u32(&m, 0)
+  wl_msg_end(&m, s, 0)
+  if wl_send_msg(w.fd, &m, -1)
+    w.cursor_pending = false
+  end
+end
+
+@[nogc]
+def wl_apply_cursor_shape(w: Ptr[WlWindow], shape: CursorShape) -> Void
+  w.current_cursor = shape
+  if shape == CursorShape.hidden or w.pointer_locked
+    wl_send_hide_cursor(w)
+    return
+  end
+  if !w.connected or w.fd < 0
+    return
+  end
+  if w.pointer_id == 0 or w.pointer_enter_serial == 0
+    w.cursor_pending = true
+    return
+  end
+  if w.cursor_shape_dev_id == 0
+    w.cursor_pending = false
+    return
+  end
+  # wp_cursor_shape_device_v1.set_shape(serial, shape) -> opcode 1
+  m = WlMsgBuf.zero()
+  s = wl_msg_begin(&m, w.cursor_shape_dev_id, 1)
+  wl_msg_u32(&m, w.pointer_enter_serial)
+  wl_msg_u32(&m, win_cursor_wayland_shape(shape))
+  wl_msg_end(&m, s, 1)
+  if wl_send_msg(w.fd, &m, -1)
+    w.cursor_pending = false
+  end
+end
+
+@[nogc]
+def wl_set_cursor(w: Ptr[WlWindow], shape: CursorShape) -> Void
+  if shape == w.current_cursor and !w.cursor_pending
+    return
+  end
+  wl_apply_cursor_shape(w, shape)
+end
+
+@[nogc]
 def wl_window_set_pointer_lock(w: Ptr[WlWindow], locked: Bool) -> Bool
   if locked
     if w.pointer_locked
@@ -575,9 +653,11 @@ def wl_window_set_pointer_lock(w: Ptr[WlWindow], locked: Bool) -> Bool
     w.pointer_locked = true
     w.rel_frac_x = 0
     w.rel_frac_y = 0
+    wl_send_hide_cursor(w)
     return true
   end
 
+  was_locked = w.pointer_locked
   # Unlock: destroy locked_pointer and relative_pointer objects if active
   if w.connected and w.fd >= 0 and (w.locked_pointer_id != 0 or w.rel_pointer_id != 0)
     m = WlMsgBuf.zero()
@@ -597,6 +677,9 @@ def wl_window_set_pointer_lock(w: Ptr[WlWindow], locked: Bool) -> Bool
   w.pointer_lock_active = false
   w.rel_frac_x = 0
   w.rel_frac_y = 0
+  if was_locked and w.current_cursor != CursorShape.hidden
+    wl_apply_cursor_shape(w, w.current_cursor)
+  end
   true
 end
 
@@ -866,29 +949,6 @@ def wl_begin_frame_input(w: Ptr[WlWindow]) -> Void
 end
 
 @[nogc]
-def wl_apply_cursor_shape(w: Ptr[WlWindow], shape: CursorShape) -> Void
-  if !w.connected or w.cursor_shape_dev_id == 0 or w.pointer_enter_serial == 0
-    return
-  end
-  w.current_cursor = shape
-  # wp_cursor_shape_device_v1.set_shape(serial, shape) -> opcode 1
-  m = WlMsgBuf.zero()
-  s = wl_msg_begin(&m, w.cursor_shape_dev_id, 1)
-  wl_msg_u32(&m, w.pointer_enter_serial)
-  wl_msg_u32(&m, win_cursor_wayland_shape(shape))
-  wl_msg_end(&m, s, 1)
-  _ = wl_send_msg(w.fd, &m, -1)
-end
-
-@[nogc]
-def wl_set_cursor(w: Ptr[WlWindow], shape: CursorShape) -> Void
-  if shape == w.current_cursor
-    return
-  end
-  wl_apply_cursor_shape(w, shape)
-end
-
-@[nogc]
 def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8], plen: Usize) -> Void
   if obj_id == w.registry_id and opcode == 0 and plen >= 12
     name = wl_get_u32(payload, 0)
@@ -949,6 +1009,10 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
       if bind_ver > 3
         bind_ver = 3
       end
+    elsif wl_bytes_eq_cstr(iface_ptr, iface_len, "zxdg_decoration_manager_v1") and w.xdg_decoration_mgr_id == 0
+      bind_id = wl_alloc_id(w)
+      w.xdg_decoration_mgr_id = bind_id
+      bind_ver = 1
     elsif wl_bytes_eq_cstr(iface_ptr, iface_len, "wp_linux_drm_syncobj_manager_v1")
       w.has_explicit_sync = true
     end
@@ -964,6 +1028,9 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
       _ = wl_send_msg(w.fd, &m, -1)
       if w.data_device_mgr_id != 0 and w.seat_id != 0 and w.data_device_id == 0
         wl_ensure_data_device(w)
+      end
+      if w.cursor_shape_mgr_id != 0 and w.pointer_id != 0 and w.cursor_shape_dev_id == 0
+        wl_ensure_cursor_shape_device(w)
       end
     end
     return
@@ -1100,12 +1167,18 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
     if opcode == 0 and plen >= 16
       w.pointer_enter_serial = wl_get_u32(payload, 0)
       w.last_input_serial = w.pointer_enter_serial
+      w.cursor_pending = false
       sx = bitcast[I32](wl_get_u32(payload, 8)) / 256
       sy = bitcast[I32](wl_get_u32(payload, 12)) / 256
       win_input_enter(&w.input, sx, sy)
-      wl_apply_cursor_shape(w, w.current_cursor)
+      if w.pointer_locked or w.current_cursor == CursorShape.hidden
+        wl_send_hide_cursor(w)
+      else
+        wl_apply_cursor_shape(w, w.current_cursor)
+      end
       w.needs_redraw = true
     elsif opcode == 1
+      w.pointer_enter_serial = 0
       win_input_leave(&w.input)
       w.needs_redraw = true
     elsif opcode == 2 and plen >= 12
@@ -1277,12 +1350,26 @@ def wl_handle_event(w: Ptr[WlWindow], obj_id: U32, opcode: U16, payload: Ptr[U8]
       if km_fd >= 0
         _ = wl_close(km_fd)
       end
-    elsif opcode == 1 and plen >= 4
-      w.last_input_serial = wl_get_u32(payload, 0)
+    elsif opcode == 1
+      if plen >= 4
+        w.last_input_serial = wl_get_u32(payload, 0)
+      end
+      w.input.window_focused = true
+    elsif opcode == 2
+      if plen >= 4
+        w.last_input_serial = wl_get_u32(payload, 0)
+      end
+      w.input.window_focused = false
+      win_input_clear_keys_down(&w.input)
+      w.input.shift_down = false
+      w.input.ctrl_down = false
+      w.input.alt_down = false
+      w.input.super_down = false
     elsif opcode == 3 and plen >= 16
       w.last_input_serial = wl_get_u32(payload, 0)
       code = wl_get_u32(payload, 8)
       st = wl_get_u32(payload, 12)
+      win_input_set_key_down(&w.input, evdev_to_win_key(code), st != 0)
       if code == 42 or code == 54
         w.input.shift_down = (st != 0)
       elsif code == 29 or code == 97
@@ -1551,8 +1638,21 @@ def wl_window_open_mode(w: Ptr[WlWindow], title: Ptr[U8], width: I32, height: I3
   wl_msg_end(&mc, c3, 2)
 
   c4 = wl_msg_begin(&mc, w.xdg_toplevel_id, 3)
-  wl_msg_str(&mc, "hlgui")
+  wl_msg_str(&mc, title)
   wl_msg_end(&mc, c4, 3)
+
+  if w.xdg_decoration_mgr_id != 0 and w.xdg_toplevel_id != 0
+    # zxdg_decoration_manager_v1.get_toplevel_decoration(id, toplevel) -> opcode 1
+    w.toplevel_decoration_id = wl_alloc_id(w)
+    cd0 = wl_msg_begin(&mc, w.xdg_decoration_mgr_id, 1)
+    wl_msg_u32(&mc, w.toplevel_decoration_id)
+    wl_msg_u32(&mc, w.xdg_toplevel_id)
+    wl_msg_end(&mc, cd0, 1)
+    # zxdg_toplevel_decoration_v1.set_mode(2 = SERVER_SIDE) -> opcode 2
+    cd1 = wl_msg_begin(&mc, w.toplevel_decoration_id, 2)
+    wl_msg_u32(&mc, 2)
+    wl_msg_end(&mc, cd1, 2)
+  end
 
   w.want_fullscreen = fullscreen
   w.fullscreen = false
@@ -1667,6 +1767,15 @@ end
 @[nogc]
 def wl_window_close(w: Ptr[WlWindow]) -> Void
   _ = wl_window_set_pointer_lock(w, false)
+  if w.connected and w.fd >= 0 and w.toplevel_decoration_id != 0
+    md = WlMsgBuf.zero()
+    # zxdg_toplevel_decoration_v1.destroy() -> opcode 0
+    sd = wl_msg_begin(&md, w.toplevel_decoration_id, 0)
+    wl_msg_end(&md, sd, 0)
+    _ = wl_send_msg(w.fd, &md, -1)
+  end
+  w.toplevel_decoration_id = 0
+  w.xdg_decoration_mgr_id = 0
   wl_close_recv_fds(w)
   wl_destroy_shm(w)
   rb_opt = w.recv_buf

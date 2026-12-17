@@ -1,12 +1,103 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 buntatoes
 #
-# Unified @[nogc] Window abstraction over native Wayland, X11 / XWayland, and Win32.
+# Unified @[nogc] Window abstraction over native Wayland, X11 / XWayland, Win32, and Cocoa (macOS).
 
 import "events"
+import "events" as ev
 import "wayland"
 import "x11"
 import "win32"
+import "cocoa"
+
+const win_key_none: U8 = ev.win_key_none
+
+const win_key_space: U8 = ev.win_key_space
+const win_key_apostrophe: U8 = ev.win_key_apostrophe
+const win_key_comma: U8 = ev.win_key_comma
+const win_key_minus: U8 = ev.win_key_minus
+const win_key_period: U8 = ev.win_key_period
+const win_key_slash: U8 = ev.win_key_slash
+
+const win_key_0: U8 = ev.win_key_0
+const win_key_1: U8 = ev.win_key_1
+const win_key_2: U8 = ev.win_key_2
+const win_key_3: U8 = ev.win_key_3
+const win_key_4: U8 = ev.win_key_4
+const win_key_5: U8 = ev.win_key_5
+const win_key_6: U8 = ev.win_key_6
+const win_key_7: U8 = ev.win_key_7
+const win_key_8: U8 = ev.win_key_8
+const win_key_9: U8 = ev.win_key_9
+
+const win_key_semicolon: U8 = ev.win_key_semicolon
+const win_key_equal: U8 = ev.win_key_equal
+const win_key_bracket_left: U8 = ev.win_key_bracket_left
+const win_key_backslash: U8 = ev.win_key_backslash
+const win_key_bracket_right: U8 = ev.win_key_bracket_right
+const win_key_grave: U8 = ev.win_key_grave
+
+const win_key_a: U8 = ev.win_key_a
+const win_key_b: U8 = ev.win_key_b
+const win_key_c: U8 = ev.win_key_c
+const win_key_d: U8 = ev.win_key_d
+const win_key_e: U8 = ev.win_key_e
+const win_key_f: U8 = ev.win_key_f
+const win_key_g: U8 = ev.win_key_g
+const win_key_h: U8 = ev.win_key_h
+const win_key_i: U8 = ev.win_key_i
+const win_key_j: U8 = ev.win_key_j
+const win_key_k: U8 = ev.win_key_k
+const win_key_l: U8 = ev.win_key_l
+const win_key_m: U8 = ev.win_key_m
+const win_key_n: U8 = ev.win_key_n
+const win_key_o: U8 = ev.win_key_o
+const win_key_p: U8 = ev.win_key_p
+const win_key_q: U8 = ev.win_key_q
+const win_key_r: U8 = ev.win_key_r
+const win_key_s: U8 = ev.win_key_s
+const win_key_t: U8 = ev.win_key_t
+const win_key_u: U8 = ev.win_key_u
+const win_key_v: U8 = ev.win_key_v
+const win_key_w: U8 = ev.win_key_w
+const win_key_x: U8 = ev.win_key_x
+const win_key_y: U8 = ev.win_key_y
+const win_key_z: U8 = ev.win_key_z
+
+const win_key_escape: U8 = ev.win_key_escape
+const win_key_enter: U8 = ev.win_key_enter
+const win_key_tab: U8 = ev.win_key_tab
+const win_key_backspace: U8 = ev.win_key_backspace
+const win_key_delete: U8 = ev.win_key_delete
+const win_key_left: U8 = ev.win_key_left
+const win_key_right: U8 = ev.win_key_right
+const win_key_up: U8 = ev.win_key_up
+const win_key_down: U8 = ev.win_key_down
+const win_key_home: U8 = ev.win_key_home
+const win_key_end: U8 = ev.win_key_end
+const win_key_page_up: U8 = ev.win_key_page_up
+const win_key_page_down: U8 = ev.win_key_page_down
+const win_key_lshift: U8 = ev.win_key_lshift
+const win_key_rshift: U8 = ev.win_key_rshift
+const win_key_lctrl: U8 = ev.win_key_lctrl
+const win_key_rctrl: U8 = ev.win_key_rctrl
+const win_key_lalt: U8 = ev.win_key_lalt
+const win_key_ralt: U8 = ev.win_key_ralt
+const win_key_lsuper: U8 = ev.win_key_lsuper
+const win_key_rsuper: U8 = ev.win_key_rsuper
+
+const win_key_f1: U8 = ev.win_key_f1
+const win_key_f2: U8 = ev.win_key_f2
+const win_key_f3: U8 = ev.win_key_f3
+const win_key_f4: U8 = ev.win_key_f4
+const win_key_f5: U8 = ev.win_key_f5
+const win_key_f6: U8 = ev.win_key_f6
+const win_key_f7: U8 = ev.win_key_f7
+const win_key_f8: U8 = ev.win_key_f8
+const win_key_f9: U8 = ev.win_key_f9
+const win_key_f10: U8 = ev.win_key_f10
+const win_key_f11: U8 = ev.win_key_f11
+const win_key_f12: U8 = ev.win_key_f12
 
 extern "C" def win_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
 extern "C" def win_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
@@ -21,8 +112,12 @@ def choose_display_backend(requested: DisplayBackend, has_wayland: Bool, has_dis
     return DisplayBackend.x11
   elsif requested == DisplayBackend.win32
     return DisplayBackend.win32
+  elsif requested == DisplayBackend.cocoa
+    return DisplayBackend.cocoa
   end
-  if has_wayland
+  if cocoa_is_available()
+    return DisplayBackend.cocoa
+  elsif has_wayland
     return DisplayBackend.wayland
   elsif has_display
     return DisplayBackend.x11
@@ -37,6 +132,8 @@ def parse_backend_name(name: String) -> DisplayBackend
     return DisplayBackend.x11
   elsif name == "win32" or name == "windows"
     return DisplayBackend.win32
+  elsif name == "cocoa" or name == "macos" or name == "darwin"
+    return DisplayBackend.cocoa
   end
   DisplayBackend.auto
 end
@@ -56,6 +153,7 @@ struct Window
   wl: WlWindow
   x11: X11Window
   win32: Win32Window
+  cocoa: CocoaWindow
   fallback_clip: Ptr[U8]?
   fallback_clip_len: Usize
 end
@@ -75,6 +173,7 @@ def window_empty() -> Window
   w.wl = wl_window_empty()
   w.x11 = x11_window_empty()
   w.win32 = win32_window_empty()
+  w.cocoa = cocoa_window_empty()
   w
 end
 
@@ -116,6 +215,12 @@ def window_open_mode(w: Ptr[Window], title: Ptr[U8], width: I32, height: I32, re
       return true
     end
     return false
+  elsif first == DisplayBackend.cocoa
+    if cocoa_window_open_mode(&w.cocoa, title, width, height, fullscreen)
+      w.active_backend = DisplayBackend.cocoa
+      return true
+    end
+    return false
   elsif requested == DisplayBackend.auto and win32_is_available()
     if win32_window_open_mode(&w.win32, title, width, height, fullscreen)
       w.active_backend = DisplayBackend.win32
@@ -138,6 +243,8 @@ def window_set_fullscreen(w: Ptr[Window], enable: Bool) -> Void
     x11_window_set_fullscreen(&w.x11, enable)
   elsif w.active_backend == DisplayBackend.win32
     win32_window_set_fullscreen(&w.win32, enable)
+  elsif w.active_backend == DisplayBackend.cocoa
+    cocoa_window_set_fullscreen(&w.cocoa, enable)
   end
 end
 
@@ -149,6 +256,8 @@ def window_is_fullscreen(w: Ptr[Window]) -> Bool
     return w.x11.fullscreen
   elsif w.active_backend == DisplayBackend.win32
     return w.win32.fullscreen
+  elsif w.active_backend == DisplayBackend.cocoa
+    return w.cocoa.fullscreen
   end
   false
 end
@@ -161,6 +270,8 @@ def window_set_pointer_lock(win: Ptr[Window], locked: Bool) -> Bool
     return x11_window_set_pointer_lock(&win.x11, locked)
   elsif win.active_backend == DisplayBackend.win32
     return win32_window_set_pointer_lock(&win.win32, locked)
+  elsif win.active_backend == DisplayBackend.cocoa
+    return cocoa_window_set_pointer_lock(&win.cocoa, locked)
   end
   false
 end
@@ -173,6 +284,8 @@ def window_is_pointer_locked(win: Ptr[Window]) -> Bool
     return x11_window_is_pointer_locked(&win.x11)
   elsif win.active_backend == DisplayBackend.win32
     return win32_window_is_pointer_locked(&win.win32)
+  elsif win.active_backend == DisplayBackend.cocoa
+    return cocoa_window_is_pointer_locked(&win.cocoa)
   end
   false
 end
@@ -185,6 +298,8 @@ def window_set_clipboard_bytes(win: Ptr[Window], data: Ptr[U8], len: Usize) -> B
     return x11_window_set_clipboard(&win.x11, data, len)
   elsif win.active_backend == DisplayBackend.win32
     return win32_window_set_clipboard(&win.win32, data, len)
+  elsif win.active_backend == DisplayBackend.cocoa
+    return cocoa_window_set_clipboard(&win.cocoa, data, len)
   end
   cb_opt = win_ensure_fallback_clip(win)
   if cb_opt == nil
@@ -213,6 +328,8 @@ def window_get_clipboard_bytes(win: Ptr[Window], out: Ptr[U8], cap: Usize) -> Us
     return x11_window_get_clipboard(&win.x11, out, cap)
   elsif win.active_backend == DisplayBackend.win32
     return win32_window_get_clipboard(&win.win32, out, cap)
+  elsif win.active_backend == DisplayBackend.cocoa
+    return cocoa_window_get_clipboard(&win.cocoa, out, cap)
   end
   cb_opt = win.fallback_clip
   if cb_opt == nil
@@ -262,6 +379,8 @@ def window_is_closed(w: Ptr[Window]) -> Bool
     return w.x11.closed
   elsif w.active_backend == DisplayBackend.win32
     return w.win32.closed
+  elsif w.active_backend == DisplayBackend.cocoa
+    return w.cocoa.closed
   end
   true
 end
@@ -274,6 +393,8 @@ def window_needs_redraw(w: Ptr[Window]) -> Bool
     return w.x11.needs_redraw
   elsif w.active_backend == DisplayBackend.win32
     return w.win32.needs_redraw
+  elsif w.active_backend == DisplayBackend.cocoa
+    return w.cocoa.needs_redraw
   end
   false
 end
@@ -286,6 +407,8 @@ def window_width(w: Ptr[Window]) -> I32
     return w.x11.width
   elsif w.active_backend == DisplayBackend.win32
     return w.win32.width
+  elsif w.active_backend == DisplayBackend.cocoa
+    return w.cocoa.width
   end
   0
 end
@@ -298,6 +421,8 @@ def window_height(w: Ptr[Window]) -> I32
     return w.x11.height
   elsif w.active_backend == DisplayBackend.win32
     return w.win32.height
+  elsif w.active_backend == DisplayBackend.cocoa
+    return w.cocoa.height
   end
   0
 end
@@ -314,6 +439,10 @@ end
 def window_scale_percent(w: Ptr[Window]) -> I32
   if w.active_backend == DisplayBackend.wayland
     return (w.wl.scale_x120 * 100 + 60) / 120
+  elsif w.active_backend == DisplayBackend.cocoa
+    if w.cocoa.scale_x120 > 0
+      return (w.cocoa.scale_x120 * 100 + 60) / 120
+    end
   end
   100
 end
@@ -326,6 +455,8 @@ def window_pixel_buffer(w: Ptr[Window]) -> WinPixelBuffer
     return x11_window_pixel_buffer(&w.x11)
   elsif w.active_backend == DisplayBackend.win32
     return win32_window_pixel_buffer(&w.win32)
+  elsif w.active_backend == DisplayBackend.cocoa
+    return cocoa_window_pixel_buffer(&w.cocoa)
   end
   WinPixelBuffer.new(nil, 0, 0, 120)
 end
@@ -338,6 +469,8 @@ def window_surface_handle(w: Ptr[Window]) -> WinSurfaceHandle
     return WinSurfaceHandle.new(DisplayBackend.x11, w.x11.display, nil, w.x11.win_id, w.x11.width, w.x11.height)
   elsif w.active_backend == DisplayBackend.win32
     return WinSurfaceHandle.new(DisplayBackend.win32, w.win32.hinstance, w.win32.hwnd, 0, w.win32.width, w.win32.height)
+  elsif w.active_backend == DisplayBackend.cocoa
+    return WinSurfaceHandle.new(DisplayBackend.cocoa, w.cocoa.ns_window, w.cocoa.ns_layer, 0, w.cocoa.width, w.cocoa.height)
   end
   WinSurfaceHandle.zero()
 end
@@ -350,8 +483,29 @@ def window_input(w: Ptr[Window]) -> WinInput
     return w.x11.input
   elsif w.active_backend == DisplayBackend.win32
     return w.win32.input
+  elsif w.active_backend == DisplayBackend.cocoa
+    return w.cocoa.input
   end
   win_input_empty()
+end
+
+@[nogc]
+def window_is_focused(w: Ptr[Window]) -> Bool
+  window_input(w).window_focused
+end
+
+@[nogc]
+def window_key_down(w: Ptr[Window], key: U8) -> Bool
+  if w.active_backend == DisplayBackend.wayland
+    return win_input_key_down(&w.wl.input, key)
+  elsif w.active_backend == DisplayBackend.x11
+    return win_input_key_down(&w.x11.input, key)
+  elsif w.active_backend == DisplayBackend.win32
+    return win_input_key_down(&w.win32.input, key)
+  elsif w.active_backend == DisplayBackend.cocoa
+    return win_input_key_down(&w.cocoa.input, key)
+  end
+  false
 end
 
 @[nogc]
@@ -362,6 +516,8 @@ def window_set_cursor(w: Ptr[Window], shape: CursorShape) -> Void
     x11_set_cursor(&w.x11, shape)
   elsif w.active_backend == DisplayBackend.win32
     win32_set_cursor(&w.win32, shape)
+  elsif w.active_backend == DisplayBackend.cocoa
+    cocoa_set_cursor(&w.cocoa, shape)
   end
 end
 
@@ -373,6 +529,8 @@ def window_present(w: Ptr[Window]) -> Bool
     return x11_window_present(&w.x11)
   elsif w.active_backend == DisplayBackend.win32
     return win32_window_present(&w.win32)
+  elsif w.active_backend == DisplayBackend.cocoa
+    return cocoa_window_present(&w.cocoa)
   end
   false
 end
@@ -385,6 +543,8 @@ def window_begin_frame_input(w: Ptr[Window]) -> Void
     x11_begin_frame_input(&w.x11)
   elsif w.active_backend == DisplayBackend.win32
     win32_begin_frame_input(&w.win32)
+  elsif w.active_backend == DisplayBackend.cocoa
+    cocoa_begin_frame_input(&w.cocoa)
   end
 end
 
@@ -396,6 +556,8 @@ def window_pump_events(w: Ptr[Window], timeout_ms: I32) -> Bool
     return x11_pump_events(&w.x11, timeout_ms)
   elsif w.active_backend == DisplayBackend.win32
     return win32_pump_events(&w.win32, timeout_ms)
+  elsif w.active_backend == DisplayBackend.cocoa
+    return cocoa_pump_events(&w.cocoa, timeout_ms)
   end
   false
 end
@@ -408,6 +570,8 @@ def window_close(w: Ptr[Window]) -> Void
     x11_window_close(&w.x11)
   elsif w.active_backend == DisplayBackend.win32
     win32_window_close(&w.win32)
+  elsif w.active_backend == DisplayBackend.cocoa
+    cocoa_window_close(&w.cocoa)
   end
   if w.fallback_clip != nil
     win_free(w.fallback_clip)
@@ -424,6 +588,8 @@ def window_backend_label(w: Ptr[Window]) -> String
     return "XWayland / X11"
   elsif w.active_backend == DisplayBackend.win32
     return "Win32"
+  elsif w.active_backend == DisplayBackend.cocoa
+    return "Cocoa (macOS)"
   end
   "Headless"
 end

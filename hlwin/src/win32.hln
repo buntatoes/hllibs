@@ -32,12 +32,16 @@ const cw_usedefault: I32 = -2147483648
 # Win32 messages
 const wm_destroy: U32 = 0x0002
 const wm_size: U32 = 0x0005
+const wm_setfocus: U32 = 0x0007
+const wm_killfocus: U32 = 0x0008
 const wm_paint: U32 = 0x000F
 const wm_close: U32 = 0x0010
 const wm_nccreate: U32 = 0x0081
 const wm_keydown: U32 = 0x0100
 const wm_keyup: U32 = 0x0101
 const wm_char: U32 = 0x0102
+const wm_syskeydown: U32 = 0x0104
+const wm_syskeyup: U32 = 0x0105
 const wm_mousemove: U32 = 0x0200
 const wm_lbuttondown: U32 = 0x0201
 const wm_lbuttonup: U32 = 0x0202
@@ -135,6 +139,7 @@ struct Win32Window
   saved_style: I64
   saved_rect: Win32Rect
   current_cursor: CursorShape
+  cursor_hidden: Bool
 
   fn_register_class: Ptr[Void]?
   fn_create_window: Ptr[Void]?
@@ -323,8 +328,20 @@ def win32_dispatch_message(w: Ptr[Win32Window], msg: U32, wp: U64, lp: I64) -> B
     end
     w.needs_redraw = true
     return true
-  elsif msg == wm_keydown
+  elsif msg == wm_setfocus
+    w.input.window_focused = true
+    return false
+  elsif msg == wm_killfocus
+    w.input.window_focused = false
+    win_input_clear_keys_down(&w.input)
+    w.input.shift_down = false
+    w.input.ctrl_down = false
+    w.input.alt_down = false
+    w.input.super_down = false
+    return false
+  elsif msg == wm_keydown or msg == wm_syskeydown
     vk = (wp & 0xFFFF).to_u32
+    win_input_set_key_down(&w.input, win32_vk_to_win_key(vk), true)
     if vk == vk_shift
       w.input.shift_down = true
     elsif vk == vk_control
@@ -342,9 +359,13 @@ def win32_dispatch_message(w: Ptr[Win32Window], msg: U32, wp: U64, lp: I64) -> B
       end
     end
     w.needs_redraw = true
+    if msg == wm_syskeydown
+      return false
+    end
     return true
-  elsif msg == wm_keyup
+  elsif msg == wm_keyup or msg == wm_syskeyup
     vk = (wp & 0xFFFF).to_u32
+    win_input_set_key_down(&w.input, win32_vk_to_win_key(vk), false)
     if vk == vk_shift
       w.input.shift_down = false
     elsif vk == vk_control
@@ -353,6 +374,9 @@ def win32_dispatch_message(w: Ptr[Win32Window], msg: U32, wp: U64, lp: I64) -> B
       w.input.alt_down = false
     elsif vk == vk_lwin or vk == vk_rwin
       w.input.super_down = false
+    end
+    if msg == wm_syskeyup
+      return false
     end
     return true
   elsif msg == wm_char
@@ -524,6 +548,68 @@ def win32_wnd_proc(hwnd: Ptr[U8]?, msg: U32, wp: U64, lp: I64) -> I64
 end
 
 @[nogc]
+def win32_sync_cursor_visibility(w: Ptr[Win32Window], hide: Bool) -> Void
+  if hide == w.cursor_hidden
+    return
+  end
+  if hide
+    if w.fn_set_cursor != nil
+      set_cur = bitcast[@[nogc] Fn(Ptr[U8]?) -> Ptr[U8]?](w.fn_set_cursor)
+      _ = set_cur(nil)
+    end
+    if w.fn_show_cursor != nil
+      sc = bitcast[@[nogc] Fn(I32) -> I32](w.fn_show_cursor)
+      _ = sc(0)
+    end
+    w.cursor_hidden = true
+  else
+    if w.fn_show_cursor != nil
+      sc = bitcast[@[nogc] Fn(I32) -> I32](w.fn_show_cursor)
+      _ = sc(1)
+    end
+    w.cursor_hidden = false
+  end
+end
+
+@[nogc]
+def win32_apply_cursor(w: Ptr[Win32Window], shape: CursorShape) -> Void
+  w.current_cursor = shape
+  if !w.connected
+    return
+  end
+  if shape == CursorShape.hidden or w.pointer_locked
+    win32_sync_cursor_visibility(w, true)
+    return
+  end
+  win32_sync_cursor_visibility(w, false)
+  if w.fn_load_cursor != nil and w.fn_set_cursor != nil
+    load_cur = bitcast[@[nogc] Fn(Ptr[U8]?, Usize) -> Ptr[U8]?](w.fn_load_cursor)
+    set_cur = bitcast[@[nogc] Fn(Ptr[U8]?) -> Ptr[U8]?](w.fn_set_cursor)
+    id: Usize = 32512
+    match shape
+    when .pointer
+      id = 32649
+    when .text
+      id = 32513
+    else
+      id = 32512
+    end
+    hcur = load_cur(nil, id)
+    if hcur != nil
+      _ = set_cur(hcur)
+    end
+  end
+end
+
+@[nogc]
+def win32_set_cursor(w: Ptr[Win32Window], shape: CursorShape) -> Void
+  if shape == w.current_cursor
+    return
+  end
+  win32_apply_cursor(w, shape)
+end
+
+@[nogc]
 def win32_window_set_pointer_lock(w: Ptr[Win32Window], locked: Bool) -> Bool
   if locked
     if w.pointer_locked
@@ -549,10 +635,7 @@ def win32_window_set_pointer_lock(w: Ptr[Win32Window], locked: Bool) -> Bool
     if clip(&screen_rc) == 0
       return false
     end
-    if w.fn_show_cursor != nil
-      sc = bitcast[@[nogc] Fn(I32) -> I32](w.fn_show_cursor)
-      _ = sc(0)
-    end
+    win32_sync_cursor_visibility(w, true)
     if w.fn_set_cursor_pos != nil and w.width > 0 and w.height > 0
       cx = w.width / 2
       cy = w.height / 2
@@ -568,18 +651,18 @@ def win32_window_set_pointer_lock(w: Ptr[Win32Window], locked: Bool) -> Bool
     return true
   end
 
-  if w.pointer_locked
+  was_locked = w.pointer_locked
+  if was_locked
     if w.fn_clip_cursor != nil
       clip = bitcast[@[nogc] Fn(Ptr[Win32Rect]?) -> I32](w.fn_clip_cursor)
       _ = clip(nil)
     end
-    if w.fn_show_cursor != nil
-      sc = bitcast[@[nogc] Fn(I32) -> I32](w.fn_show_cursor)
-      _ = sc(1)
-    end
   end
   w.pointer_locked = false
   w.warp_pending = false
+  if was_locked and w.current_cursor != CursorShape.hidden
+    win32_apply_cursor(w, w.current_cursor)
+  end
   true
 end
 
@@ -757,33 +840,9 @@ def win32_window_get_clipboard(w: Ptr[Win32Window], out: Ptr[U8], cap: Usize) ->
 end
 
 @[nogc]
-def win32_set_cursor(w: Ptr[Win32Window], shape: CursorShape) -> Void
-  if !w.connected or shape == w.current_cursor
-    return
-  end
-  if w.fn_load_cursor != nil and w.fn_set_cursor != nil
-    load_cur = bitcast[@[nogc] Fn(Ptr[U8]?, Usize) -> Ptr[U8]?](w.fn_load_cursor)
-    set_cur = bitcast[@[nogc] Fn(Ptr[U8]?) -> Ptr[U8]?](w.fn_set_cursor)
-    id: Usize = 32512
-    match shape
-    when .pointer
-      id = 32649
-    when .text
-      id = 32513
-    else
-      id = 32512
-    end
-    hcur = load_cur(nil, id)
-    if hcur != nil
-      _ = set_cur(hcur)
-    end
-  end
-  w.current_cursor = shape
-end
-
-@[nogc]
 def win32_window_close(w: Ptr[Win32Window]) -> Void
   _ = win32_window_set_pointer_lock(w, false)
+  win32_sync_cursor_visibility(w, false)
   if w.pixels != nil
     w32_free(w.pixels)
     w.pixels = nil

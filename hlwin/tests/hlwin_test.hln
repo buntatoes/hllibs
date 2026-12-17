@@ -8,10 +8,14 @@ import "std/test" as t
 import "std/env" as env
 import "std/thread" as thread
 import "events"
+import "events" as ev
 import "wayland"
 import "x11"
 import "win32"
+import "cocoa"
 import "window"
+import "window" as win_mod
+import "lib" as hlwin
 
 extern "C" def t_socketpair(domain: I32, kind: I32, proto: I32, sv: Ptr[I32]) -> I32 = "socketpair"
 extern "C" def t_bind(fd: I32, addr: Ptr[SockAddrUn], addrlen: U32) -> I32 = "bind"
@@ -1096,4 +1100,1095 @@ def test_window_surface_handle_routing() -> Void
   t.assert(sw.display_ptr != nil, "win32 hinstance")
   t.assert(sw.surface_ptr != nil, "win32 hwnd")
   t.assert_eq(sw.width, 1920, "win32 width")
+end
+
+g_mock_x11_ksym: U64 = 0
+
+@[nogc]
+def mock_x11_lookup(ev: Ptr[U8], buf: Ptr[U8], cap: I32, ksym: Ptr[U64]?, comp: Ptr[U8]?) -> I32
+  _ = ev
+  _ = buf
+  _ = cap
+  _ = comp
+  if ksym != nil
+    kp: Ptr[U64] = ksym
+    kp.* = g_mock_x11_ksym
+  end
+  0
+end
+
+def test_keys_down_bitset_and_edge_persistence() -> Void
+  inp = win_input_empty()
+  t.assert(!win_input_key_down(&inp, ev.win_key_none), "empty win_key_none is false")
+  t.assert(!win_input_key_down(&inp, ev.win_key_w), "empty win_key_w is false")
+  t.assert(!win_input_key_down(&inp, ev.win_key_escape), "empty win_key_escape is false")
+  t.assert(!win_input_key_down(&inp, 255), "empty key 255 is false")
+
+  # Package-root hlwin and window exports match events exports
+  t.assert_eq(hlwin.win_key_w, ev.win_key_w, "hlwin.win_key_w exported")
+  t.assert_eq(hlwin.win_key_escape, ev.win_key_escape, "hlwin.win_key_escape exported")
+  t.assert_eq(hlwin.win_key_f12, ev.win_key_f12, "hlwin.win_key_f12 exported")
+  t.assert_eq(win_mod.win_key_w, ev.win_key_w, "window.win_key_w exported")
+  t.assert_eq(ev.evdev_to_win_key(17), ev.win_key_w, "ev.evdev_to_win_key exported")
+  t.assert_eq(ev.x11_keysym_to_win_key(87), ev.win_key_w, "ev.x11_keysym_to_win_key exported")
+  t.assert_eq(ev.win32_vk_to_win_key(0x57), ev.win_key_w, "ev.win32_vk_to_win_key exported")
+  ev.win_input_set_key_down(&inp, ev.win_key_w, true)
+  t.assert(ev.win_input_key_down(&inp, ev.win_key_w), "ev.win_input_key_down exported")
+  ev.win_input_clear_keys_down(&inp)
+  t.assert(!ev.win_input_key_down(&inp, ev.win_key_w), "ev.win_input_clear_keys_down exported")
+
+  # win_key_none (0) is ignored and never sets bit 0
+  win_input_set_key_down(&inp, ev.win_key_none, true)
+  t.assert(!win_input_key_down(&inp, ev.win_key_none), "win_key_none stays false")
+  t.assert_eq(inp.keys_down[0], 0.to_u64, "win_key_none does not mutate word 0")
+
+  # Set keys spanning all 4 64-bit words (0..63, 64..127, 128..191, 192..255)
+  win_input_set_key_down(&inp, ev.win_key_space, true)
+  win_input_set_key_down(&inp, ev.win_key_0, true)
+  win_input_set_key_down(&inp, ev.win_key_w, true)
+  win_input_set_key_down(&inp, ev.win_key_a, true)
+  win_input_set_key_down(&inp, ev.win_key_escape, true)
+  win_input_set_key_down(&inp, ev.win_key_f12, true)
+  win_input_set_key_down(&inp, 192, true)
+  win_input_set_key_down(&inp, 255, true)
+
+  t.assert(win_input_key_down(&inp, ev.win_key_space), "space down")
+  t.assert(win_input_key_down(&inp, ev.win_key_0), "0 down")
+  t.assert(win_input_key_down(&inp, ev.win_key_w), "w down")
+  t.assert(win_input_key_down(&inp, ev.win_key_a), "a down")
+  t.assert(win_input_key_down(&inp, ev.win_key_escape), "escape down")
+  t.assert(win_input_key_down(&inp, ev.win_key_f12), "f12 down")
+  t.assert(win_input_key_down(&inp, 192), "boundary bit 192 down")
+  t.assert(win_input_key_down(&inp, 255), "boundary bit 255 down")
+  t.assert(!win_input_key_down(&inp, ev.win_key_s), "unpressed s stays false")
+  t.assert(!win_input_key_down(&inp, ev.win_key_d), "unpressed d stays false")
+  t.assert(!win_input_key_down(&inp, 191), "neighbor bit 191 stays false")
+  t.assert(!win_input_key_down(&inp, 254), "neighbor bit 254 stays false")
+
+  # win_input_clear_edges MUST NOT clear keys_down
+  inp.enter_pressed = true
+  inp.mouse_pressed = true
+  win_input_clear_edges(&inp)
+  t.assert(!inp.enter_pressed and !inp.mouse_pressed, "clear_edges clears one-shot edges")
+  t.assert(win_input_key_down(&inp, ev.win_key_space), "clear_edges preserves space")
+  t.assert(win_input_key_down(&inp, ev.win_key_w), "clear_edges preserves w")
+  t.assert(win_input_key_down(&inp, ev.win_key_escape), "clear_edges preserves escape")
+  t.assert(win_input_key_down(&inp, ev.win_key_f12), "clear_edges preserves f12")
+  t.assert(win_input_key_down(&inp, 255), "clear_edges preserves bit 255")
+
+  # Clearing one key does not disturb others
+  win_input_set_key_down(&inp, ev.win_key_w, false)
+  t.assert(!win_input_key_down(&inp, ev.win_key_w), "released w is false")
+  t.assert(win_input_key_down(&inp, ev.win_key_a), "other key a remains down")
+
+  # win_input_clear_keys_down zeroes all 256 bits
+  win_input_clear_keys_down(&inp)
+  t.assert_eq(inp.keys_down[0], 0.to_u64, "cleared word 0")
+  t.assert_eq(inp.keys_down[1], 0.to_u64, "cleared word 1")
+  t.assert_eq(inp.keys_down[2], 0.to_u64, "cleared word 2")
+  t.assert_eq(inp.keys_down[3], 0.to_u64, "cleared word 3")
+  t.assert(!win_input_key_down(&inp, ev.win_key_space), "space cleared")
+  t.assert(!win_input_key_down(&inp, ev.win_key_a), "a cleared")
+  t.assert(!win_input_key_down(&inp, ev.win_key_f12), "f12 cleared")
+  t.assert(!win_input_key_down(&inp, 255), "bit 255 cleared")
+
+  # window_key_down routing across backends
+  uw = window_empty()
+  t.assert(!window_key_down(&uw, ev.win_key_w), "headless window_key_down false")
+  uw.active_backend = DisplayBackend.wayland
+  win_input_set_key_down(&uw.wl.input, ev.win_key_w, true)
+  t.assert(window_key_down(&uw, ev.win_key_w), "wayland window_key_down true")
+  uw.active_backend = DisplayBackend.x11
+  win_input_set_key_down(&uw.x11.input, ev.win_key_d, true)
+  t.assert(window_key_down(&uw, ev.win_key_d), "x11 window_key_down true")
+  uw.active_backend = DisplayBackend.win32
+  win_input_set_key_down(&uw.win32.input, ev.win_key_space, true)
+  t.assert(window_key_down(&uw, ev.win_key_space), "win32 window_key_down true")
+end
+
+def test_keymap_translators_evdev_x11_win32() -> Void
+  # evdev_to_win_key: letters, digits, symbols, navigation, modifiers, function keys
+  t.assert_eq(evdev_to_win_key(30), ev.win_key_a, "evdev A")
+  t.assert_eq(evdev_to_win_key(17), ev.win_key_w, "evdev W")
+  t.assert_eq(evdev_to_win_key(31), ev.win_key_s, "evdev S")
+  t.assert_eq(evdev_to_win_key(32), ev.win_key_d, "evdev D")
+  t.assert_eq(evdev_to_win_key(44), ev.win_key_z, "evdev Z")
+  t.assert_eq(evdev_to_win_key(2), ev.win_key_1, "evdev 1")
+  t.assert_eq(evdev_to_win_key(11), ev.win_key_0, "evdev 0")
+  t.assert_eq(evdev_to_win_key(57), ev.win_key_space, "evdev space")
+  t.assert_eq(evdev_to_win_key(12), ev.win_key_minus, "evdev minus")
+  t.assert_eq(evdev_to_win_key(13), ev.win_key_equal, "evdev equal")
+  t.assert_eq(evdev_to_win_key(51), ev.win_key_comma, "evdev comma")
+  t.assert_eq(evdev_to_win_key(52), ev.win_key_period, "evdev period")
+  t.assert_eq(evdev_to_win_key(53), ev.win_key_slash, "evdev slash")
+  t.assert_eq(evdev_to_win_key(26), ev.win_key_bracket_left, "evdev [")
+  t.assert_eq(evdev_to_win_key(27), ev.win_key_bracket_right, "evdev ]")
+  t.assert_eq(evdev_to_win_key(41), ev.win_key_grave, "evdev grave")
+  t.assert_eq(evdev_to_win_key(1), ev.win_key_escape, "evdev escape")
+  t.assert_eq(evdev_to_win_key(28), ev.win_key_enter, "evdev enter")
+  t.assert_eq(evdev_to_win_key(96), ev.win_key_enter, "evdev kp enter")
+  t.assert_eq(evdev_to_win_key(15), ev.win_key_tab, "evdev tab")
+  t.assert_eq(evdev_to_win_key(14), ev.win_key_backspace, "evdev backspace")
+  t.assert_eq(evdev_to_win_key(111), ev.win_key_delete, "evdev delete")
+  t.assert_eq(evdev_to_win_key(105), ev.win_key_left, "evdev left")
+  t.assert_eq(evdev_to_win_key(106), ev.win_key_right, "evdev right")
+  t.assert_eq(evdev_to_win_key(103), ev.win_key_up, "evdev up")
+  t.assert_eq(evdev_to_win_key(108), ev.win_key_down, "evdev down")
+  t.assert_eq(evdev_to_win_key(102), ev.win_key_home, "evdev home")
+  t.assert_eq(evdev_to_win_key(107), ev.win_key_end, "evdev end")
+  t.assert_eq(evdev_to_win_key(104), ev.win_key_page_up, "evdev page_up")
+  t.assert_eq(evdev_to_win_key(109), ev.win_key_page_down, "evdev page_down")
+  t.assert_eq(evdev_to_win_key(42), ev.win_key_lshift, "evdev lshift")
+  t.assert_eq(evdev_to_win_key(54), ev.win_key_rshift, "evdev rshift")
+  t.assert_eq(evdev_to_win_key(29), ev.win_key_lctrl, "evdev lctrl")
+  t.assert_eq(evdev_to_win_key(97), ev.win_key_rctrl, "evdev rctrl")
+  t.assert_eq(evdev_to_win_key(56), ev.win_key_lalt, "evdev lalt")
+  t.assert_eq(evdev_to_win_key(100), ev.win_key_ralt, "evdev ralt")
+  t.assert_eq(evdev_to_win_key(59), ev.win_key_f1, "evdev f1")
+  t.assert_eq(evdev_to_win_key(68), ev.win_key_f10, "evdev f10")
+  t.assert_eq(evdev_to_win_key(87), ev.win_key_f11, "evdev f11")
+  t.assert_eq(evdev_to_win_key(88), ev.win_key_f12, "evdev f12")
+  t.assert_eq(evdev_to_win_key(999), ev.win_key_none, "evdev unmapped -> none")
+
+  # x11_keysym_to_win_key: case-insensitive letters, digits, symbols, shifted symbols, controls, F1..F12
+  t.assert_eq(x11_keysym_to_win_key(65), ev.win_key_a, "x11 'A' -> win_key_a")
+  t.assert_eq(x11_keysym_to_win_key(97), ev.win_key_a, "x11 'a' -> win_key_a")
+  t.assert_eq(x11_keysym_to_win_key(87), ev.win_key_w, "x11 'W' -> win_key_w")
+  t.assert_eq(x11_keysym_to_win_key(122), ev.win_key_z, "x11 'z' -> win_key_z")
+  t.assert_eq(x11_keysym_to_win_key(48), ev.win_key_0, "x11 '0'")
+  t.assert_eq(x11_keysym_to_win_key(57), ev.win_key_9, "x11 '9'")
+  t.assert_eq(x11_keysym_to_win_key(33), ev.win_key_1, "x11 '!' -> win_key_1")
+  t.assert_eq(x11_keysym_to_win_key(32), ev.win_key_space, "x11 space")
+  t.assert_eq(x11_keysym_to_win_key(45), ev.win_key_minus, "x11 minus")
+  t.assert_eq(x11_keysym_to_win_key(95), ev.win_key_minus, "x11 underscore -> minus")
+  t.assert_eq(x11_keysym_to_win_key(61), ev.win_key_equal, "x11 equal")
+  t.assert_eq(x11_keysym_to_win_key(91), ev.win_key_bracket_left, "x11 [")
+  t.assert_eq(x11_keysym_to_win_key(93), ev.win_key_bracket_right, "x11 ]")
+  t.assert_eq(x11_keysym_to_win_key(96), ev.win_key_grave, "x11 grave")
+  t.assert_eq(x11_keysym_to_win_key(0xFF1B), ev.win_key_escape, "x11 escape")
+  t.assert_eq(x11_keysym_to_win_key(0xFF0D), ev.win_key_enter, "x11 return")
+  t.assert_eq(x11_keysym_to_win_key(0xFF8D), ev.win_key_enter, "x11 kp enter")
+  t.assert_eq(x11_keysym_to_win_key(0xFF09), ev.win_key_tab, "x11 tab")
+  t.assert_eq(x11_keysym_to_win_key(0xFF08), ev.win_key_backspace, "x11 backspace")
+  t.assert_eq(x11_keysym_to_win_key(0xFFFF), ev.win_key_delete, "x11 delete")
+  t.assert_eq(x11_keysym_to_win_key(0xFF51), ev.win_key_left, "x11 left")
+  t.assert_eq(x11_keysym_to_win_key(0xFF53), ev.win_key_right, "x11 right")
+  t.assert_eq(x11_keysym_to_win_key(0xFF52), ev.win_key_up, "x11 up")
+  t.assert_eq(x11_keysym_to_win_key(0xFF54), ev.win_key_down, "x11 down")
+  t.assert_eq(x11_keysym_to_win_key(0xFF50), ev.win_key_home, "x11 home")
+  t.assert_eq(x11_keysym_to_win_key(0xFF57), ev.win_key_end, "x11 end")
+  t.assert_eq(x11_keysym_to_win_key(0xFF55), ev.win_key_page_up, "x11 page_up")
+  t.assert_eq(x11_keysym_to_win_key(0xFF56), ev.win_key_page_down, "x11 page_down")
+  t.assert_eq(x11_keysym_to_win_key(0xFFE1), ev.win_key_lshift, "x11 lshift")
+  t.assert_eq(x11_keysym_to_win_key(0xFFE2), ev.win_key_rshift, "x11 rshift")
+  t.assert_eq(x11_keysym_to_win_key(0xFFE3), ev.win_key_lctrl, "x11 lctrl")
+  t.assert_eq(x11_keysym_to_win_key(0xFFE4), ev.win_key_rctrl, "x11 rctrl")
+  t.assert_eq(x11_keysym_to_win_key(0xFFE9), ev.win_key_lalt, "x11 lalt")
+  t.assert_eq(x11_keysym_to_win_key(0xFFEA), ev.win_key_ralt, "x11 ralt")
+  t.assert_eq(x11_keysym_to_win_key(0xFFBE), ev.win_key_f1, "x11 f1")
+  t.assert_eq(x11_keysym_to_win_key(0xFFC8), ev.win_key_f11, "x11 f11")
+  t.assert_eq(x11_keysym_to_win_key(0xFFC9), ev.win_key_f12, "x11 f12")
+  t.assert_eq(x11_keysym_to_win_key(0x123456), ev.win_key_none, "x11 unmapped -> none")
+
+  # win32_vk_to_win_key: VK letters, digits, OEM symbols, controls, modifiers, F1..F12
+  t.assert_eq(win32_vk_to_win_key(0x41), ev.win_key_a, "vk A")
+  t.assert_eq(win32_vk_to_win_key(0x57), ev.win_key_w, "vk W")
+  t.assert_eq(win32_vk_to_win_key(0x5A), ev.win_key_z, "vk Z")
+  t.assert_eq(win32_vk_to_win_key(0x30), ev.win_key_0, "vk 0")
+  t.assert_eq(win32_vk_to_win_key(0x39), ev.win_key_9, "vk 9")
+  t.assert_eq(win32_vk_to_win_key(0x20), ev.win_key_space, "vk space")
+  t.assert_eq(win32_vk_to_win_key(0xBD), ev.win_key_minus, "vk minus")
+  t.assert_eq(win32_vk_to_win_key(0xBB), ev.win_key_equal, "vk equal")
+  t.assert_eq(win32_vk_to_win_key(0xBC), ev.win_key_comma, "vk comma")
+  t.assert_eq(win32_vk_to_win_key(0xBE), ev.win_key_period, "vk period")
+  t.assert_eq(win32_vk_to_win_key(0xBF), ev.win_key_slash, "vk slash")
+  t.assert_eq(win32_vk_to_win_key(0xDB), ev.win_key_bracket_left, "vk [")
+  t.assert_eq(win32_vk_to_win_key(0xDD), ev.win_key_bracket_right, "vk ]")
+  t.assert_eq(win32_vk_to_win_key(0xC0), ev.win_key_grave, "vk grave")
+  t.assert_eq(win32_vk_to_win_key(0x1B), ev.win_key_escape, "vk escape")
+  t.assert_eq(win32_vk_to_win_key(0x0D), ev.win_key_enter, "vk enter")
+  t.assert_eq(win32_vk_to_win_key(0x09), ev.win_key_tab, "vk tab")
+  t.assert_eq(win32_vk_to_win_key(0x08), ev.win_key_backspace, "vk backspace")
+  t.assert_eq(win32_vk_to_win_key(0x2E), ev.win_key_delete, "vk delete")
+  t.assert_eq(win32_vk_to_win_key(0x25), ev.win_key_left, "vk left")
+  t.assert_eq(win32_vk_to_win_key(0x27), ev.win_key_right, "vk right")
+  t.assert_eq(win32_vk_to_win_key(0x26), ev.win_key_up, "vk up")
+  t.assert_eq(win32_vk_to_win_key(0x28), ev.win_key_down, "vk down")
+  t.assert_eq(win32_vk_to_win_key(0x24), ev.win_key_home, "vk home")
+  t.assert_eq(win32_vk_to_win_key(0x23), ev.win_key_end, "vk end")
+  t.assert_eq(win32_vk_to_win_key(0x21), ev.win_key_page_up, "vk page_up")
+  t.assert_eq(win32_vk_to_win_key(0x22), ev.win_key_page_down, "vk page_down")
+  t.assert_eq(win32_vk_to_win_key(0x10), ev.win_key_lshift, "vk shift")
+  t.assert_eq(win32_vk_to_win_key(0xA1), ev.win_key_rshift, "vk rshift")
+  t.assert_eq(win32_vk_to_win_key(0x11), ev.win_key_lctrl, "vk ctrl")
+  t.assert_eq(win32_vk_to_win_key(0xA3), ev.win_key_rctrl, "vk rctrl")
+  t.assert_eq(win32_vk_to_win_key(0x12), ev.win_key_lalt, "vk alt")
+  t.assert_eq(win32_vk_to_win_key(0xA5), ev.win_key_ralt, "vk ralt")
+  t.assert_eq(win32_vk_to_win_key(0x70), ev.win_key_f1, "vk f1")
+  t.assert_eq(win32_vk_to_win_key(0x7A), ev.win_key_f11, "vk f11")
+  t.assert_eq(win32_vk_to_win_key(0x7B), ev.win_key_f12, "vk f12")
+  t.assert_eq(win32_vk_to_win_key(0xFFFF), ev.win_key_none, "vk unmapped -> none")
+end
+
+def test_backends_keys_down_and_focus_loss() -> Void
+  # 1. Wayland: wl_keyboard.key press/release and wl_keyboard.leave focus loss
+  wl = wl_window_empty()
+  wl.keyboard_id = 12
+  kpl = StaticArray[U8, 16].zero()
+
+  # Press W (17), Space (57), LShift (42), LCtrl (29)
+  wl_put_u32(&kpl[0], 0, 10)
+  wl_put_u32(&kpl[0], 8, 17)
+  wl_put_u32(&kpl[0], 12, 1)
+  wl_handle_event(&wl, 12, 3, &kpl[0], 16)
+  wl_put_u32(&kpl[0], 8, 57)
+  wl_handle_event(&wl, 12, 3, &kpl[0], 16)
+  wl_put_u32(&kpl[0], 8, 42)
+  wl_handle_event(&wl, 12, 3, &kpl[0], 16)
+  wl_put_u32(&kpl[0], 8, 29)
+  wl_handle_event(&wl, 12, 3, &kpl[0], 16)
+
+  t.assert(win_input_key_down(&wl.input, ev.win_key_w), "wl key W down")
+  t.assert(win_input_key_down(&wl.input, ev.win_key_space), "wl key Space down")
+  t.assert(win_input_key_down(&wl.input, ev.win_key_lshift) and wl.input.shift_down, "wl LShift down")
+  t.assert(win_input_key_down(&wl.input, ev.win_key_lctrl) and wl.input.ctrl_down, "wl LCtrl down")
+
+  # Edges clear, held keys persist
+  wl_begin_frame_input(&wl)
+  t.assert(win_input_key_down(&wl.input, ev.win_key_w), "wl W persists across frame")
+  t.assert(win_input_key_down(&wl.input, ev.win_key_space), "wl Space persists across frame")
+
+  # Release W (state == 0)
+  wl_put_u32(&kpl[0], 8, 17)
+  wl_put_u32(&kpl[0], 12, 0)
+  wl_handle_event(&wl, 12, 3, &kpl[0], 16)
+  t.assert(!win_input_key_down(&wl.input, ev.win_key_w), "wl W released")
+  t.assert(win_input_key_down(&wl.input, ev.win_key_space), "wl Space still held")
+
+  # wl_keyboard.leave (opcode 2) clears keys_down and all modifier booleans
+  wl.input.alt_down = true
+  wl.input.super_down = true
+  wl_put_u32(&kpl[0], 0, 11)
+  wl_handle_event(&wl, 12, 2, &kpl[0], 8)
+  t.assert(!win_input_key_down(&wl.input, ev.win_key_space), "wl leave clears space")
+  t.assert(!win_input_key_down(&wl.input, ev.win_key_lshift), "wl leave clears lshift")
+  t.assert(!wl.input.shift_down and !wl.input.ctrl_down and !wl.input.alt_down and !wl.input.super_down, "wl leave clears modifiers")
+
+  # 2. X11: KeyPress, KeyRelease, and FocusOut
+  xw = x11_window_empty()
+  xw.fn_lookup_string = bitcast[Ptr[U8]](&mock_x11_lookup)
+  xev = StaticArray[U8, 192].zero()
+
+  g_mock_x11_ksym = 87 # 'W'
+  x11_write_i32(&xev[0], 0, 2)
+  x11_dispatch_event(&xw, nil, &xev[0])
+  g_mock_x11_ksym = 0xFFE1 # XK_Shift_L
+  x11_dispatch_event(&xw, nil, &xev[0])
+  t.assert(win_input_key_down(&xw.input, ev.win_key_w), "x11 KeyPress W down")
+  t.assert(win_input_key_down(&xw.input, ev.win_key_lshift), "x11 KeyPress Shift_L down")
+
+  x11_begin_frame_input(&xw)
+  t.assert(win_input_key_down(&xw.input, ev.win_key_w), "x11 W persists across frame")
+
+  g_mock_x11_ksym = 119 # 'w'
+  x11_write_i32(&xev[0], 0, 3)
+  x11_dispatch_event(&xw, nil, &xev[0])
+  t.assert(!win_input_key_down(&xw.input, ev.win_key_w), "x11 KeyRelease clears W")
+  t.assert(win_input_key_down(&xw.input, ev.win_key_lshift), "x11 Shift_L still held")
+
+  xw.input.shift_down = true
+  xw.input.ctrl_down = true
+  x11_write_i32(&xev[0], 0, 10)
+  x11_dispatch_event(&xw, nil, &xev[0])
+  t.assert(!win_input_key_down(&xw.input, ev.win_key_lshift), "x11 FocusOut clears keys_down")
+  t.assert(!xw.input.shift_down and !xw.input.ctrl_down, "x11 FocusOut clears modifiers")
+
+  # 3. Win32: WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, and WM_KILLFOCUS
+  w32 = win32_window_empty()
+  _ = win32_dispatch_message(&w32, 0x0100, 0x57, 0) # WM_KEYDOWN 'W'
+  _ = win32_dispatch_message(&w32, 0x0100, 0x20, 0) # WM_KEYDOWN VK_SPACE
+  _ = win32_dispatch_message(&w32, 0x0100, 0x11, 0) # WM_KEYDOWN VK_CONTROL
+  sys_down_handled = win32_dispatch_message(&w32, 0x0104, 0x12, 0) # WM_SYSKEYDOWN VK_MENU
+  _ = win32_dispatch_message(&w32, 0x0104, 0x73, 0) # WM_SYSKEYDOWN VK_F4
+  t.assert(!sys_down_handled, "WM_SYSKEYDOWN returns false for DefWindowProc")
+  t.assert(win_input_key_down(&w32.input, ev.win_key_w), "win32 W down")
+  t.assert(win_input_key_down(&w32.input, ev.win_key_space), "win32 Space down")
+  t.assert(win_input_key_down(&w32.input, ev.win_key_lctrl) and w32.input.ctrl_down, "win32 Ctrl down")
+  t.assert(win_input_key_down(&w32.input, ev.win_key_lalt) and w32.input.alt_down, "win32 Alt down")
+  t.assert(win_input_key_down(&w32.input, ev.win_key_f4), "win32 F4 down")
+
+  win32_begin_frame_input(&w32)
+  t.assert(win_input_key_down(&w32.input, ev.win_key_w), "win32 W persists across frame")
+
+  _ = win32_dispatch_message(&w32, 0x0101, 0x57, 0) # WM_KEYUP 'W'
+  sys_up_handled = win32_dispatch_message(&w32, 0x0105, 0x73, 0) # WM_SYSKEYUP VK_F4
+  t.assert(!sys_up_handled, "WM_SYSKEYUP returns false for DefWindowProc")
+  t.assert(!win_input_key_down(&w32.input, ev.win_key_w), "win32 WM_KEYUP clears W")
+  t.assert(!win_input_key_down(&w32.input, ev.win_key_f4), "win32 WM_SYSKEYUP clears F4")
+  t.assert(win_input_key_down(&w32.input, ev.win_key_space), "win32 Space still held")
+
+  kill_handled = win32_dispatch_message(&w32, 0x0008, 0, 0) # WM_KILLFOCUS
+  t.assert(!kill_handled, "WM_KILLFOCUS returns false for DefWindowProc")
+  t.assert(!win_input_key_down(&w32.input, ev.win_key_space), "win32 WM_KILLFOCUS clears Space")
+  t.assert(!win_input_key_down(&w32.input, ev.win_key_lctrl), "win32 WM_KILLFOCUS clears Ctrl")
+  t.assert(!win_input_key_down(&w32.input, ev.win_key_lalt), "win32 WM_KILLFOCUS clears Alt")
+  t.assert(!w32.input.ctrl_down and !w32.input.alt_down, "win32 WM_KILLFOCUS clears modifiers")
+
+  # 4. Out-of-range keycodes, win_key_none bit 0 guard, X11 auto-repeat detection, auto backend
+  t.assert_eq_u64(evdev_to_win_key(0xFFFFFFFF).to_u64, ev.win_key_none.to_u64, "evdev 0xFFFFFFFF -> none")
+  t.assert_eq_u64(x11_keysym_to_win_key(0).to_u64, ev.win_key_none.to_u64, "x11 keysym 0 -> none")
+  t.assert_eq_u64(win32_vk_to_win_key(0xFFFF).to_u64, ev.win_key_none.to_u64, "win32 vk 0xFFFF -> none")
+
+  inp_none = win_input_empty()
+  win_input_set_key_down(&inp_none, ev.win_key_none, true)
+  t.assert_eq_u64(inp_none.keys_down[0], 0, "win_key_none does not set bit 0")
+  t.assert(!win_input_key_down(&inp_none, ev.win_key_none), "win_key_none always false")
+
+  rel_ev = StaticArray[U8, 192].zero()
+  nxt_ev = StaticArray[U8, 192].zero()
+  x11_write_i32(&rel_ev[0], 0, 3) # KeyRelease
+  x11_write_u64(&rel_ev[0], 56, 12345)
+  x11_write_i32(&rel_ev[0], 84, 25)
+  x11_write_i32(&nxt_ev[0], 0, 2) # KeyPress
+  x11_write_u64(&nxt_ev[0], 56, 12345)
+  x11_write_i32(&nxt_ev[0], 84, 25)
+  t.assert(x11_events_are_autorepeat(&rel_ev[0], &nxt_ev[0]), "matching time+keycode KeyRelease+KeyPress is autorepeat")
+  x11_write_u64(&nxt_ev[0], 56, 12346)
+  t.assert(!x11_events_are_autorepeat(&rel_ev[0], &nxt_ev[0]), "different timestamp is not autorepeat")
+
+  w_auto = window_empty()
+  t.assert(!window_key_down(&w_auto, ev.win_key_w), "window_key_down returns false on DisplayBackend.auto")
+end
+
+g_mock_x11_bmp_calls: I32 = 0
+g_mock_x11_pcur_calls: I32 = 0
+g_mock_x11_free_pix_calls: I32 = 0
+g_mock_x11_fcur_calls: I32 = 0
+g_mock_x11_last_glyph: U32 = 0
+g_mock_x11_last_defined_cur: U64 = 0
+g_mock_x11_last_grab_cur: U64 = 0
+g_mock_x11_freed_cur_count: I32 = 0
+g_mock_x11_freed_hidden: Bool = false
+g_mock_x11_next_fcur: U64 = 200
+
+@[nogc]
+def mock_x11_create_bmp(dpy: Ptr[U8], win: U64, data: Ptr[U8], w: U32, h: U32) -> U64
+  _ = dpy
+  _ = win
+  _ = data
+  _ = w
+  _ = h
+  g_mock_x11_bmp_calls = g_mock_x11_bmp_calls + 1
+  77
+end
+
+@[nogc]
+def mock_x11_create_pcur(dpy: Ptr[U8], src: U64, mask: U64, fg: Ptr[U8], bg: Ptr[U8], x: U32, y: U32) -> U64
+  _ = dpy
+  _ = src
+  _ = mask
+  _ = fg
+  _ = bg
+  _ = x
+  _ = y
+  g_mock_x11_pcur_calls = g_mock_x11_pcur_calls + 1
+  999
+end
+
+@[nogc]
+def mock_x11_free_pix(dpy: Ptr[U8], pix: U64) -> I32
+  _ = dpy
+  if pix == 77
+    g_mock_x11_free_pix_calls = g_mock_x11_free_pix_calls + 1
+  end
+  0
+end
+
+@[nogc]
+def mock_x11_create_fcur(dpy: Ptr[U8], glyph: U32) -> U64
+  _ = dpy
+  g_mock_x11_fcur_calls = g_mock_x11_fcur_calls + 1
+  g_mock_x11_last_glyph = glyph
+  cur = g_mock_x11_next_fcur
+  g_mock_x11_next_fcur = g_mock_x11_next_fcur + 1
+  cur
+end
+
+@[nogc]
+def mock_x11_define_cur(dpy: Ptr[U8], win: U64, cur: U64) -> I32
+  _ = dpy
+  _ = win
+  g_mock_x11_last_defined_cur = cur
+  0
+end
+
+@[nogc]
+def mock_x11_free_cur(dpy: Ptr[U8], cur: U64) -> I32
+  _ = dpy
+  g_mock_x11_freed_cur_count = g_mock_x11_freed_cur_count + 1
+  if cur == 999
+    g_mock_x11_freed_hidden = true
+  end
+  0
+end
+
+@[nogc]
+def mock_x11_grab_ptr(dpy: Ptr[U8], win: U64, owner: I32, mask: U32, pmode: I32, kmode: I32, confine: U64, cur: U64, time: U64) -> I32
+  _ = dpy
+  _ = win
+  _ = owner
+  _ = mask
+  _ = pmode
+  _ = kmode
+  _ = confine
+  _ = time
+  g_mock_x11_last_grab_cur = cur
+  0
+end
+
+@[nogc]
+def mock_x11_ungrab_ptr(dpy: Ptr[U8], time: U64) -> I32
+  _ = dpy
+  _ = time
+  0
+end
+
+@[nogc]
+def mock_x11_flush(dpy: Ptr[U8]) -> I32
+  _ = dpy
+  0
+end
+
+g_mock_w32_show_count: I32 = 0
+g_mock_w32_last_cursor_id: Usize = 0
+g_mock_w32_last_set_cursor_nil: Bool = false
+
+@[nogc]
+def mock_w32_show_cursor(show: I32) -> I32
+  if show != 0
+    g_mock_w32_show_count = g_mock_w32_show_count + 1
+  else
+    g_mock_w32_show_count = g_mock_w32_show_count - 1
+  end
+  g_mock_w32_show_count
+end
+
+@[nogc]
+def mock_w32_load_cursor(hinst: Ptr[U8]?, id: Usize) -> Ptr[U8]?
+  _ = hinst
+  g_mock_w32_last_cursor_id = id
+  &g_mock_alloc_buf[0]
+end
+
+@[nogc]
+def mock_w32_set_cursor(hcur: Ptr[U8]?) -> Ptr[U8]?
+  g_mock_w32_last_set_cursor_nil = (hcur == nil)
+  hcur
+end
+
+@[nogc]
+def mock_w32_get_client_rect(hwnd: Ptr[U8], rc: Ptr[Win32Rect]) -> I32
+  _ = hwnd
+  rc.left = 0
+  rc.top = 0
+  rc.right = 400
+  rc.bottom = 300
+  1
+end
+
+@[nogc]
+def mock_w32_client_to_screen(hwnd: Ptr[U8], pt: Ptr[Win32Point]) -> I32
+  _ = hwnd
+  _ = pt
+  1
+end
+
+@[nogc]
+def mock_w32_clip_cursor(rc: Ptr[Win32Rect]?) -> I32
+  _ = rc
+  1
+end
+
+def test_cursor_hidden_and_window_focus() -> Void
+  # 1. CursorShape.hidden mappings and WinInput.window_focused edge persistence
+  t.assert_eq(win_cursor_wayland_shape(CursorShape.hidden), 0.to_u32, "wl hidden cursor shape returns 0")
+  t.assert_eq(win_cursor_x11_glyph(CursorShape.hidden), 0.to_u32, "x11 hidden cursor glyph returns 0")
+
+  inp = win_input_empty()
+  t.assert(!inp.window_focused, "window_focused initially false")
+  inp.window_focused = true
+  inp.mouse_pressed = true
+  win_input_clear_edges(&inp)
+  t.assert(!inp.mouse_pressed, "clear_edges clears mouse_pressed")
+  t.assert(inp.window_focused, "clear_edges preserves window_focused")
+
+  # Unified window_is_focused routing across backends
+  uw = window_empty()
+  t.assert(!window_is_focused(&uw), "headless window_is_focused false")
+  t.assert(!win_mod.window_is_focused(&uw), "window.window_is_focused exported")
+  uw.active_backend = DisplayBackend.wayland
+  uw.wl.input.window_focused = true
+  t.assert(window_is_focused(&uw), "wayland window_is_focused true")
+  uw.active_backend = DisplayBackend.x11
+  uw.x11.input.window_focused = true
+  t.assert(window_is_focused(&uw), "x11 window_is_focused true")
+  uw.active_backend = DisplayBackend.win32
+  uw.win32.input.window_focused = true
+  t.assert(window_is_focused(&uw), "win32 window_is_focused true")
+
+  # 2. Wayland cursor hiding, pointer-lock auto-hide/restore, pointer.enter re-hide, and keyboard focus
+  sv = StaticArray[I32, 2].zero()
+  t.assert_eq(t_socketpair(1, 1, 0, &sv[0]), 0, "socketpair for wl cursor/focus")
+  wl = wl_window_empty()
+  wl.fd = sv[0]
+  wl.connected = true
+  wl.surface_id = 10
+  wl.pointer_id = 11
+  wl.keyboard_id = 12
+  wl.cursor_shape_dev_id = 13
+  wl.pointer_constraints_id = 14
+  wl.rel_pointer_mgr_id = 15
+  wl.pointer_enter_serial = 55
+
+  # Set CursorShape.hidden -> sends wl_pointer.set_cursor(55, 0, 0, 0) (24 bytes, opcode 0)
+  wl_set_cursor(&wl, CursorShape.hidden)
+  t.assert(wl.current_cursor == CursorShape.hidden, "wl current_cursor stored as hidden")
+  wire = StaticArray[U8, 128].zero()
+  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+  t.assert_eq(got, 24.to_isize, "wl hide cursor sends 24B set_cursor")
+  t.assert_eq(wl_get_u32(&wire[0], 0), 11.to_u32, "set_cursor target pointer_id")
+  t.assert_eq((wl_get_u32(&wire[0], 4) & 0xFFFF).to_i32, 0, "set_cursor opcode 0")
+  t.assert_eq(wl_get_u32(&wire[0], 8), 55.to_u32, "set_cursor serial")
+  t.assert_eq(wl_get_u32(&wire[0], 12), 0.to_u32, "set_cursor surface=0")
+
+  # Restore CursorShape.pointer -> sends wp_cursor_shape_device_v1.set_shape(55, 4) (16 bytes, opcode 1)
+  wl_set_cursor(&wl, CursorShape.pointer)
+  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+  t.assert_eq(got, 16.to_isize, "wl restore cursor sends 16B set_shape")
+  t.assert_eq(wl_get_u32(&wire[0], 0), 13.to_u32, "set_shape target cursor_shape_dev_id")
+  t.assert_eq((wl_get_u32(&wire[0], 4) & 0xFFFF).to_i32, 1, "set_shape opcode 1")
+  t.assert_eq(wl_get_u32(&wire[0], 12), 4.to_u32, "set_shape pointer=4")
+
+  # Engaging pointer lock immediately hides cursor after lock_pointer + get_relative_pointer (44 + 24 = 68B)
+  t.assert(wl_window_set_pointer_lock(&wl, true), "wl lock engages")
+  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+  t.assert_eq(got, 68.to_isize, "wl lock emits 44B lock+rel + 24B set_cursor hide")
+  t.assert_eq(wl_get_u32(&wire[0], 44), 11.to_u32, "post-lock hide targets pointer_id")
+  t.assert_eq((wl_get_u32(&wire[0], 48) & 0xFFFF).to_i32, 0, "post-lock hide opcode 0")
+  t.assert_eq(wl_get_u32(&wire[0], 56), 0.to_u32, "post-lock hide surface=0")
+
+  # While locked, changing cursor shape remembers shape but keeps sending hide
+  wl_set_cursor(&wl, CursorShape.text)
+  t.assert(wl.current_cursor == CursorShape.text, "wl remembers text cursor while locked")
+  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+  t.assert_eq(got, 24.to_isize, "wl_set_cursor while locked sends hide")
+  t.assert_eq(wl_get_u32(&wire[0], 0), 11.to_u32, "locked set_cursor targets pointer_id")
+
+  # wl_pointer.enter while locked re-hides with the new enter serial
+  epl = StaticArray[U8, 16].zero()
+  wl_put_u32(&epl[0], 0, 88)
+  wl_put_u32(&epl[0], 4, 10)
+  wl_put_u32(&epl[0], 8, 20 << 8)
+  wl_put_u32(&epl[0], 12, 30 << 8)
+  wl_handle_event(&wl, 11, 0, &epl[0], 16)
+  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+  t.assert_eq(got, 24.to_isize, "wl_pointer.enter while locked hides cursor")
+  t.assert_eq(wl_get_u32(&wire[0], 8), 88.to_u32, "wl_pointer.enter hide uses updated serial")
+
+  # Unlocking restores remembered CursorShape.text (16B destroy + 16B set_shape = 32B)
+  t.assert(wl_window_set_pointer_lock(&wl, false), "wl unlock")
+  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+  t.assert_eq(got, 32.to_isize, "wl unlock emits 16B destroy + 16B set_shape")
+  t.assert_eq(wl_get_u32(&wire[0], 16), 13.to_u32, "unlock restore targets cursor_shape_dev_id")
+  t.assert_eq(wl_get_u32(&wire[0], 28), 9.to_u32, "unlock restores text=9")
+
+  # wl_pointer.enter with CursorShape.hidden hides cursor without pointer lock
+  wl_set_cursor(&wl, CursorShape.hidden)
+  _ = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+  wl_put_u32(&epl[0], 0, 99)
+  wl_handle_event(&wl, 11, 0, &epl[0], 16)
+  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+  t.assert_eq(got, 24.to_isize, "wl_pointer.enter with hidden cursor hides")
+  t.assert_eq(wl_get_u32(&wire[0], 8), 99.to_u32, "wl_pointer.enter hidden uses serial 99")
+
+  # wl_keyboard.enter / leave focus tracking
+  kpl = StaticArray[U8, 16].zero()
+  wl_put_u32(&kpl[0], 0, 101)
+  wl_handle_event(&wl, 12, 1, &kpl[0], 12)
+  t.assert(wl.input.window_focused, "wl_keyboard.enter sets window_focused")
+  wl_begin_frame_input(&wl)
+  t.assert(wl.input.window_focused, "wl window_focused persists across frame")
+  wl_put_u32(&kpl[0], 0, 102)
+  wl_handle_event(&wl, 12, 2, &kpl[0], 8)
+  t.assert(!wl.input.window_focused, "wl_keyboard.leave clears window_focused")
+
+  _ = wl_close(sv[1])
+  wl_window_close(&wl)
+
+  # 3. X11 hidden cursor caching/cleanup, pointer-lock hide/restore, and FocusIn/FocusOut
+  g_mock_x11_bmp_calls = 0
+  g_mock_x11_pcur_calls = 0
+  g_mock_x11_free_pix_calls = 0
+  g_mock_x11_fcur_calls = 0
+  g_mock_x11_last_glyph = 0
+  g_mock_x11_last_defined_cur = 0
+  g_mock_x11_last_grab_cur = 0
+  g_mock_x11_freed_cur_count = 0
+  g_mock_x11_freed_hidden = false
+  g_mock_x11_next_fcur = 200
+
+  xw = x11_window_empty()
+  xw.connected = true
+  xw.display = &g_mock_alloc_buf[0]
+  xw.win_id = 0x1001
+  xw.fn_create_bitmap_from_data = bitcast[Ptr[U8]](&mock_x11_create_bmp)
+  xw.fn_create_pixmap_cursor = bitcast[Ptr[U8]](&mock_x11_create_pcur)
+  xw.fn_free_pixmap = bitcast[Ptr[U8]](&mock_x11_free_pix)
+  xw.fn_create_font_cursor = bitcast[Ptr[U8]](&mock_x11_create_fcur)
+  xw.fn_define_cursor = bitcast[Ptr[U8]](&mock_x11_define_cur)
+  xw.fn_free_cursor = bitcast[Ptr[U8]](&mock_x11_free_cur)
+  xw.fn_grab_pointer = bitcast[Ptr[U8]](&mock_x11_grab_ptr)
+  xw.fn_ungrab_pointer = bitcast[Ptr[U8]](&mock_x11_ungrab_ptr)
+  xw.fn_flush = bitcast[Ptr[U8]](&mock_x11_flush)
+
+  x11_set_cursor(&xw, CursorShape.hidden)
+  t.assert_eq(g_mock_x11_bmp_calls, 1, "x11 created 1x1 bitmap once")
+  t.assert_eq(g_mock_x11_pcur_calls, 1, "x11 created pixmap cursor once")
+  t.assert_eq(g_mock_x11_free_pix_calls, 1, "x11 freed temporary pixmap")
+  t.assert_eq(xw.hidden_xcursor, 999.to_u64, "x11 cached hidden_xcursor")
+  t.assert_eq(g_mock_x11_last_defined_cur, 999.to_u64, "x11 defined hidden_xcursor")
+
+  x11_set_cursor(&xw, CursorShape.pointer)
+  t.assert_eq(g_mock_x11_last_glyph, 60.to_u32, "x11 restored pointer glyph")
+  t.assert_eq(g_mock_x11_last_defined_cur, 200.to_u64, "x11 defined font cursor")
+  t.assert(!g_mock_x11_freed_hidden, "x11 kept cached hidden_xcursor alive")
+
+  t.assert(x11_window_set_pointer_lock(&xw, true), "x11 lock engages")
+  t.assert_eq(g_mock_x11_bmp_calls, 1, "x11 reused cached hidden_xcursor on lock")
+  t.assert_eq(g_mock_x11_last_grab_cur, 999.to_u64, "x11 grab uses hidden_xcursor")
+  t.assert_eq(g_mock_x11_last_defined_cur, 999.to_u64, "x11 lock defines hidden_xcursor")
+
+  t.assert(x11_window_set_pointer_lock(&xw, false), "x11 unlock")
+  t.assert_eq(g_mock_x11_last_glyph, 60.to_u32, "x11 unlock restores pointer cursor")
+  t.assert(g_mock_x11_last_defined_cur != 999.to_u64, "x11 unlock defines normal cursor")
+
+  # X11 FocusIn (9) / FocusOut (10)
+  xev = StaticArray[U8, 192].zero()
+  x11_write_i32(&xev[0], 0, 9)
+  x11_dispatch_event(&xw, nil, &xev[0])
+  t.assert(xw.input.window_focused, "x11 FocusIn sets window_focused")
+  x11_begin_frame_input(&xw)
+  t.assert(xw.input.window_focused, "x11 window_focused persists across frame")
+  x11_write_i32(&xev[0], 0, 10)
+  x11_dispatch_event(&xw, nil, &xev[0])
+  t.assert(!xw.input.window_focused, "x11 FocusOut clears window_focused")
+
+  x11_window_close(&xw)
+  t.assert(g_mock_x11_freed_hidden, "x11_window_close freed hidden_xcursor")
+  t.assert_eq(xw.hidden_xcursor, 0.to_u64, "x11_window_close zeroed hidden_xcursor")
+
+  # 4. Win32 balanced ShowCursor hiding, pointer-lock coordination, and WM_SETFOCUS/WM_KILLFOCUS
+  g_mock_w32_show_count = 0
+  g_mock_w32_last_cursor_id = 0
+  g_mock_w32_last_set_cursor_nil = false
+
+  w32 = win32_window_empty()
+  w32.connected = true
+  w32.hwnd = &g_mock_alloc_buf[0]
+  w32.width = 400
+  w32.height = 300
+  w32.fn_show_cursor = bitcast[Ptr[Void]](&mock_w32_show_cursor)
+  w32.fn_load_cursor = bitcast[Ptr[Void]](&mock_w32_load_cursor)
+  w32.fn_set_cursor = bitcast[Ptr[Void]](&mock_w32_set_cursor)
+  w32.fn_get_client_rect = bitcast[Ptr[Void]](&mock_w32_get_client_rect)
+  w32.fn_client_to_screen = bitcast[Ptr[Void]](&mock_w32_client_to_screen)
+  w32.fn_clip_cursor = bitcast[Ptr[Void]](&mock_w32_clip_cursor)
+
+  win32_set_cursor(&w32, CursorShape.hidden)
+  t.assert(w32.cursor_hidden, "win32 cursor_hidden set")
+  t.assert(g_mock_w32_last_set_cursor_nil, "win32 hidden called SetCursor(nil)")
+  t.assert_eq(g_mock_w32_show_count, -1, "win32 ShowCursor refcount is -1")
+
+  # Locking while already hidden must not decrement ShowCursor again
+  t.assert(win32_window_set_pointer_lock(&w32, true), "win32 lock while hidden")
+  t.assert_eq(g_mock_w32_show_count, -1, "win32 ShowCursor refcount stays -1 on lock")
+
+  # Unlocking while current_cursor == hidden must stay hidden
+  t.assert(win32_window_set_pointer_lock(&w32, false), "win32 unlock while hidden")
+  t.assert(w32.cursor_hidden, "win32 remains hidden after unlock when CursorShape.hidden")
+  t.assert_eq(g_mock_w32_show_count, -1, "win32 ShowCursor refcount stays -1")
+
+  # Restoring visible cursor increments ShowCursor exactly once and loads IDC_HAND (32649)
+  win32_set_cursor(&w32, CursorShape.pointer)
+  t.assert(!w32.cursor_hidden, "win32 cursor_hidden cleared")
+  t.assert_eq(g_mock_w32_show_count, 0, "win32 ShowCursor refcount balanced to 0")
+  t.assert_eq(g_mock_w32_last_cursor_id, 32649.to_usize, "win32 loaded pointer cursor")
+
+  # Lock while visible hides, unlock restores balanced refcount
+  t.assert(win32_window_set_pointer_lock(&w32, true), "win32 lock while visible")
+  t.assert_eq(g_mock_w32_show_count, -1, "win32 lock hides cursor")
+  t.assert(win32_window_set_pointer_lock(&w32, false), "win32 unlock restores cursor")
+  t.assert_eq(g_mock_w32_show_count, 0, "win32 unlock balances ShowCursor to 0")
+  t.assert_eq(g_mock_w32_last_cursor_id, 32649.to_usize, "win32 unlock re-applies pointer cursor")
+
+  # WM_SETFOCUS (0x0007) / WM_KILLFOCUS (0x0008)
+  sf_handled = win32_dispatch_message(&w32, 0x0007, 0, 0)
+  t.assert(!sf_handled, "WM_SETFOCUS returns false for DefWindowProc")
+  t.assert(w32.input.window_focused, "WM_SETFOCUS sets window_focused")
+  win32_begin_frame_input(&w32)
+  t.assert(w32.input.window_focused, "win32 window_focused persists across frame")
+  kf_handled = win32_dispatch_message(&w32, 0x0008, 0, 0)
+  t.assert(!kf_handled, "WM_KILLFOCUS returns false for DefWindowProc")
+  t.assert(!w32.input.window_focused, "WM_KILLFOCUS clears window_focused")
+
+  # Closing while hidden restores ShowCursor refcount to 0
+  win32_set_cursor(&w32, CursorShape.hidden)
+  t.assert_eq(g_mock_w32_show_count, -1, "win32 hidden before close")
+  win32_window_close(&w32)
+  t.assert_eq(g_mock_w32_show_count, 0, "win32_window_close restores ShowCursor to 0")
+end
+
+struct MockDecoFlags
+  saw_deco_bind: Bool
+  saw_set_title: Bool
+  saw_set_app_id: Bool
+  saw_get_deco: Bool
+  saw_set_mode_ssd: Bool
+  saw_destroy_deco: Bool
+end
+
+def test_macos_vk_keymap_and_cocoa_routing() -> Void
+  # 1. macos_vk_to_win_key via events and package-root hlwin re-export
+  t.assert_eq(ev.macos_vk_to_win_key(13), ev.win_key_w, "macos kVK_ANSI_W")
+  t.assert_eq(hlwin.macos_vk_to_win_key(13), ev.win_key_w, "hlwin.macos_vk_to_win_key W")
+  t.assert_eq(ev.macos_vk_to_win_key(0), ev.win_key_a, "macos kVK_ANSI_A")
+  t.assert_eq(ev.macos_vk_to_win_key(1), ev.win_key_s, "macos kVK_ANSI_S")
+  t.assert_eq(ev.macos_vk_to_win_key(2), ev.win_key_d, "macos kVK_ANSI_D")
+  t.assert_eq(ev.macos_vk_to_win_key(14), ev.win_key_e, "macos kVK_ANSI_E")
+  t.assert_eq(ev.macos_vk_to_win_key(12), ev.win_key_q, "macos kVK_ANSI_Q")
+  t.assert_eq(ev.macos_vk_to_win_key(6), ev.win_key_z, "macos kVK_ANSI_Z")
+  t.assert_eq(ev.macos_vk_to_win_key(46), ev.win_key_m, "macos kVK_ANSI_M")
+
+  # Digits (macOS non-contiguous layout: 1=18, 2=19, 3=20, 4=21, 5=23, 6=22, 7=26, 8=28, 9=25, 0=29)
+  t.assert_eq(ev.macos_vk_to_win_key(18), ev.win_key_1, "macos 1")
+  t.assert_eq(ev.macos_vk_to_win_key(19), ev.win_key_2, "macos 2")
+  t.assert_eq(ev.macos_vk_to_win_key(20), ev.win_key_3, "macos 3")
+  t.assert_eq(ev.macos_vk_to_win_key(21), ev.win_key_4, "macos 4")
+  t.assert_eq(ev.macos_vk_to_win_key(23), ev.win_key_5, "macos 5")
+  t.assert_eq(ev.macos_vk_to_win_key(22), ev.win_key_6, "macos 6")
+  t.assert_eq(ev.macos_vk_to_win_key(26), ev.win_key_7, "macos 7")
+  t.assert_eq(ev.macos_vk_to_win_key(28), ev.win_key_8, "macos 8")
+  t.assert_eq(ev.macos_vk_to_win_key(25), ev.win_key_9, "macos 9")
+  t.assert_eq(ev.macos_vk_to_win_key(29), ev.win_key_0, "macos 0")
+
+  # Symbols, editing, navigation, arrows
+  t.assert_eq(ev.macos_vk_to_win_key(27), ev.win_key_minus, "macos minus")
+  t.assert_eq(ev.macos_vk_to_win_key(24), ev.win_key_equal, "macos equal")
+  t.assert_eq(ev.macos_vk_to_win_key(49), ev.win_key_space, "macos space")
+  t.assert_eq(ev.macos_vk_to_win_key(36), ev.win_key_enter, "macos return")
+  t.assert_eq(ev.macos_vk_to_win_key(76), ev.win_key_enter, "macos keypad enter")
+  t.assert_eq(ev.macos_vk_to_win_key(48), ev.win_key_tab, "macos tab")
+  t.assert_eq(ev.macos_vk_to_win_key(51), ev.win_key_backspace, "macos delete/backspace")
+  t.assert_eq(ev.macos_vk_to_win_key(53), ev.win_key_escape, "macos escape")
+  t.assert_eq(ev.macos_vk_to_win_key(117), ev.win_key_delete, "macos forward delete")
+  t.assert_eq(ev.macos_vk_to_win_key(123), ev.win_key_left, "macos left arrow")
+  t.assert_eq(ev.macos_vk_to_win_key(124), ev.win_key_right, "macos right arrow")
+  t.assert_eq(ev.macos_vk_to_win_key(125), ev.win_key_down, "macos down arrow")
+  t.assert_eq(ev.macos_vk_to_win_key(126), ev.win_key_up, "macos up arrow")
+  t.assert_eq(ev.macos_vk_to_win_key(115), ev.win_key_home, "macos home")
+  t.assert_eq(ev.macos_vk_to_win_key(119), ev.win_key_end, "macos end")
+  t.assert_eq(ev.macos_vk_to_win_key(116), ev.win_key_page_up, "macos page up")
+  t.assert_eq(ev.macos_vk_to_win_key(121), ev.win_key_page_down, "macos page down")
+
+  # Modifiers & function keys F1..F12
+  t.assert_eq(ev.macos_vk_to_win_key(56), ev.win_key_lshift, "macos lshift")
+  t.assert_eq(ev.macos_vk_to_win_key(60), ev.win_key_rshift, "macos rshift")
+  t.assert_eq(ev.macos_vk_to_win_key(59), ev.win_key_lctrl, "macos lctrl")
+  t.assert_eq(ev.macos_vk_to_win_key(62), ev.win_key_rctrl, "macos rctrl")
+  t.assert_eq(ev.macos_vk_to_win_key(58), ev.win_key_lalt, "macos lalt")
+  t.assert_eq(ev.macos_vk_to_win_key(61), ev.win_key_ralt, "macos ralt")
+  t.assert_eq(ev.macos_vk_to_win_key(55), ev.win_key_lsuper, "macos lsuper")
+  t.assert_eq(ev.macos_vk_to_win_key(54), ev.win_key_rsuper, "macos rsuper")
+  t.assert_eq(ev.macos_vk_to_win_key(122), ev.win_key_f1, "macos f1")
+  t.assert_eq(ev.macos_vk_to_win_key(120), ev.win_key_f2, "macos f2")
+  t.assert_eq(ev.macos_vk_to_win_key(99), ev.win_key_f3, "macos f3")
+  t.assert_eq(ev.macos_vk_to_win_key(118), ev.win_key_f4, "macos f4")
+  t.assert_eq(ev.macos_vk_to_win_key(96), ev.win_key_f5, "macos f5")
+  t.assert_eq(ev.macos_vk_to_win_key(97), ev.win_key_f6, "macos f6")
+  t.assert_eq(ev.macos_vk_to_win_key(98), ev.win_key_f7, "macos f7")
+  t.assert_eq(ev.macos_vk_to_win_key(100), ev.win_key_f8, "macos f8")
+  t.assert_eq(ev.macos_vk_to_win_key(101), ev.win_key_f9, "macos f9")
+  t.assert_eq(ev.macos_vk_to_win_key(109), ev.win_key_f10, "macos f10")
+  t.assert_eq(ev.macos_vk_to_win_key(103), ev.win_key_f11, "macos f11")
+  t.assert_eq(ev.macos_vk_to_win_key(111), ev.win_key_f12, "macos f12")
+  t.assert_eq(ev.macos_vk_to_win_key(0xFFFF), ev.win_key_none, "macos unmapped -> none")
+  t.assert_eq(hlwin.macos_vk_to_win_key(53), ev.win_key_escape, "hlwin.macos_vk_to_win_key escape")
+
+  t.assert(win_macos_vk_to_edit_key(36) == EditKey.enter, "macos edit return")
+  t.assert(win_macos_vk_to_edit_key(51) == EditKey.backspace, "macos edit backspace")
+  t.assert(win_macos_vk_to_edit_key(117) == EditKey.delete_key, "macos edit forward delete")
+  t.assert(win_macos_vk_to_edit_key(53) == EditKey.escape, "macos edit escape")
+  t.assert(win_macos_vk_to_edit_key(103) == EditKey.f11, "macos edit f11")
+  t.assert(win_macos_vk_to_edit_key(13) == EditKey.none, "macos edit W -> none")
+
+  # 2. Backend parsing & selection
+  t.assert(parse_backend_name("cocoa") == DisplayBackend.cocoa, "parse cocoa")
+  t.assert(parse_backend_name("macos") == DisplayBackend.cocoa, "parse macos")
+  t.assert(parse_backend_name("darwin") == DisplayBackend.cocoa, "parse darwin")
+  t.assert(choose_display_backend(DisplayBackend.cocoa, true, true) == DisplayBackend.cocoa, "explicit cocoa overrides wayland/x11")
+  t.assert(!cocoa_is_available(), "cocoa unavailable on non-macOS test host")
+
+  # 3. Unified Window routing for DisplayBackend.cocoa
+  uw = window_empty()
+  t.assert(!window_open(&uw, "cocoa-probe", 640, 480, DisplayBackend.cocoa), "cocoa open returns false on non-macOS")
+  uw.active_backend = DisplayBackend.cocoa
+  uw.cocoa.width = 1280
+  uw.cocoa.height = 720
+  uw.cocoa.scale_x120 = 240
+  uw.cocoa.closed = false
+  uw.cocoa.needs_redraw = true
+  uw.cocoa.ns_window = &g_mock_alloc_buf[0]
+  uw.cocoa.ns_layer = &g_mock_alloc_buf[8]
+  uw.cocoa.input.window_focused = true
+  win_input_set_key_down(&uw.cocoa.input, ev.win_key_w, true)
+
+  t.assert_eq(window_backend_label(&uw), "Cocoa (macOS)", "cocoa backend label")
+  t.assert_eq(window_width(&uw), 1280, "cocoa routed width")
+  t.assert_eq(window_height(&uw), 720, "cocoa routed height")
+  t.assert_eq(window_scale_percent(&uw), 200, "cocoa routed 200% retina scale")
+  t.assert(!window_is_closed(&uw), "cocoa routed not closed")
+  t.assert(window_needs_redraw(&uw), "cocoa routed needs_redraw")
+  t.assert(window_is_focused(&uw), "cocoa routed window_is_focused")
+  t.assert(window_key_down(&uw, ev.win_key_w), "cocoa routed window_key_down")
+  t.assert(!window_is_pointer_locked(&uw), "cocoa routed pointer unlocked")
+
+  sh = window_surface_handle(&uw)
+  t.assert(sh.backend == DisplayBackend.cocoa, "cocoa surface handle backend")
+  t.assert(sh.display_ptr != nil, "cocoa surface handle display_ptr set")
+  t.assert(sh.surface_ptr != nil, "cocoa surface handle surface_ptr set")
+  t.assert_eq(sh.width, 1280, "cocoa surface handle width")
+  t.assert_eq(sh.height, 720, "cocoa surface handle height")
+
+  window_set_cursor(&uw, CursorShape.pointer)
+  t.assert(uw.cocoa.current_cursor == CursorShape.pointer, "cocoa routed cursor shape")
+  window_begin_frame_input(&uw)
+  t.assert(window_key_down(&uw, ev.win_key_w), "cocoa held key persists across frame")
+  window_close(&uw)
+  t.assert(uw.cocoa.closed, "cocoa closed on window_close")
+end
+
+def test_wayland_xdg_decoration_app_id_and_mutter_cursor_guard() -> Void
+  # 1. Mock Wayland server advertising zxdg_decoration_manager_v1 (KDE KWin / Hyprland)
+  pid = t_getpid()
+  sock_name = "hlwin_test_wl_deco_#{pid}"
+  sock_path = "/tmp/#{sock_name}"
+  _ = t_unlink(sock_path.cstr)
+
+  srv = wl_socket(wl_af_unix(), wl_sock_stream() | wl_sock_cloexec(), 0)
+  t.assert(srv >= 0, "deco mock server socket")
+  sa = SockAddrUn.zero()
+  plen = sock_path.len
+  max_plen = wl_sun_path_max() - 1
+  pi: Usize = 0
+  while pi < plen and pi < max_plen
+    sa.sun_path[pi] = sock_path[pi]
+    pi += 1
+  end
+  sa.sun_path[pi] = 0
+  addr_len = (2 + pi + 1).to_u32
+  wl_set_sun_addr(&sa, addr_len)
+  t.assert_eq(t_bind(srv, &sa, addr_len), 0, "deco mock bind")
+  t.assert_eq(t_listen(srv, 4), 0, "deco mock listen")
+  defer cleanup_mock_srv(srv, sock_path)
+
+  old_xdg = env.get("XDG_RUNTIME_DIR")
+  old_wl = env.get("WAYLAND_DISPLAY")
+  _ = env.set("XDG_RUNTIME_DIR", "/tmp")
+  _ = env.set("WAYLAND_DISPLAY", sock_name)
+  defer restore_env_var("XDG_RUNTIME_DIR", old_xdg)
+  defer restore_env_var("WAYLAND_DISPLAY", old_wl)
+
+  flags = MockDecoFlags.zero()
+  flags_ptr = &flags
+
+  srv_th = thread.spawn(fn() -> Void do
+      cfd = t_accept(srv, nil, nil)
+      if cfd >= 0
+        rbuf = StaticArray[U8, 4096].zero()
+        _ = wl_recv(cfd, &rbuf[0], 4096, 0)
+        gmsg = WlMsgBuf.zero()
+        push_wl_global(&gmsg, 2, 1, "wl_compositor", 4)
+        push_wl_global(&gmsg, 2, 2, "wl_shm", 1)
+        push_wl_global(&gmsg, 2, 3, "xdg_wm_base", 2)
+        push_wl_global(&gmsg, 2, 4, "zxdg_decoration_manager_v1", 1)
+        _ = wl_send_msg(cfd, &gmsg, -1)
+
+        # Read binds + surface/xdg_toplevel/title/app_id/decoration requests
+        deco_mgr_id: U32 = 0
+        xdg_surf_id: U32 = 0
+        xdg_top_id: U32 = 0
+        deco_id: U32 = 0
+        sent_cfg = false
+        polls: I32 = 0
+        while polls < 40
+          pfd = Pollfd.new(cfd, 1, 0)
+          pr = wl_poll(&pfd, 1, 25)
+          if pr <= 0
+            polls += 1
+            next
+          end
+          nr = wl_recv(cfd, &rbuf[0], 4096, wl_msg_dontwait())
+          if nr <= 0
+            break
+          end
+          nlen = nr.to_usize
+          off: Usize = 0
+          while off + 8 <= nlen
+            oid = wl_get_u32(&rbuf[0], off)
+            sop = wl_get_u32(&rbuf[0], off + 4)
+            msz = (sop >> 16).to_usize
+            op = (sop & 0xFFFF).to_u16
+            if msz < 8 or off + msz > nlen
+              break
+            end
+            # wl_registry.bind (obj=2, op=0): name, iface_str, ver, new_id
+            if oid == 2 and op == 0 and msz >= 20
+              gname = wl_get_u32(&rbuf[0], off + 8)
+              slen = wl_get_u32(&rbuf[0], off + 12).to_usize
+              id_off = off + 16 + wl_align4(slen) + 4
+              if gname == 4 and id_off + 4 <= off + msz
+                deco_mgr_id = wl_get_u32(&rbuf[0], id_off)
+                flags_ptr.saw_deco_bind = true
+              end
+            end
+            # xdg_wm_base.get_xdg_surface (op=2): new_id, surface
+            if oid == 6 and op == 2 and msz >= 16
+              xdg_surf_id = wl_get_u32(&rbuf[0], off + 8)
+            end
+            # xdg_surface.get_toplevel (op=1): new_id
+            if xdg_surf_id != 0 and oid == xdg_surf_id and op == 1 and msz >= 12
+              xdg_top_id = wl_get_u32(&rbuf[0], off + 8)
+            end
+            # xdg_toplevel.set_title (op=2) and set_app_id (op=3)
+            if xdg_top_id != 0 and oid == xdg_top_id and (op == 2 or op == 3) and msz >= 16
+              slen = wl_get_u32(&rbuf[0], off + 8).to_usize
+              if slen > 0 and off + 12 + slen <= off + msz
+                if wl_bytes_eq_cstr(&rbuf[off + 12], slen - 1, "MyAppTitle")
+                  if op == 2
+                    flags_ptr.saw_set_title = true
+                  elsif op == 3
+                    flags_ptr.saw_set_app_id = true
+                  end
+                end
+              end
+            end
+            # zxdg_decoration_manager_v1.get_toplevel_decoration (op=1): id, toplevel
+            if deco_mgr_id != 0 and oid == deco_mgr_id and op == 1 and msz >= 16
+              new_deco = wl_get_u32(&rbuf[0], off + 8)
+              top_arg = wl_get_u32(&rbuf[0], off + 12)
+              if top_arg == xdg_top_id and new_deco != 0
+                deco_id = new_deco
+                flags_ptr.saw_get_deco = true
+              end
+            end
+            # zxdg_toplevel_decoration_v1.set_mode (op=2): mode=2 (SERVER_SIDE)
+            if deco_id != 0 and oid == deco_id and op == 2 and msz >= 12
+              if wl_get_u32(&rbuf[0], off + 8) == 2
+                flags_ptr.saw_set_mode_ssd = true
+              end
+            end
+            # zxdg_toplevel_decoration_v1.destroy (op=0)
+            if deco_id != 0 and oid == deco_id and op == 0
+              flags_ptr.saw_destroy_deco = true
+            end
+            off = off + msz
+          end
+          if !sent_cfg and xdg_surf_id != 0 and flags_ptr.saw_set_mode_ssd
+            cmsg = WlMsgBuf.zero()
+            sc = wl_msg_begin(&cmsg, xdg_surf_id, 0)
+            wl_msg_u32(&cmsg, 1)
+            wl_msg_end(&cmsg, sc, 0)
+            _ = wl_send_msg(cfd, &cmsg, -1)
+            sent_cfg = true
+          end
+          if flags_ptr.saw_destroy_deco
+            break
+          end
+          polls += 1
+        end
+        _ = wl_close(cfd)
+      end
+    end)
+
+  w = wl_window_empty()
+  opened = wl_window_open(&w, "MyAppTitle", 64, 64)
+  t.assert(opened, "wl_window_open succeeds with zxdg_decoration_manager_v1")
+  t.assert(w.xdg_decoration_mgr_id != 0, "bound zxdg_decoration_manager_v1")
+  t.assert(w.toplevel_decoration_id != 0, "created toplevel_decoration_id")
+  wl_window_close(&w)
+  t.assert_eq(w.toplevel_decoration_id, 0.to_u32, "wl_window_close clears toplevel_decoration_id")
+  t.assert(srv_th.join(), "deco mock server joined")
+
+  t.assert(flags.saw_deco_bind, "client bound zxdg_decoration_manager_v1")
+  t.assert(flags.saw_set_title, "client sent xdg_toplevel.set_title(MyAppTitle)")
+  t.assert(flags.saw_set_app_id, "client sent xdg_toplevel.set_app_id(MyAppTitle)")
+  t.assert(flags.saw_get_deco, "client sent get_toplevel_decoration")
+  t.assert(flags.saw_set_mode_ssd, "client sent set_mode(2 = SERVER_SIDE)")
+  t.assert(flags.saw_destroy_deco, "wl_window_close destroyed toplevel_decoration_id")
+
+  # 2. GNOME Mutter cursor guard: absent wp_cursor_shape_device_v1 & deferred pointer_enter_serial == 0
+  sv = StaticArray[I32, 2].zero()
+  t.assert_eq(t_socketpair(1, 1, 0, &sv[0]), 0, "socketpair for mutter cursor guard")
+  mw = wl_window_empty()
+  mw.fd = sv[0]
+  mw.connected = true
+  mw.surface_id = 10
+  mw.pointer_id = 11
+  mw.cursor_shape_dev_id = 0 # absent on GNOME Mutter
+  mw.pointer_constraints_id = 14
+  mw.rel_pointer_mgr_id = 15
+  mw.pointer_enter_serial = 0 # no wl_pointer.enter yet
+
+  # Hide cursor before wl_pointer.enter: must defer (0 bytes sent)
+  wl_set_cursor(&mw, CursorShape.hidden)
+  t.assert(mw.cursor_pending, "hide before wl_pointer.enter sets cursor_pending")
+  wire = StaticArray[U8, 128].zero()
+  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+  t.assert(got <= 0, "no set_cursor sent while pointer_enter_serial == 0")
+
+  # wl_pointer.enter arrives with serial 77 -> immediately hides cursor
+  epl = StaticArray[U8, 16].zero()
+  wl_put_u32(&epl[0], 0, 77)
+  wl_put_u32(&epl[0], 4, 10)
+  wl_put_u32(&epl[0], 8, 16 << 8)
+  wl_put_u32(&epl[0], 12, 24 << 8)
+  wl_handle_event(&mw, 11, 0, &epl[0], 16)
+  t.assert(!mw.cursor_pending, "wl_pointer.enter clears cursor_pending")
+  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+  t.assert_eq(got, 24.to_isize, "deferred hide applies immediately on wl_pointer.enter")
+  t.assert_eq(wl_get_u32(&wire[0], 0), 11.to_u32, "deferred hide targets pointer_id")
+  t.assert_eq(wl_get_u32(&wire[0], 8), 77.to_u32, "deferred hide uses serial 77")
+
+  # Restoring cursor when wp_cursor_shape_device_v1 is absent must send 0 bytes (no invalid obj 0)
+  wl_set_cursor(&mw, CursorShape.default)
+  t.assert(mw.current_cursor == CursorShape.default, "current_cursor restored to default")
+  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+  t.assert(got <= 0, "absent cursor_shape_dev sends 0 bytes on restore")
+
+  # wl_pointer.leave resets pointer_enter_serial to 0; pointer lock then defers hide until re-enter
+  wl_handle_event(&mw, 11, 1, &epl[0], 8)
+  t.assert_eq(mw.pointer_enter_serial, 0.to_u32, "wl_pointer.leave clears pointer_enter_serial")
+  t.assert(wl_window_set_pointer_lock(&mw, true), "lock engages while pointer outside")
+  t.assert(mw.cursor_pending, "lock while outside defers cursor hide")
+  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+  t.assert_eq(got, 44.to_isize, "lock while outside emits lock+rel only (44B, no set_cursor)")
+
+  wl_put_u32(&epl[0], 0, 88)
+  wl_handle_event(&mw, 11, 0, &epl[0], 16)
+  got = t_recv(sv[1], &wire[0], 128, wl_msg_dontwait())
+  t.assert_eq(got, 24.to_isize, "re-enter while locked sends 24B deferred hide")
+  t.assert_eq(wl_get_u32(&wire[0], 8), 88.to_u32, "re-enter hide uses serial 88")
+
+  _ = wl_close(sv[1])
+  wl_window_close(&mw)
 end

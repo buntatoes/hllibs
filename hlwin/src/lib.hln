@@ -4,7 +4,103 @@
 # hlwin package root.
 
 import "events"
+import "events" as ev
 import "wayland"
 import "x11"
 import "win32"
+import "cocoa"
 import "window"
+
+const win_key_none: U8 = ev.win_key_none
+
+const win_key_space: U8 = ev.win_key_space
+const win_key_apostrophe: U8 = ev.win_key_apostrophe
+const win_key_comma: U8 = ev.win_key_comma
+const win_key_minus: U8 = ev.win_key_minus
+const win_key_period: U8 = ev.win_key_period
+const win_key_slash: U8 = ev.win_key_slash
+
+const win_key_0: U8 = ev.win_key_0
+const win_key_1: U8 = ev.win_key_1
+const win_key_2: U8 = ev.win_key_2
+const win_key_3: U8 = ev.win_key_3
+const win_key_4: U8 = ev.win_key_4
+const win_key_5: U8 = ev.win_key_5
+const win_key_6: U8 = ev.win_key_6
+const win_key_7: U8 = ev.win_key_7
+const win_key_8: U8 = ev.win_key_8
+const win_key_9: U8 = ev.win_key_9
+
+const win_key_semicolon: U8 = ev.win_key_semicolon
+const win_key_equal: U8 = ev.win_key_equal
+const win_key_bracket_left: U8 = ev.win_key_bracket_left
+const win_key_backslash: U8 = ev.win_key_backslash
+const win_key_bracket_right: U8 = ev.win_key_bracket_right
+const win_key_grave: U8 = ev.win_key_grave
+
+const win_key_a: U8 = ev.win_key_a
+const win_key_b: U8 = ev.win_key_b
+const win_key_c: U8 = ev.win_key_c
+const win_key_d: U8 = ev.win_key_d
+const win_key_e: U8 = ev.win_key_e
+const win_key_f: U8 = ev.win_key_f
+const win_key_g: U8 = ev.win_key_g
+const win_key_h: U8 = ev.win_key_h
+const win_key_i: U8 = ev.win_key_i
+const win_key_j: U8 = ev.win_key_j
+const win_key_k: U8 = ev.win_key_k
+const win_key_l: U8 = ev.win_key_l
+const win_key_m: U8 = ev.win_key_m
+const win_key_n: U8 = ev.win_key_n
+const win_key_o: U8 = ev.win_key_o
+const win_key_p: U8 = ev.win_key_p
+const win_key_q: U8 = ev.win_key_q
+const win_key_r: U8 = ev.win_key_r
+const win_key_s: U8 = ev.win_key_s
+const win_key_t: U8 = ev.win_key_t
+const win_key_u: U8 = ev.win_key_u
+const win_key_v: U8 = ev.win_key_v
+const win_key_w: U8 = ev.win_key_w
+const win_key_x: U8 = ev.win_key_x
+const win_key_y: U8 = ev.win_key_y
+const win_key_z: U8 = ev.win_key_z
+
+const win_key_escape: U8 = ev.win_key_escape
+const win_key_enter: U8 = ev.win_key_enter
+const win_key_tab: U8 = ev.win_key_tab
+const win_key_backspace: U8 = ev.win_key_backspace
+const win_key_delete: U8 = ev.win_key_delete
+const win_key_left: U8 = ev.win_key_left
+const win_key_right: U8 = ev.win_key_right
+const win_key_up: U8 = ev.win_key_up
+const win_key_down: U8 = ev.win_key_down
+const win_key_home: U8 = ev.win_key_home
+const win_key_end: U8 = ev.win_key_end
+const win_key_page_up: U8 = ev.win_key_page_up
+const win_key_page_down: U8 = ev.win_key_page_down
+const win_key_lshift: U8 = ev.win_key_lshift
+const win_key_rshift: U8 = ev.win_key_rshift
+const win_key_lctrl: U8 = ev.win_key_lctrl
+const win_key_rctrl: U8 = ev.win_key_rctrl
+const win_key_lalt: U8 = ev.win_key_lalt
+const win_key_ralt: U8 = ev.win_key_ralt
+const win_key_lsuper: U8 = ev.win_key_lsuper
+const win_key_rsuper: U8 = ev.win_key_rsuper
+
+const win_key_f1: U8 = ev.win_key_f1
+const win_key_f2: U8 = ev.win_key_f2
+const win_key_f3: U8 = ev.win_key_f3
+const win_key_f4: U8 = ev.win_key_f4
+const win_key_f5: U8 = ev.win_key_f5
+const win_key_f6: U8 = ev.win_key_f6
+const win_key_f7: U8 = ev.win_key_f7
+const win_key_f8: U8 = ev.win_key_f8
+const win_key_f9: U8 = ev.win_key_f9
+const win_key_f10: U8 = ev.win_key_f10
+const win_key_f11: U8 = ev.win_key_f11
+const win_key_f12: U8 = ev.win_key_f12
+
+@[nogc]
+def macos_vk_to_win_key(keycode: U16) -> U8
+  ev.macos_vk_to_win_key(keycode)
+end
