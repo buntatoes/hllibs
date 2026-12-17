@@ -1,0 +1,708 @@
+import "std/test" as t
+import "io_nogc" as io_ng
+import "parse_nogc" as pn
+import "std/fs" as fs
+import "std/env" as env
+import "std/process" as process
+import "std/str" as str
+
+@[nogc]
+def is_lower_vowel(b: U8) -> Bool
+  b == 'a' or b == 'e' or b == 'i' or b == 'o' or b == 'u'
+end
+
+def test_byte_slice_primitives_and_scanner() -> Void
+  a = pn.str_slice("Content-Length")
+  b = pn.str_slice("content-length")
+  c = pn.str_slice("Content-Type")
+
+  t.assert(pn.slice_eq(a, pn.str_slice("Content-Length")), "slice_eq exact match")
+  t.assert(!pn.slice_eq(a, b), "slice_eq case mismatch")
+  t.assert(pn.slice_eq_ignore_ascii_case(a, b), "slice_eq_ignore_ascii_case match")
+  t.assert(!pn.slice_eq_ignore_ascii_case(a, c), "slice_eq_ignore_ascii_case mismatch")
+
+  t.assert(pn.slice_starts_with(a, pn.str_slice("Content-")), "slice_starts_with match")
+  t.assert(!pn.slice_starts_with(a, pn.str_slice("content-")), "slice_starts_with case check")
+  t.assert(pn.slice_ends_with(a, pn.str_slice("Length")), "slice_ends_with match")
+  t.assert(!pn.slice_ends_with(a, pn.str_slice("Lengths_extra_long")), "slice_ends_with longer suffix")
+
+  dash_idx = pn.slice_find_byte(a, '-')
+  t.assert(dash_idx != nil and dash_idx == 7, "slice_find_byte finds '-' at 7")
+  t.assert(pn.slice_find_byte(a, ':') == nil, "slice_find_byte missing returns nil")
+
+  sub_idx = pn.slice_find_subslice(pn.str_slice("GET /v1/ping HTTP/1.1\r\n\r\nbody"), pn.str_slice("\r\n\r\n"))
+  t.assert(sub_idx != nil and sub_idx == 21, "slice_find_subslice finds CRLFCRLF")
+  t.assert(pn.slice_find_subslice(a, pn.str_slice("zzz")) == nil, "slice_find_subslice missing")
+
+  trimmed = pn.trim_ascii_ws(pn.str_slice(" \t\r\n  hello world \r\n\t "))
+  t.assert(pn.slice_eq(trimmed, pn.str_slice("hello world")), "trim_ascii_ws strips surrounding ws")
+  t.assert_eq_i64(pn.trim_ascii_ws(pn.str_slice(" \t\r\n ")).len.to_i64, 0, "trim_ascii_ws all-ws yields empty")
+
+  sc = pn.from_slice(pn.str_slice("  \t  aei_var123 = 909;next"))
+  t.assert(!sc.eof(), "scanner initially not eof")
+  sc.skip_ascii_ws()
+  p0 = sc.peek()
+  t.assert(p0 != nil and p0 == 'a', "peek after skip_ascii_ws")
+  vowels = sc.take_while(&is_lower_vowel)
+  t.assert(pn.slice_eq(vowels, pn.str_slice("aei")), "take_while with @[nogc] Fn predicate")
+  ident = sc.read_ident()
+  t.assert(pn.slice_eq(ident, pn.str_slice("_var123")), "read_ident reads identifier")
+  sc.skip_ascii_ws()
+  t.assert(sc.eat_byte('='), "eat_byte '='")
+  sc.skip_ascii_ws()
+  num_tok = sc.read_until_byte(';')
+  t.assert(pn.slice_eq(num_tok, pn.str_slice("909")), "read_until_byte ';'")
+  t.assert(sc.eat_bytes(pn.str_slice(";ne")), "eat_bytes prefix")
+  nb1 = sc.next_byte()
+  nb2 = sc.next_byte()
+  t.assert(nb1 != nil and nb1 == 'x' and nb2 != nil and nb2 == 't', "next_byte sequence")
+  t.assert(sc.eof() and sc.next_byte() == nil, "eof after consuming all bytes")
+
+  lsc = pn.from_slice(pn.str_slice("alpha\r\nbeta\n\ngamma"))
+  l1 = lsc.next_line()
+  l2 = lsc.next_line()
+  l3 = lsc.next_line()
+  l4 = lsc.next_line()
+  l5 = lsc.next_line()
+  t.assert(l1 != nil and pn.slice_eq(l1, pn.str_slice("alpha")), "next_line CRLF")
+  t.assert(l2 != nil and pn.slice_eq(l2, pn.str_slice("beta")), "next_line LF")
+  t.assert(l3 != nil and l3.len == 0, "next_line empty line")
+  t.assert(l4 != nil and pn.slice_eq(l4, pn.str_slice("gamma")), "next_line final without newline")
+  t.assert(l5 == nil, "next_line nil at eof")
+
+  ssc = pn.from_slice(pn.str_slice("a,,b,"))
+  s1 = ssc.split_next(',')
+  s2 = ssc.split_next(',')
+  s3 = ssc.split_next(',')
+  s4 = ssc.split_next(',')
+  s5 = ssc.split_next(',')
+  t.assert(s1 != nil and pn.slice_eq(s1, pn.str_slice("a")), "split_next 1")
+  t.assert(s2 != nil and s2.len == 0, "split_next empty middle")
+  t.assert(s3 != nil and pn.slice_eq(s3, pn.str_slice("b")), "split_next 3")
+  t.assert(s4 != nil and s4.len == 0, "split_next trailing empty")
+  t.assert(s5 == nil, "split_next done")
+
+  empty_sc = pn.from_slice(pn.empty_bytes())
+  t.assert(empty_sc.split_next(',') == nil, "split_next on empty slice returns nil")
+end
+
+def test_numeric_parsers_and_overflow_rejection() -> Void
+  u0 = pn.parse_u64(pn.str_slice("0"))
+  u_plus = pn.parse_u64(pn.str_slice("+42"))
+  u_max = pn.parse_u64(pn.str_slice("18446744073709551615"))
+  t.assert(u0 != nil and u0 == 0, "parse_u64 0")
+  t.assert(u_plus != nil and u_plus == 42, "parse_u64 +42")
+  t.assert(u_max != nil and u_max == 0xFFFFFFFFFFFFFFFF, "parse_u64 U64::MAX")
+  t.assert(pn.parse_u64(pn.str_slice("18446744073709551616")) == nil, "parse_u64 U64::MAX + 1 rejected")
+  t.assert(pn.parse_u64(pn.str_slice("999999999999999999999")) == nil, "parse_u64 huge rejected")
+  t.assert(pn.parse_u64(pn.str_slice("-1")) == nil, "parse_u64 negative rejected")
+  t.assert(pn.parse_u64(pn.str_slice("")) == nil, "parse_u64 empty rejected")
+  t.assert(pn.parse_u64(pn.str_slice("+")) == nil, "parse_u64 lone plus rejected")
+  t.assert(pn.parse_u64(pn.str_slice("12x")) == nil, "parse_u64 trailing alpha rejected")
+
+  i_max = pn.parse_i64(pn.str_slice("9223372036854775807"))
+  i_min = pn.parse_i64(pn.str_slice("-9223372036854775808"))
+  t.assert(i_max != nil and i_max == 9223372036854775807, "parse_i64 I64::MAX")
+  expected_min = (0.to_u64 - 0x8000000000000000.to_u64).to_i64
+  t.assert(i_min != nil and i_min == expected_min, "parse_i64 I64::MIN")
+  t.assert(pn.parse_i64(pn.str_slice("9223372036854775808")) == nil, "parse_i64 I64::MAX + 1 rejected")
+  t.assert(pn.parse_i64(pn.str_slice("-9223372036854775809")) == nil, "parse_i64 I64::MIN - 1 rejected")
+  t.assert(pn.parse_i64(pn.str_slice("-")) == nil, "parse_i64 lone minus rejected")
+  t.assert(pn.parse_i64(pn.str_slice(" 10")) == nil, "parse_i64 leading space rejected")
+
+  hx1 = pn.parse_hex_u64(pn.str_slice("0xdeadBEEF"))
+  hx2 = pn.parse_hex_u64(pn.str_slice("CAFEBABE"))
+  hx_max = pn.parse_hex_u64(pn.str_slice("0Xffffffffffffffff"))
+  t.assert(hx1 != nil and hx1 == 0xDEADBEEF, "parse_hex_u64 0xdeadBEEF")
+  t.assert(hx2 != nil and hx2 == 0xCAFEBABE, "parse_hex_u64 bare hex")
+  t.assert(hx_max != nil and hx_max == 0xFFFFFFFFFFFFFFFF, "parse_hex_u64 64-bit max")
+  t.assert(pn.parse_hex_u64(pn.str_slice("0x10000000000000000")) == nil, "parse_hex_u64 65-bit overflow rejected")
+  t.assert(pn.parse_hex_u64(pn.str_slice("0x")) == nil, "parse_hex_u64 bare prefix rejected")
+  t.assert(pn.parse_hex_u64(pn.str_slice("0x12g")) == nil, "parse_hex_u64 non-hex char rejected")
+
+  f1 = pn.parse_f64(pn.str_slice("3.141592653589793"))
+  f2 = pn.parse_f64(pn.str_slice("-1.25e-4"))
+  f3 = pn.parse_f64(pn.str_slice(".5"))
+  f4 = pn.parse_f64(pn.str_slice("42."))
+  f5 = pn.parse_f64(pn.str_slice("0.0"))
+  t.assert(f1 != nil and f1 > 3.141592653589 and f1 < 3.141592653591, "parse_f64 pi")
+  t.assert(f2 != nil and f2 < -0.00012499 and f2 > -0.00012501, "parse_f64 -1.25e-4")
+  t.assert(f3 != nil and f3 == 0.5, "parse_f64 .5")
+  t.assert(f4 != nil and f4 == 42.0, "parse_f64 42.")
+  t.assert(f5 != nil and f5 == 0.0, "parse_f64 0.0")
+  t.assert(pn.parse_f64(pn.str_slice("1e309")) == nil, "parse_f64 overflow 1e309 rejected")
+  t.assert(pn.parse_f64(pn.str_slice("-1e500")) == nil, "parse_f64 overflow -1e500 rejected")
+  t.assert(pn.parse_f64(pn.str_slice(".")) == nil, "parse_f64 lone dot rejected")
+  t.assert(pn.parse_f64(pn.str_slice("+.")) == nil, "parse_f64 plus dot rejected")
+  t.assert(pn.parse_f64(pn.str_slice("1.2.3")) == nil, "parse_f64 double dot rejected")
+  t.assert(pn.parse_f64(pn.str_slice("1e")) == nil, "parse_f64 incomplete exponent rejected")
+  t.assert(pn.parse_f64(pn.str_slice("1e+")) == nil, "parse_f64 incomplete signed exponent rejected")
+end
+
+def test_kv_http_csv_and_arena_json() -> Void
+  kv1 = pn.parse_kv_line(pn.str_slice("  listen_port = 9090 # primary port "), '=')
+  t.assert(kv1 != nil, "parse_kv_line valid")
+  if kv1 != nil
+    t.assert(pn.slice_eq(kv1.key, pn.str_slice("listen_port")), "parse_kv_line key")
+    t.assert(pn.slice_eq(kv1.val, pn.str_slice("9090")), "parse_kv_line val")
+  end
+  kv_quoted = pn.parse_kv_line(pn.str_slice("endpoint = \"http://127.0.0.1#frag\" # trailing"), '=')
+  t.assert(kv_quoted != nil, "parse_kv_line preserves # inside quotes")
+  if kv_quoted != nil
+    t.assert(pn.slice_eq(kv_quoted.val, pn.str_slice("\"http://127.0.0.1#frag\"")), "parse_kv_line quoted # value")
+  end
+  t.assert(pn.parse_kv_line(pn.str_slice("   # full comment line"), '=') == nil, "parse_kv_line comment returns nil")
+  t.assert(pn.parse_kv_line(pn.str_slice(" = orphan"), '=') == nil, "parse_kv_line empty key rejected")
+
+  raw_http = pn.str_slice("POST /api/v1/items?limit=5 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Type:  application/json \t\r\nContent-Length: 14\r\n\r\n{\"hello\":true}")
+  head_opt = pn.parse_http_request_head(raw_http)
+  t.assert(head_opt != nil, "parse_http_request_head valid POST")
+  if head_opt != nil
+    head = head_opt
+    t.assert(pn.slice_eq(head.method, pn.str_slice("POST")), "HTTP method")
+    t.assert(pn.slice_eq(head.path, pn.str_slice("/api/v1/items?limit=5")), "HTTP path")
+    t.assert(pn.slice_eq(head.version, pn.str_slice("HTTP/1.1")), "HTTP version")
+    body = raw_http.slice(head.body_offset, raw_http.len)
+    t.assert(pn.slice_eq(body, pn.str_slice("{\"hello\":true}")), "HTTP body_offset exact")
+
+    hsc = pn.headers_scanner(head)
+    h1 = pn.next_http_header(&hsc)
+    h2 = pn.next_http_header(&hsc)
+    h3 = pn.next_http_header(&hsc)
+    h4 = pn.next_http_header(&hsc)
+    t.assert(h1 != nil and pn.slice_eq(h1.key, pn.str_slice("Host")) and pn.slice_eq(h1.val, pn.str_slice("127.0.0.1:8080")), "HTTP header 1")
+    t.assert(h2 != nil and pn.slice_eq_ignore_ascii_case(h2.key, pn.str_slice("content-type")) and pn.slice_eq(h2.val, pn.str_slice("application/json")), "HTTP header 2 OWS trimmed")
+    t.assert(h3 != nil and (pn.parse_u64(h3.val) ?? 0) == 14, "HTTP header 3 Content-Length")
+    t.assert(h4 == nil, "HTTP header iterator terminates cleanly")
+  end
+  t.assert(pn.parse_http_request_head(pn.str_slice("GET /incomplete HTTP/1.1\r\nHost: x\r\n")) == nil, "incomplete HTTP head returns nil")
+  t.assert(pn.parse_http_request_head(pn.str_slice("BAD METHOD / HTTP/1.1\r\n\r\n")) == nil, "malformed HTTP request line rejected")
+
+  with_arena(16384) do |a|
+    csv_out = a.alloc_slice[Slice[U8]](4)
+    csv_n = pn.parse_csv_row_into(pn.str_slice("id,\"city, state\",42,plain\r\n"), csv_out)
+    t.assert_eq_i64(csv_n.to_i64, 4, "parse_csv_row_into count")
+    t.assert(pn.slice_eq(csv_out[0], pn.str_slice("id")), "csv_into col 0")
+    t.assert(pn.slice_eq(csv_out[1], pn.str_slice("city, state")), "csv_into quoted comma col 1")
+    t.assert(pn.slice_eq(csv_out[2], pn.str_slice("42")), "csv_into col 2")
+    t.assert(pn.slice_eq(csv_out[3], pn.str_slice("plain")), "csv_into col 3")
+
+    csv_arena = pn.parse_csv_row_arena(a, pn.str_slice("alpha,\"a,b\",\"say \"\"hi\"\"!\",,\"end\"\r\n"))
+    t.assert_eq_i64(csv_arena.len.to_i64, 5, "parse_csv_row_arena 5 fields")
+    t.assert(pn.slice_eq(csv_arena[0], pn.str_slice("alpha")), "csv_arena[0]")
+    t.assert(pn.slice_eq(csv_arena[1], pn.str_slice("a,b")), "csv_arena[1] quoted comma")
+    t.assert(pn.slice_eq(csv_arena[2], pn.str_slice("say \"hi\"!")), "csv_arena[2] unescaped double quotes")
+    t.assert_eq_i64(csv_arena[3].len.to_i64, 0, "csv_arena[3] empty")
+    t.assert(pn.slice_eq(csv_arena[4], pn.str_slice("end")), "csv_arena[4]")
+
+    jsrc = pn.str_slice("{\"service\": \"edge\\nproxy\", \"active\": true, \"disabled\": false, \"nothing\": null, \"count\": -42, \"ratio\": 2.5e1, \"nums\": [10, 20, 30, 40, 50, 60], \"nested\": {\"emoji\": \"\\uD83D\\uDE80\", \"copy\": \"\\u00A9\"}}")
+    root = pn.parse_json_arena(a, jsrc)
+    t.assert(root != nil, "parse_json_arena parses nested object/array/escapes")
+    if root != nil
+      svc = pn.obj_get(root, pn.str_slice("service"))
+      svc_s: Slice[U8]? = nil
+      if svc != nil
+        svc_s = pn.as_str_slice(svc)
+      end
+      t.assert(svc_s != nil and pn.slice_eq(svc_s, pn.str_slice("edge\nproxy")), "JSON unescaped newline string")
+
+      act = pn.obj_get(root, pn.str_slice("active"))
+      dis = pn.obj_get(root, pn.str_slice("disabled"))
+      nul = pn.obj_get(root, pn.str_slice("nothing"))
+      cnt = pn.obj_get(root, pn.str_slice("count"))
+      rat = pn.obj_get(root, pn.str_slice("ratio"))
+      t.assert(act != nil and (pn.as_bool(act) ?? false), "JSON true")
+      t.assert(dis != nil and !(pn.as_bool(dis) ?? true), "JSON false")
+      t.assert(nul != nil and pn.is_null(nul), "JSON null")
+      t.assert(cnt != nil and (pn.as_i64(cnt) ?? 0) == -42, "JSON negative int")
+      t.assert(rat != nil and (pn.as_f64(rat) ?? 0.0) == 25.0 and (pn.as_i64(rat) ?? 0) == 25, "JSON float and exact int coercion")
+
+      nums = pn.obj_get(root, pn.str_slice("nums"))
+      t.assert(nums != nil and nums.arr_val.len == 6, "JSON array grew past initial cap 4")
+      if nums != nil
+        n5 = pn.arr_get(nums, 5)
+        t.assert(n5 != nil and (pn.as_i64(n5) ?? 0) == 60, "JSON arr_get(5) == 60")
+      end
+
+      nested = pn.obj_get(root, pn.str_slice("nested"))
+      t.assert(nested != nil, "JSON nested object")
+      if nested != nil
+        em = pn.obj_get(nested, pn.str_slice("emoji"))
+        em_s: Slice[U8]? = nil
+        if em != nil
+          em_s = pn.as_str_slice(em)
+        end
+        t.assert(em_s != nil and em_s.len == 4 and em_s[0] == 0xF0 and em_s[1] == 0x9F and em_s[2] == 0x9A and em_s[3] == 0x80, "JSON surrogate pair decoded to UTF-8 U+1F680")
+
+        cp = pn.obj_get(nested, pn.str_slice("copy"))
+        cp_s: Slice[U8]? = nil
+        if cp != nil
+          cp_s = pn.as_str_slice(cp)
+        end
+        t.assert(cp_s != nil and cp_s.len == 2 and cp_s[0] == 0xC2 and cp_s[1] == 0xA9, "JSON \\u00A9 decoded to UTF-8")
+      end
+    end
+
+    # Malformed JSON and bounded depth rejection
+    t.assert(pn.parse_json_arena(a, pn.str_slice("")) == nil, "reject empty JSON")
+    t.assert(pn.parse_json_arena(a, pn.str_slice("[1, 2,]")) == nil, "reject trailing array comma")
+    t.assert(pn.parse_json_arena(a, pn.str_slice("{\"a\": 1,}")) == nil, "reject trailing object comma")
+    t.assert(pn.parse_json_arena(a, pn.str_slice("01")) == nil, "reject leading zero integer")
+    t.assert(pn.parse_json_arena(a, pn.str_slice("\"\\uD800\"")) == nil, "reject lone high surrogate")
+    t.assert(pn.parse_json_arena(a, pn.str_slice("\"\\uDC00\"")) == nil, "reject lone low surrogate")
+    t.assert(pn.parse_json_arena(a, pn.str_slice("{\"a\": 1} trailing")) == nil, "reject trailing tokens")
+    t.assert(pn.parse_json_arena(a, pn.str_slice("{\"a\" 1}")) == nil, "reject missing colon")
+
+    # Depth 64 succeeds; depth 65 is rejected.
+    d64 = a.alloc_slice[U8](129)
+    di: Usize = 0
+    while di < 64
+      d64[di] = '['
+      d64[128 - di] = ']'
+      di += 1
+    end
+    d64[64] = '1'
+    t.assert(pn.parse_json_arena(a, d64) != nil, "depth 64 JSON array accepted")
+
+    d65 = a.alloc_slice[U8](131)
+    di = 0
+    while di < 65
+      d65[di] = '['
+      d65[130 - di] = ']'
+      di += 1
+    end
+    d65[65] = '1'
+    t.assert(pn.parse_json_arena(a, d65) == nil, "depth 65 JSON array rejected by max_depth=64")
+  end
+end
+
+def test_nogc_file_helpers_and_line_reader() -> Void
+  pid = process.pid()
+  td = fs.temp_dir()
+  fpath = "#{td}/hl_io_nogc_file_#{pid}.txt"
+  lpath = "#{td}/hl_io_nogc_lines_#{pid}.txt"
+  epath = "#{td}/hl_io_nogc_empty_#{pid}.txt"
+
+  payload = "line1\nline2\r\n0123456789ABCDEF_long_line\r\n\nfinal_no_nl"
+  t.assert(io_ng.write_file_slice(fpath.cstr, pn.str_slice("initial")), "write_file_slice initial")
+
+  # Append & random-access NogcFile methods
+  af_opt = io_ng.open_append(fpath.cstr)
+  t.assert(af_opt != nil, "open_append succeeds")
+  if af_opt != nil
+    af: NogcFile = af_opt
+    t.assert(af.write_all(pn.str_slice("_appended")) and af.flush(), "NogcFile append + flush")
+    af.close()
+  end
+
+  rf_opt = io_ng.open_read(fpath.cstr)
+  t.assert(rf_opt != nil, "open_read succeeds")
+  if rf_opt != nil
+    rf: NogcFile = rf_opt
+    t.assert_eq_i64(rf.size_bytes(), 16, "NogcFile.size_bytes == 16")
+    t.assert(rf.seek_set(8), "NogcFile.seek_set(8)")
+    tail_buf: StaticArray[U8, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    t.assert(rf.read_exact(tail_buf.as_slice), "NogcFile.read_exact 8 bytes")
+    t.assert(pn.slice_eq(tail_buf.as_slice, pn.str_slice("appended")), "seek_set + read_exact content")
+    rf.close()
+  end
+
+  caller_buf: StaticArray[U8, 32] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  ]
+  n_into = io_ng.read_file_into(fpath.cstr, caller_buf.as_slice)
+  t.assert_eq_i64(n_into.to_i64, 16, "read_file_into reads 16 bytes")
+  t.assert(pn.slice_eq(caller_buf.as_slice.slice(0, 16), pn.str_slice("initial_appended")), "read_file_into bytes match")
+
+  with_arena(4096) do |a|
+    ar_sl = io_ng.read_file_arena(a, fpath.cstr, 64)
+    t.assert(ar_sl != nil and pn.slice_eq(ar_sl, pn.str_slice("initial_appended")), "read_file_arena exact")
+    t.assert(io_ng.read_file_arena(a, fpath.cstr, 10) == nil, "read_file_arena enforces max_bytes")
+  end
+
+  hp_sl = io_ng.read_file_heap(fpath.cstr, 64)
+  t.assert(hp_sl != nil, "read_file_heap succeeds")
+  if hp_sl != nil
+    t.assert(pn.slice_eq(hp_sl, pn.str_slice("initial_appended")), "read_file_heap bytes match")
+    Heap.free_slice(hp_sl)
+  end
+  t.assert(io_ng.read_file_heap(fpath.cstr, 8) == nil, "read_file_heap enforces max_bytes")
+
+  # Empty file handling
+  t.assert(io_ng.write_file_slice(epath.cstr, pn.empty_bytes()), "write empty file")
+  with_arena(256) do |ea|
+    esl = io_ng.read_file_arena(ea, epath.cstr, 0)
+    t.assert(esl != nil and esl.len == 0, "read_file_arena empty file with max_bytes=0")
+  end
+  ehp = io_ng.read_file_heap(epath.cstr, 0)
+  t.assert(ehp != nil, "read_file_heap empty file")
+  if ehp != nil
+    t.assert_eq_i64(ehp.len.to_i64, 0, "read_file_heap empty len 0")
+    Heap.free_slice(ehp)
+  end
+
+  # SliceLineReader: both zero-alloc next_line_in_buf and spilling next_line(a) with tiny 7-byte scratch!
+  t.assert(io_ng.write_file_slice(lpath.cstr, pn.str_slice(payload)), "write line reader test file")
+
+  lf1_opt = io_ng.open_read(lpath.cstr)
+  t.assert(lf1_opt != nil, "open_read line file 1")
+  if lf1_opt != nil
+    lf1: NogcFile = lf1_opt
+    with_arena(2048) do |la|
+      tiny_scratch = la.alloc_slice[U8](7)
+      rdr = io_ng.line_reader(lf1, tiny_scratch)
+      r1 = rdr.next_line(la)
+      r2 = rdr.next_line(la)
+      r3 = rdr.next_line(la)
+      r4 = rdr.next_line(la)
+      r5 = rdr.next_line(la)
+      r6 = rdr.next_line(la)
+      t.assert(r1 != nil and pn.slice_eq(r1, pn.str_slice("line1")), "SliceLineReader.next_line 1")
+      t.assert(r2 != nil and pn.slice_eq(r2, pn.str_slice("line2")), "SliceLineReader.next_line 2 CRLF across 7B boundary")
+      t.assert(r3 != nil and pn.slice_eq(r3, pn.str_slice("0123456789ABCDEF_long_line")), "SliceLineReader.next_line 3 spills >7B scratch into arena")
+      t.assert(r4 != nil and r4.len == 0, "SliceLineReader.next_line 4 empty line")
+      t.assert(r5 != nil and pn.slice_eq(r5, pn.str_slice("final_no_nl")), "SliceLineReader.next_line 5 final line")
+      t.assert(r6 == nil, "SliceLineReader.next_line 6 nil at EOF")
+    end
+    lf1.close()
+  end
+
+  lf2_opt = io_ng.open_read(lpath.cstr)
+  t.assert(lf2_opt != nil, "open_read line file 2")
+  if lf2_opt != nil
+    lf2: NogcFile = lf2_opt
+    with_arena(512) do |ba|
+      buf64 = ba.alloc_slice[U8](64)
+      brdr = io_ng.line_reader(lf2, buf64)
+      b1 = brdr.next_line_in_buf()
+      t.assert(b1 != nil and pn.slice_eq(b1, pn.str_slice("line1")), "next_line_in_buf 1")
+      b2 = brdr.next_line_in_buf()
+      t.assert(b2 != nil and pn.slice_eq(b2, pn.str_slice("line2")), "next_line_in_buf 2 CRLF")
+      b3 = brdr.next_line_in_buf()
+      t.assert(b3 != nil and pn.slice_eq(b3, pn.str_slice("0123456789ABCDEF_long_line")), "next_line_in_buf 3")
+      b4 = brdr.next_line_in_buf()
+      t.assert(b4 != nil and b4.len == 0, "next_line_in_buf 4 empty")
+      b5 = brdr.next_line_in_buf()
+      t.assert(b5 != nil and pn.slice_eq(b5, pn.str_slice("final_no_nl")), "next_line_in_buf 5 final")
+      b6 = brdr.next_line_in_buf()
+      t.assert(b6 == nil, "next_line_in_buf 6 EOF")
+    end
+    lf2.close()
+  end
+
+  _ = fs.remove(fpath)
+  _ = fs.remove(lpath)
+  _ = fs.remove(epath)
+end
+
+def test_nogc_loopback_tcp_and_udp() -> Void
+  # Invalid IPv4 host rejected cleanly
+  t.assert(io_ng.tcp_listen_ipv4("999.0.0.1".cstr, 0) == nil, "invalid IPv4 rejected on listen")
+  t.assert(io_ng.udp_bind_ipv4("not_an_ip".cstr, 0) == nil, "invalid IPv4 rejected on udp_bind")
+
+  lst_opt = io_ng.tcp_listen_ipv4("127.0.0.1".cstr, 0)
+  t.assert(lst_opt != nil, "tcp_listen_ipv4 loopback ephemeral")
+  if lst_opt != nil
+    lst: NogcTcpListener = lst_opt
+    port = lst.local_port()
+    t.assert(port > 0, "NogcTcpListener.local_port > 0")
+
+    cli_opt = io_ng.tcp_connect_ipv4("127.0.0.1".cstr, port)
+    t.assert(cli_opt != nil, "tcp_connect_ipv4 loopback")
+    srv_opt = lst.accept()
+    t.assert(srv_opt != nil, "NogcTcpListener.accept")
+
+    if cli_opt != nil and srv_opt != nil
+      cli: NogcTcpStream = cli_opt
+      srv: NogcTcpStream = srv_opt
+      t.assert(cli.set_timeout_ms(2000), "cli.set_timeout_ms")
+      t.assert(srv.set_timeout_ms(2000), "srv.set_timeout_ms")
+
+      # 1. Length-prefixed u32be framing (including empty frame + JSON payload frame)
+      t.assert(cli.send_frame_u32be(pn.empty_bytes()), "send empty u32be frame")
+      t.assert(cli.send_frame_u32be(pn.str_slice("{\"rpc\":\"ping\",\"seq\":7}")), "send JSON u32be frame")
+
+      # 2. HTTP/1.1 request + body sent back-to-back on the SAME TCP stream!
+      http_wire = pn.str_slice("POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: 13\r\n\r\n{\"ok\":true}\r\n")
+      t.assert(cli.send_all(http_wire), "send back-to-back HTTP request + body")
+
+      with_arena(8192) do |na|
+        f0 = srv.recv_frame_u32be_arena(na, 1024)
+        t.assert(f0 != nil and f0.len == 0, "recv empty u32be frame")
+
+        f1 = srv.recv_frame_u32be_arena(na, 1024)
+        t.assert(f1 != nil, "recv JSON u32be frame")
+        if f1 != nil
+          jrpc = pn.parse_json_arena(na, f1)
+          t.assert(jrpc != nil, "parse framed JSON in arena")
+          if jrpc != nil
+            seq_n = pn.obj_get(jrpc, pn.str_slice("seq"))
+            t.assert(seq_n != nil and (pn.as_i64(seq_n) ?? 0) == 7, "framed JSON seq == 7")
+          end
+        end
+
+        # recv_until_arena uses MSG_PEEK so the 13-byte HTTP body stays intact in the socket queue!
+        raw_hdr = srv.recv_until_arena(na, pn.str_slice("\r\n\r\n"), 4096)
+        t.assert(raw_hdr != nil, "recv_until_arena reads HTTP header block")
+        if raw_hdr != nil
+          req_h = pn.parse_http_request_head(raw_hdr)
+          t.assert(req_h != nil, "parse_http_request_head on socket arena slice")
+          if req_h != nil
+            t.assert(pn.slice_eq(req_h.method, pn.str_slice("POST")), "TCP HTTP method POST")
+            t.assert(pn.slice_eq(req_h.path, pn.str_slice("/rpc")), "TCP HTTP path /rpc")
+            hsc = pn.headers_scanner(req_h)
+            cl_len: Usize = 0
+            while true
+              kv_opt = pn.next_http_header(&hsc)
+              if kv_opt == nil
+                break
+              end
+              if pn.slice_eq_ignore_ascii_case(kv_opt.key, pn.str_slice("content-length"))
+                cl_len = (pn.parse_u64(kv_opt.val) ?? 0).to_usize
+              end
+            end
+            t.assert_eq_i64(cl_len.to_i64, 13, "parsed Content-Length == 13")
+            body_buf = na.alloc_slice[U8](cl_len)
+            t.assert(srv.recv_exact(body_buf), "recv_exact reads exact 13-byte HTTP body left after MSG_PEEK")
+            jbody = pn.parse_json_arena(na, body_buf)
+            t.assert(jbody != nil, "HTTP JSON body parsed in arena")
+            if jbody != nil
+              ok_n = pn.obj_get(jbody, pn.str_slice("ok"))
+              t.assert(ok_n != nil and (pn.as_bool(ok_n) ?? false), "HTTP JSON body ok == true")
+            end
+          end
+        end
+      end
+
+      cli.close()
+      srv.close()
+    end
+    lst.close()
+  end
+
+  # Loopback UDP roundtrip
+  rx_opt = io_ng.udp_bind_ipv4("127.0.0.1".cstr, 0)
+  tx_opt = io_ng.udp_bind_ipv4("127.0.0.1".cstr, 0)
+  t.assert(rx_opt != nil and tx_opt != nil, "udp_bind_ipv4 rx and tx")
+  if rx_opt != nil and tx_opt != nil
+    rx: NogcUdpSocket = rx_opt
+    tx: NogcUdpSocket = tx_opt
+    _ = rx.set_timeout_ms(2000)
+    rx_port = rx.local_port()
+    t.assert(rx_port > 0, "NogcUdpSocket.local_port > 0")
+
+    dgram = pn.str_slice("udp_nogc_payload_42")
+    sent = tx.send_to_ipv4("localhost".cstr, rx_port, dgram)
+    t.assert_eq_i64(sent.to_i64, dgram.len.to_i64, "udp send_to_ipv4 byte count")
+
+    rbuf: StaticArray[U8, 64] = [
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ]
+    got = rx.recv_into(rbuf.as_slice)
+    t.assert_eq_i64(got.to_i64, dgram.len.to_i64, "udp recv_into byte count")
+    if got > 0
+      t.assert(pn.slice_eq(rbuf.as_slice.slice(0, got.to_usize), dgram), "udp datagram payload matches")
+    end
+
+    tx.close()
+    rx.close()
+  end
+end
+
+def find_hlc_for_nogc_test() -> String?
+  out_d = env.get("OUT_DIR")
+  if out_d != nil and out_d.len > 0
+    c1 = "#{out_d}/bin/hlc"
+    if fs.is_executable(c1)
+      return c1
+    end
+  end
+  bld_d = env.get("BUILD_DIR")
+  if bld_d != nil and bld_d.len > 0
+    c2 = "#{bld_d}/bin/hlc"
+    if fs.is_executable(c2)
+      return c2
+    end
+  end
+  hlc_e = env.get("HLC")
+  if hlc_e != nil and hlc_e.len > 0 and fs.is_executable(hlc_e)
+    return hlc_e
+  end
+  if fs.is_executable("build/bin/hlc")
+    return "build/bin/hlc"
+  end
+  if fs.is_executable("build-self/bin/hlc")
+    return "build-self/bin/hlc"
+  end
+  process.look_path("hlc")
+end
+
+def find_nogc_rt_for_test() -> String?
+  explicit_rt = env.get("HL_TEST_NOGC_RT")
+  if explicit_rt != nil and explicit_rt.len > 0 and fs.exists(explicit_rt)
+    return explicit_rt
+  end
+  out_d = env.get("OUT_DIR")
+  if out_d != nil and out_d.len > 0
+    p1 = "#{out_d}/lib/libhl_runtime_nogc.a"
+    if fs.exists(p1)
+      return p1
+    end
+  end
+  bld_d = env.get("BUILD_DIR")
+  if bld_d != nil and bld_d.len > 0
+    p2 = "#{bld_d}/lib/libhl_runtime_nogc.a"
+    if fs.exists(p2)
+      return p2
+    end
+  end
+  if fs.exists("build/lib/libhl_runtime_nogc.a")
+    return "build/lib/libhl_runtime_nogc.a"
+  end
+  nil
+end
+
+def test_standalone_no_gc_binary_and_zero_gc_symbols() -> Void
+  if env.os_name() == "windows"
+    return
+  end
+  hlc_bin = find_hlc_for_nogc_test()
+  t.assert(hlc_bin != nil, "located hlc binary for standalone --no-gc test")
+  if hlc_bin == nil
+    return
+  end
+
+  td = fs.temp_dir()
+  pid = process.pid()
+  src_path = "#{td}/hl_io_parse_nogc_bin_#{pid}.hln"
+  bin_path = "#{td}/hl_io_parse_nogc_bin_#{pid}"
+  dat_path = "#{td}/hl_io_parse_nogc_dat_#{pid}.json"
+
+  prog_lines = [
+    "import \"io_nogc\" as io_ng",
+    "import \"parse_nogc\" as pn",
+    "",
+    "@[nogc]",
+    "def main() -> I32",
+    "  p = \"#{dat_path}\".cstr",
+    "  if !io_ng.write_file_slice(p, pn.str_slice(\"{\\\"port\\\": 31337, \\\"ratio\\\": 1.5e2}\\n\"))",
+    "    return 10",
+    "  end",
+    "  hp = io_ng.read_file_heap(p, 4096)",
+    "  if hp == nil",
+    "    return 11",
+    "  end",
+    "  Heap.free_slice(hp)",
+    "  with_arena(8192) do |a|",
+    "    sl = io_ng.read_file_arena(a, p, 4096)",
+    "    if sl == nil",
+    "      return 12",
+    "    end",
+    "    root = pn.parse_json_arena(a, sl)",
+    "    if root == nil",
+    "      return 13",
+    "    end",
+    "    pn_port = pn.obj_get(root, pn.str_slice(\"port\"))",
+    "    if pn_port == nil or (pn.as_i64(pn_port) ?? 0) != 31337",
+    "      return 14",
+    "    end",
+    "    lst_opt = io_ng.tcp_listen_ipv4(\"127.0.0.1\".cstr, 0)",
+    "    if lst_opt == nil",
+    "      return 15",
+    "    end",
+    "    lst: NogcTcpListener = lst_opt",
+    "    lport = lst.local_port()",
+    "    cli_opt = io_ng.tcp_connect_ipv4(\"127.0.0.1\".cstr, lport)",
+    "    srv_opt = lst.accept()",
+    "    if cli_opt == nil or srv_opt == nil",
+    "      lst.close()",
+    "      return 16",
+    "    end",
+    "    cli: NogcTcpStream = cli_opt",
+    "    srv: NogcTcpStream = srv_opt",
+    "    _ = cli.send_all(pn.str_slice(\"GET /health?code=0x2A HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\n\\r\\n\"))",
+    "    hdr = srv.recv_until_arena(a, pn.str_slice(\"\\r\\n\\r\\n\"), 2048)",
+    "    cli.close()",
+    "    srv.close()",
+    "    lst.close()",
+    "    if hdr == nil",
+    "      return 17",
+    "    end",
+    "    req = pn.parse_http_request_head(hdr)",
+    "    if req == nil or !pn.slice_eq(req.method, pn.str_slice(\"GET\"))",
+    "      return 18",
+    "    end",
+    "    if (pn.parse_hex_u64(pn.str_slice(\"0x2A\")) ?? 0) != 42",
+    "      return 19",
+    "    end",
+    "  end",
+    "  0",
+    "end",
+    ""
+  ]
+
+  t.assert(fs.write_file(src_path, str.join(prog_lines, "\n")), "write standalone --no-gc source")
+
+  cargs = Array[String].new()
+  cargs.push("-O2")
+  cargs.push("--no-gc")
+  if fs.exists("src/io_nogc.hln")
+    cargs.push("-I")
+    cargs.push("src")
+  elsif fs.exists("hl_nogc_io/src/io_nogc.hln")
+    cargs.push("-I")
+    cargs.push("hl_nogc_io/src")
+  end
+  nogc_rt = find_nogc_rt_for_test()
+  if nogc_rt != nil
+    cargs.push("--runtime")
+    cargs.push(nogc_rt)
+  end
+  cargs.push(src_path)
+  cargs.push("-o")
+  cargs.push(bin_path)
+
+  comp_res = process.capture(hlc_bin, cargs)
+  compiled_ok = false
+  match comp_res
+  when .ok(cout)
+    if cout.status == 0
+      compiled_ok = true
+    else
+      t.fail("hlc -O2 --no-gc failed (#{cout.status}): #{cout.stderr}")
+    end
+  when .err(ce)
+    t.fail("hlc -O2 --no-gc spawn failed: #{ce}")
+  end
+
+  if compiled_ok
+    run_res = process.capture(bin_path, Array[String].new())
+    match run_res
+    when .ok(rout)
+      t.assert_eq_i64(rout.status.to_i64, 0, "standalone hlc -O2 --no-gc binary exited 0")
+    when .err(re)
+      t.fail("standalone --no-gc execution failed: #{re}")
+    end
+
+    nm_bin = process.look_path("nm")
+    if nm_bin != nil
+      nm_args = Array[String].new()
+      nm_args.push(bin_path)
+      nm_res = process.capture(nm_bin, nm_args)
+      match nm_res
+      when .ok(nm_out)
+        t.assert_eq_i64(nm_out.status.to_i64, 0, "nm succeeded on --no-gc binary")
+        t.assert(!str.contains(nm_out.stdout, "hl_gc_"), "nm confirms 0 hl_gc_* symbols in --no-gc binary")
+      when .err(_)
+      end
+    end
+  end
+
+  _ = fs.remove(dat_path)
+  _ = fs.remove(src_path)
+  _ = fs.remove(bin_path)
+end

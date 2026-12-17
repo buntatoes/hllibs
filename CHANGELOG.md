@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### New Packages
+- `hl_nogc_io`: Added `@[nogc]` and `--no-gc` file I/O (`NogcFile`, `read_file_arena`, `read_file_heap`, `SliceLineReader`), cross-platform IPv4 sockets (`NogcTcpListener`, `NogcTcpStream`, `NogcUdpSocket`), and byte/protocol/arena parsers (`ByteScanner`, numeric parsers, zero-copy KV/HTTP/CSV, and `parse_json_arena`) moved out of the core H standard library.
+
 ## 0.4.2
 
 ### New Packages

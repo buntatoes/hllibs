@@ -1,0 +1,1696 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+# Zero-GC and arena-backed byte slice, protocol, configuration, CSV, and JSON parsers.
+
+@[nogc]
+def empty_bytes() -> Slice[U8]
+  "".slice(0, 0)
+end
+
+@[nogc]
+def str_slice(s: String) -> Slice[U8]
+  s.slice(0, s.len)
+end
+
+@[nogc]
+def is_ascii_ws(b: U8) -> Bool
+  b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 0x0B or b == 0x0C
+end
+
+@[nogc]
+def is_ascii_digit(b: U8) -> Bool
+  b >= '0' and b <= '9'
+end
+
+@[nogc]
+def is_ascii_hex(b: U8) -> Bool
+  (b >= '0' and b <= '9') or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F')
+end
+
+@[nogc]
+def is_ascii_alpha(b: U8) -> Bool
+  (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
+end
+
+@[nogc]
+def is_ascii_ident_start(b: U8) -> Bool
+  is_ascii_alpha(b) or b == '_'
+end
+
+@[nogc]
+def is_ascii_ident_continue(b: U8) -> Bool
+  is_ascii_alpha(b) or is_ascii_digit(b) or b == '_'
+end
+
+@[nogc]
+def ascii_lower(b: U8) -> U8
+  if b >= 'A' and b <= 'Z'
+    return b + 32
+  end
+  b
+end
+
+@[nogc]
+def hex_nibble(b: U8) -> I32
+  if b >= '0' and b <= '9'
+    return (b - '0').to_i32
+  end
+  if b >= 'a' and b <= 'f'
+    return (b - 'a').to_i32 + 10
+  end
+  if b >= 'A' and b <= 'F'
+    return (b - 'A').to_i32 + 10
+  end
+  -1
+end
+
+@[nogc]
+def slice_eq(a: Slice[U8], b: Slice[U8]) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    if a[i] != b[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def slice_eq_ignore_ascii_case(a: Slice[U8], b: Slice[U8]) -> Bool
+  if a.len != b.len
+    return false
+  end
+  i: Usize = 0
+  while i < a.len
+    if ascii_lower(a[i]) != ascii_lower(b[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def slice_starts_with(s: Slice[U8], prefix: Slice[U8]) -> Bool
+  if s.len < prefix.len
+    return false
+  end
+  i: Usize = 0
+  while i < prefix.len
+    if s[i] != prefix[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def slice_ends_with(s: Slice[U8], suffix: Slice[U8]) -> Bool
+  if s.len < suffix.len
+    return false
+  end
+  off = s.len - suffix.len
+  i: Usize = 0
+  while i < suffix.len
+    if s[off + i] != suffix[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def slice_find_byte(s: Slice[U8], needle: U8) -> Usize?
+  i: Usize = 0
+  while i < s.len
+    if s[i] == needle
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def slice_find_subslice(s: Slice[U8], needle: Slice[U8]) -> Usize?
+  if needle.len == 0
+    return 0
+  end
+  if needle.len > s.len
+    return nil
+  end
+  limit = s.len - needle.len
+  first = needle[0]
+  i: Usize = 0
+  while i <= limit
+    if s[i] == first
+      j: Usize = 1
+      matched = true
+      while j < needle.len
+        if s[i + j] != needle[j]
+          matched = false
+          break
+        end
+        j += 1
+      end
+      if matched
+        return i
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+def trim_ascii_ws(s: Slice[U8]) -> Slice[U8]
+  start: Usize = 0
+  while start < s.len and is_ascii_ws(s[start])
+    start += 1
+  end
+  stop = s.len
+  while stop > start and is_ascii_ws(s[stop - 1])
+    stop -= 1
+  end
+  s.slice(start, stop)
+end
+
+@[nogc]
+def trim_http_ows(s: Slice[U8]) -> Slice[U8]
+  start: Usize = 0
+  while start < s.len and (s[start] == ' ' or s[start] == '\t')
+    start += 1
+  end
+  stop = s.len
+  while stop > start and (s[stop - 1] == ' ' or s[stop - 1] == '\t')
+    stop -= 1
+  end
+  s.slice(start, stop)
+end
+
+@[nogc]
+def parse_u64(s: Slice[U8]) -> U64?
+  if s.len == 0
+    return nil
+  end
+  i: Usize = 0
+  if s[0] == '+'
+    i = 1
+  end
+  if i >= s.len
+    return nil
+  end
+  acc: U64 = 0
+  max_u64: U64 = 0xFFFFFFFFFFFFFFFF
+  while i < s.len
+    c = s[i]
+    if c < '0' or c > '9'
+      return nil
+    end
+    d = (c - '0').to_u64
+    if acc > (max_u64 - d) / 10
+      return nil
+    end
+    acc = acc * 10 + d
+    i += 1
+  end
+  acc
+end
+
+@[nogc]
+def parse_i64(s: Slice[U8]) -> I64?
+  if s.len == 0
+    return nil
+  end
+  i: Usize = 0
+  neg = false
+  if s[0] == '-'
+    neg = true
+    i = 1
+  elsif s[0] == '+'
+    i = 1
+  end
+  if i >= s.len
+    return nil
+  end
+  acc: U64 = 0
+  limit: U64 = 0x7FFFFFFFFFFFFFFF
+  if neg
+    limit = 0x8000000000000000
+  end
+  while i < s.len
+    c = s[i]
+    if c < '0' or c > '9'
+      return nil
+    end
+    d = (c - '0').to_u64
+    if acc > (limit - d) / 10
+      return nil
+    end
+    acc = acc * 10 + d
+    i += 1
+  end
+  if neg
+    if acc == 0x8000000000000000
+      return (0.to_u64 - acc).to_i64
+    end
+    return -(acc.to_i64)
+  end
+  acc.to_i64
+end
+
+@[nogc]
+def parse_hex_u64(s: Slice[U8]) -> U64?
+  if s.len == 0
+    return nil
+  end
+  i: Usize = 0
+  if s.len >= 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')
+    i = 2
+  end
+  if i >= s.len
+    return nil
+  end
+  acc: U64 = 0
+  while i < s.len
+    nib = hex_nibble(s[i])
+    if nib < 0
+      return nil
+    end
+    if (acc >> 60) != 0
+      return nil
+    end
+    acc = (acc << 4) | nib.to_u64
+    i += 1
+  end
+  acc
+end
+
+@[nogc]
+def pow10_step_f64(bit: I64) -> F64
+  if bit == 256
+    return bitcast[F64](0x75154FDD7F73BF3C.to_u64)
+  end
+  if bit == 128
+    return bitcast[F64](0x5A827748F9301D32.to_u64)
+  end
+  if bit == 64
+    return bitcast[F64](0x4D384F03E93FF9F5.to_u64)
+  end
+  if bit == 32
+    return bitcast[F64](0x4693B8B5B5056E17.to_u64)
+  end
+  if bit == 16
+    return bitcast[F64](0x4341C37937E08000.to_u64)
+  end
+  if bit == 8
+    return bitcast[F64](0x4197D78400000000.to_u64)
+  end
+  if bit == 4
+    return 10000.0
+  end
+  if bit == 2
+    return 100.0
+  end
+  10.0
+end
+
+@[nogc]
+def scale_pow10_f64(mant: U64, exp10: I64) -> F64?
+  if mant == 0
+    return 0.0
+  end
+  if exp10 > 350
+    return nil
+  end
+  if exp10 < -350
+    return 0.0
+  end
+  val = mant.to_f64
+  e = exp10
+  if e > 0
+    step: I64 = 256
+    while step >= 1
+      if (e & step) != 0
+        val *= pow10_step_f64(step)
+      end
+      step >>= 1
+    end
+  elsif e < 0
+    ne = -e
+    step: I64 = 256
+    while step >= 1
+      if (ne & step) != 0
+        val /= pow10_step_f64(step)
+      end
+      step >>= 1
+    end
+  end
+  bits = bitcast[U64](val)
+  if ((bits >> 52) & 0x7FF) == 0x7FF
+    return nil
+  end
+  val
+end
+
+@[nogc]
+def parse_f64(s: Slice[U8]) -> F64?
+  if s.len == 0
+    return nil
+  end
+  i: Usize = 0
+  neg = false
+  if s[0] == '-'
+    neg = true
+    i = 1
+  elsif s[0] == '+'
+    i = 1
+  end
+  if i >= s.len
+    return nil
+  end
+
+  mant: U64 = 0
+  sig_digits: I64 = 0
+  total_digits: I64 = 0
+  exp_adj: I64 = 0
+  round_digit: U8 = 0
+  saw_round = false
+
+  while i < s.len and is_ascii_digit(s[i])
+    d = s[i] - '0'
+    total_digits += 1
+    if mant != 0 or d != 0
+      if sig_digits < 19
+        mant = mant * 10 + d.to_u64
+        sig_digits += 1
+      else
+        if !saw_round
+          round_digit = d
+          saw_round = true
+        end
+        exp_adj += 1
+      end
+    end
+    i += 1
+  end
+
+  if i < s.len and s[i] == '.'
+    i += 1
+    while i < s.len and is_ascii_digit(s[i])
+      d = s[i] - '0'
+      total_digits += 1
+      if mant != 0 or d != 0
+        if sig_digits < 19
+          mant = mant * 10 + d.to_u64
+          sig_digits += 1
+          exp_adj -= 1
+        elsif !saw_round
+          round_digit = d
+          saw_round = true
+        end
+      else
+        exp_adj -= 1
+      end
+      i += 1
+    end
+  end
+
+  if total_digits == 0
+    return nil
+  end
+
+  if saw_round and round_digit >= 5
+    if mant < 0xFFFFFFFFFFFFFFFF
+      mant += 1
+    end
+  end
+
+  exp_part: I64 = 0
+  if i < s.len and (s[i] == 'e' or s[i] == 'E')
+    i += 1
+    if i >= s.len
+      return nil
+    end
+    exp_neg = false
+    if s[i] == '-'
+      exp_neg = true
+      i += 1
+    elsif s[i] == '+'
+      i += 1
+    end
+    if i >= s.len or !is_ascii_digit(s[i])
+      return nil
+    end
+    while i < s.len and is_ascii_digit(s[i])
+      if exp_part < 100000
+        exp_part = exp_part * 10 + (s[i] - '0').to_i64
+      end
+      i += 1
+    end
+    if exp_neg
+      exp_part = -exp_part
+    end
+  end
+
+  if i != s.len
+    return nil
+  end
+
+  scaled_opt = scale_pow10_f64(mant, exp_adj + exp_part)
+  if scaled_opt == nil
+    return nil
+  end
+  scaled = scaled_opt
+  if neg
+    return -scaled
+  end
+  scaled
+end
+
+struct ByteScanner
+  buf: Slice[U8]
+  pos: Usize
+  split_done: Bool
+
+  @[nogc]
+  def eof() -> Bool
+    @pos >= @buf.len
+  end
+
+  @[nogc]
+  def remaining() -> Slice[U8]
+    if @pos >= @buf.len
+      return @buf.slice(@buf.len, @buf.len)
+    end
+    @buf.slice(@pos, @buf.len)
+  end
+
+  @[nogc]
+  def peek() -> U8?
+    if @pos >= @buf.len
+      return nil
+    end
+    @buf[@pos]
+  end
+
+  @[nogc]
+  mut def next_byte() -> U8?
+    if @pos >= @buf.len
+      return nil
+    end
+    b = @buf[@pos]
+    @pos += 1
+    if @pos >= @buf.len
+      @split_done = true
+    end
+    b
+  end
+
+  @[nogc]
+  mut def skip_ascii_ws() -> Void
+    while @pos < @buf.len and is_ascii_ws(@buf[@pos])
+      @pos += 1
+    end
+    if @pos >= @buf.len
+      @split_done = true
+    end
+  end
+
+  @[nogc]
+  mut def eat_byte(b: U8) -> Bool
+    if @pos < @buf.len and @buf[@pos] == b
+      @pos += 1
+      if @pos >= @buf.len
+        @split_done = true
+      end
+      return true
+    end
+    false
+  end
+
+  @[nogc]
+  mut def eat_bytes(prefix: Slice[U8]) -> Bool
+    if @pos + prefix.len > @buf.len
+      return false
+    end
+    i: Usize = 0
+    while i < prefix.len
+      if @buf[@pos + i] != prefix[i]
+        return false
+      end
+      i += 1
+    end
+    @pos += prefix.len
+    if @pos >= @buf.len
+      @split_done = true
+    end
+    true
+  end
+
+  @[nogc]
+  mut def take_while(pred: @[nogc] Fn(U8) -> Bool) -> Slice[U8]
+    start = @pos
+    while @pos < @buf.len and pred(@buf[@pos])
+      @pos += 1
+    end
+    if @pos >= @buf.len
+      @split_done = true
+    end
+    @buf.slice(start, @pos)
+  end
+
+  @[nogc]
+  mut def read_ident() -> Slice[U8]
+    if @pos >= @buf.len or !is_ascii_ident_start(@buf[@pos])
+      return @buf.slice(@pos, @pos)
+    end
+    start = @pos
+    @pos += 1
+    while @pos < @buf.len and is_ascii_ident_continue(@buf[@pos])
+      @pos += 1
+    end
+    if @pos >= @buf.len
+      @split_done = true
+    end
+    @buf.slice(start, @pos)
+  end
+
+  @[nogc]
+  mut def read_until_byte(delim: U8) -> Slice[U8]
+    start = @pos
+    while @pos < @buf.len and @buf[@pos] != delim
+      @pos += 1
+    end
+    if @pos >= @buf.len
+      @split_done = true
+    end
+    @buf.slice(start, @pos)
+  end
+
+  @[nogc]
+  mut def next_line() -> Slice[U8]?
+    if @pos >= @buf.len
+      return nil
+    end
+    start = @pos
+    while @pos < @buf.len and @buf[@pos] != '\n'
+      @pos += 1
+    end
+    stop = @pos
+    if @pos < @buf.len and @buf[@pos] == '\n'
+      @pos += 1
+    end
+    if @pos >= @buf.len
+      @split_done = true
+    end
+    if stop > start and @buf[stop - 1] == '\r'
+      stop -= 1
+    end
+    @buf.slice(start, stop)
+  end
+
+  @[nogc]
+  mut def split_next(delim: U8) -> Slice[U8]?
+    if @pos > @buf.len or (@pos == @buf.len and @split_done)
+      return nil
+    end
+    start = @pos
+    while @pos < @buf.len
+      if @buf[@pos] == delim
+        tok = @buf.slice(start, @pos)
+        @pos += 1
+        @split_done = false
+        return tok
+      end
+      @pos += 1
+    end
+    @split_done = true
+    @buf.slice(start, @buf.len)
+  end
+end
+
+@[nogc]
+def from_slice(s: Slice[U8]) -> ByteScanner
+  ByteScanner.new(s, 0, s.len == 0)
+end
+
+struct KvPair
+  key: Slice[U8]
+  val: Slice[U8]
+end
+
+@[nogc]
+def strip_hash_comment(line: Slice[U8]) -> Slice[U8]
+  in_single = false
+  in_double = false
+  escaped = false
+  i: Usize = 0
+  while i < line.len
+    b = line[i]
+    if escaped
+      escaped = false
+      i += 1
+      next
+    end
+    if b == '\\' and (in_single or in_double)
+      escaped = true
+      i += 1
+      next
+    end
+    if b == '"' and !in_single
+      in_double = !in_double
+    elsif b == '\'' and !in_double
+      in_single = !in_single
+    elsif b == '#' and !in_single and !in_double
+      return line.slice(0, i)
+    end
+    i += 1
+  end
+  line
+end
+
+@[nogc]
+def parse_kv_line(line: Slice[U8], sep: U8) -> KvPair?
+  cleaned = trim_ascii_ws(strip_hash_comment(line))
+  if cleaned.len == 0
+    return nil
+  end
+  sep_opt = slice_find_byte(cleaned, sep)
+  if sep_opt == nil
+    return nil
+  end
+  sep_idx = sep_opt
+  key = trim_ascii_ws(cleaned.slice(0, sep_idx))
+  if key.len == 0
+    return nil
+  end
+  val = trim_ascii_ws(cleaned.slice(sep_idx + 1, cleaned.len))
+  KvPair.new(key, val)
+end
+
+struct HttpReqHead
+  method: Slice[U8]
+  path: Slice[U8]
+  version: Slice[U8]
+  headers_raw: Slice[U8]
+  body_offset: Usize
+end
+
+@[nogc]
+def is_http_tchar(b: U8) -> Bool
+  if is_ascii_alpha(b) or is_ascii_digit(b)
+    return true
+  end
+  b == '!' or b == '#' or b == '$' or b == '%' or b == '&' or b == '\'' or b == '*' or b == '+' or b == '-' or b == '.' or b == '^' or b == '_' or b == '`' or b == '|' or b == '~'
+end
+
+@[nogc]
+def valid_http_token(s: Slice[U8]) -> Bool
+  if s.len == 0
+    return false
+  end
+  i: Usize = 0
+  while i < s.len
+    if !is_http_tchar(s[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def parse_http_request_head(buf: Slice[U8]) -> HttpReqHead?
+  crlf2 = "\r\n\r\n".slice(0, 4)
+  lf2 = "\n\n".slice(0, 2)
+
+  head_end: Usize = 0
+  body_off: Usize = 0
+  idx_crlf = slice_find_subslice(buf, crlf2)
+  idx_lf = slice_find_subslice(buf, lf2)
+
+  if idx_crlf != nil and (idx_lf == nil or idx_crlf <= idx_lf)
+    head_end = idx_crlf
+    body_off = idx_crlf + 4
+  elsif idx_lf != nil
+    head_end = idx_lf
+    body_off = idx_lf + 2
+  else
+    return nil
+  end
+
+  head_slice = buf.slice(0, head_end)
+  sc = from_slice(head_slice)
+  req_line_opt = sc.next_line()
+  if req_line_opt == nil
+    return nil
+  end
+  req_line = req_line_opt
+  if req_line.len == 0
+    return nil
+  end
+
+  sp1_opt = slice_find_byte(req_line, ' ')
+  if sp1_opt == nil
+    return nil
+  end
+  sp1 = sp1_opt
+  method = req_line.slice(0, sp1)
+  if !valid_http_token(method)
+    return nil
+  end
+
+  rest1 = req_line.slice(sp1 + 1, req_line.len)
+  sp2_opt = slice_find_byte(rest1, ' ')
+  if sp2_opt == nil
+    return nil
+  end
+  sp2 = sp2_opt
+  path = rest1.slice(0, sp2)
+  version = rest1.slice(sp2 + 1, rest1.len)
+  if path.len == 0 or version.len < 8
+    return nil
+  end
+  if !slice_starts_with(version, "HTTP/".slice(0, 5))
+    return nil
+  end
+  pi: Usize = 0
+  while pi < path.len
+    if path[pi] <= 0x20 or path[pi] == 0x7F
+      return nil
+    end
+    pi += 1
+  end
+  vi: Usize = 0
+  while vi < version.len
+    if version[vi] <= 0x20 or version[vi] == 0x7F
+      return nil
+    end
+    vi += 1
+  end
+
+  headers_raw = sc.remaining()
+  HttpReqHead.new(method, path, version, headers_raw, body_off)
+end
+
+@[nogc]
+def headers_scanner(head: HttpReqHead) -> ByteScanner
+  from_slice(head.headers_raw)
+end
+
+@[nogc]
+def next_http_header(cursor: Ptr[ByteScanner]) -> KvPair?
+  while !cursor.eof()
+    line_opt = cursor.next_line()
+    if line_opt == nil
+      return nil
+    end
+    line = line_opt
+    if line.len == 0
+      return nil
+    end
+    colon_opt = slice_find_byte(line, ':')
+    if colon_opt == nil
+      return nil
+    end
+    colon = colon_opt
+    name = line.slice(0, colon)
+    if !valid_http_token(name)
+      return nil
+    end
+    val = trim_http_ows(line.slice(colon + 1, line.len))
+    return KvPair.new(name, val)
+  end
+  nil
+end
+
+@[nogc]
+def strip_trailing_line_end(line: Slice[U8]) -> Slice[U8]
+  stop = line.len
+  if stop > 0 and line[stop - 1] == '\n'
+    stop -= 1
+  end
+  if stop > 0 and line[stop - 1] == '\r'
+    stop -= 1
+  end
+  line.slice(0, stop)
+end
+
+@[nogc]
+def parse_csv_row_into(line: Slice[U8], out_fields: Slice[Slice[U8]]) -> Usize
+  clean = strip_trailing_line_end(line)
+  if clean.len == 0
+    return 0
+  end
+  count: Usize = 0
+  i: Usize = 0
+  while true
+    field_slice = clean.slice(i, i)
+    if i < clean.len and clean[i] == '"'
+      i += 1
+      qstart = i
+      qstop = i
+      while i < clean.len
+        if clean[i] == '"'
+          if i + 1 < clean.len and clean[i + 1] == '"'
+            i += 2
+            qstop = i
+            next
+          end
+          qstop = i
+          i += 1
+          break
+        end
+        i += 1
+        qstop = i
+      end
+      field_slice = clean.slice(qstart, qstop)
+      while i < clean.len and clean[i] != ','
+        i += 1
+      end
+    else
+      fstart = i
+      while i < clean.len and clean[i] != ','
+        i += 1
+      end
+      field_slice = clean.slice(fstart, i)
+    end
+
+    if count < out_fields.len
+      out_fields[count] = field_slice
+    end
+    count += 1
+
+    if i < clean.len and clean[i] == ','
+      i += 1
+      next
+    end
+    break
+  end
+  count
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def parse_csv_row_arena(a: Arena, line: Slice[U8]) -> Slice[Slice[U8]]
+  clean = strip_trailing_line_end(line)
+  if clean.len == 0
+    return a.alloc_slice[Slice[U8]](0)
+  end
+
+  # First pass counts fields so the output slice is allocated once in the arena.
+  total_fields: Usize = 0
+  ci: Usize = 0
+  while true
+    if ci < clean.len and clean[ci] == '"'
+      ci += 1
+      while ci < clean.len
+        if clean[ci] == '"'
+          if ci + 1 < clean.len and clean[ci + 1] == '"'
+            ci += 2
+            next
+          end
+          ci += 1
+          break
+        end
+        ci += 1
+      end
+      while ci < clean.len and clean[ci] != ','
+        ci += 1
+      end
+    else
+      while ci < clean.len and clean[ci] != ','
+        ci += 1
+      end
+    end
+    total_fields += 1
+    if ci < clean.len and clean[ci] == ','
+      ci += 1
+      next
+    end
+    break
+  end
+
+  out = a.alloc_slice[Slice[U8]](total_fields)
+  fi: Usize = 0
+  i: Usize = 0
+  while fi < total_fields
+    if i < clean.len and clean[i] == '"'
+      i += 1
+      qstart = i
+      escaped_quotes: Usize = 0
+      raw_len: Usize = 0
+      while i < clean.len
+        if clean[i] == '"'
+          if i + 1 < clean.len and clean[i + 1] == '"'
+            escaped_quotes += 1
+            raw_len += 1
+            i += 2
+            next
+          end
+          i += 1
+          break
+        end
+        raw_len += 1
+        i += 1
+      end
+      if escaped_quotes == 0
+        buf = a.alloc_slice[U8](raw_len)
+        bi: Usize = 0
+        while bi < raw_len
+          buf[bi] = clean[qstart + bi]
+          bi += 1
+        end
+        out[fi] = buf
+      else
+        buf = a.alloc_slice[U8](raw_len)
+        wi: Usize = 0
+        ri = qstart
+        while wi < raw_len and ri < clean.len
+          if clean[ri] == '"' and ri + 1 < clean.len and clean[ri + 1] == '"'
+            buf[wi] = '"'
+            wi += 1
+            ri += 2
+          else
+            buf[wi] = clean[ri]
+            wi += 1
+            ri += 1
+          end
+        end
+        out[fi] = buf
+      end
+      while i < clean.len and clean[i] != ','
+        i += 1
+      end
+    else
+      fstart = i
+      while i < clean.len and clean[i] != ','
+        i += 1
+      end
+      flen = i - fstart
+      buf = a.alloc_slice[U8](flen)
+      bi: Usize = 0
+      while bi < flen
+        buf[bi] = clean[fstart + bi]
+        bi += 1
+      end
+      out[fi] = buf
+    end
+    fi += 1
+    if i < clean.len and clean[i] == ','
+      i += 1
+    end
+  end
+  out
+end
+
+enum ArenaJsonKind
+  jnull
+  jbool
+  jint
+  jfloat
+  jstr
+  jarr
+  jobj
+end
+
+struct ArenaJsonMember
+  key: Slice[U8]
+  val: ArenaJson
+end
+
+struct ArenaJson
+  kind: ArenaJsonKind
+  bool_val: Bool
+  int_val: I64
+  float_val: F64
+  str_val: Slice[U8]
+  arr_val: Slice[ArenaJson]
+  obj_val: Slice[ArenaJsonMember]
+
+  @[nogc]
+  def is_null() -> Bool
+    @kind == ArenaJsonKind.jnull
+  end
+
+  @[nogc]
+  def as_bool() -> Bool?
+    if @kind == ArenaJsonKind.jbool
+      return @bool_val
+    end
+    nil
+  end
+
+  @[nogc]
+  def as_i64() -> I64?
+    if @kind == ArenaJsonKind.jint
+      return @int_val
+    end
+    if @kind == ArenaJsonKind.jfloat
+      bits = bitcast[U64](@float_val)
+      if ((bits >> 52) & 0x7FF) == 0x7FF
+        return nil
+      end
+      if @float_val < -9223372036854775808.0 or @float_val >= 9223372036854775808.0
+        return nil
+      end
+      iv = @float_val.to_i64
+      if iv.to_f64 == @float_val
+        return iv
+      end
+    end
+    nil
+  end
+
+  @[nogc]
+  def as_f64() -> F64?
+    if @kind == ArenaJsonKind.jfloat
+      return @float_val
+    end
+    if @kind == ArenaJsonKind.jint
+      return @int_val.to_f64
+    end
+    nil
+  end
+
+  @[nogc]
+  def as_str_slice() -> Slice[U8]?
+    if @kind == ArenaJsonKind.jstr
+      return @str_val
+    end
+    nil
+  end
+end
+
+@[nogc]
+def is_null(node: Ptr[ArenaJson]) -> Bool
+  node.kind == ArenaJsonKind.jnull
+end
+
+@[nogc]
+def as_bool(node: Ptr[ArenaJson]) -> Bool?
+  if node.kind == ArenaJsonKind.jbool
+    return node.bool_val
+  end
+  nil
+end
+
+@[nogc]
+def as_i64(node: Ptr[ArenaJson]) -> I64?
+  if node.kind == ArenaJsonKind.jint
+    return node.int_val
+  end
+  if node.kind == ArenaJsonKind.jfloat
+    f = node.float_val
+    bits = bitcast[U64](f)
+    if ((bits >> 52) & 0x7FF) == 0x7FF
+      return nil
+    end
+    if f < -9223372036854775808.0 or f >= 9223372036854775808.0
+      return nil
+    end
+    iv = f.to_i64
+    if iv.to_f64 == f
+      return iv
+    end
+  end
+  nil
+end
+
+@[nogc]
+def as_f64(node: Ptr[ArenaJson]) -> F64?
+  if node.kind == ArenaJsonKind.jfloat
+    return node.float_val
+  end
+  if node.kind == ArenaJsonKind.jint
+    return node.int_val.to_f64
+  end
+  nil
+end
+
+@[nogc]
+def as_str_slice(node: Ptr[ArenaJson]) -> Slice[U8]?
+  if node.kind == ArenaJsonKind.jstr
+    return node.str_val
+  end
+  nil
+end
+
+@[nogc]
+def arr_get(node: Ptr[ArenaJson], idx: Usize) -> Ptr[ArenaJson]?
+  if node.kind != ArenaJsonKind.jarr
+    return nil
+  end
+  if idx >= node.arr_val.len
+    return nil
+  end
+  node.arr_val.ptr.offset(idx.to_i64)
+end
+
+@[nogc]
+def obj_get(node: Ptr[ArenaJson], key: Slice[U8]) -> Ptr[ArenaJson]?
+  if node.kind != ArenaJsonKind.jobj
+    return nil
+  end
+  members = node.obj_val
+  i = members.len
+  while i > 0
+    i -= 1
+    if slice_eq(members[i].key, key)
+      mp = members.ptr.offset(i.to_i64)
+      return &mp.val
+    end
+  end
+  nil
+end
+
+const json_max_depth: I32 = 64
+
+@[nogc]
+def is_json_ws(b: U8) -> Bool
+  b == ' ' or b == '\t' or b == '\n' or b == '\r'
+end
+
+@[nogc]
+def json_skip_ws(src: Slice[U8], pos: Usize) -> Usize
+  p = pos
+  while p < src.len and is_json_ws(src[p])
+    p += 1
+  end
+  p
+end
+
+@[nogc]
+def json_hex4(src: Slice[U8], pos: Usize) -> I32
+  if pos + 4 > src.len
+    return -1
+  end
+  n0 = hex_nibble(src[pos])
+  n1 = hex_nibble(src[pos + 1])
+  n2 = hex_nibble(src[pos + 2])
+  n3 = hex_nibble(src[pos + 3])
+  if n0 < 0 or n1 < 0 or n2 < 0 or n3 < 0
+    return -1
+  end
+  (n0 << 12) | (n1 << 8) | (n2 << 4) | n3
+end
+
+@[nogc]
+def utf8_codepoint_len(cp: U32) -> Usize
+  if cp <= 0x7F
+    return 1
+  end
+  if cp <= 0x7FF
+    return 2
+  end
+  if cp <= 0xFFFF
+    return 3
+  end
+  4
+end
+
+@[nogc]
+def utf8_encode_into(dst: Slice[U8], off: Usize, cp: U32) -> Usize
+  if cp <= 0x7F
+    dst[off] = cp.to_u8
+    return off + 1
+  end
+  if cp <= 0x7FF
+    dst[off] = (0xC0 | ((cp >> 6) & 0x1F)).to_u8
+    dst[off + 1] = (0x80 | (cp & 0x3F)).to_u8
+    return off + 2
+  end
+  if cp <= 0xFFFF
+    dst[off] = (0xE0 | ((cp >> 12) & 0x0F)).to_u8
+    dst[off + 1] = (0x80 | ((cp >> 6) & 0x3F)).to_u8
+    dst[off + 2] = (0x80 | (cp & 0x3F)).to_u8
+    return off + 3
+  end
+  dst[off] = (0xF0 | ((cp >> 18) & 0x07)).to_u8
+  dst[off + 1] = (0x80 | ((cp >> 12) & 0x3F)).to_u8
+  dst[off + 2] = (0x80 | ((cp >> 6) & 0x3F)).to_u8
+  dst[off + 3] = (0x80 | (cp & 0x3F)).to_u8
+  off + 4
+end
+
+struct JsonStrSpan
+  ok: Bool
+  body_start: Usize
+  body_stop: Usize
+  next_pos: Usize
+  out_len: Usize
+end
+
+struct JsonNumScan
+  ok: Bool
+  next_pos: Usize
+  is_int: Bool
+  int_val: I64
+  float_val: F64
+end
+
+struct JsonFrame
+  is_obj: Bool
+  pending_key: Slice[U8]
+  arr_items: Slice[ArenaJson]
+  arr_len: Usize
+  obj_members: Slice[ArenaJsonMember]
+  obj_len: Usize
+end
+
+@[nogc]
+def json_measure_string(src: Slice[U8], start_pos: Usize) -> JsonStrSpan
+  fail_res = JsonStrSpan.new(false, 0, 0, start_pos, 0)
+  if start_pos >= src.len or src[start_pos] != '"'
+    return fail_res
+  end
+  body_start = start_pos + 1
+  scan = body_start
+  out_len: Usize = 0
+  closed = false
+
+  while scan < src.len
+    b = src[scan]
+    if b == '"'
+      closed = true
+      scan += 1
+      break
+    end
+    if b < 0x20
+      return fail_res
+    end
+    if b != '\\'
+      out_len += 1
+      scan += 1
+      next
+    end
+    scan += 1
+    if scan >= src.len
+      return fail_res
+    end
+    esc = src[scan]
+    if esc == '"' or esc == '\\' or esc == '/' or esc == 'b' or esc == 'f' or esc == 'n' or esc == 'r' or esc == 't'
+      out_len += 1
+      scan += 1
+    elsif esc == 'u'
+      scan += 1
+      u1 = json_hex4(src, scan)
+      if u1 < 0
+        return fail_res
+      end
+      scan += 4
+      cp: U32 = u1.to_u32
+      if cp >= 0xD800 and cp <= 0xDBFF
+        if scan + 6 > src.len or src[scan] != '\\' or src[scan + 1] != 'u'
+          return fail_res
+        end
+        u2 = json_hex4(src, scan + 2)
+        if u2 < 0xDC00 or u2 > 0xDFFF
+          return fail_res
+        end
+        scan += 6
+        cp = 0x10000 + ((cp - 0xD800) << 10) + (u2.to_u32 - 0xDC00)
+      elsif cp >= 0xDC00 and cp <= 0xDFFF
+        return fail_res
+      end
+      out_len += utf8_codepoint_len(cp)
+    else
+      return fail_res
+    end
+  end
+
+  if !closed
+    return fail_res
+  end
+  JsonStrSpan.new(true, body_start, scan - 1, scan, out_len)
+end
+
+@[nogc]
+def json_decode_string_into(dst: Slice[U8], src: Slice[U8], body_start: Usize, body_stop: Usize) -> Void
+  wi: Usize = 0
+  ri = body_start
+  while ri < body_stop
+    b = src[ri]
+    if b != '\\'
+      dst[wi] = b
+      wi += 1
+      ri += 1
+      next
+    end
+    ri += 1
+    esc = src[ri]
+    ri += 1
+    if esc == '"'
+      dst[wi] = '"'
+      wi += 1
+    elsif esc == '\\'
+      dst[wi] = '\\'
+      wi += 1
+    elsif esc == '/'
+      dst[wi] = '/'
+      wi += 1
+    elsif esc == 'b'
+      dst[wi] = 0x08
+      wi += 1
+    elsif esc == 'f'
+      dst[wi] = 0x0C
+      wi += 1
+    elsif esc == 'n'
+      dst[wi] = '\n'
+      wi += 1
+    elsif esc == 'r'
+      dst[wi] = '\r'
+      wi += 1
+    elsif esc == 't'
+      dst[wi] = '\t'
+      wi += 1
+    elsif esc == 'u'
+      u1 = json_hex4(src, ri)
+      ri += 4
+      cp: U32 = u1.to_u32
+      if cp >= 0xD800 and cp <= 0xDBFF
+        u2 = json_hex4(src, ri + 2)
+        ri += 6
+        cp = 0x10000 + ((cp - 0xD800) << 10) + (u2.to_u32 - 0xDC00)
+      end
+      wi = utf8_encode_into(dst, wi, cp)
+    end
+  end
+end
+
+@[nogc]
+def json_scan_number(src: Slice[U8], start_pos: Usize) -> JsonNumScan
+  fail_res = JsonNumScan.new(false, start_pos, false, 0, 0.0)
+  p = start_pos
+  if p < src.len and src[p] == '-'
+    p += 1
+  end
+  if p >= src.len
+    return fail_res
+  end
+  if src[p] == '0'
+    p += 1
+    if p < src.len and is_ascii_digit(src[p])
+      return fail_res
+    end
+  elsif is_ascii_digit(src[p])
+    while p < src.len and is_ascii_digit(src[p])
+      p += 1
+    end
+  else
+    return fail_res
+  end
+
+  is_float = false
+  if p < src.len and src[p] == '.'
+    is_float = true
+    p += 1
+    if p >= src.len or !is_ascii_digit(src[p])
+      return fail_res
+    end
+    while p < src.len and is_ascii_digit(src[p])
+      p += 1
+    end
+  end
+
+  if p < src.len and (src[p] == 'e' or src[p] == 'E')
+    is_float = true
+    p += 1
+    if p < src.len and (src[p] == '+' or src[p] == '-')
+      p += 1
+    end
+    if p >= src.len or !is_ascii_digit(src[p])
+      return fail_res
+    end
+    while p < src.len and is_ascii_digit(src[p])
+      p += 1
+    end
+  end
+
+  num_slice = src.slice(start_pos, p)
+  if !is_float
+    iv_opt = parse_i64(num_slice)
+    if iv_opt != nil
+      return JsonNumScan.new(true, p, true, iv_opt, iv_opt.to_f64)
+    end
+  end
+
+  fv_opt = parse_f64(num_slice)
+  if fv_opt == nil
+    return fail_res
+  end
+  JsonNumScan.new(true, p, false, 0, fv_opt)
+end
+
+@[cfg(not(freestanding))]
+@[nogc]
+def parse_json_arena(a: Arena, src: Slice[U8]) -> Ptr[ArenaJson]?
+  max_d = json_max_depth.to_usize
+  frames = a.alloc_slice[JsonFrame](max_d)
+  eb = empty_bytes()
+  empty_arr = a.alloc_slice[ArenaJson](0)
+  empty_obj = a.alloc_slice[ArenaJsonMember](0)
+
+  depth: Usize = 0
+  pos: Usize = 0
+  have_val = false
+  cur_val = ArenaJson.new(ArenaJsonKind.jnull, false, 0, 0.0, eb, empty_arr, empty_obj)
+
+  while true
+    if have_val
+      if depth == 0
+        end_pos = json_skip_ws(src, pos)
+        if end_pos != src.len
+          return nil
+        end
+        root = a.alloc[ArenaJson]()
+        root.* = cur_val
+        return root
+      end
+
+      top = frames[depth - 1]
+      if !top.is_obj
+        if top.arr_len >= top.arr_items.len
+          new_cap = top.arr_items.len * 2
+          if new_cap < 4
+            new_cap = 4
+          end
+          grown = a.alloc_slice[ArenaJson](new_cap)
+          ci: Usize = 0
+          while ci < top.arr_len
+            grown[ci] = top.arr_items[ci]
+            ci += 1
+          end
+          top.arr_items = grown
+        end
+        top.arr_items[top.arr_len] = cur_val
+        top.arr_len += 1
+
+        np = json_skip_ws(src, pos)
+        if np >= src.len
+          return nil
+        end
+        if src[np] == ','
+          after_comma = json_skip_ws(src, np + 1)
+          if after_comma >= src.len or src[after_comma] == ']'
+            return nil
+          end
+          frames[depth - 1] = top
+          pos = after_comma
+          have_val = false
+          next
+        end
+        if src[np] == ']'
+          pos = np + 1
+          depth -= 1
+          cur_val = ArenaJson.new(ArenaJsonKind.jarr, false, 0, 0.0, eb, top.arr_items.slice(0, top.arr_len), empty_obj)
+          have_val = true
+          next
+        end
+        return nil
+      else
+        if top.obj_len >= top.obj_members.len
+          new_cap = top.obj_members.len * 2
+          if new_cap < 4
+            new_cap = 4
+          end
+          grown = a.alloc_slice[ArenaJsonMember](new_cap)
+          ci: Usize = 0
+          while ci < top.obj_len
+            grown[ci] = top.obj_members[ci]
+            ci += 1
+          end
+          top.obj_members = grown
+        end
+        top.obj_members[top.obj_len] = ArenaJsonMember.new(top.pending_key, cur_val)
+        top.obj_len += 1
+
+        np = json_skip_ws(src, pos)
+        if np >= src.len
+          return nil
+        end
+        if src[np] == ','
+          kp = json_skip_ws(src, np + 1)
+          if kp >= src.len or src[kp] != '"'
+            return nil
+          end
+          kspan = json_measure_string(src, kp)
+          if !kspan.ok
+            return nil
+          end
+          cp_pos = json_skip_ws(src, kspan.next_pos)
+          if cp_pos >= src.len or src[cp_pos] != ':'
+            return nil
+          end
+          kbuf = a.alloc_slice[U8](kspan.out_len)
+          json_decode_string_into(kbuf, src, kspan.body_start, kspan.body_stop)
+          top.pending_key = kbuf
+          frames[depth - 1] = top
+          pos = cp_pos + 1
+          have_val = false
+          next
+        end
+        if src[np] == '}'
+          pos = np + 1
+          depth -= 1
+          cur_val = ArenaJson.new(ArenaJsonKind.jobj, false, 0, 0.0, eb, empty_arr, top.obj_members.slice(0, top.obj_len))
+          have_val = true
+          next
+        end
+        return nil
+      end
+    end
+
+    p = json_skip_ws(src, pos)
+    if p >= src.len
+      return nil
+    end
+    b = src[p]
+
+    if b == 'n'
+      if p + 4 <= src.len and src[p + 1] == 'u' and src[p + 2] == 'l' and src[p + 3] == 'l'
+        pos = p + 4
+        cur_val = ArenaJson.new(ArenaJsonKind.jnull, false, 0, 0.0, eb, empty_arr, empty_obj)
+        have_val = true
+        next
+      end
+      return nil
+    end
+
+    if b == 't'
+      if p + 4 <= src.len and src[p + 1] == 'r' and src[p + 2] == 'u' and src[p + 3] == 'e'
+        pos = p + 4
+        cur_val = ArenaJson.new(ArenaJsonKind.jbool, true, 0, 0.0, eb, empty_arr, empty_obj)
+        have_val = true
+        next
+      end
+      return nil
+    end
+
+    if b == 'f'
+      if p + 5 <= src.len and src[p + 1] == 'a' and src[p + 2] == 'l' and src[p + 3] == 's' and src[p + 4] == 'e'
+        pos = p + 5
+        cur_val = ArenaJson.new(ArenaJsonKind.jbool, false, 0, 0.0, eb, empty_arr, empty_obj)
+        have_val = true
+        next
+      end
+      return nil
+    end
+
+    if b == '"'
+      sspan = json_measure_string(src, p)
+      if !sspan.ok
+        return nil
+      end
+      sbuf = a.alloc_slice[U8](sspan.out_len)
+      json_decode_string_into(sbuf, src, sspan.body_start, sspan.body_stop)
+      pos = sspan.next_pos
+      cur_val = ArenaJson.new(ArenaJsonKind.jstr, false, 0, 0.0, sbuf, empty_arr, empty_obj)
+      have_val = true
+      next
+    end
+
+    if b == '-' or is_ascii_digit(b)
+      nscan = json_scan_number(src, p)
+      if !nscan.ok
+        return nil
+      end
+      pos = nscan.next_pos
+      if nscan.is_int
+        cur_val = ArenaJson.new(ArenaJsonKind.jint, false, nscan.int_val, nscan.float_val, eb, empty_arr, empty_obj)
+      else
+        cur_val = ArenaJson.new(ArenaJsonKind.jfloat, false, 0, nscan.float_val, eb, empty_arr, empty_obj)
+      end
+      have_val = true
+      next
+    end
+
+    if b == '['
+      if depth >= max_d
+        return nil
+      end
+      np = json_skip_ws(src, p + 1)
+      if np >= src.len
+        return nil
+      end
+      if src[np] == ']'
+        pos = np + 1
+        cur_val = ArenaJson.new(ArenaJsonKind.jarr, false, 0, 0.0, eb, empty_arr, empty_obj)
+        have_val = true
+        next
+      end
+      init_arr = a.alloc_slice[ArenaJson](4)
+      frames[depth] = JsonFrame.new(false, eb, init_arr, 0, empty_obj, 0)
+      depth += 1
+      pos = np
+      have_val = false
+      next
+    end
+
+    if b == '{'
+      if depth >= max_d
+        return nil
+      end
+      np = json_skip_ws(src, p + 1)
+      if np >= src.len
+        return nil
+      end
+      if src[np] == '}'
+        pos = np + 1
+        cur_val = ArenaJson.new(ArenaJsonKind.jobj, false, 0, 0.0, eb, empty_arr, empty_obj)
+        have_val = true
+        next
+      end
+      if src[np] != '"'
+        return nil
+      end
+      kspan = json_measure_string(src, np)
+      if !kspan.ok
+        return nil
+      end
+      cp_pos = json_skip_ws(src, kspan.next_pos)
+      if cp_pos >= src.len or src[cp_pos] != ':'
+        return nil
+      end
+      kbuf = a.alloc_slice[U8](kspan.out_len)
+      json_decode_string_into(kbuf, src, kspan.body_start, kspan.body_stop)
+      init_obj = a.alloc_slice[ArenaJsonMember](4)
+      frames[depth] = JsonFrame.new(true, kbuf, empty_arr, 0, init_obj, 0)
+      depth += 1
+      pos = cp_pos + 1
+      have_val = false
+      next
+    end
+
+    return nil
+  end
+  nil
+end

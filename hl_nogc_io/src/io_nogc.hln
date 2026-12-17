@@ -1,0 +1,1777 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+# Zero-GC file I/O, buffered line reading, and IPv4 TCP/UDP networking
+# backed by Arena, Heap, or caller Slice[U8] buffers.
+# Links against standard C11 stdio and platform sockets (POSIX / Winsock2)
+# so every routine works in both @[nogc] hot paths and hlc --no-gc binaries.
+
+extern "C" def c_fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[U8]? = "fopen"
+extern "C" def c_fread(ptr: Ptr[U8], sz: Usize, nmemb: Usize, fp: Ptr[U8]) -> Usize = "fread"
+extern "C" def c_fwrite(ptr: Ptr[U8], sz: Usize, nmemb: Usize, fp: Ptr[U8]) -> Usize = "fwrite"
+extern "C" def c_fflush(fp: Ptr[U8]) -> I32 = "fflush"
+extern "C" def c_ferror(fp: Ptr[U8]) -> I32 = "ferror"
+extern "C" def c_clearerr(fp: Ptr[U8]) -> Void = "clearerr"
+extern "C" def c_fclose(fp: Ptr[U8]) -> I32 = "fclose"
+
+@[cfg(windows)]
+extern "C" def c_fseeki64(fp: Ptr[U8], off: I64, whence: I32) -> I32 = "_fseeki64"
+@[cfg(windows)]
+extern "C" def c_ftelli64(fp: Ptr[U8]) -> I64 = "_ftelli64"
+
+@[cfg(not(windows))]
+extern "C" def c_fseek(fp: Ptr[U8], off: Isize, whence: I32) -> I32 = "fseek"
+@[cfg(not(windows))]
+extern "C" def c_ftell(fp: Ptr[U8]) -> Isize = "ftell"
+
+@[cfg(windows)]
+@[nogc]
+def raw_fseek(fp: Ptr[U8], off: I64, whence: I32) -> I32
+  c_fseeki64(fp, off, whence)
+end
+
+@[cfg(windows)]
+@[nogc]
+def raw_ftell(fp: Ptr[U8]) -> I64
+  c_ftelli64(fp)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def raw_fseek(fp: Ptr[U8], off: I64, whence: I32) -> I32
+  if Target.ptr_bits == 32
+    if off > 2147483647 or off < -2147483648
+      return -1
+    end
+  end
+  c_fseek(fp, off.to_isize, whence)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def raw_ftell(fp: Ptr[U8]) -> I64
+  c_ftell(fp).to_i64
+end
+
+priv struct IoBuf16
+  b: StaticArray[U8, 16]
+end
+
+priv struct IoBuf32
+  b: StaticArray[U8, 32]
+end
+
+@[cfg(windows)]
+priv struct IoBuf512
+  b: StaticArray[U8, 512]
+end
+
+priv struct IoBuf1024
+  b: StaticArray[U8, 1024]
+end
+
+struct NogcFile
+  fp: Ptr[U8]?
+
+  @[nogc]
+  def is_open() -> Bool
+    @fp != nil
+  end
+
+  @[nogc]
+  def read_into(dst: Slice[U8]) -> Isize
+    f = @fp
+    if f == nil
+      return -1
+    end
+    if dst.len == 0
+      return 0
+    end
+    n = c_fread(dst.ptr, 1, dst.len, f)
+    if n == 0 and c_ferror(f) != 0
+      return -1
+    end
+    n.to_isize
+  end
+
+  @[nogc]
+  def read_exact(dst: Slice[U8]) -> Bool
+    total: Usize = 0
+    while total < dst.len
+      n = self.read_into(dst.slice(total, dst.len))
+      if n <= 0
+        return false
+      end
+      total += n.to_usize
+    end
+    true
+  end
+
+  @[nogc]
+  def write_all(src: Slice[U8]) -> Bool
+    f = @fp
+    if f == nil
+      return false
+    end
+    total: Usize = 0
+    while total < src.len
+      rem = src.len - total
+      n = c_fwrite(src.ptr.offset(total.to_i64), 1, rem, f)
+      if n == 0
+        return false
+      end
+      total += n
+    end
+    true
+  end
+
+  @[nogc]
+  def seek_set(off: I64) -> Bool
+    f = @fp
+    if f == nil or off < 0
+      return false
+    end
+    c_clearerr(f)
+    raw_fseek(f, off, 0) == 0
+  end
+
+  @[nogc]
+  def size_bytes() -> I64
+    f = @fp
+    if f == nil
+      return -1
+    end
+    cur = raw_ftell(f)
+    if cur < 0
+      return -1
+    end
+    if raw_fseek(f, 0, 2) != 0
+      return -1
+    end
+    end_pos = raw_ftell(f)
+    if raw_fseek(f, cur, 0) != 0
+      return -1
+    end
+    end_pos
+  end
+
+  @[nogc]
+  def flush() -> Bool
+    f = @fp
+    if f == nil
+      return false
+    end
+    c_fflush(f) == 0
+  end
+
+  @[nogc]
+  mut def close() -> Void
+    f = @fp
+    if f != nil
+      _ = c_fclose(f)
+      @fp = nil
+    end
+  end
+end
+
+@[nogc]
+def open_read(path: Ptr[U8]) -> NogcFile?
+  fp = c_fopen(path, "rb".cstr)
+  if fp == nil
+    return nil
+  end
+  NogcFile.new(fp)
+end
+
+@[nogc]
+def open_write_trunc(path: Ptr[U8]) -> NogcFile?
+  fp = c_fopen(path, "wb".cstr)
+  if fp == nil
+    return nil
+  end
+  NogcFile.new(fp)
+end
+
+@[nogc]
+def open_append(path: Ptr[U8]) -> NogcFile?
+  fp = c_fopen(path, "ab".cstr)
+  if fp == nil
+    return nil
+  end
+  NogcFile.new(fp)
+end
+
+@[nogc]
+def read_file_arena(a: Arena, path: Ptr[U8], max_bytes: Usize) -> Slice[U8]?
+  f_opt = open_read(path)
+  if f_opt == nil
+    return nil
+  end
+  f: NogcFile = f_opt
+  sz = f.size_bytes()
+  if sz > 0
+    if sz.to_u64 > max_bytes.to_u64
+      f.close()
+      return nil
+    end
+    target_len = sz.to_usize
+    buf = a.alloc_slice[U8](target_len)
+    total: Usize = 0
+    while total < target_len
+      n = f.read_into(buf.slice(total, target_len))
+      if n < 0
+        f.close()
+        return nil
+      end
+      if n == 0
+        break
+      end
+      total += n.to_usize
+    end
+    probe: StaticArray[U8, 1] = [0]
+    extra = f.read_into(probe.as_slice)
+    if extra < 0
+      f.close()
+      return nil
+    end
+    if extra == 0
+      f.close()
+      return buf.slice(0, total)
+    end
+    # File grew while reading; fall through if within max_bytes.
+    if total + 1 > max_bytes
+      f.close()
+      return nil
+    end
+    cap = max_bytes
+    if target_len * 2 < cap and target_len * 2 >= total + 1
+      cap = target_len * 2
+    end
+    grown = a.alloc_slice[U8](cap)
+    ci: Usize = 0
+    while ci < total
+      grown[ci] = buf[ci]
+      ci += 1
+    end
+    grown[total] = probe[0]
+    total += 1
+    while true
+      if total == cap
+        if cap >= max_bytes
+          probe2: StaticArray[U8, 1] = [0]
+          ex2 = f.read_into(probe2.as_slice)
+          f.close()
+          if ex2 == 0
+            return grown.slice(0, total)
+          end
+          return nil
+        end
+        next_cap = cap * 2
+        if next_cap > max_bytes or next_cap < cap
+          next_cap = max_bytes
+        end
+        nb = a.alloc_slice[U8](next_cap)
+        gi: Usize = 0
+        while gi < total
+          nb[gi] = grown[gi]
+          gi += 1
+        end
+        grown = nb
+        cap = next_cap
+      end
+      rn = f.read_into(grown.slice(total, cap))
+      if rn < 0
+        f.close()
+        return nil
+      end
+      if rn == 0
+        f.close()
+        return grown.slice(0, total)
+      end
+      total += rn.to_usize
+    end
+  end
+
+  # Empty or non-seekable stream: stream in chunks up to max_bytes.
+  first = IoBuf1024.zero()
+  first_lim: Usize = 1024
+  if max_bytes < first_lim
+    first_lim = max_bytes
+  end
+  if first_lim == 0
+    probe0: StaticArray[U8, 1] = [0]
+    n0 = f.read_into(probe0.as_slice)
+    f.close()
+    if n0 == 0
+      return a.alloc_slice[U8](0)
+    end
+    return nil
+  end
+
+  n_init = f.read_into(first.b.as_slice.slice(0, first_lim))
+  if n_init < 0
+    f.close()
+    return nil
+  end
+  if n_init == 0
+    f.close()
+    return a.alloc_slice[U8](0)
+  end
+
+  total = n_init.to_usize
+  cap: Usize = 1024
+  if cap > max_bytes
+    cap = max_bytes
+  end
+  if cap < total
+    cap = total
+  end
+  buf = a.alloc_slice[U8](cap)
+  bi: Usize = 0
+  while bi < total
+    buf[bi] = first.b[bi]
+    bi += 1
+  end
+
+  while true
+    if total == cap
+      if cap >= max_bytes
+        probe_end: StaticArray[U8, 1] = [0]
+        n_end = f.read_into(probe_end.as_slice)
+        f.close()
+        if n_end == 0
+          return buf.slice(0, total)
+        end
+        return nil
+      end
+      next_cap = cap * 2
+      if next_cap > max_bytes or next_cap < cap
+        next_cap = max_bytes
+      end
+      grown = a.alloc_slice[U8](next_cap)
+      ci: Usize = 0
+      while ci < total
+        grown[ci] = buf[ci]
+        ci += 1
+      end
+      buf = grown
+      cap = next_cap
+    end
+    rn = f.read_into(buf.slice(total, cap))
+    if rn < 0
+      f.close()
+      return nil
+    end
+    if rn == 0
+      f.close()
+      return buf.slice(0, total)
+    end
+    total += rn.to_usize
+  end
+  f.close()
+  nil
+end
+
+@[nogc]
+def read_file_heap(path: Ptr[U8], max_bytes: Usize) -> Slice[U8]?
+  f_opt = open_read(path)
+  if f_opt == nil
+    return nil
+  end
+  f: NogcFile = f_opt
+  sz = f.size_bytes()
+  if sz >= 0
+    if sz.to_u64 > max_bytes.to_u64
+      f.close()
+      return nil
+    end
+    target_len = sz.to_usize
+    if target_len == 0
+      probe0: StaticArray[U8, 1] = [0]
+      n0 = f.read_into(probe0.as_slice)
+      if n0 < 0
+        f.close()
+        return nil
+      end
+      if n0 == 0
+        f.close()
+        return Heap.alloc_slice[U8](0)
+      end
+      if max_bytes == 0
+        f.close()
+        return nil
+      end
+      # Non-empty stream reported 0 size; fall through after rewinding if possible.
+      _ = f.seek_set(0)
+    else
+      buf = Heap.alloc_slice[U8](target_len)
+      total: Usize = 0
+      while total < target_len
+        n = f.read_into(buf.slice(total, target_len))
+        if n < 0
+          Heap.free_slice(buf)
+          f.close()
+          return nil
+        end
+        if n == 0
+          break
+        end
+        total += n.to_usize
+      end
+      probe_h: StaticArray[U8, 1] = [0]
+      extra = f.read_into(probe_h.as_slice)
+      f.close()
+      if extra < 0 or extra > 0
+        Heap.free_slice(buf)
+        return nil
+      end
+      if total == target_len
+        return buf
+      end
+      exact = Heap.alloc_slice[U8](total)
+      ei: Usize = 0
+      while ei < total
+        exact[ei] = buf[ei]
+        ei += 1
+      end
+      Heap.free_slice(buf)
+      return exact
+    end
+  end
+
+  if max_bytes == 0
+    probe_z: StaticArray[U8, 1] = [0]
+    nz = f.read_into(probe_z.as_slice)
+    f.close()
+    if nz == 0
+      return Heap.alloc_slice[U8](0)
+    end
+    return nil
+  end
+
+  cap: Usize = 1024
+  if cap > max_bytes
+    cap = max_bytes
+  end
+  buf = Heap.alloc_slice[U8](cap)
+  total: Usize = 0
+  while true
+    if total == cap
+      if cap >= max_bytes
+        probe_end_h: StaticArray[U8, 1] = [0]
+        n_end = f.read_into(probe_end_h.as_slice)
+        f.close()
+        if n_end == 0
+          return buf
+        end
+        Heap.free_slice(buf)
+        return nil
+      end
+      next_cap = cap * 2
+      if next_cap > max_bytes or next_cap < cap
+        next_cap = max_bytes
+      end
+      grown = Heap.alloc_slice[U8](next_cap)
+      ci: Usize = 0
+      while ci < total
+        grown[ci] = buf[ci]
+        ci += 1
+      end
+      Heap.free_slice(buf)
+      buf = grown
+      cap = next_cap
+    end
+    rn = f.read_into(buf.slice(total, cap))
+    if rn < 0
+      Heap.free_slice(buf)
+      f.close()
+      return nil
+    end
+    if rn == 0
+      f.close()
+      if total == cap
+        return buf
+      end
+      exact = Heap.alloc_slice[U8](total)
+      ei: Usize = 0
+      while ei < total
+        exact[ei] = buf[ei]
+        ei += 1
+      end
+      Heap.free_slice(buf)
+      return exact
+    end
+    total += rn.to_usize
+  end
+  Heap.free_slice(buf)
+  f.close()
+  nil
+end
+
+@[nogc]
+def read_file_into(path: Ptr[U8], dst: Slice[U8]) -> Isize
+  f_opt = open_read(path)
+  if f_opt == nil
+    return -1
+  end
+  f: NogcFile = f_opt
+  total: Usize = 0
+  while total < dst.len
+    n = f.read_into(dst.slice(total, dst.len))
+    if n < 0
+      f.close()
+      return -1
+    end
+    if n == 0
+      break
+    end
+    total += n.to_usize
+  end
+  f.close()
+  total.to_isize
+end
+
+@[nogc]
+def write_file_slice(path: Ptr[U8], data: Slice[U8]) -> Bool
+  f_opt = open_write_trunc(path)
+  if f_opt == nil
+    return false
+  end
+  f: NogcFile = f_opt
+  ok = f.write_all(data) and f.flush()
+  f.close()
+  ok
+end
+
+struct SliceLineReader
+  file: NogcFile
+  buf: Slice[U8]
+  start: Usize
+  end_pos: Usize
+  eof_seen: Bool
+  failed: Bool
+
+  @[nogc]
+  mut def refill_compact() -> Bool
+    if @eof_seen or @failed or @buf.len == 0
+      return false
+    end
+    if @start > 0
+      rem = @end_pos - @start
+      i: Usize = 0
+      while i < rem
+        @buf[i] = @buf[@start + i]
+        i += 1
+      end
+      @start = 0
+      @end_pos = rem
+    end
+    if @end_pos >= @buf.len
+      return false
+    end
+    n = @file.read_into(@buf.slice(@end_pos, @buf.len))
+    if n < 0
+      @failed = true
+      return false
+    end
+    if n == 0
+      @eof_seen = true
+      return false
+    end
+    @end_pos += n.to_usize
+    true
+  end
+
+  @[nogc]
+  mut def next_line_in_buf() -> Slice[U8]?
+    if @failed or @buf.len == 0
+      return nil
+    end
+    while true
+      i = @start
+      while i < @end_pos
+        if @buf[i] == '\n'
+          line_start = @start
+          line_stop = i
+          if line_stop > line_start and @buf[line_stop - 1] == '\r'
+            line_stop -= 1
+          end
+          @start = i + 1
+          return @buf.slice(line_start, line_stop)
+        end
+        i += 1
+      end
+
+      if @eof_seen
+        if @start >= @end_pos
+          return nil
+        end
+        line_start = @start
+        line_stop = @end_pos
+        if line_stop > line_start and @buf[line_stop - 1] == '\r'
+          line_stop -= 1
+        end
+        @start = @end_pos
+        return @buf.slice(line_start, line_stop)
+      end
+
+      if @start == 0 and @end_pos == @buf.len
+        # Line exceeds caller scratch buffer capacity without allocation.
+        return nil
+      end
+
+      if !self.refill_compact() and !@eof_seen
+        return nil
+      end
+    end
+    nil
+  end
+
+  @[nogc]
+  mut def next_line(a: Arena) -> Slice[U8]?
+    if @failed or @buf.len == 0
+      return nil
+    end
+
+    # Fast path when a complete line is already buffered or fits after one compact refill.
+    if @start == @end_pos and !@eof_seen
+      _ = self.refill_compact()
+      if @failed
+        return nil
+      end
+    end
+    if @start == @end_pos and @eof_seen
+      return nil
+    end
+
+    cap: Usize = 0
+    acc = a.alloc_slice[U8](0)
+    acc_len: Usize = 0
+
+    while true
+      i = @start
+      found_nl = false
+      nl_idx: Usize = 0
+      while i < @end_pos
+        if @buf[i] == '\n'
+          found_nl = true
+          nl_idx = i
+          break
+        end
+        i += 1
+      end
+
+      if found_nl
+        seg_len = nl_idx - @start
+        if acc_len == 0
+          stop = nl_idx
+          if stop > @start and @buf[stop - 1] == '\r'
+            stop -= 1
+          end
+          elen = stop - @start
+          out = a.alloc_slice[U8](elen)
+          ci: Usize = 0
+          while ci < elen
+            out[ci] = @buf[@start + ci]
+            ci += 1
+          end
+          @start = nl_idx + 1
+          return out
+        end
+
+        need = acc_len + seg_len
+        if need > cap
+          grown = a.alloc_slice[U8](need)
+          ci: Usize = 0
+          while ci < acc_len
+            grown[ci] = acc[ci]
+            ci += 1
+          end
+          acc = grown
+          cap = need
+        end
+        si: Usize = 0
+        while si < seg_len
+          acc[acc_len + si] = @buf[@start + si]
+          si += 1
+        end
+        acc_len += seg_len
+        @start = nl_idx + 1
+        if acc_len > 0 and acc[acc_len - 1] == '\r'
+          acc_len -= 1
+        end
+        return acc.slice(0, acc_len)
+      end
+
+      # Append all currently buffered unread bytes into the arena accumulator.
+      rem = @end_pos - @start
+      if rem > 0
+        need = acc_len + rem
+        if need > cap
+          new_cap = cap * 2
+          if new_cap < 64
+            new_cap = 64
+          end
+          if new_cap < need
+            new_cap = need
+          end
+          grown = a.alloc_slice[U8](new_cap)
+          ci: Usize = 0
+          while ci < acc_len
+            grown[ci] = acc[ci]
+            ci += 1
+          end
+          acc = grown
+          cap = new_cap
+        end
+        si: Usize = 0
+        while si < rem
+          acc[acc_len + si] = @buf[@start + si]
+          si += 1
+        end
+        acc_len += rem
+        @start = 0
+        @end_pos = 0
+      end
+
+      if @eof_seen
+        if acc_len == 0
+          return nil
+        end
+        if acc[acc_len - 1] == '\r'
+          acc_len -= 1
+        end
+        return acc.slice(0, acc_len)
+      end
+
+      _ = self.refill_compact()
+      if @failed
+        return nil
+      end
+    end
+    nil
+  end
+end
+
+@[nogc]
+def line_reader(file: NogcFile, scratch: Slice[U8]) -> SliceLineReader
+  SliceLineReader.new(file, scratch, 0, 0, false, false)
+end
+
+# ---------------- Cross-Platform IPv4 Socket Primitives ----------------
+
+const af_inet: I32 = 2
+const sock_stream: I32 = 1
+const sock_dgram: I32 = 2
+const ipproto_tcp: I32 = 6
+const ipproto_udp: I32 = 17
+const msg_peek_flag: I32 = 2
+
+@[cfg(not(windows))]
+extern "C" def c_posix_socket(domain: I32, stype: I32, protocol: I32) -> I32 = "socket"
+@[cfg(not(windows))]
+extern "C" def c_posix_setsockopt(fd: I32, level: I32, optname: I32, optval: Ptr[U8], optlen: U32) -> I32 = "setsockopt"
+@[cfg(not(windows))]
+extern "C" def c_posix_bind(fd: I32, addr: Ptr[U8], addrlen: U32) -> I32 = "bind"
+@[cfg(not(windows))]
+extern "C" def c_posix_listen(fd: I32, backlog: I32) -> I32 = "listen"
+@[cfg(not(windows))]
+extern "C" def c_posix_accept(fd: I32, addr: Ptr[U8]?, addrlen: Ptr[U32]?) -> I32 = "accept"
+@[cfg(not(windows))]
+extern "C" def c_posix_connect(fd: I32, addr: Ptr[U8], addrlen: U32) -> I32 = "connect"
+@[cfg(not(windows))]
+extern "C" def c_posix_send(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize = "send"
+@[cfg(not(windows))]
+extern "C" def c_posix_recv(fd: I32, buf: Ptr[U8], len: Usize, flags: I32) -> Isize = "recv"
+@[cfg(not(windows))]
+extern "C" def c_posix_sendto(fd: I32, buf: Ptr[U8], len: Usize, flags: I32, dest: Ptr[U8], addrlen: U32) -> Isize = "sendto"
+@[cfg(not(windows))]
+extern "C" def c_posix_recvfrom(fd: I32, buf: Ptr[U8], len: Usize, flags: I32, src: Ptr[U8]?, addrlen: Ptr[U32]?) -> Isize = "recvfrom"
+@[cfg(not(windows))]
+extern "C" def c_posix_getsockname(fd: I32, addr: Ptr[U8], addrlen: Ptr[U32]) -> I32 = "getsockname"
+@[cfg(not(windows))]
+extern "C" def c_posix_close(fd: I32) -> I32 = "close"
+
+@[cfg(windows)]
+@[callconv("winapi")]
+extern "C" def c_wsa_startup(ver: U16, data: Ptr[U8]) -> I32 = "WSAStartup"
+@[cfg(windows)]
+@[callconv("winapi")]
+extern "C" def c_win_socket(domain: I32, stype: I32, protocol: I32) -> Usize = "socket"
+@[cfg(windows)]
+@[callconv("winapi")]
+extern "C" def c_win_setsockopt(s: Usize, level: I32, optname: I32, optval: Ptr[U8], optlen: I32) -> I32 = "setsockopt"
+@[cfg(windows)]
+@[callconv("winapi")]
+extern "C" def c_win_bind(s: Usize, addr: Ptr[U8], addrlen: I32) -> I32 = "bind"
+@[cfg(windows)]
+@[callconv("winapi")]
+extern "C" def c_win_listen(s: Usize, backlog: I32) -> I32 = "listen"
+@[cfg(windows)]
+@[callconv("winapi")]
+extern "C" def c_win_accept(s: Usize, addr: Ptr[U8]?, addrlen: Ptr[I32]?) -> Usize = "accept"
+@[cfg(windows)]
+@[callconv("winapi")]
+extern "C" def c_win_connect(s: Usize, addr: Ptr[U8], addrlen: I32) -> I32 = "connect"
+@[cfg(windows)]
+@[callconv("winapi")]
+extern "C" def c_win_send(s: Usize, buf: Ptr[U8], len: I32, flags: I32) -> I32 = "send"
+@[cfg(windows)]
+@[callconv("winapi")]
+extern "C" def c_win_recv(s: Usize, buf: Ptr[U8], len: I32, flags: I32) -> I32 = "recv"
+@[cfg(windows)]
+@[callconv("winapi")]
+extern "C" def c_win_sendto(s: Usize, buf: Ptr[U8], len: I32, flags: I32, dest: Ptr[U8], addrlen: I32) -> I32 = "sendto"
+@[cfg(windows)]
+@[callconv("winapi")]
+extern "C" def c_win_recvfrom(s: Usize, buf: Ptr[U8], len: I32, flags: I32, src: Ptr[U8]?, addrlen: Ptr[I32]?) -> I32 = "recvfrom"
+@[cfg(windows)]
+@[callconv("winapi")]
+extern "C" def c_win_getsockname(s: Usize, addr: Ptr[U8], addrlen: Ptr[I32]) -> I32 = "getsockname"
+@[cfg(windows)]
+@[callconv("winapi")]
+extern "C" def c_win_closesocket(s: Usize) -> I32 = "closesocket"
+
+@[cfg(macos)]
+@[repr(C)]
+struct PosixTimeval
+  tv_sec: Isize
+  tv_usec: I32
+end
+
+@[cfg(all(not(windows), not(macos)))]
+@[repr(C)]
+struct PosixTimeval
+  tv_sec: Isize
+  tv_usec: Isize
+end
+
+@[nogc]
+def cstr_eq_lit(cstr: Ptr[U8], lit: String) -> Bool
+  i: Usize = 0
+  while i < lit.len
+    if cstr[i] != lit[i]
+      return false
+    end
+    i += 1
+  end
+  cstr[lit.len] == 0
+end
+
+@[nogc]
+def parse_ipv4_cstr(host_cstr: Ptr[U8], out4: Ptr[U8]) -> Bool
+  if host_cstr[0] == 0 or cstr_eq_lit(host_cstr, "*")
+    out4[0] = 0
+    out4[1] = 0
+    out4[2] = 0
+    out4[3] = 0
+    return true
+  end
+  if cstr_eq_lit(host_cstr, "localhost")
+    out4[0] = 127
+    out4[1] = 0
+    out4[2] = 0
+    out4[3] = 1
+    return true
+  end
+  part: Usize = 0
+  i: Usize = 0
+  while part < 4
+    c0 = host_cstr[i]
+    if c0 < '0' or c0 > '9'
+      return false
+    end
+    val: U32 = 0
+    digits: Usize = 0
+    while host_cstr[i] >= '0' and host_cstr[i] <= '9'
+      if digits > 0 and val == 0
+        return false
+      end
+      val = val * 10 + (host_cstr[i] - '0').to_u32
+      if val > 255
+        return false
+      end
+      digits += 1
+      i += 1
+    end
+    out4[part] = val.to_u8
+    part += 1
+    if part < 4
+      if host_cstr[i] != '.'
+        return false
+      end
+      i += 1
+    else
+      if host_cstr[i] != 0
+        return false
+      end
+    end
+  end
+  true
+end
+
+@[cfg(any(macos, freebsd))]
+@[nogc]
+def fill_sockaddr_in_family(sa: Ptr[U8]) -> Void
+  sa[0] = 16
+  sa[1] = 2
+end
+
+@[cfg(not(any(macos, freebsd)))]
+@[nogc]
+def fill_sockaddr_in_family(sa: Ptr[U8]) -> Void
+  fam = sa.as_ptr[U16]()
+  fam.* = 2
+end
+
+@[nogc]
+def build_sockaddr_in(host_cstr: Ptr[U8], port: U16, sa16: Ptr[U8]) -> Bool
+  i: Usize = 0
+  while i < 16
+    sa16[i] = 0
+    i += 1
+  end
+  if !parse_ipv4_cstr(host_cstr, sa16.offset(4))
+    return false
+  end
+  fill_sockaddr_in_family(sa16)
+  sa16[2] = (port >> 8).to_u8
+  sa16[3] = (port & 0xFF).to_u8
+  true
+end
+
+@[cfg(linux)]
+@[nogc]
+def posix_sol_socket() -> I32
+  1
+end
+
+@[cfg(any(macos, freebsd))]
+@[nogc]
+def posix_sol_socket() -> I32
+  0xFFFF
+end
+
+@[cfg(all(not(windows), not(linux), not(macos), not(freebsd)))]
+@[nogc]
+def posix_sol_socket() -> I32
+  1
+end
+
+@[cfg(linux)]
+@[nogc]
+def posix_so_reuseaddr() -> I32
+  2
+end
+
+@[cfg(any(macos, freebsd))]
+@[nogc]
+def posix_so_reuseaddr() -> I32
+  4
+end
+
+@[cfg(all(not(windows), not(linux), not(macos), not(freebsd)))]
+@[nogc]
+def posix_so_reuseaddr() -> I32
+  2
+end
+
+@[cfg(linux)]
+@[nogc]
+def posix_so_rcvtimeo() -> I32
+  20
+end
+
+@[cfg(linux)]
+@[nogc]
+def posix_so_sndtimeo() -> I32
+  21
+end
+
+@[cfg(any(macos, freebsd))]
+@[nogc]
+def posix_so_sndtimeo() -> I32
+  0x1005
+end
+
+@[cfg(any(macos, freebsd))]
+@[nogc]
+def posix_so_rcvtimeo() -> I32
+  0x1006
+end
+
+@[cfg(all(not(windows), not(linux), not(macos), not(freebsd)))]
+@[nogc]
+def posix_so_rcvtimeo() -> I32
+  20
+end
+
+@[cfg(all(not(windows), not(linux), not(macos), not(freebsd)))]
+@[nogc]
+def posix_so_sndtimeo() -> I32
+  21
+end
+
+@[cfg(linux)]
+@[nogc]
+def posix_send_nosigpipe_flags() -> I32
+  0x4000
+end
+
+@[cfg(freebsd)]
+@[nogc]
+def posix_send_nosigpipe_flags() -> I32
+  0x20000
+end
+
+@[cfg(all(not(windows), not(linux), not(freebsd)))]
+@[nogc]
+def posix_send_nosigpipe_flags() -> I32
+  0
+end
+
+@[cfg(macos)]
+@[nogc]
+def posix_apply_nosigpipe(fd: I32) -> Void
+  one: I32 = 1
+  _ = c_posix_setsockopt(fd, 0xFFFF, 0x1022, (&one).as_ptr[U8](), 4)
+end
+
+@[cfg(freebsd)]
+@[nogc]
+def posix_apply_nosigpipe(fd: I32) -> Void
+  one: I32 = 1
+  _ = c_posix_setsockopt(fd, 0xFFFF, 0x0800, (&one).as_ptr[U8](), 4)
+end
+
+@[cfg(all(not(windows), not(macos), not(freebsd)))]
+@[nogc]
+def posix_apply_nosigpipe(fd: I32) -> Void
+  _ = fd
+end
+
+@[cfg(macos)]
+@[nogc]
+def posix_set_timeout_sockopt(fd: I32, ms: I64) -> Bool
+  sec: Isize = 0
+  usec: I32 = 0
+  if ms > 0
+    sec = (ms / 1000).to_isize
+    usec = ((ms % 1000) * 1000).to_i32
+  end
+  tv = PosixTimeval.new(sec, usec)
+  tv_len = sizeof[PosixTimeval]().to_u32
+  r1 = c_posix_setsockopt(fd, posix_sol_socket(), posix_so_rcvtimeo(), (&tv).as_ptr[U8](), tv_len)
+  r2 = c_posix_setsockopt(fd, posix_sol_socket(), posix_so_sndtimeo(), (&tv).as_ptr[U8](), tv_len)
+  r1 == 0 and r2 == 0
+end
+
+@[cfg(all(not(windows), not(macos)))]
+@[nogc]
+def posix_set_timeout_sockopt(fd: I32, ms: I64) -> Bool
+  sec: Isize = 0
+  usec: Isize = 0
+  if ms > 0
+    sec = (ms / 1000).to_isize
+    usec = ((ms % 1000) * 1000).to_isize
+  end
+  tv = PosixTimeval.new(sec, usec)
+  tv_len = sizeof[PosixTimeval]().to_u32
+  r1 = c_posix_setsockopt(fd, posix_sol_socket(), posix_so_rcvtimeo(), (&tv).as_ptr[U8](), tv_len)
+  r2 = c_posix_setsockopt(fd, posix_sol_socket(), posix_so_sndtimeo(), (&tv).as_ptr[U8](), tv_len)
+  r1 == 0 and r2 == 0
+end
+
+@[cfg(windows)]
+g_nogc_wsa_ready: Bool = false
+
+@[cfg(windows)]
+@[nogc]
+def ensure_wsa() -> Bool
+  if g_nogc_wsa_ready
+    return true
+  end
+  wsa_buf = IoBuf512.zero()
+  if c_wsa_startup(0x0202, &wsa_buf.b[0]) != 0
+    return false
+  end
+  g_nogc_wsa_ready = true
+  true
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def raw_sock_open(stype: I32, proto: I32) -> I64
+  fd = c_posix_socket(af_inet, stype, proto)
+  if fd < 0
+    return -1
+  end
+  posix_apply_nosigpipe(fd)
+  fd.to_i64
+end
+
+@[cfg(windows)]
+@[nogc]
+def raw_sock_open(stype: I32, proto: I32) -> I64
+  if !ensure_wsa()
+    return -1
+  end
+  s = c_win_socket(af_inet, stype, proto)
+  z: Usize = 0
+  inv = ~z
+  if s == inv
+    return -1
+  end
+  s.to_i64
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def raw_sock_close(h: I64) -> Void
+  if h >= 0
+    _ = c_posix_close(h.to_i32)
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+def raw_sock_close(h: I64) -> Void
+  if h >= 0
+    _ = c_win_closesocket(h.to_usize)
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def raw_sock_reuseaddr(h: I64) -> Bool
+  if h < 0
+    return false
+  end
+  one: I32 = 1
+  c_posix_setsockopt(h.to_i32, posix_sol_socket(), posix_so_reuseaddr(), (&one).as_ptr[U8](), 4) == 0
+end
+
+@[cfg(windows)]
+@[nogc]
+def raw_sock_reuseaddr(h: I64) -> Bool
+  if h < 0
+    return false
+  end
+  one: I32 = 1
+  c_win_setsockopt(h.to_usize, 0xFFFF, 4, (&one).as_ptr[U8](), 4) == 0
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def raw_sock_set_timeout(h: I64, ms: I64) -> Bool
+  if h < 0
+    return false
+  end
+  posix_set_timeout_sockopt(h.to_i32, ms)
+end
+
+@[cfg(windows)]
+@[nogc]
+def raw_sock_set_timeout(h: I64, ms: I64) -> Bool
+  if h < 0
+    return false
+  end
+  tv: U32 = 0
+  if ms > 0
+    if ms > 0x7FFFFFFF
+      tv = 0x7FFFFFFF
+    else
+      tv = ms.to_u32
+    end
+  end
+  r1 = c_win_setsockopt(h.to_usize, 0xFFFF, 0x1006, (&tv).as_ptr[U8](), 4)
+  r2 = c_win_setsockopt(h.to_usize, 0xFFFF, 0x1005, (&tv).as_ptr[U8](), 4)
+  r1 == 0 and r2 == 0
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def raw_sock_bind_ipv4(h: I64, host_cstr: Ptr[U8], port: U16) -> Bool
+  if h < 0
+    return false
+  end
+  sa = IoBuf16.zero()
+  if !build_sockaddr_in(host_cstr, port, &sa.b[0])
+    return false
+  end
+  c_posix_bind(h.to_i32, &sa.b[0], 16) == 0
+end
+
+@[cfg(windows)]
+@[nogc]
+def raw_sock_bind_ipv4(h: I64, host_cstr: Ptr[U8], port: U16) -> Bool
+  if h < 0
+    return false
+  end
+  sa = IoBuf16.zero()
+  if !build_sockaddr_in(host_cstr, port, &sa.b[0])
+    return false
+  end
+  c_win_bind(h.to_usize, &sa.b[0], 16) == 0
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def raw_sock_listen(h: I64) -> Bool
+  if h < 0
+    return false
+  end
+  c_posix_listen(h.to_i32, 128) == 0
+end
+
+@[cfg(windows)]
+@[nogc]
+def raw_sock_listen(h: I64) -> Bool
+  if h < 0
+    return false
+  end
+  c_win_listen(h.to_usize, 128) == 0
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def raw_sock_accept(h: I64) -> I64
+  if h < 0
+    return -1
+  end
+  cfd = c_posix_accept(h.to_i32, nil, nil)
+  if cfd < 0
+    return -1
+  end
+  posix_apply_nosigpipe(cfd)
+  cfd.to_i64
+end
+
+@[cfg(windows)]
+@[nogc]
+def raw_sock_accept(h: I64) -> I64
+  if h < 0
+    return -1
+  end
+  cs = c_win_accept(h.to_usize, nil, nil)
+  z: Usize = 0
+  inv = ~z
+  if cs == inv
+    return -1
+  end
+  cs.to_i64
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def raw_sock_connect_ipv4(h: I64, host_cstr: Ptr[U8], port: U16) -> Bool
+  if h < 0
+    return false
+  end
+  sa = IoBuf16.zero()
+  if !build_sockaddr_in(host_cstr, port, &sa.b[0])
+    return false
+  end
+  c_posix_connect(h.to_i32, &sa.b[0], 16) == 0
+end
+
+@[cfg(windows)]
+@[nogc]
+def raw_sock_connect_ipv4(h: I64, host_cstr: Ptr[U8], port: U16) -> Bool
+  if h < 0
+    return false
+  end
+  sa = IoBuf16.zero()
+  if !build_sockaddr_in(host_cstr, port, &sa.b[0])
+    return false
+  end
+  c_win_connect(h.to_usize, &sa.b[0], 16) == 0
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def raw_sock_local_port(h: I64) -> U16
+  if h < 0
+    return 0
+  end
+  sa = IoBuf32.zero()
+  slen: U32 = 32
+  if c_posix_getsockname(h.to_i32, &sa.b[0], &slen) != 0
+    return 0
+  end
+  (sa.b[2].to_u16 << 8) | sa.b[3].to_u16
+end
+
+@[cfg(windows)]
+@[nogc]
+def raw_sock_local_port(h: I64) -> U16
+  if h < 0
+    return 0
+  end
+  sa = IoBuf32.zero()
+  slen: I32 = 32
+  if c_win_getsockname(h.to_usize, &sa.b[0], &slen) != 0
+    return 0
+  end
+  (sa.b[2].to_u16 << 8) | sa.b[3].to_u16
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def raw_tcp_send(h: I64, ptr: Ptr[U8], len: Usize) -> Isize
+  if h < 0
+    return -1
+  end
+  c_posix_send(h.to_i32, ptr, len, posix_send_nosigpipe_flags())
+end
+
+@[cfg(windows)]
+@[nogc]
+def raw_tcp_send(h: I64, ptr: Ptr[U8], len: Usize) -> Isize
+  if h < 0
+    return -1
+  end
+  chunk: I32 = 0x7FFFFFFF
+  if len < 0x7FFFFFFF
+    chunk = len.to_i32
+  end
+  n = c_win_send(h.to_usize, ptr, chunk, 0)
+  if n < 0
+    return -1
+  end
+  n.to_isize
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def raw_tcp_recv_flags(h: I64, ptr: Ptr[U8], len: Usize, flags: I32) -> Isize
+  if h < 0
+    return -1
+  end
+  c_posix_recv(h.to_i32, ptr, len, flags)
+end
+
+@[cfg(windows)]
+@[nogc]
+def raw_tcp_recv_flags(h: I64, ptr: Ptr[U8], len: Usize, flags: I32) -> Isize
+  if h < 0
+    return -1
+  end
+  chunk: I32 = 0x7FFFFFFF
+  if len < 0x7FFFFFFF
+    chunk = len.to_i32
+  end
+  n = c_win_recv(h.to_usize, ptr, chunk, flags)
+  if n < 0
+    return -1
+  end
+  n.to_isize
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def raw_udp_send_to_ipv4(h: I64, host_cstr: Ptr[U8], port: U16, src: Slice[U8]) -> Isize
+  if h < 0
+    return -1
+  end
+  sa = IoBuf16.zero()
+  if !build_sockaddr_in(host_cstr, port, &sa.b[0])
+    return -1
+  end
+  c_posix_sendto(h.to_i32, src.ptr, src.len, 0, &sa.b[0], 16)
+end
+
+@[cfg(windows)]
+@[nogc]
+def raw_udp_send_to_ipv4(h: I64, host_cstr: Ptr[U8], port: U16, src: Slice[U8]) -> Isize
+  if h < 0
+    return -1
+  end
+  sa = IoBuf16.zero()
+  if !build_sockaddr_in(host_cstr, port, &sa.b[0])
+    return -1
+  end
+  if src.len > 0x7FFFFFFF
+    return -1
+  end
+  n = c_win_sendto(h.to_usize, src.ptr, src.len.to_i32, 0, &sa.b[0], 16)
+  if n < 0
+    return -1
+  end
+  n.to_isize
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def raw_udp_recv_into(h: I64, dst: Slice[U8]) -> Isize
+  if h < 0
+    return -1
+  end
+  c_posix_recvfrom(h.to_i32, dst.ptr, dst.len, 0, nil, nil)
+end
+
+@[cfg(windows)]
+@[nogc]
+def raw_udp_recv_into(h: I64, dst: Slice[U8]) -> Isize
+  if h < 0
+    return -1
+  end
+  chunk: I32 = 0x7FFFFFFF
+  if dst.len < 0x7FFFFFFF
+    chunk = dst.len.to_i32
+  end
+  n = c_win_recvfrom(h.to_usize, dst.ptr, chunk, 0, nil, nil)
+  if n < 0
+    return -1
+  end
+  n.to_isize
+end
+
+@[nogc]
+def find_delim_from(hay: Slice[U8], start_at: Usize, delim: Slice[U8]) -> Usize?
+  if delim.len == 0
+    return start_at
+  end
+  if hay.len < delim.len or start_at > hay.len - delim.len
+    return nil
+  end
+  limit = hay.len - delim.len
+  i = start_at
+  first = delim[0]
+  while i <= limit
+    if hay[i] == first
+      j: Usize = 1
+      matched = true
+      while j < delim.len
+        if hay[i + j] != delim[j]
+          matched = false
+          break
+        end
+        j += 1
+      end
+      if matched
+        return i
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+struct NogcTcpStream
+  handle: I64
+
+  @[nogc]
+  def is_open() -> Bool
+    @handle >= 0
+  end
+
+  @[nogc]
+  def local_port() -> U16
+    raw_sock_local_port(@handle)
+  end
+
+  @[nogc]
+  def set_timeout_ms(ms: I64) -> Bool
+    raw_sock_set_timeout(@handle, ms)
+  end
+
+  @[nogc]
+  def send_all(src: Slice[U8]) -> Bool
+    if @handle < 0
+      return false
+    end
+    total: Usize = 0
+    while total < src.len
+      rem = src.len - total
+      n = raw_tcp_send(@handle, src.ptr.offset(total.to_i64), rem)
+      if n <= 0
+        return false
+      end
+      total += n.to_usize
+    end
+    true
+  end
+
+  @[nogc]
+  def recv_some(dst: Slice[U8]) -> Isize
+    if @handle < 0
+      return -1
+    end
+    if dst.len == 0
+      return 0
+    end
+    raw_tcp_recv_flags(@handle, dst.ptr, dst.len, 0)
+  end
+
+  @[nogc]
+  def recv_exact(dst: Slice[U8]) -> Bool
+    if @handle < 0
+      return false
+    end
+    total: Usize = 0
+    while total < dst.len
+      rem = dst.len - total
+      n = raw_tcp_recv_flags(@handle, dst.ptr.offset(total.to_i64), rem, 0)
+      if n <= 0
+        return false
+      end
+      total += n.to_usize
+    end
+    true
+  end
+
+  @[nogc]
+  def recv_until_arena(a: Arena, delim: Slice[U8], max_bytes: Usize) -> Slice[U8]?
+    if @handle < 0 or delim.len == 0 or delim.len > max_bytes
+      return nil
+    end
+    cap: Usize = 256
+    if cap > max_bytes
+      cap = max_bytes
+    end
+    buf = a.alloc_slice[U8](cap)
+    total: Usize = 0
+    peek_tmp = IoBuf1024.zero()
+
+    while total < max_bytes
+      max_rem = max_bytes - total
+      peek_cap: Usize = 1024
+      if max_rem < peek_cap
+        peek_cap = max_rem
+      end
+      pn = raw_tcp_recv_flags(@handle, &peek_tmp.b[0], peek_cap, msg_peek_flag)
+      if pn <= 0
+        return nil
+      end
+      avail = pn.to_usize
+
+      need = total + avail
+      if need > cap
+        next_cap = cap * 2
+        if next_cap < need
+          next_cap = need
+        end
+        if next_cap > max_bytes
+          next_cap = max_bytes
+        end
+        grown = a.alloc_slice[U8](next_cap)
+        ci: Usize = 0
+        while ci < total
+          grown[ci] = buf[ci]
+          ci += 1
+        end
+        buf = grown
+        cap = next_cap
+      end
+
+      pi: Usize = 0
+      while pi < avail
+        buf[total + pi] = peek_tmp.b[pi]
+        pi += 1
+      end
+
+      search_from: Usize = 0
+      if total >= delim.len
+        search_from = total - delim.len + 1
+      end
+      cand = buf.slice(0, total + avail)
+      found_opt = find_delim_from(cand, search_from, delim)
+      consume = avail
+      found_done = false
+      if found_opt != nil
+        end_delim = found_opt + delim.len
+        consume = end_delim - total
+        found_done = true
+      end
+
+      # Consume the exact byte count from the kernel receive queue.
+      consumed: Usize = 0
+      while consumed < consume
+        cn = raw_tcp_recv_flags(@handle, buf.ptr.offset((total + consumed).to_i64), consume - consumed, 0)
+        if cn <= 0
+          return nil
+        end
+        consumed += cn.to_usize
+      end
+      total += consume
+
+      if found_done
+        return buf.slice(0, total)
+      end
+    end
+    nil
+  end
+
+  @[nogc]
+  def send_frame_u32be(payload: Slice[U8]) -> Bool
+    if @handle < 0
+      return false
+    end
+    if payload.len.to_u64 > 0xFFFFFFFF
+      return false
+    end
+    n32 = payload.len.to_u32
+    hdr: StaticArray[U8, 4] = [0, 0, 0, 0]
+    hdr[0] = ((n32 >> 24) & 0xFF).to_u8
+    hdr[1] = ((n32 >> 16) & 0xFF).to_u8
+    hdr[2] = ((n32 >> 8) & 0xFF).to_u8
+    hdr[3] = (n32 & 0xFF).to_u8
+    if !self.send_all(hdr.as_slice)
+      return false
+    end
+    self.send_all(payload)
+  end
+
+  @[nogc]
+  def recv_frame_u32be_arena(a: Arena, max_bytes: Usize) -> Slice[U8]?
+    if @handle < 0
+      return nil
+    end
+    hdr: StaticArray[U8, 4] = [0, 0, 0, 0]
+    if !self.recv_exact(hdr.as_slice)
+      return nil
+    end
+    n32 = (hdr[0].to_u32 << 24) | (hdr[1].to_u32 << 16) | (hdr[2].to_u32 << 8) | hdr[3].to_u32
+    if n32.to_u64 > max_bytes.to_u64
+      return nil
+    end
+    flen = n32.to_usize
+    out = a.alloc_slice[U8](flen)
+    if flen > 0 and !self.recv_exact(out)
+      return nil
+    end
+    out
+  end
+
+  @[nogc]
+  mut def close() -> Void
+    if @handle >= 0
+      raw_sock_close(@handle)
+      @handle = -1
+    end
+  end
+end
+
+struct NogcTcpListener
+  handle: I64
+
+  @[nogc]
+  def is_open() -> Bool
+    @handle >= 0
+  end
+
+  @[nogc]
+  def local_port() -> U16
+    raw_sock_local_port(@handle)
+  end
+
+  @[nogc]
+  def set_timeout_ms(ms: I64) -> Bool
+    raw_sock_set_timeout(@handle, ms)
+  end
+
+  @[nogc]
+  def accept() -> NogcTcpStream?
+    ch = raw_sock_accept(@handle)
+    if ch < 0
+      return nil
+    end
+    NogcTcpStream.new(ch)
+  end
+
+  @[nogc]
+  mut def close() -> Void
+    if @handle >= 0
+      raw_sock_close(@handle)
+      @handle = -1
+    end
+  end
+end
+
+struct NogcUdpSocket
+  handle: I64
+
+  @[nogc]
+  def is_open() -> Bool
+    @handle >= 0
+  end
+
+  @[nogc]
+  def local_port() -> U16
+    raw_sock_local_port(@handle)
+  end
+
+  @[nogc]
+  def set_timeout_ms(ms: I64) -> Bool
+    raw_sock_set_timeout(@handle, ms)
+  end
+
+  @[nogc]
+  def send_to_ipv4(host_cstr: Ptr[U8], port: U16, src: Slice[U8]) -> Isize
+    raw_udp_send_to_ipv4(@handle, host_cstr, port, src)
+  end
+
+  @[nogc]
+  def recv_into(dst: Slice[U8]) -> Isize
+    if @handle < 0
+      return -1
+    end
+    if dst.len == 0
+      return 0
+    end
+    raw_udp_recv_into(@handle, dst)
+  end
+
+  @[nogc]
+  mut def close() -> Void
+    if @handle >= 0
+      raw_sock_close(@handle)
+      @handle = -1
+    end
+  end
+end
+
+@[nogc]
+def tcp_listen_ipv4(host_be_or_cstr: Ptr[U8], port: U16) -> NogcTcpListener?
+  h = raw_sock_open(sock_stream, ipproto_tcp)
+  if h < 0
+    return nil
+  end
+  _ = raw_sock_reuseaddr(h)
+  if !raw_sock_bind_ipv4(h, host_be_or_cstr, port)
+    raw_sock_close(h)
+    return nil
+  end
+  if !raw_sock_listen(h)
+    raw_sock_close(h)
+    return nil
+  end
+  NogcTcpListener.new(h)
+end
+
+@[nogc]
+def tcp_connect_ipv4(host_cstr: Ptr[U8], port: U16) -> NogcTcpStream?
+  h = raw_sock_open(sock_stream, ipproto_tcp)
+  if h < 0
+    return nil
+  end
+  if !raw_sock_connect_ipv4(h, host_cstr, port)
+    raw_sock_close(h)
+    return nil
+  end
+  NogcTcpStream.new(h)
+end
+
+@[nogc]
+def udp_bind_ipv4(host_cstr: Ptr[U8], port: U16) -> NogcUdpSocket?
+  h = raw_sock_open(sock_dgram, ipproto_udp)
+  if h < 0
+    return nil
+  end
+  if !raw_sock_bind_ipv4(h, host_cstr, port)
+    raw_sock_close(h)
+    return nil
+  end
+  NogcUdpSocket.new(h)
+end

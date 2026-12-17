@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# hl_nogc_io: zero-GC file I/O, IPv4 networking, and byte/protocol/arena parsers for H.
+
+import "io_nogc" as io_ng
+import "parse_nogc" as pn
+
+@[nogc]
+def str_slice(s: String) -> Slice[U8]
+  pn.str_slice(s)
+end
