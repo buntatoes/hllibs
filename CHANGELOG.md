@@ -6,7 +6,7 @@
 - `hl_nogc_io`: Added `@[nogc]` and `--no-gc` file I/O (`NogcFile`, `read_file_arena`, `read_file_heap`, `SliceLineReader`), cross-platform IPv4 sockets (`NogcTcpListener`, `NogcTcpStream`, `NogcUdpSocket`), and byte/protocol/arena parsers (`ByteScanner`, numeric parsers, zero-copy KV/HTTP/CSV, and `parse_json_arena`) moved out of the core H standard library.
 
 ### CI & Tooling
-- Added `.github/workflows/ci.yml` running `hlcheck`, the full 31-package `make test` suite (with Mesa Vulkan software drivers), `make test-c`, FreeBSD/macOS/Windows MSVC cross-compile checks on `ubuntu-latest`, and native Windows `hlc.exe test` on `windows-latest`, and added `.gitattributes` (`* text=auto eol=lf`) so Windows checkouts preserve LF line endings for `hlcheck`.
+- Added `.github/workflows/ci.yml` running `hlcheck`, the full 31-package `make test` suite (with Mesa Vulkan software drivers), `make test-c`, FreeBSD/macOS/Windows MSVC cross-compile checks on `ubuntu-latest`, and native Windows `hlc.exe test` (with `ilammy/msvc-dev-cmd@v1`) on `windows-latest`, and added `.gitattributes` (`* text=auto eol=lf`) so Windows checkouts preserve LF line endings for `hlcheck`.
 
 ### Libraries Deepened
 - `hl_gltf`: Added sparse accessor patching (with or without a base `bufferView`), glTF cameras (OpenGL and Vulkan projection matrices), skinning (`read_joints`, `read_weights`, `read_inverse_bind_matrices`, `compute_joint_matrices`), morph targets, tangent reading, animation keyframe sampling (`STEP`, `LINEAR` with quaternion slerp, `CUBICSPLINE`), flat/smooth normal generation, AABB helpers, `%XX` URI decoding, and `GltfBuilder` glTF/GLB v2 export (`hl_gltf/src/{lib,skin_anim,export}.hln`).
