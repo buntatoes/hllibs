@@ -1590,7 +1590,7 @@ def vkc_suballoc_alloc(
     sp = ctx.pool_free_spans[si]
     if sp.active and sp.block_idx >= 0 and sp.block_idx.to_usize < vkc_pool_max_blocks
       blk = ctx.pool_blocks[sp.block_idx.to_usize]
-      if blk.active and blk.mem_type == mem_type
+      if blk.active and blk.mem_type == mem_type and blk.host_visible == is_host_vis
         aligned = vkc_align_up(sp.offset, eff_align)
         sp_end = sp.offset + sp.size
         if aligned <= sp_end and size <= sp_end - aligned
@@ -1625,7 +1625,7 @@ def vkc_suballoc_alloc(
   bi: Usize = 0
   while bi < vkc_pool_max_blocks
     blk = ctx.pool_blocks[bi]
-    if blk.active and blk.mem_type == mem_type
+    if blk.active and blk.mem_type == mem_type and blk.host_visible == is_host_vis
       aligned = vkc_align_up(blk.used, eff_align)
       if aligned <= blk.size and size <= blk.size - aligned
         gap = aligned - blk.used
@@ -1895,6 +1895,7 @@ def vkc_map_write_at(ctx: Ptr[VkComputeCtx], buf: Ptr[VkBufferHandle], offset: U
   dev: Ptr[U8] = dev_opt
 
   unmap_after = false
+  eff_off = offset
   mapped_opt = buf.mapped_ptr
   if mapped_opt == nil
     mm_opt = ctx.fn_map_mem
@@ -1905,13 +1906,14 @@ def vkc_map_write_at(ctx: Ptr[VkComputeCtx], buf: Ptr[VkBufferHandle], offset: U
     if mm(dev, buf.memory, 0, vkc_whole_size, 0, &mapped_opt) != 0 or mapped_opt == nil
       return false
     end
+    eff_off = buf.mem_offset + offset
     unmap_after = true
   end
   if mapped_opt == nil
     return false
   end
   mapped: Ptr[U8] = mapped_opt
-  _ = vkc_memcpy(&mapped[offset.to_usize], src, bytes.to_usize)
+  _ = vkc_memcpy(&mapped[eff_off.to_usize], src, bytes.to_usize)
 
   if !buf.host_coherent
     fl_opt = ctx.fn_flush_mem
@@ -1956,6 +1958,7 @@ def vkc_map_read_at(ctx: Ptr[VkComputeCtx], buf: Ptr[VkBufferHandle], offset: U6
   dev: Ptr[U8] = dev_opt
 
   unmap_after = false
+  eff_off = offset
   mapped_opt = buf.mapped_ptr
   if mapped_opt == nil
     mm_opt = ctx.fn_map_mem
@@ -1966,6 +1969,7 @@ def vkc_map_read_at(ctx: Ptr[VkComputeCtx], buf: Ptr[VkBufferHandle], offset: U6
     if mm(dev, buf.memory, 0, vkc_whole_size, 0, &mapped_opt) != 0 or mapped_opt == nil
       return false
     end
+    eff_off = buf.mem_offset + offset
     unmap_after = true
   end
   if mapped_opt == nil
@@ -1986,7 +1990,7 @@ def vkc_map_read_at(ctx: Ptr[VkComputeCtx], buf: Ptr[VkBufferHandle], offset: U6
     end
   end
 
-  _ = vkc_memcpy(dst, &mapped[offset.to_usize], bytes.to_usize)
+  _ = vkc_memcpy(dst, &mapped[eff_off.to_usize], bytes.to_usize)
   if unmap_after
     um_opt = ctx.fn_unmap_mem
     if um_opt != nil

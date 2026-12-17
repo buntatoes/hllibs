@@ -6,7 +6,7 @@
 - `hl_nogc_io`: Added `@[nogc]` and `--no-gc` file I/O (`NogcFile`, `read_file_arena`, `read_file_heap`, `SliceLineReader`), cross-platform IPv4 sockets (`NogcTcpListener`, `NogcTcpStream`, `NogcUdpSocket`), and byte/protocol/arena parsers (`ByteScanner`, numeric parsers, zero-copy KV/HTTP/CSV, and `parse_json_arena`) moved out of the core H standard library.
 
 ### CI & Tooling
-- Added `.github/workflows/ci.yml` running `hlcheck`, the full 31-package `make test` suite (with Mesa Vulkan software drivers), `make test-c`, FreeBSD/macOS/Windows MSVC cross-compile checks on `ubuntu-latest`, and native Windows `hlc.exe test` on `windows-latest`.
+- Added `.github/workflows/ci.yml` running `hlcheck`, the full 31-package `make test` suite (with Mesa Vulkan software drivers), `make test-c`, FreeBSD/macOS/Windows MSVC cross-compile checks on `ubuntu-latest`, and native Windows `hlc.exe test` on `windows-latest`, and added `.gitattributes` (`* text=auto eol=lf`) so Windows checkouts preserve LF line endings for `hlcheck`.
 
 ### Libraries Deepened
 - `hl_gltf`: Added sparse accessor patching (with or without a base `bufferView`), glTF cameras (OpenGL and Vulkan projection matrices), skinning (`read_joints`, `read_weights`, `read_inverse_bind_matrices`, `compute_joint_matrices`), morph targets, tangent reading, animation keyframe sampling (`STEP`, `LINEAR` with quaternion slerp, `CUBICSPLINE`), flat/smooth normal generation, AABB helpers, `%XX` URI decoding, and `GltfBuilder` glTF/GLB v2 export (`hl_gltf/src/{lib,skin_anim,export}.hln`).
@@ -25,6 +25,7 @@
 - `hlwin`: Added `@[nogc]` 256-bit held-key bitset (`WinInput.keys_down`), portable `win_key_*` key codes, keymap translators (`evdev_to_win_key`, `x11_keysym_to_win_key`, `win32_vk_to_win_key`, `macos_vk_to_win_key`), press/release/focus-loss tracking, `CursorShape.hidden` with automatic pointer-lock cursor hiding/restoration, and `WinInput.window_focused` / `window_is_focused` across Wayland, X11, Win32, and Cocoa. Added optional Wayland `zxdg_decoration_manager_v1` server-side decorations (KDE KWin / Hyprland), `xdg_toplevel.set_app_id(title)`, and deferred cursor guarding when `wp_cursor_shape_device_v1` or `wl_pointer.enter` is absent (GNOME Mutter). Added a dynamic native macOS AppKit / CoreGraphics backend (`DisplayBackend.cocoa`, `hlwin/src/cocoa.hln`) alongside `hlwin/src/{events,wayland,x11,win32,window,lib}.hln`.
 
 ### Fixes
+- `hlgpu`: Isolated `host_visible` vs device-only `VkMemBlock` pool matching in `vkc_suballoc_alloc` (fixing UMA/lavapipe staging overlap), added `buf.mem_offset` in the `vkc_map_write_at`/`vkc_map_read_at` unmapped fallback path, and updated `kernel_reduce_sum_subgroup_f32_builder` to loop over `num_sg` in strides of `subgroup_size` so reductions work when `num_sg > subgroup_size` (e.g. wave8/wave16).
 - `hl_gltf`: Enforced `buffer.byteLength` bounds on `bufferView` reads, checked `U32` range on JSON integers, rejected explicit empty `inverseBindMatrices` accessors on non-empty skins, and restricted `data:` base64 detection to the header before the first comma.
 - `hl_datetime`: Prevented `U64` underflow in `parse_iso_duration` near `I64::MAX` and bounded `%s` Unix timestamp parsing against `I64`/`I32` overflow.
 - `hl_xml`: Fixed mid-path `//@attr` and `//text()` queries to include the context element itself.

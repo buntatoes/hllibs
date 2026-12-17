@@ -881,12 +881,18 @@ def kernel_reduce_sum_subgroup_f32_builder(local_x: U32 = 256) -> KernelBuilder
 
   kb.barrier()
 
-  # Subgroup 0 reduces all per-subgroup sums
+  # Subgroup 0 reduces all per-subgroup sums across arbitrary subgroup sizes (e.g. wave8..wave64)
+  sg_sz = kb.subgroup_size()
   kb.begin_if(kb.eq(sg_id, c_zero_u))
   v2 = kb.local_f32(0.0.to_f32)
-  kb.begin_if(kb.lt(sg_lid, num_sg))
-  kb.store_local(v2, kb.load_shared(sdata, sg_lid))
-  kb.end_if()
+  idx_var = kb.local_u32(0)
+  kb.store_local(idx_var, sg_lid)
+  kb.begin_loop()
+  idx = kb.load_local(idx_var)
+  kb.loop_break_if(kb.ge(idx, num_sg))
+  kb.store_local(v2, kb.add(kb.load_local(v2), kb.load_shared(sdata, idx)))
+  kb.store_local(idx_var, kb.add(idx, sg_sz))
+  kb.end_loop()
   total = kb.subgroup_add(kb.load_local(v2))
   kb.begin_if(kb.eq(lid, c_zero_u))
   kb.store_buffer(buf_out, wid, total)
