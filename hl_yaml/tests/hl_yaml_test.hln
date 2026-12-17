@@ -46,6 +46,25 @@ def yaml_eq(a: YamlValue, b: YamlValue) -> Bool
       return false
     end
     as_ == bs
+  when .ybinary(abs)
+    bbs = yaml.as_binary(b)
+    if bbs == nil or abs.len != bbs.len
+      return false
+    end
+    i: Usize = 0
+    while i < abs.len
+      if abs[i] != bbs[i]
+        return false
+      end
+      i += 1
+    end
+    true
+  when .ytagged(at)
+    bt = yaml.as_tagged(b)
+    if bt == nil or at.tag != bt.tag
+      return false
+    end
+    yaml_eq(at.val, bt.val)
   when .yseq(axs)
     bxs = yaml.as_seq(b)
     if bxs == nil or axs.len != bxs.len
@@ -434,5 +453,645 @@ def test_multi_document_streams_and_anchor_scope() -> Void
     t.assert_eq_i64(empty_docs.len.to_i64, 0, "empty stream yields 0 docs")
   when .err(e)
     t.fail("empty stream err: #{e}")
+  end
+end
+
+def test_core_schema_tags_and_coercion_errors() -> Void
+  src = "
+s_num: !!str 123
+s_bool: !!str true
+s_null: !!str null
+s_tilde: !!str ~
+s_hex: !!str 0xff
+s_empty: !!str
+s_canon: !<tag:yaml.org,2002:str> 456
+s_nonspec: ! 789
+i_dec: !!int -42
+i_hex: !!int 0xff
+i_oct: !!int 0o755
+i_quoted: !!int \"99\"
+i_canon: !<tag:yaml.org,2002:int> 100
+f_dec: !!float 3.25
+f_from_int: !!float 42
+f_neg_int: !!float -7
+f_inf: !!float .inf
+f_ninf: !!float -.inf
+f_nan: !!float .nan
+f_quoted: !!float \"1.5\"
+b_true: !!bool true
+b_false: !!bool FALSE
+b_quoted: !!bool \"true\"
+n_word: !!null null
+n_tilde: !!null ~
+n_empty: !!null
+n_quoted: !!null \"\"
+seq_flow: !!seq [1, 2, 3]
+seq_block: !!seq
+  - 10
+  - 20
+seq_same_indent: !!seq
+- 30
+- 40
+map_flow: !!map {a: 1, b: 2}
+map_block: !!map
+  k: v
+bin_inline: !!binary SGVsbG8=
+bin_block: !!binary |
+  SGVsbG8s
+  IHdvcmxkIQ==
+bin_empty: !!binary \"\"
+bin_canon: !<tag:yaml.org,2002:binary> QkFS
+flow_tags: [!!str 123, !!int \"7\", !!bool false, !!null, !!binary SGk=]
+"
+  match yaml.parse(src)
+  when .ok(v)
+    t.assert_eq_str(yaml.map_get_str(v, "s_num") ?? "", "123", "!!str forces int to string")
+    t.assert(yaml.map_get_i64(v, "s_num") == nil, "!!str 123 is not yint")
+    t.assert_eq_str(yaml.map_get_str(v, "s_bool") ?? "", "true", "!!str forces bool to string")
+    t.assert_eq_str(yaml.map_get_str(v, "s_null") ?? "", "null", "!!str forces null to string")
+    t.assert_eq_str(yaml.map_get_str(v, "s_tilde") ?? "", "~", "!!str preserves tilde")
+    t.assert_eq_str(yaml.map_get_str(v, "s_hex") ?? "", "0xff", "!!str preserves hex literal")
+    t.assert_eq_str(yaml.map_get_str(v, "s_empty") ?? "x", "", "!!str empty becomes empty string")
+    t.assert_eq_str(yaml.map_get_str(v, "s_canon") ?? "", "456", "canonical core !!str URI")
+    t.assert_eq_str(yaml.map_get_str(v, "s_nonspec") ?? "", "789", "non-specific ! forces string")
+
+    t.assert_eq_i64(yaml.map_get_i64(v, "i_dec") ?? 0, -42, "!!int decimal")
+    t.assert_eq_i64(yaml.map_get_i64(v, "i_hex") ?? 0, 255, "!!int hex")
+    t.assert_eq_i64(yaml.map_get_i64(v, "i_oct") ?? 0, 493, "!!int octal")
+    t.assert_eq_i64(yaml.map_get_i64(v, "i_quoted") ?? 0, 99, "!!int from quoted string")
+    t.assert_eq_i64(yaml.map_get_i64(v, "i_canon") ?? 0, 100, "canonical core !!int URI")
+
+    t.assert(math.abs_f64((yaml.map_get_f64(v, "f_dec") ?? 0.0) - 3.25) < 0.0001, "!!float decimal")
+    t.assert(math.abs_f64((yaml.map_get_f64(v, "f_from_int") ?? 0.0) - 42.0) < 0.0001, "!!float from integer")
+    t.assert(yaml.as_i64(yaml.map_get(v, "f_from_int") ?? yaml.y_null()) == nil, "!!float 42 is yfloat not yint")
+    t.assert(math.abs_f64((yaml.map_get_f64(v, "f_neg_int") ?? 0.0) + 7.0) < 0.0001, "!!float negative int")
+    t.assert(math.is_inf_f64(yaml.map_get_f64(v, "f_inf") ?? 0.0), "!!float .inf")
+    t.assert(math.is_inf_f64(yaml.map_get_f64(v, "f_ninf") ?? 0.0), "!!float -.inf")
+    t.assert(math.is_nan_f64(yaml.map_get_f64(v, "f_nan") ?? 0.0), "!!float .nan")
+    t.assert(math.abs_f64((yaml.map_get_f64(v, "f_quoted") ?? 0.0) - 1.5) < 0.0001, "!!float quoted")
+
+    t.assert_eq_bool(yaml.map_get_bool(v, "b_true") ?? false, true, "!!bool true")
+    t.assert_eq_bool(yaml.map_get_bool(v, "b_false") ?? true, false, "!!bool FALSE")
+    t.assert_eq_bool(yaml.map_get_bool(v, "b_quoted") ?? false, true, "!!bool quoted")
+
+    t.assert(yaml.is_null(yaml.map_get(v, "n_word") ?? yaml.y_int(1)), "!!null null")
+    t.assert(yaml.is_null(yaml.map_get(v, "n_tilde") ?? yaml.y_int(1)), "!!null ~")
+    t.assert(yaml.is_null(yaml.map_get(v, "n_empty") ?? yaml.y_int(1)), "!!null empty")
+    t.assert(yaml.is_null(yaml.map_get(v, "n_quoted") ?? yaml.y_int(1)), "!!null empty string")
+
+    t.assert_eq_i64(yaml.get_path_i64(v, "seq_flow[2]") ?? 0, 3, "!!seq flow")
+    t.assert_eq_i64(yaml.get_path_i64(v, "seq_block[1]") ?? 0, 20, "!!seq block")
+    t.assert_eq_i64(yaml.get_path_i64(v, "seq_same_indent[0]") ?? 0, 30, "!!seq same indent")
+    t.assert_eq_i64(yaml.get_path_i64(v, "map_flow.b") ?? 0, 2, "!!map flow")
+    t.assert_eq_str(yaml.get_path_str(v, "map_block.k") ?? "", "v", "!!map block")
+
+    b1 = yaml.map_get_binary(v, "bin_inline")
+    t.assert(b1 != nil, "!!binary inline decoded")
+    if b1 != nil
+      t.assert_eq_str(b1.as_slice.to_string, "Hello", "!!binary inline == Hello")
+    end
+    b2 = yaml.map_get_binary(v, "bin_block")
+    t.assert(b2 != nil, "!!binary multiline block decoded")
+    if b2 != nil
+      t.assert_eq_str(b2.as_slice.to_string, "Hello, world!", "!!binary multiline == Hello, world!")
+    end
+    b3 = yaml.map_get_binary(v, "bin_empty")
+    t.assert(b3 != nil and b3.len == 0, "!!binary empty decodes to 0 bytes")
+    b4 = yaml.map_get_binary(v, "bin_canon")
+    t.assert(b4 != nil, "canonical !!binary decoded")
+    if b4 != nil
+      t.assert_eq_str(b4.as_slice.to_string, "BAR", "canonical !!binary == BAR")
+    end
+
+    # Flow tag checks
+    t.assert_eq_str(yaml.get_path_str(v, "flow_tags[0]") ?? "", "123", "flow !!str 123")
+    t.assert_eq_i64(yaml.get_path_i64(v, "flow_tags[1]") ?? 0, 7, "flow !!int \"7\"")
+    t.assert_eq_bool(yaml.get_path_bool(v, "flow_tags[2]") ?? true, false, "flow !!bool false")
+    t.assert(yaml.is_null(yaml.get_path(v, "flow_tags[3]") ?? yaml.y_int(1)), "flow !!null")
+    fb = yaml.as_binary(yaml.get_path(v, "flow_tags[4]") ?? yaml.y_null())
+    t.assert(fb != nil, "flow !!binary")
+    if fb != nil
+      t.assert_eq_str(fb.as_slice.to_string, "Hi", "flow !!binary == Hi")
+    end
+
+    # !!binary stringify -> parse roundtrip
+    raw_bytes = Array[U8].new()
+    raw_bytes.push(0x00)
+    raw_bytes.push(0xDE)
+    raw_bytes.push(0xAD)
+    raw_bytes.push(0xBE)
+    raw_bytes.push(0xEF)
+    bin_doc = yaml.y_map([
+      YamlEntry.new("payload", yaml.y_binary(raw_bytes)),
+      YamlEntry.new("empty", yaml.y_binary(Array[U8].new()))
+    ])
+    emitted_bin = yaml.stringify(bin_doc)
+    match yaml.parse(emitted_bin)
+    when .ok(rt_bin)
+      t.assert(yaml_eq(bin_doc, rt_bin), "!!binary stringify -> parse roundtrip")
+    when .err(e)
+      t.fail("!!binary roundtrip failed: #{e}\nemitted:\n#{emitted_bin}")
+    end
+  when .err(e)
+    t.fail("core schema tags parse failed: #{e}")
+  end
+
+  # Invalid tag coercions and malformed tags
+  t.assert(result.is_err(yaml.parse("a: !!int nope")), "!!int rejects non-int")
+  t.assert(result.is_err(yaml.parse("a: !!int 3.14")), "!!int rejects float")
+  t.assert(result.is_err(yaml.parse("a: !!int true")), "!!int rejects bool")
+  t.assert(result.is_err(yaml.parse("a: !!int")), "!!int rejects empty")
+  t.assert(result.is_err(yaml.parse("a: !!int [1, 2]")), "!!int rejects seq")
+  t.assert(result.is_err(yaml.parse("a: !!float nope")), "!!float rejects non-float")
+  t.assert(result.is_err(yaml.parse("a: !!float 0xff")), "!!float rejects hex")
+  t.assert(result.is_err(yaml.parse("a: !!float true")), "!!float rejects bool")
+  t.assert(result.is_err(yaml.parse("a: !!bool yes")), "!!bool rejects yes")
+  t.assert(result.is_err(yaml.parse("a: !!bool 1")), "!!bool rejects 1")
+  t.assert(result.is_err(yaml.parse("a: !!bool")), "!!bool rejects empty")
+  t.assert(result.is_err(yaml.parse("a: !!null hello")), "!!null rejects non-null text")
+  t.assert(result.is_err(yaml.parse("a: !!null 0")), "!!null rejects 0")
+  t.assert(result.is_err(yaml.parse("a: !!null false")), "!!null rejects false")
+  t.assert(result.is_err(yaml.parse("a: !!seq {x: 1}")), "!!seq rejects map")
+  t.assert(result.is_err(yaml.parse("a: !!seq 123")), "!!seq rejects scalar")
+  t.assert(result.is_err(yaml.parse("a: !!seq")), "!!seq rejects empty")
+  t.assert(result.is_err(yaml.parse("a: !!map [1, 2]")), "!!map rejects seq")
+  t.assert(result.is_err(yaml.parse("a: !!map hello")), "!!map rejects scalar")
+  t.assert(result.is_err(yaml.parse("a: !!binary \"***not-base64***\"")), "!!binary rejects invalid base64")
+  t.assert(result.is_err(yaml.parse("a: !!binary [1]")), "!!binary rejects seq")
+  t.assert(result.is_err(yaml.parse("a: !! 123")), "empty secondary tag !! rejected")
+  t.assert(result.is_err(yaml.parse("a: !<unterminated 123")), "unterminated verbatim tag rejected")
+  t.assert(result.is_err(yaml.parse("a: !<> 123")), "empty verbatim tag rejected")
+  t.assert(result.is_err(yaml.parse("a: !!str !!int 123")), "duplicate tag rejected")
+  t.assert(result.is_err(yaml.parse("a: &x &y 123")), "duplicate anchor rejected")
+  t.assert(result.is_err(yaml.parse("a: &x 1\nb: !!str *x")), "tag on alias rejected")
+  t.assert(result.is_err(yaml.parse("a: &x 1\nb: &y *x")), "anchor on alias rejected")
+end
+
+def test_custom_tags_and_anchors_both_orders() -> Void
+  src = "
+anchor_first: &a1 !!str 123
+tag_first: !!str &a2 456
+ref_a1: *a1
+ref_a2: *a2
+
+custom_scalar: !env PORT
+custom_quoted: !secret \"1234\"
+verbatim_tag: !<tag:example.com,2026:widget> {id: 7, active: true}
+
+tagged_block_a: &tb1 !point
+  x: 10
+  y: 20
+tagged_block_b: !point &tb2
+  x: 30
+  y: 40
+ref_tb1: *tb1
+ref_tb2: *tb2
+
+seq_mixed:
+  - &si1 !!str true
+  - !!int &si2 \"88\"
+  - *si1
+  - *si2
+  - !item
+    name: gear
+flow_mixed: [&f1 !!str 999, !!str &f2 false, *f1, *f2, &f3 !vec [1, 2], !vec &f4 [3, 4], *f3, *f4]
+"
+  match yaml.parse(src)
+  when .ok(doc)
+    t.assert_eq_str(yaml.map_get_str(doc, "anchor_first") ?? "", "123", "&a1 !!str 123")
+    t.assert_eq_str(yaml.map_get_str(doc, "tag_first") ?? "", "456", "!!str &a2 456")
+    t.assert_eq_str(yaml.map_get_str(doc, "ref_a1") ?? "", "123", "*a1 preserves !!str")
+    t.assert_eq_str(yaml.map_get_str(doc, "ref_a2") ?? "", "456", "*a2 preserves !!str")
+
+    cs = yaml.map_get(doc, "custom_scalar") ?? yaml.y_null()
+    t.assert_eq_str(yaml.tag_of(cs) ?? "", "!env", "tag_of custom_scalar == !env")
+    t.assert_eq_str(yaml.as_str(yaml.unwrap_tag(cs)) ?? "", "PORT", "unwrap_tag custom_scalar == PORT")
+    t.assert(yaml.tag_of(yaml.y_int(5)) == nil, "tag_of untagged is nil")
+    t.assert_eq_i64(yaml.as_i64(yaml.unwrap_tag(yaml.y_int(5))) ?? 0, 5, "unwrap_tag untagged is identity")
+
+    cq = yaml.map_get(doc, "custom_quoted") ?? yaml.y_null()
+    t.assert_eq_str(yaml.tag_of(cq) ?? "", "!secret", "tag_of !secret")
+    t.assert_eq_str(yaml.as_str(yaml.unwrap_tag(cq)) ?? "", "1234", "quoted scalar inside !secret stays string")
+
+    vt = yaml.map_get(doc, "verbatim_tag") ?? yaml.y_null()
+    t.assert_eq_str(yaml.tag_of(vt) ?? "", "!<tag:example.com,2026:widget>", "verbatim tag preserved")
+    t.assert_eq_i64(yaml.map_get_i64(yaml.unwrap_tag(vt), "id") ?? 0, 7, "verbatim tagged map id")
+
+    r1 = yaml.map_get(doc, "ref_tb1") ?? yaml.y_null()
+    r2 = yaml.map_get(doc, "ref_tb2") ?? yaml.y_null()
+    t.assert_eq_str(yaml.tag_of(r1) ?? "", "!point", "&tb1 !point alias keeps tag")
+    t.assert_eq_i64(yaml.map_get_i64(yaml.unwrap_tag(r1), "x") ?? 0, 10, "&tb1 !point x == 10")
+    t.assert_eq_str(yaml.tag_of(r2) ?? "", "!point", "!point &tb2 alias keeps tag")
+    t.assert_eq_i64(yaml.map_get_i64(yaml.unwrap_tag(r2), "y") ?? 0, 40, "!point &tb2 y == 40")
+
+    t.assert_eq_str(yaml.get_path_str(doc, "seq_mixed[2]") ?? "", "true", "seq &si1 !!str alias")
+    t.assert_eq_i64(yaml.get_path_i64(doc, "seq_mixed[3]") ?? 0, 88, "seq !!int &si2 alias")
+    si4 = yaml.get_path(doc, "seq_mixed[4]") ?? yaml.y_null()
+    t.assert_eq_str(yaml.tag_of(si4) ?? "", "!item", "seq block tagged map")
+    t.assert_eq_str(yaml.map_get_str(yaml.unwrap_tag(si4), "name") ?? "", "gear", "seq !item name")
+
+    t.assert_eq_str(yaml.get_path_str(doc, "flow_mixed[2]") ?? "", "999", "flow &f1 !!str alias")
+    t.assert_eq_str(yaml.get_path_str(doc, "flow_mixed[3]") ?? "", "false", "flow !!str &f2 alias")
+    f6 = yaml.get_path(doc, "flow_mixed[6]") ?? yaml.y_null()
+    f7 = yaml.get_path(doc, "flow_mixed[7]") ?? yaml.y_null()
+    t.assert_eq_str(yaml.tag_of(f6) ?? "", "!vec", "flow &f3 !vec alias")
+    t.assert_eq_i64(yaml.as_i64(yaml.seq_get(yaml.unwrap_tag(f6), 1) ?? yaml.y_null()) ?? 0, 2, "flow *f3[1]")
+    t.assert_eq_str(yaml.tag_of(f7) ?? "", "!vec", "flow !vec &f4 alias")
+    t.assert_eq_i64(yaml.as_i64(yaml.seq_get(yaml.unwrap_tag(f7), 0) ?? yaml.y_null()) ?? 0, 3, "flow *f4[0]")
+
+    # Roundtrip custom tags (scalar, block map, block seq, verbatim tag)
+    rt_src = yaml.y_map([
+      YamlEntry.new("s", yaml.y_tagged("!env", yaml.y_str("HOME"))),
+      YamlEntry.new("n", yaml.y_tagged("!num", yaml.y_int(42))),
+      YamlEntry.new("m", yaml.y_tagged("!cfg", yaml.y_map([YamlEntry.new("k", yaml.y_str("v"))]))),
+      YamlEntry.new("l", yaml.y_tagged("!<tag:example.com,2026:list>", yaml.y_seq([yaml.y_int(1), yaml.y_int(2)])))
+    ])
+    emitted_t = yaml.stringify(rt_src)
+    match yaml.parse(emitted_t)
+    when .ok(rt_parsed)
+      t.assert(yaml_eq(rt_src, rt_parsed), "custom tags stringify -> parse roundtrip")
+    when .err(e)
+      t.fail("custom tags roundtrip failed: #{e}\nemitted:\n#{emitted_t}")
+    end
+  when .err(e)
+    t.fail("custom tags & anchors parse failed: #{e}")
+  end
+
+  # Root-level tagged documents (with and without ---)
+  match yaml.parse("--- !root\na: 1\n")
+  when .ok(rdoc)
+    t.assert_eq_str(yaml.tag_of(rdoc) ?? "", "!root", "root --- !root tag")
+    t.assert_eq_i64(yaml.map_get_i64(yaml.unwrap_tag(rdoc), "a") ?? 0, 1, "root !root a == 1")
+  when .err(e)
+    t.fail("root --- !root failed: #{e}")
+  end
+
+  root_tagged = yaml.y_tagged("!doc", yaml.y_map([YamlEntry.new("ok", yaml.y_bool(true))]))
+  match yaml.parse(yaml.stringify(root_tagged))
+  when .ok(rt_root)
+    t.assert(yaml_eq(root_tagged, rt_root), "root tagged doc roundtrip")
+  when .err(e)
+    t.fail("root tagged doc roundtrip failed: #{e}")
+  end
+
+  # Root &anchor + !tag on block mapping (both orders) and nested block anchor+tag
+  match yaml.parse("&r !cfg\nhost: localhost\n")
+  when .ok(ra)
+    t.assert_eq_str(yaml.tag_of(ra) ?? "", "!cfg", "root &r !cfg tag")
+    t.assert_eq_str(yaml.map_get_str(yaml.unwrap_tag(ra), "host") ?? "", "localhost", "root &r !cfg host")
+  when .err(e)
+    t.fail("root &r !cfg failed: #{e}")
+  end
+
+  match yaml.parse("parent:\n  &sub !cfg\n  host: db.local\ncopy: *sub\n")
+  when .ok(subdoc)
+    cp = yaml.map_get(subdoc, "copy") ?? yaml.y_null()
+    t.assert_eq_str(yaml.tag_of(cp) ?? "", "!cfg", "nested &sub !cfg alias tag")
+    t.assert_eq_str(yaml.map_get_str(yaml.unwrap_tag(cp), "host") ?? "", "db.local", "nested &sub !cfg alias host")
+  when .err(e)
+    t.fail("nested &sub !cfg failed: #{e}")
+  end
+end
+
+def test_billion_laughs_and_parse_options() -> Void
+  def_opts = yaml.default_parse_options()
+  t.assert_eq_i64(def_opts.max_depth, 64, "default max_depth == 64")
+  t.assert_eq_i64(def_opts.max_alias_expansions, 10000, "default max_alias_expansions == 10000")
+
+  # Exponential binary alias bomb (~2^20 nodes from only 40 alias tokens)
+  bomb = "
+a: &a [1, 1]
+b: &b [*a, *a]
+c: &c [*b, *b]
+d: &d [*c, *c]
+e: &e [*d, *d]
+f: &f [*e, *e]
+g: &g [*f, *f]
+h: &h [*g, *g]
+i: &i [*h, *h]
+j: &j [*i, *i]
+k: &k [*j, *j]
+l: &l [*k, *k]
+m: &m [*l, *l]
+n: &n [*m, *m]
+o: &o [*n, *n]
+"
+  match yaml.parse(bomb)
+  when .ok(_)
+    t.fail("billion-laughs alias bomb MUST be rejected by parse")
+  when .err(msg)
+    t.assert(str.contains(msg, "alias expansions"), "error mentions alias expansions")
+  end
+
+  t.assert(result.is_err(yaml.parse_all(bomb)), "billion-laughs rejected by parse_all")
+
+  # Merge-key exponential bomb
+  merge_bomb = "
+a: &a {k0: 1, k1: 2}
+b: &b {<<: *a, x1: *a, x2: *a}
+c: &c {<<: *b, x3: *b, x4: *b}
+d: &d {<<: *c, x5: *c, x6: *c}
+e: &e {<<: *d, x7: *d, x8: *d}
+f: &f {<<: *e, x9: *e, x10: *e}
+g: &g {<<: *f, x11: *f, x12: *f}
+h: &h {<<: *g, x13: *g, x14: *g}
+i: &i {<<: *h, x15: *h, x16: *h}
+"
+  t.assert(result.is_err(yaml.parse(merge_bomb)), "merge-key alias bomb rejected")
+
+  # Custom tight alias expansion cap
+  small_alias = "a: &a [1, 2]\nb: [*a, *a]\n"
+  t.assert(result.is_ok(yaml.parse_with_options(small_alias, YamlParseOptions.new(64, 6))), "small alias within cap=6 succeeds")
+  t.assert(result.is_err(yaml.parse_with_options(small_alias, YamlParseOptions.new(64, 5))), "small alias exceeding cap=5 rejected")
+  t.assert(result.is_err(yaml.parse_with_options("a: &a 1\nb: *a\n", YamlParseOptions.new(64, 0))), "cap=0 rejects any alias")
+
+  # Custom max_depth enforcement
+  depth3_opts = YamlParseOptions.new(3, 10000)
+  t.assert(result.is_ok(yaml.parse_with_options("[[[1]]]", depth3_opts)), "depth 3 flow seq allowed at max_depth=3")
+  t.assert(result.is_err(yaml.parse_with_options("[[[[1]]]]", depth3_opts)), "depth 4 flow seq rejected at max_depth=3")
+  t.assert(result.is_ok(yaml.parse_with_options("a:\n  b:\n    c: 1\n", depth3_opts)), "depth 3 block map allowed at max_depth=3")
+  t.assert(result.is_err(yaml.parse_with_options("a:\n  b:\n    c:\n      d: 1\n", depth3_opts)), "depth 4 block map rejected at max_depth=3")
+end
+
+def test_json_interop_roundtrip() -> Void
+  src = "
+service: gateway
+port: 8443
+ratio: 0.75
+enabled: true
+nothing: null
+quoted: \"line1\\n\\\"tab\\t\\\\end\"
+tags:
+  - prod
+  - edge
+nested:
+  retries: 3
+  timeout: 1.5
+tagged: !custom 42
+"
+  match yaml.parse(src)
+  when .ok(doc)
+    match yaml.to_json(doc)
+    when .ok(js)
+      t.assert(str.contains(js, "\"service\":\"gateway\""), "to_json encodes string field")
+      t.assert(str.contains(js, "\"port\":8443"), "to_json encodes int field")
+      t.assert(str.contains(js, "\"tagged\":42"), "to_json unwraps custom tag")
+
+      match yaml.from_json(js)
+      when .ok(rt)
+        t.assert_eq_str(yaml.get_path_str(rt, "service") ?? "", "gateway", "from_json roundtrip service")
+        t.assert_eq_i64(yaml.get_path_i64(rt, "port") ?? 0, 8443, "from_json roundtrip port as yint")
+        t.assert(math.abs_f64((yaml.get_path_f64(rt, "ratio") ?? 0.0) - 0.75) < 0.0001, "from_json roundtrip ratio")
+        t.assert_eq_bool(yaml.get_path_bool(rt, "enabled") ?? false, true, "from_json roundtrip bool")
+        t.assert(yaml.is_null(yaml.get_path(rt, "nothing") ?? yaml.y_int(1)), "from_json roundtrip null")
+        t.assert_eq_str(yaml.get_path_str(rt, "quoted") ?? "", "line1\n\"tab\t\\end", "from_json roundtrip escapes")
+        t.assert_eq_str(yaml.get_path_str(rt, "tags[1]") ?? "", "edge", "from_json roundtrip seq")
+        t.assert_eq_i64(yaml.get_path_i64(rt, "nested.retries") ?? 0, 3, "from_json roundtrip nested int")
+        t.assert_eq_i64(yaml.get_path_i64(rt, "tagged") ?? 0, 42, "from_json roundtrip unwrapped tagged int")
+      when .err(e)
+        t.fail("from_json failed: #{e}\njson: #{js}")
+      end
+    when .err(e)
+      t.fail("to_json failed: #{e}")
+    end
+  when .err(e)
+    t.fail("yaml parse for json interop failed: #{e}")
+  end
+
+  # Binary encodes as base64 string in JSON
+  bin_arr = Array[U8].new()
+  bin_arr.push('O')
+  bin_arr.push('K')
+  match yaml.to_json(yaml.y_binary(bin_arr))
+  when .ok(bjs)
+    t.assert_eq_str(bjs, "\"T0s=\"", "to_json encodes ybinary as base64 string")
+  when .err(e)
+    t.fail("to_json binary failed: #{e}")
+  end
+
+  # Exact 64-bit integer precision and duplicate-key last-wins in to_json
+  big_map = yaml.y_map([
+    YamlEntry.new("big", yaml.y_int(9223372036854775807)),
+    YamlEntry.new("dup", yaml.y_int(1)),
+    YamlEntry.new("dup", yaml.y_int(2))
+  ])
+  match yaml.to_json(big_map)
+  when .ok(bjs2)
+    t.assert_eq_str(bjs2, "{\"big\":9223372036854775807,\"dup\":2}", "to_json preserves I64 max and last-wins dedup")
+  when .err(e)
+    t.fail("to_json big/dup failed: #{e}")
+  end
+
+  # NaN and Inf rejected cleanly by to_json
+  t.assert(result.is_err(yaml.to_json(yaml.y_float(math.f64_nan()))), "to_json rejects NaN")
+  t.assert(result.is_err(yaml.to_json(yaml.y_float(math.f64_pos_inf()))), "to_json rejects +Inf")
+  t.assert(result.is_err(yaml.to_json(yaml.y_float(-math.f64_pos_inf()))), "to_json rejects -Inf")
+  t.assert(result.is_err(yaml.from_json("{invalid json")), "from_json rejects invalid JSON")
+end
+
+def test_deep_merge_and_path_mutation() -> Void
+  base = yaml.y_map([
+    YamlEntry.new("app", yaml.y_str("api")),
+    YamlEntry.new("db", yaml.y_map([
+      YamlEntry.new("host", yaml.y_str("localhost")),
+      YamlEntry.new("port", yaml.y_int(5432)),
+      YamlEntry.new("pool", yaml.y_map([
+        YamlEntry.new("min", yaml.y_int(2)),
+        YamlEntry.new("max", yaml.y_int(10))
+      ]))
+    ])),
+    YamlEntry.new("tags", yaml.y_seq([yaml.y_str("v1")]))
+  ])
+  overlay = yaml.y_map([
+    YamlEntry.new("db", yaml.y_map([
+      YamlEntry.new("host", yaml.y_str("prod.db")),
+      YamlEntry.new("ssl", yaml.y_bool(true)),
+      YamlEntry.new("pool", yaml.y_map([
+        YamlEntry.new("max", yaml.y_int(50))
+      ]))
+    ])),
+    YamlEntry.new("tags", yaml.y_seq([yaml.y_str("v2"), yaml.y_str("prod")])),
+    YamlEntry.new("extra", yaml.y_int(99))
+  ])
+
+  merged = yaml.deep_merge(base, overlay)
+  t.assert_eq_str(yaml.get_path_str(merged, "app") ?? "", "api", "deep_merge keeps untouched base key")
+  t.assert_eq_str(yaml.get_path_str(merged, "db.host") ?? "", "prod.db", "deep_merge overrides nested leaf")
+  t.assert_eq_i64(yaml.get_path_i64(merged, "db.port") ?? 0, 5432, "deep_merge preserves nested base leaf")
+  t.assert_eq_bool(yaml.get_path_bool(merged, "db.ssl") ?? false, true, "deep_merge adds nested overlay leaf")
+  t.assert_eq_i64(yaml.get_path_i64(merged, "db.pool.min") ?? 0, 2, "deep_merge preserves deep base leaf")
+  t.assert_eq_i64(yaml.get_path_i64(merged, "db.pool.max") ?? 0, 50, "deep_merge overrides deep leaf")
+  t.assert_eq_i64(yaml.seq_len(yaml.map_get(merged, "tags") ?? yaml.y_null()).to_i64, 2, "deep_merge replaces seq rather than concat")
+  t.assert_eq_i64(yaml.get_path_i64(merged, "extra") ?? 0, 99, "deep_merge adds top-level overlay key")
+
+  # Non-map overlay replaces base cleanly
+  t.assert_eq_i64(yaml.as_i64(yaml.deep_merge(base, yaml.y_int(7))) ?? 0, 7, "non-map overlay replaces map base")
+  t.assert_eq_str(yaml.map_get_str(yaml.deep_merge(yaml.y_int(7), overlay), "db") ?? "map", "map", "map overlay replaces non-map base")
+
+  # Inputs are NOT mutated even after mutating merged
+  t.assert(yaml.delete_path(merged, "db.port"), "delete_path removes merged db.port")
+  t.assert(yaml.get_path(merged, "db.port") == nil, "merged db.port removed")
+  t.assert(!yaml.delete_path(merged, "db.port"), "second delete_path returns false")
+  t.assert_eq_i64(yaml.get_path_i64(base, "db.port") ?? 0, 5432, "base db.port remains untouched")
+  t.assert_eq_str(yaml.get_path_str(base, "db.host") ?? "", "localhost", "base db.host remains untouched")
+  t.assert_eq_i64(yaml.get_path_i64(overlay, "db.pool.max") ?? 0, 50, "overlay remains untouched")
+
+  # set_path creates intermediate maps from ynull and updates existing trees
+  match yaml.set_path(yaml.y_null(), "server.tls.port", yaml.y_int(8443))
+  when .ok(created)
+    t.assert_eq_i64(yaml.get_path_i64(created, "server.tls.port") ?? 0, 8443, "set_path created nested maps")
+    match yaml.set_path(created, "server.tls.enabled", yaml.y_bool(true))
+    when .ok(updated)
+      t.assert_eq_i64(yaml.get_path_i64(updated, "server.tls.port") ?? 0, 8443, "set_path preserved sibling key")
+      t.assert_eq_bool(yaml.get_path_bool(updated, "server.tls.enabled") ?? false, true, "set_path added sibling key")
+      t.assert(yaml.get_path(created, "server.tls.enabled") == nil, "set_path did not mutate input root")
+      t.assert(yaml.delete_path(updated, "server.tls.enabled"), "delete_path removed leaf")
+      t.assert(yaml.get_path(updated, "server.tls.enabled") == nil, "deleted leaf is gone")
+      t.assert(yaml.delete_path(updated, "server"), "delete_path removed top-level key")
+      t.assert(yaml.get_path(updated, "server") == nil, "top-level key is gone")
+    when .err(e)
+      t.fail("set_path sibling failed: #{e}")
+    end
+  when .err(e)
+    t.fail("set_path from null failed: #{e}")
+  end
+
+  # set_path and delete_path with sequence indices
+  seq_doc = yaml.y_map([
+    YamlEntry.new("routes", yaml.y_seq([
+      yaml.y_map([YamlEntry.new("target", yaml.y_str("a"))]),
+      yaml.y_map([YamlEntry.new("target", yaml.y_str("b"))])
+    ]))
+  ])
+  match yaml.set_path(seq_doc, "routes[1].target", yaml.y_str("c"))
+  when .ok(s_upd)
+    t.assert_eq_str(yaml.get_path_str(s_upd, "routes[1].target") ?? "", "c", "set_path bracket index updated")
+    t.assert(yaml.delete_path(s_upd, "routes[0]"), "delete_path removes sequence element")
+    t.assert_eq_str(yaml.get_path_str(s_upd, "routes[0].target") ?? "", "c", "remaining element shifted to index 0")
+  when .err(e)
+    t.fail("set_path bracket failed: #{e}")
+  end
+
+  # set_path / delete_path error cases
+  t.assert(result.is_err(yaml.set_path(base, "", yaml.y_int(1))), "set_path rejects empty path")
+  t.assert(result.is_err(yaml.set_path(base, "a..b", yaml.y_int(1))), "set_path rejects empty segment")
+  t.assert(result.is_err(yaml.set_path(base, "app.sub", yaml.y_int(1))), "set_path rejects traversing scalar")
+  t.assert(result.is_err(yaml.set_path(base, "tags[9]", yaml.y_str("x"))), "set_path rejects out-of-bounds index")
+  t.assert(!yaml.delete_path(base, ""), "delete_path empty returns false")
+  t.assert(!yaml.delete_path(base, "missing.key"), "delete_path missing returns false")
+end
+
+def test_stringify_pretty_options() -> Void
+  def_emit = yaml.default_emit_options()
+  t.assert_eq_i64(def_emit.indent.to_i64, 2, "default emit indent == 2")
+  t.assert_eq_bool(def_emit.sort_keys, false, "default emit sort_keys == false")
+  t.assert_eq_i64(def_emit.flow_threshold.to_i64, 0, "default emit flow_threshold == 0")
+  t.assert_eq_bool(def_emit.quote_all_strings, false, "default emit quote_all_strings == false")
+
+  doc = yaml.y_map([
+    YamlEntry.new("zebra", yaml.y_str("last")),
+    YamlEntry.new("alpha", yaml.y_map([
+      YamlEntry.new("z_key", yaml.y_int(2)),
+      YamlEntry.new("a_key", yaml.y_str("first"))
+    ])),
+    YamlEntry.new("small_list", yaml.y_seq([yaml.y_int(1), yaml.y_str("a, b"), yaml.y_int(3)])),
+    YamlEntry.new("big_list", yaml.y_seq([yaml.y_int(1), yaml.y_int(2), yaml.y_int(3), yaml.y_int(4)])),
+    YamlEntry.new("small_map", yaml.y_map([YamlEntry.new("b", yaml.y_int(2)), YamlEntry.new("a", yaml.y_int(1))])),
+    YamlEntry.new("blob", yaml.y_binary([72, 105])),
+    YamlEntry.new("tagged", yaml.y_tagged("!custom", yaml.y_map([YamlEntry.new("k", yaml.y_str("val"))])))
+  ])
+
+  # 1. sort_keys + custom indent (4 spaces)
+  opts_indent = YamlEmitOptions.new(4, true, 0, false)
+  out_indent = yaml.stringify_pretty(doc, opts_indent)
+  pos_alpha = str.index_of(out_indent, "alpha:")
+  pos_zebra = str.index_of(out_indent, "zebra:")
+  t.assert(pos_alpha != nil and pos_zebra != nil and pos_alpha < pos_zebra, "sort_keys puts alpha before zebra")
+  t.assert(str.contains(out_indent, "\n    a_key: first"), "indent=4 uses 4 spaces for nested map")
+  t.assert(str.contains(out_indent, "blob: !!binary SGk="), "stringify_pretty emits !!binary")
+  t.assert(str.contains(out_indent, "tagged: !custom\n    k: val"), "stringify_pretty emits !custom with 4-space indent")
+  match yaml.parse(out_indent)
+  when .ok(rt1)
+    t.assert_eq_str(yaml.get_path_str(rt1, "alpha.a_key") ?? "", "first", "indent=4 roundtrips nested key")
+    t.assert_eq_str(yaml.get_path_str(rt1, "small_list[1]") ?? "", "a, b", "indent=4 roundtrips comma string")
+    t.assert_eq_str(yaml.tag_of(yaml.get_path(rt1, "tagged") ?? yaml.y_null()) ?? "", "!custom", "indent=4 roundtrips custom tag")
+    b_rt = yaml.map_get_binary(rt1, "blob")
+    t.assert(b_rt != nil and b_rt.as_slice.to_string == "Hi", "indent=4 roundtrips binary")
+  when .err(e)
+    t.fail("indent=4 roundtrip failed: #{e}\nout:\n#{out_indent}")
+  end
+
+  # 2. flow_threshold=3 + sort_keys + quote_all_strings
+  opts_flow = YamlEmitOptions.new(2, true, 3, true)
+  out_flow = yaml.stringify_pretty(doc, opts_flow)
+  t.assert(str.contains(out_flow, "small_list: [1, \"a, b\", 3]"), "flow_threshold=3 emits small list in flow and quotes comma string")
+  t.assert(str.contains(out_flow, "small_map: {a: 1, b: 2}"), "flow_threshold=3 + sort_keys emits sorted compact flow map")
+  t.assert(str.contains(out_flow, "tagged: !custom {k: \"val\"}"), "flow_threshold=3 emits tagged small map inline in flow")
+  t.assert(str.contains(out_flow, "big_list:\n  - 1"), "big_list exceeding flow_threshold stays block style")
+  t.assert(str.contains(out_flow, "zebra: \"last\""), "quote_all_strings quotes plain strings")
+  match yaml.parse(out_flow)
+  when .ok(rt2)
+    t.assert_eq_str(yaml.get_path_str(rt2, "small_list[1]") ?? "", "a, b", "flow roundtrip preserves comma string")
+    t.assert_eq_i64(yaml.get_path_i64(rt2, "small_map.a") ?? 0, 1, "flow map roundtrip a")
+    t.assert_eq_i64(yaml.get_path_i64(rt2, "big_list[3]") ?? 0, 4, "block list roundtrip [3]")
+    t.assert_eq_str(yaml.get_path_str(rt2, "zebra") ?? "", "last", "quote_all_strings roundtrip")
+  when .err(e)
+    t.fail("flow/quote pretty roundtrip failed: #{e}\nout:\n#{out_flow}")
+  end
+
+  # 3. stringify_all_pretty roundtrip
+  docs_out = yaml.stringify_all_pretty([yaml.y_map([YamlEntry.new("b", yaml.y_int(2)), YamlEntry.new("a", yaml.y_int(1))])], opts_flow)
+  match yaml.parse_all(docs_out)
+  when .ok(docs_rt)
+    t.assert_eq_i64(docs_rt.len.to_i64, 1, "stringify_all_pretty roundtrip 1 doc")
+    t.assert_eq_i64(yaml.map_get_i64(docs_rt[0], "a") ?? 0, 1, "stringify_all_pretty doc content")
+  when .err(e)
+    t.fail("stringify_all_pretty roundtrip failed: #{e}")
+  end
+end
+
+def test_alias_isolation_depth_limit_and_merge_key_quoting() -> Void
+  # 1. Resolved aliases must be deep-cloned so mutating one branch does not corrupt another
+  alias_src = "base: &b\n  k: 1\n  nested:\n    x: 10\ncopy1: *b\ncopy2: *b\n"
+  match yaml.parse(alias_src)
+  when .ok(doc)
+    t.assert(yaml.delete_path(doc, "copy1.nested.x"), "delete_path removes copy1.nested.x")
+    t.assert(yaml.get_path(doc, "copy1.nested.x") == nil, "copy1.nested.x is gone")
+    t.assert_eq_i64(yaml.get_path_i64(doc, "base.nested.x") ?? 0, 10, "base.nested.x remains intact")
+    t.assert_eq_i64(yaml.get_path_i64(doc, "copy2.nested.x") ?? 0, 10, "copy2.nested.x remains intact")
+  when .err(e)
+    t.fail("alias isolation parse failed: #{e}")
+  end
+
+  # 2. Chained aliases must not bypass max_depth
+  chain_src = "a0: &a0 [1]\na1: &a1 [*a0]\na2: &a2 [*a1]\na3: &a3 [*a2]\na4: &a4 [*a3]\n"
+  d3_opts = YamlParseOptions.new(3, 10000)
+  t.assert(result.is_err(yaml.parse_with_options(chain_src, d3_opts)), "alias chain exceeding max_depth=3 is rejected")
+
+  ok_chain = "a0: &a0 [1]\na1: &a1 [*a0]\n"
+  t.assert(result.is_ok(yaml.parse_with_options(ok_chain, d3_opts)), "alias chain within max_depth=3 is accepted")
+
+  # 3. Literal '<<' map key must be quoted by stringify so it round-trips without triggering merge syntax
+  lit_merge = yaml.y_map([
+    YamlEntry.new("<<", yaml.y_str("literal-shift")),
+    YamlEntry.new("other", yaml.y_int(42))
+  ])
+  s_block = yaml.stringify(lit_merge)
+  t.assert(str.contains(s_block, "\"<<\":"), "stringify quotes literal '<<' key in block style")
+  match yaml.parse(s_block)
+  when .ok(rt_block)
+    t.assert_eq_str(yaml.map_get_str(rt_block, "<<") ?? "", "literal-shift", "quoted '<<' key round-trips in block style")
+    t.assert_eq_i64(yaml.map_get_i64(rt_block, "other") ?? 0, 42, "sibling key preserved alongside literal '<<'")
+  when .err(e)
+    t.fail("block roundtrip for literal '<<' key failed: #{e}\nout:\n#{s_block}")
+  end
+
+  flow_opts = YamlEmitOptions.new(2, false, 4, false)
+  s_flow = yaml.stringify_pretty(lit_merge, flow_opts)
+  match yaml.parse(s_flow)
+  when .ok(rt_flow)
+    t.assert_eq_str(yaml.map_get_str(rt_flow, "<<") ?? "", "literal-shift", "quoted '<<' key round-trips in flow style")
+  when .err(e)
+    t.fail("flow roundtrip for literal '<<' key failed: #{e}\nout:\n#{s_flow}")
   end
 end

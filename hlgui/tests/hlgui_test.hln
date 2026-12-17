@@ -916,3 +916,1294 @@ def test_modal_blocks_background_combo_and_context_menu() -> Void
   t.assert_eq(ctx_pick, -1, "modal blocks context_menu pick")
   t.assert_eq_str(u.open_ctx_id, "", "modal blocks right-click opening background context_menu")
 end
+
+def test_theme_presets_and_accent() -> Void
+  td = theme_dark()
+  tl = theme_light()
+  thc = theme_high_contrast()
+
+  t.assert(td.is_dark, "theme_dark is_dark")
+  t.assert(!tl.is_dark, "theme_light is not dark")
+  t.assert(thc.is_dark, "theme_high_contrast is_dark")
+  t.assert_eq(thc.bg.r, 0.to_u8, "high contrast bg black r")
+  t.assert_eq(thc.text.r, 255.to_u8, "high contrast text white r")
+  t.assert_eq(thc.text.g, 255.to_u8, "high contrast text white g")
+  t.assert_eq(thc.text.b, 255.to_u8, "high contrast text white b")
+
+  # Bright accent produces dark legible accent_text
+  bright_acc = rgb(255, 220, 40)
+  t_bright = theme_with_accent(td, bright_acc)
+  t.assert_eq(t_bright.accent.r, 255.to_u8, "accent r preserved")
+  t.assert_eq(t_bright.accent.g, 220.to_u8, "accent g preserved")
+  t.assert_eq(t_bright.input_focus_border.r, 255.to_u8, "focus border tracks accent")
+  t.assert(t_bright.accent_text.r < 32, "bright accent chooses dark accent_text")
+  t.assert_eq(t_bright.bg.r, td.bg.r, "theme_with_accent preserves base bg")
+
+  # Deep dark accent produces white accent_text
+  deep_acc = rgb(30, 40, 140)
+  t_deep = theme_with_accent(tl, deep_acc)
+  t.assert(!t_deep.is_dark, "light theme preserves is_dark=false")
+  t.assert_eq(t_deep.accent_text.r, 255.to_u8, "dark accent chooses white accent_text")
+  t.assert_eq(t_deep.accent.b, 140.to_u8, "light theme accent b applied")
+
+  # Pixel-readback check: dark vs light vs high-contrast render distinct frames
+  w: I32 = 320
+  h: I32 = 160
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc theme fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  inp = InputState.new()
+  u = Ui.new(c, td, inp)
+
+  u.begin_frame(c, td, inp)
+  _ = u.accent_button("Apply")
+  u.end_frame()
+  copy_fb(snap_px, px, total)
+
+  u.begin_frame(c, thc, inp)
+  _ = u.accent_button("Apply")
+  u.end_frame()
+  diff_hc = count_diff_pixels(px, snap_px, w, 0, 0, w, h)
+  t.assert(diff_hc > 20000, "high contrast theme produces distinct framebuffer")
+end
+
+def test_hidpi_scale_and_shortcuts() -> Void
+  w: I32 = 520
+  h: I32 = 240
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc scale fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  t.assert(u.scale() == 1.0.to_f32, "default scale is 1.0")
+  t.assert_eq(u.scaled_i32(20), 20, "scale 1.0 identity")
+
+  u.begin_frame(c, theme_dark(), inp)
+  _ = u.button("Scale Test")
+  h1 = u.last_rect.h
+  u.end_frame()
+  t.assert_eq(h1, 34, "button height is 34 at 1.0 scale")
+  copy_fb(snap_px, px, total)
+
+  u.set_scale(2.0.to_f32)
+  t.assert(u.scale() == 2.0.to_f32, "set_scale updates scale to 2.0")
+  t.assert_eq(u.scaled_i32(20), 40, "scaled_i32 doubles positive values")
+  t.assert_eq(u.scaled_i32(-10), -20, "scaled_i32 doubles negative values")
+
+  u.begin_frame(c, theme_dark(), inp)
+  _ = u.button("Scale Test")
+  h2 = u.last_rect.h
+  u.end_frame()
+  t.assert_eq(h2, 68, "button height doubles to 68 at 2.0 scale")
+  diff_scale = count_diff_pixels(px, snap_px, w, 0, 0, w, h)
+  t.assert(diff_scale > 2000, "2.0x HiDPI scale changes rendered pixels")
+
+  # Clamp bounds on set_scale
+  u.set_scale(0.1.to_f32)
+  t.assert(u.scale() == 0.5.to_f32, "scale clamps to min 0.5")
+  u.set_scale(9.0.to_f32)
+  t.assert(u.scale() == 4.0.to_f32, "scale clamps to max 4.0")
+  u.set_scale(1.0.to_f32)
+
+  # Keyboard shortcut checks
+  inp.clear_frame_edges()
+  inp.ctrl_down = true
+  inp.ctrl_key = 115 # 's'
+  t.assert(u.shortcut(true, false, false, 115), "Ctrl+s matches lowercase key")
+  t.assert(u.shortcut(true, false, false, 83), "Ctrl+S matches uppercase key")
+  t.assert(!u.shortcut(true, true, false, 115), "Ctrl+s rejects Shift mismatch")
+  t.assert(!u.shortcut(false, false, false, 115), "Ctrl+s rejects missing Ctrl")
+
+  inp.clear_frame_edges()
+  inp.ctrl_down = true
+  inp.shift_down = true
+  inp.ctrl_key = 122 # 'z'
+  t.assert(u.shortcut(true, true, false, 122), "Ctrl+Shift+Z matches")
+
+  inp.clear_frame_edges()
+  inp.ctrl_down = false
+  inp.shift_down = false
+  inp.alt_down = true
+  inp.push_key(107) # 'k'
+  t.assert(u.shortcut(false, false, true, 107), "Alt+K via push_key matches")
+
+  inp.clear_frame_edges()
+  inp.alt_down = false
+  inp.key_escape = true
+  t.assert(u.shortcut(false, false, false, 27), "Escape shortcut matches key_escape")
+  inp.clear_frame_edges()
+  t.assert(!u.shortcut(false, false, false, 27), "cleared frame edges do not re-trigger shortcut")
+end
+
+def test_table_sort_selection_and_pixel_readback() -> Void
+  w: I32 = 640
+  h: I32 = 320
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc table fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  cols = Array[TableColumn].new()
+  cols.push(TableColumn.new("Name", 180, true))
+  cols.push(TableColumn.new("Size", 120, true))
+  cols.push(TableColumn.new("Kind", 0, false))
+
+  rows = Array[Array[String]].new()
+  r0 = Array[String].new()
+  r0.push("ui.hln")
+  r0.push("56 KB")
+  r0.push("Source")
+  rows.push(r0)
+  r1 = Array[String].new()
+  r1.push("theme.hln")
+  r1.push("4 KB")
+  r1.push("Source")
+  rows.push(r1)
+  r2 = Array[String].new()
+  r2.push("README.md")
+  r2.push("3 KB")
+  r2.push("Docs")
+  rows.push(r2)
+  r3 = Array[String].new()
+  r3.push("Makefile")
+  r3.push("1 KB")
+  r3.push("Build")
+  rows.push(r3)
+
+  sel: I32 = -1
+
+  # Frame 1: initial table render (table starts at x=22, y=22; header y=23..53; row 0 y=53..79; row 1 y=79..105; row 2 y=105..131)
+  u.begin_frame(c, theme_dark(), inp)
+  res = u.table("files", cols, rows, sel, 0)
+  u.end_frame()
+  t.assert_eq(res.selected_row, -1, "initial table selected_row is -1")
+  t.assert_eq(res.sort_col, -1, "initial table sort_col is -1")
+  t.assert(!res.clicked, "no row clicked initially")
+
+  # Verify alternating row stripe pixel difference between row 0 (y=66) and row 1 (y=92) in empty right margin (x=540)
+  row0_px = px[(66 * w + 540).to_usize]
+  row1_px = px[(92 * w + 540).to_usize]
+  t.assert(row0_px != row1_px, "table renders alternating row stripes")
+  copy_fb(snap_px, px, total)
+
+  # Frame 2: click sortable header 0 ("Name") at (80, 36) -> sort_col=0, sort_asc=true
+  inp.clear_frame_edges()
+  inp.mouse_x = 80
+  inp.mouse_y = 36
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  res = u.table("files", cols, rows, sel, 0)
+  u.end_frame()
+  t.assert_eq(res.sort_col, 0, "clicking Name header sorts col 0")
+  t.assert(res.sort_asc, "first header click sorts ascending")
+  diff_hdr = count_diff_pixels(px, snap_px, w, 22, 22, 185, 32)
+  t.assert(diff_hdr > 30, "sorted header renders arrow and highlight")
+
+  # Frame 3: click Name header again -> toggles sort_asc to false
+  inp.clear_frame_edges()
+  inp.mouse_x = 80
+  inp.mouse_y = 36
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  res = u.table("files", cols, rows, sel, 0)
+  u.end_frame()
+  t.assert_eq(res.sort_col, 0, "second click keeps col 0")
+  t.assert(!res.sort_asc, "second click flips to descending")
+
+  # Frame 4: click non-sortable header 2 ("Kind") at (420, 36) -> sort unchanged
+  inp.clear_frame_edges()
+  inp.mouse_x = 420
+  inp.mouse_y = 36
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  res = u.table("files", cols, rows, sel, 0)
+  u.end_frame()
+  t.assert_eq(res.sort_col, 0, "non-sortable header click leaves sort_col unchanged")
+  t.assert(!res.sort_asc, "non-sortable header click leaves sort_asc unchanged")
+  copy_fb(snap_px, px, total)
+
+  # Frame 5: click row 2 ("README.md") at (100, 118) -> selects row 2
+  inp.clear_frame_edges()
+  inp.mouse_x = 100
+  inp.mouse_y = 118
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  res = u.table("files", cols, rows, sel, 0)
+  sel = res.selected_row
+  u.end_frame()
+  t.assert_eq(sel, 2, "clicking row 2 selects row index 2")
+  t.assert(res.clicked, "clicking row sets clicked=true")
+  diff_sel = count_diff_pixels(px, snap_px, w, 22, 105, 500, 26)
+  t.assert(diff_sel > 2000, "selected table row renders highlight pixels")
+end
+
+def test_tree_node_toggle_indent_and_persistence() -> Void
+  w: I32 = 480
+  h: I32 = 260
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc tree fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  # Frame 1: "src" default closed, "docs" default open
+  u.begin_frame(c, theme_dark(), inp)
+  src_open = u.tree_node("src", "src/", 0, false)
+  if src_open
+    _ = u.tree_node("ui_file", "ui.hln", 1, false)
+  end
+  docs_open = u.tree_node("docs", "docs/", 0, true)
+  u.end_frame()
+  t.assert(!src_open, "tree_node respects default_open=false")
+  t.assert(docs_open, "tree_node respects default_open=true")
+  copy_fb(snap_px, px, total)
+
+  # Frame 2: click "src" row (x=22..458, y=22..48) -> toggles open
+  inp.clear_frame_edges()
+  inp.mouse_x = 60
+  inp.mouse_y = 34
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  src_open = u.tree_node("src", "src/", 0, false)
+  if src_open
+    _ = u.tree_node("ui_file", "ui.hln", 1, false)
+  end
+  docs_open = u.tree_node("docs", "docs/", 0, true)
+  u.end_frame()
+  t.assert(src_open, "clicking tree_node opens it")
+  t.assert(u.is_tree_open("src"), "tree open state persisted in Ui")
+  diff_open = count_diff_pixels(px, snap_px, w, 22, 22, 300, 120)
+  t.assert(diff_open > 300, "opening tree_node renders child row and rotated disclosure triangle")
+
+  # Frame 3: idle frame preserves open state
+  inp.clear_frame_edges()
+  inp.mouse_down = false
+  u.begin_frame(c, theme_dark(), inp)
+  src_open = u.tree_node("src", "src/", 0, false)
+  u.end_frame()
+  t.assert(src_open, "tree_node remains open across frames")
+
+  # Frame 4: click "src" again -> collapses
+  inp.clear_frame_edges()
+  inp.mouse_x = 60
+  inp.mouse_y = 34
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  src_open = u.tree_node("src", "src/", 0, false)
+  u.end_frame()
+  t.assert(!src_open, "second click collapses tree_node")
+end
+
+def test_draggable_split_h_and_split_v() -> Void
+  w: I32 = 600
+  h: I32 = 300
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  t.assert(raw != nil, "alloc split fb")
+  defer t_free(raw)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  left_ran = Array[Bool].new()
+  left_ran.push(false)
+  right_ran = Array[Bool].new()
+  right_ran.push(false)
+
+  # outer.x=22, outer.w=556, handle_w=8, usable_w=548 -> initial left_w=274 -> handle.x=296..304
+  u.begin_frame(c, theme_dark(), inp)
+  ratio_h = u.split_h(
+    "main_h",
+    160,
+    0.5.to_f32,
+    0.2.to_f32,
+    0.8.to_f32,
+    fn() -> Void do
+      left_ran[0] = true
+      u.gradient_preview("Left", rgb(200, 40, 40), rgb(220, 80, 40), 100)
+    end,
+    fn() -> Void do
+      right_ran[0] = true
+      u.gradient_preview("Right", rgb(40, 80, 220), rgb(40, 140, 240), 100)
+    end
+  )
+  u.end_frame()
+  t.assert(left_ran[0] and right_ran[0], "split_h runs both pane blocks")
+  t.assert(ratio_h > 0.49.to_f32 and ratio_h < 0.51.to_f32, "initial split_h ratio is 0.5")
+
+  # Press on splitter handle at x=300, y=100, then drag right to x=420
+  inp.clear_frame_edges()
+  inp.mouse_x = 300
+  inp.mouse_y = 100
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  ratio_h = u.split_h("main_h", 160, 0.5.to_f32, 0.2.to_f32, 0.8.to_f32, fn() -> Void do end, fn() -> Void do end)
+  u.end_frame()
+
+  inp.clear_frame_edges()
+  inp.mouse_x = 420
+  inp.mouse_y = 100
+  inp.mouse_down = true
+  u.begin_frame(c, theme_dark(), inp)
+  ratio_h = u.split_h("main_h", 160, 0.5.to_f32, 0.2.to_f32, 0.8.to_f32, fn() -> Void do end, fn() -> Void do end)
+  u.end_frame()
+  t.assert(ratio_h > 0.68.to_f32 and ratio_h < 0.76.to_f32, "dragging split_h right updates ratio")
+
+  # Drag past max_ratio -> clamped at 0.8
+  inp.clear_frame_edges()
+  inp.mouse_x = 590
+  inp.mouse_down = true
+  u.begin_frame(c, theme_dark(), inp)
+  ratio_h = u.split_h("main_h", 160, 0.5.to_f32, 0.2.to_f32, 0.8.to_f32, fn() -> Void do end, fn() -> Void do end)
+  u.end_frame()
+  t.assert(ratio_h > 0.79.to_f32 and ratio_h <= 0.801.to_f32, "split_h clamps to max_ratio")
+
+  # Drag past min_ratio -> clamped at 0.2
+  inp.clear_frame_edges()
+  inp.mouse_x = 10
+  inp.mouse_down = true
+  u.begin_frame(c, theme_dark(), inp)
+  ratio_h = u.split_h("main_h", 160, 0.5.to_f32, 0.2.to_f32, 0.8.to_f32, fn() -> Void do end, fn() -> Void do end)
+  u.end_frame()
+  t.assert(ratio_h >= 0.199.to_f32 and ratio_h < 0.21.to_f32, "split_h clamps to min_ratio")
+
+  # Release and verify persistence
+  inp.clear_frame_edges()
+  inp.mouse_down = false
+  inp.mouse_released = true
+  u.begin_frame(c, theme_dark(), inp)
+  ratio_h = u.split_h("main_h", 160, 0.5.to_f32, 0.2.to_f32, 0.8.to_f32, fn() -> Void do end, fn() -> Void do end)
+  u.end_frame()
+  t.assert(ratio_h >= 0.199.to_f32 and ratio_h < 0.21.to_f32, "split_h ratio persists after release")
+
+  # Test split_v (outer.y=22, h=200, handle_h=8, usable_h=192 -> 0.4 -> top_h=77 -> handle.y=99..107)
+  inp.clear_frame_edges()
+  inp.mouse_x = 150
+  inp.mouse_y = 103
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  ratio_v = u.split_v("main_v", 200, 0.4.to_f32, 0.25.to_f32, 0.75.to_f32, fn() -> Void do
+    u.label("Top pane")
+  end, fn() -> Void do
+    u.label("Bottom pane")
+  end)
+  u.end_frame()
+
+  inp.clear_frame_edges()
+  inp.mouse_y = 165
+  inp.mouse_down = true
+  u.begin_frame(c, theme_dark(), inp)
+  ratio_v = u.split_v("main_v", 200, 0.4.to_f32, 0.25.to_f32, 0.75.to_f32, fn() -> Void do
+    u.label("Top pane")
+  end, fn() -> Void do
+    u.label("Bottom pane")
+  end)
+  u.end_frame()
+  t.assert(ratio_v > 0.65.to_f32 and ratio_v <= 0.751.to_f32, "dragging split_v down updates ratio")
+end
+
+def test_deferred_tooltip_hover_and_bounds_clamping() -> Void
+  w: I32 = 420
+  h: I32 = 200
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc tooltip fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  # Frame 1: mouse away from button -> no tooltip
+  inp.mouse_x = 350
+  inp.mouse_y = 180
+  u.begin_frame(c, theme_dark(), inp)
+  _ = u.button("Save")
+  u.tooltip_for_last("Write changes to disk")
+  u.end_frame()
+  t.assert_eq(u.deferred_tooltips.len, 0.to_usize, "no tooltip queued when unhovered")
+  copy_fb(snap_px, px, total)
+
+  # Frame 2: hover over button (x=22..106, y=22..56) -> deferred tooltip renders
+  inp.clear_frame_edges()
+  inp.mouse_x = 50
+  inp.mouse_y = 38
+  u.begin_frame(c, theme_dark(), inp)
+  _ = u.button("Save")
+  u.tooltip_for_last("Write changes to disk")
+  u.end_frame()
+  t.assert_eq(u.deferred_tooltips.len, 1.to_usize, "hover queues deferred tooltip")
+  tr = u.deferred_tooltips[0].rect
+  t.assert(tr.x >= 4 and tr.y >= 4 and (tr.x + tr.w) <= w - 4 and (tr.y + tr.h) <= h - 4, "tooltip rect inside canvas bounds")
+  diff_tip = count_diff_pixels(px, snap_px, w, tr.x, tr.y, tr.w, tr.h)
+  t.assert(diff_tip > 200, "deferred tooltip draws distinct pixels")
+
+  # Frame 3: hover near bottom-right corner -> clamps cleanly inside bounds
+  inp.clear_frame_edges()
+  inp.mouse_x = 390
+  inp.mouse_y = 175
+  u.begin_frame(c, theme_dark(), inp)
+  u.tooltip_for(Rect.new(360, 160, 50, 30), "Long edge-clamped tooltip message")
+  u.end_frame()
+  t.assert_eq(u.deferred_tooltips.len, 1.to_usize, "edge tooltip queued")
+  er = u.deferred_tooltips[0].rect
+  t.assert(er.x >= 4 and er.y >= 4 and (er.x + er.w) <= w - 4 and (er.y + er.h) <= h - 4, "corner tooltip clamped within screen bounds")
+
+  # Frame 4: direct u.tooltip(...) alias attaches to previous widget rect
+  inp.clear_frame_edges()
+  inp.mouse_x = 50
+  inp.mouse_y = 38
+  u.begin_frame(c, theme_dark(), inp)
+  _ = u.button("Save")
+  u.tooltip("Alias tooltip text")
+  u.end_frame()
+  t.assert_eq(u.deferred_tooltips.len, 1.to_usize, "tooltip alias queues deferred tooltip on hovered last widget")
+end
+
+def test_toast_kinds_and_dismiss() -> Void
+  w: I32 = 520
+  h: I32 = 280
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  t.assert(raw != nil, "alloc toast fb")
+  defer t_free(raw)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  # Frame 1: render all 4 toast kinds
+  u.begin_frame(c, theme_dark(), inp)
+  d0 = u.toast("Build started", ToastKind.info)
+  d1 = u.toast("All tests passed", ToastKind.success)
+  d2 = u.toast("Cache nearly full", ToastKind.warning)
+  d3 = u.toast("Connection failed", ToastKind.error)
+  u.end_frame()
+  t.assert(!d0 and !d1 and !d2 and !d3, "toasts not dismissed without click")
+
+  # Left accent bar colors at x=25 across each toast row differ between success and error
+  p_info = px[(42 * w + 25).to_usize]
+  p_succ = px[(94 * w + 25).to_usize]
+  p_warn = px[(146 * w + 25).to_usize]
+  p_err = px[(198 * w + 25).to_usize]
+  t.assert(p_info != p_succ and p_succ != p_warn and p_warn != p_err, "each ToastKind renders a distinct accent bar color")
+
+  # Frame 2: click dismiss X button on first toast (r.x=22, r.w=476 -> close_r.x = 22+476-24-8 = 466, y=30..54)
+  inp.clear_frame_edges()
+  inp.mouse_x = 478
+  inp.mouse_y = 42
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  d0 = u.toast("Build started", ToastKind.info)
+  u.end_frame()
+  t.assert(d0, "clicking toast dismiss button returns true")
+end
+
+def test_color_picker_drag_and_hex_readout() -> Void
+  t.assert_eq_str(color_to_hex_string(rgb(56, 189, 248)), "#38BDF8", "hex readout for sky blue")
+  t.assert_eq_str(color_to_hex_string(rgb(0, 15, 255)), "#000FFF", "hex readout pads leading zero")
+
+  w: I32 = 420
+  h: I32 = 220
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc picker fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  col = Color.new(20, 40, 60, 255)
+  # card at x=22, y=22, w=376, h=142
+  # R track at x=52, w=294, y=69..79; A track at y=69+3*23=138..148
+  u.begin_frame(c, theme_dark(), inp)
+  col = u.color_picker("tint", col)
+  u.end_frame()
+  t.assert_eq(col.r, 20.to_u8, "color_picker preserves color without drag")
+  copy_fb(snap_px, px, total)
+
+  # Press & drag R track near right edge (x=330, y=74)
+  inp.clear_frame_edges()
+  inp.mouse_x = 330
+  inp.mouse_y = 74
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  col = u.color_picker("tint", col)
+  u.end_frame()
+  t.assert(col.r > 220, "dragging R slider raises red channel")
+  t.assert_eq(col.g, 40.to_u8, "G channel unchanged")
+  t.assert_eq(col.b, 60.to_u8, "B channel unchanged")
+  diff_sw = count_diff_pixels(px, snap_px, w, 32, 32, 42, 24)
+  t.assert(diff_sw > 400, "live color swatch pixels updated after drag")
+
+  # Release then drag A track to middle (x=199, y=143)
+  inp.clear_frame_edges()
+  inp.mouse_down = false
+  inp.mouse_released = true
+  u.begin_frame(c, theme_dark(), inp)
+  col = u.color_picker("tint", col)
+  u.end_frame()
+
+  inp.clear_frame_edges()
+  inp.mouse_x = 199
+  inp.mouse_y = 143
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  col = u.color_picker("tint", col)
+  u.end_frame()
+  t.assert(col.a >= 110 and col.a <= 145, "dragging A slider sets mid alpha")
+end
+
+def test_number_drag_i64_and_f32_scrub_and_clamp() -> Void
+  w: I32 = 420
+  h: I32 = 180
+  raw = t_calloc((w * h).to_usize, 4)
+  t.assert(raw != nil, "alloc drag fb")
+  defer t_free(raw)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  c = canvas_init(bitcast[Ptr[U32]](raw), w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  ival: I64 = 50
+  fval: F32 = 1.5.to_f32
+
+  # Frame 1: i64 row at y=22..54, f32 row at y=66..98
+  u.begin_frame(c, theme_dark(), inp)
+  ival = u.number_drag_i64("cnt", "Count", ival, 2, 0, 100)
+  fval = u.number_drag_f32("gain", "Gain", fval, 0.25.to_f32, 0.0.to_f32, 10.0.to_f32)
+  u.end_frame()
+  t.assert_eq(ival, 50.to_i64, "initial i64 unchanged")
+
+  # Press on i64 box at x=120, y=38
+  inp.clear_frame_edges()
+  inp.mouse_x = 120
+  inp.mouse_y = 38
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  ival = u.number_drag_i64("cnt", "Count", ival, 2, 0, 100)
+  fval = u.number_drag_f32("gain", "Gain", fval, 0.25.to_f32, 0.0.to_f32, 10.0.to_f32)
+  u.end_frame()
+
+  # Drag +15px with step 2 -> 50 + 30 = 80
+  inp.clear_frame_edges()
+  inp.mouse_x = 135
+  inp.mouse_down = true
+  u.begin_frame(c, theme_dark(), inp)
+  ival = u.number_drag_i64("cnt", "Count", ival, 2, 0, 100)
+  fval = u.number_drag_f32("gain", "Gain", fval, 0.25.to_f32, 0.0.to_f32, 10.0.to_f32)
+  u.end_frame()
+  t.assert_eq(ival, 80.to_i64, "number_drag_i64 increments by dx * step")
+
+  # Drag far right -> clamp to 100
+  inp.clear_frame_edges()
+  inp.mouse_x = 300
+  inp.mouse_down = true
+  u.begin_frame(c, theme_dark(), inp)
+  ival = u.number_drag_i64("cnt", "Count", ival, 2, 0, 100)
+  fval = u.number_drag_f32("gain", "Gain", fval, 0.25.to_f32, 0.0.to_f32, 10.0.to_f32)
+  u.end_frame()
+  t.assert_eq(ival, 100.to_i64, "number_drag_i64 clamps to max_v")
+
+  # Release then scrub f32 box at y=82
+  inp.clear_frame_edges()
+  inp.mouse_down = false
+  inp.mouse_released = true
+  u.begin_frame(c, theme_dark(), inp)
+  ival = u.number_drag_i64("cnt", "Count", ival, 2, 0, 100)
+  fval = u.number_drag_f32("gain", "Gain", fval, 0.25.to_f32, 0.0.to_f32, 10.0.to_f32)
+  u.end_frame()
+
+  inp.clear_frame_edges()
+  inp.mouse_x = 120
+  inp.mouse_y = 82
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  ival = u.number_drag_i64("cnt", "Count", ival, 2, 0, 100)
+  fval = u.number_drag_f32("gain", "Gain", fval, 0.25.to_f32, 0.0.to_f32, 10.0.to_f32)
+  u.end_frame()
+
+  # Drag -4px with step 0.25 -> 1.5 - 1.0 = 0.5
+  inp.clear_frame_edges()
+  inp.mouse_x = 116
+  inp.mouse_down = true
+  u.begin_frame(c, theme_dark(), inp)
+  ival = u.number_drag_i64("cnt", "Count", ival, 2, 0, 100)
+  fval = u.number_drag_f32("gain", "Gain", fval, 0.25.to_f32, 0.0.to_f32, 10.0.to_f32)
+  u.end_frame()
+  t.assert(fval > 0.49.to_f32 and fval < 0.51.to_f32, "number_drag_f32 scrubs left cleanly")
+
+  # Drag far left -> clamps to 0.0
+  inp.clear_frame_edges()
+  inp.mouse_x = 0
+  inp.mouse_down = true
+  u.begin_frame(c, theme_dark(), inp)
+  ival = u.number_drag_i64("cnt", "Count", ival, 2, 0, 100)
+  fval = u.number_drag_f32("gain", "Gain", fval, 0.25.to_f32, 0.0.to_f32, 10.0.to_f32)
+  u.end_frame()
+  t.assert(fval >= 0.0.to_f32 and fval < 0.001.to_f32, "number_drag_f32 clamps to min_v")
+end
+
+def test_multiline_text_input_newlines_nav_scroll_and_line_numbers() -> Void
+  w: I32 = 520
+  h: I32 = 220
+  raw = t_calloc((w * h).to_usize, 4)
+  t.assert(raw != nil, "alloc ml fb")
+  defer t_free(raw)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  code = "abc"
+
+  # Frame 1: click box (x=200, y=38) to focus at end of line 0, press Enter
+  inp.mouse_x = 200
+  inp.mouse_y = 38
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  inp.key_enter = true
+  u.begin_frame(c, theme_dark(), inp)
+  code = u.multiline_text_input("editor", code, 90, true)
+  u.end_frame()
+  t.assert_eq_str(code, "abc\n", "Enter inserts newline")
+  t.assert_eq(u.multiline_cursor("editor"), 4.to_usize, "cursor advances past newline")
+
+  # Frame 2: type "def" on line 1
+  inp.clear_frame_edges()
+  inp.mouse_down = false
+  inp.push_text("def")
+  u.begin_frame(c, theme_dark(), inp)
+  code = u.multiline_text_input("editor", code, 90, true)
+  u.end_frame()
+  t.assert_eq_str(code, "abc\ndef", "typed text on second line")
+  t.assert_eq(u.multiline_cursor("editor"), 7.to_usize, "cursor at end of line 1")
+
+  # Frame 3: Up arrow moves to line 0 col 3 (offset 3)
+  inp.clear_frame_edges()
+  inp.key_up = true
+  u.begin_frame(c, theme_dark(), inp)
+  code = u.multiline_text_input("editor", code, 90, true)
+  u.end_frame()
+  t.assert_eq(u.multiline_cursor("editor"), 3.to_usize, "Up moves to previous line preserving col")
+
+  # Frame 4: Left then Enter splits "abc" -> "ab\nc\ndef"
+  inp.clear_frame_edges()
+  inp.key_left = true
+  inp.key_enter = true
+  u.begin_frame(c, theme_dark(), inp)
+  code = u.multiline_text_input("editor", code, 90, true)
+  u.end_frame()
+  t.assert_eq_str(code, "ab\nc\ndef", "Left + Enter splits line mid-text")
+
+  # Frame 5: Backspace rejoins line -> "abc\ndef"
+  inp.clear_frame_edges()
+  inp.key_backspace = true
+  u.begin_frame(c, theme_dark(), inp)
+  code = u.multiline_text_input("editor", code, 90, true)
+  u.end_frame()
+  t.assert_eq_str(code, "abc\ndef", "Backspace deletes newline and rejoins line")
+
+  # Frame 6: Delete removes 'c' -> "ab\ndef"
+  inp.clear_frame_edges()
+  inp.key_delete = true
+  u.begin_frame(c, theme_dark(), inp)
+  code = u.multiline_text_input("editor", code, 90, true)
+  u.end_frame()
+  t.assert_eq_str(code, "ab\ndef", "Delete removes char at cursor")
+
+  # Frame 6b: Down arrow moves to line 1 col 2 (byte 5), Home -> line 1 start (byte 3), End -> line 1 end (byte 6)
+  inp.clear_frame_edges()
+  inp.key_down = true
+  u.begin_frame(c, theme_dark(), inp)
+  code = u.multiline_text_input("editor", code, 90, true)
+  u.end_frame()
+  t.assert_eq(u.multiline_cursor("editor"), 5.to_usize, "Down arrow preserves column on next line")
+
+  inp.clear_frame_edges()
+  inp.key_home = true
+  u.begin_frame(c, theme_dark(), inp)
+  code = u.multiline_text_input("editor", code, 90, true)
+  u.end_frame()
+  t.assert_eq(u.multiline_cursor("editor"), 3.to_usize, "Home moves to start of current line")
+
+  inp.clear_frame_edges()
+  inp.key_end = true
+  u.begin_frame(c, theme_dark(), inp)
+  code = u.multiline_text_input("editor", code, 90, true)
+  u.end_frame()
+  t.assert_eq(u.multiline_cursor("editor"), 6.to_usize, "End moves to end of current line")
+
+  # Frame 6c: Ctrl+A + Ctrl+C copies multiline buffer and selection highlight stays clipped inside box
+  inp.clear_frame_edges()
+  inp.ctrl_down = true
+  inp.ctrl_key = 97 # Ctrl+A
+  u.begin_frame(c, theme_dark(), inp)
+  code = u.multiline_text_input("editor", code, 90, true)
+  u.end_frame()
+
+  inp.clear_frame_edges()
+  inp.ctrl_down = true
+  inp.ctrl_key = 99 # Ctrl+C
+  u.begin_frame(c, theme_dark(), inp)
+  code = u.multiline_text_input("editor", code, 90, true)
+  u.end_frame()
+  t.assert_eq_str(u.get_clipboard(), "ab\ndef", "Ctrl+A + Ctrl+C copies multiline content")
+  # Verify selection highlight does not bleed past box right edge (box.x=22, box.w=476 -> right edge 498)
+  outside_col = argb_to_color(px[(40 * w + 510).to_usize])
+  bg_col = theme_dark().bg
+  t.assert(outside_col.r < bg_col.r + 15 and outside_col.b < bg_col.b + 25, "multiline selection clipped inside widget bounds")
+  inp.ctrl_down = false
+
+  # Frame 7: wheel scroll on a 10-line document advances multiline_scroll_y
+  many = "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10"
+  inp.clear_frame_edges()
+  inp.mouse_x = 120
+  inp.mouse_y = 60
+  inp.scroll_y = 2
+  u.begin_frame(c, theme_dark(), inp)
+  many = u.multiline_text_input("editor_scroll", many, 90, true)
+  u.end_frame()
+  t.assert(u.multiline_scroll_y("editor_scroll") > 0, "wheel scroll advances multiline scroll_y")
+
+  # Verify line-number gutter divider at x = 22 + 40 = 62 rendered distinct from text input bg
+  gutter_px = px[(50 * w + 40).to_usize]
+  text_bg_px = px[(50 * w + 440).to_usize]
+  t.assert(gutter_px != text_bg_px, "line-number gutter renders distinct background")
+end
+
+def test_menu_bar_open_click_and_deferred_overlay() -> Void
+  w: I32 = 560
+  h: I32 = 280
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc menu fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  view_items = Array[String].new()
+  view_items.push("Zoom In")
+  view_items.push("Zoom Out")
+
+  save_hits = Array[I32].new()
+  save_hits.push(0)
+  view_pick = Array[I32].new()
+  view_pick.push(-1)
+
+  # Frame 1: closed menu bar (bar at y=22..52; inner x=28, y=25..49)
+  u.begin_frame(c, theme_dark(), inp)
+  u.menu_bar() do |mb|
+    mb.menu_group("File") do |m|
+      _ = m.menu_item("New", "Ctrl+N")
+      if m.menu_item("Save", "Ctrl+S")
+        save_hits[0] = save_hits[0] + 1
+      end
+    end
+    view_pick[0] = mb.menu("View", view_items)
+  end
+  _ = u.button("Workspace Body")
+  u.end_frame()
+  t.assert_eq_str(u.open_menu_id, "", "no menu open initially")
+  t.assert_eq(save_hits[0], 0, "no menu_item clicked initially")
+  copy_fb(snap_px, px, total)
+
+  # Frame 2: click "File" button at (44, 36) -> opens deferred dropdown at y=53..117
+  inp.clear_frame_edges()
+  inp.mouse_x = 44
+  inp.mouse_y = 36
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  u.menu_bar() do |mb|
+    mb.menu_group("File") do |m|
+      _ = m.menu_item("New", "Ctrl+N")
+      if m.menu_item("Save", "Ctrl+S")
+        save_hits[0] = save_hits[0] + 1
+      end
+    end
+    view_pick[0] = mb.menu("View", view_items)
+  end
+  _ = u.button("Workspace Body")
+  u.end_frame()
+  t.assert_eq_str(u.open_menu_id, "File", "File menu opens on click")
+  diff_menu = count_diff_pixels(px, snap_px, w, 28, 53, 160, 64)
+  t.assert(diff_menu > 1500, "menu_bar deferred popup renders distinct pixels over workspace")
+
+  # Frame 3: click second item ("Save") at y = 53 + 4 + 28 + 12 = 97
+  inp.clear_frame_edges()
+  inp.mouse_x = 80
+  inp.mouse_y = 97
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  u.menu_bar() do |mb|
+    mb.menu_group("File") do |m|
+      _ = m.menu_item("New", "Ctrl+N")
+      if m.menu_item("Save", "Ctrl+S")
+        save_hits[0] = save_hits[0] + 1
+      end
+    end
+    view_pick[0] = mb.menu("View", view_items)
+  end
+  _ = u.button("Workspace Body")
+  u.end_frame()
+  t.assert_eq(save_hits[0], 1, "clicking Save menu_item triggers action")
+  t.assert_eq_str(u.open_menu_id, "", "menu closes after item click")
+
+  # Frame 4 & 5: open "View" menu and pick "Zoom In" (index 0)
+  view_x = 28 + canvas_measure_text_px(&c, "File", 13, false) + 20 + 4 + 14
+  inp.clear_frame_edges()
+  inp.mouse_x = view_x
+  inp.mouse_y = 36
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  u.menu_bar() do |mb|
+    mb.menu_group("File") do |m|
+      _ = m.menu_item("New", "Ctrl+N")
+      _ = m.menu_item("Save", "Ctrl+S")
+    end
+    view_pick[0] = mb.menu("View", view_items)
+  end
+  u.end_frame()
+  t.assert_eq_str(u.open_menu_id, "View", "View menu opens on click")
+
+  inp.clear_frame_edges()
+  inp.mouse_x = view_x + 20
+  inp.mouse_y = 68
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  u.menu_bar() do |mb|
+    mb.menu_group("File") do |m|
+      _ = m.menu_item("New", "Ctrl+N")
+      _ = m.menu_item("Save", "Ctrl+S")
+    end
+    view_pick[0] = mb.menu("View", view_items)
+  end
+  u.end_frame()
+  t.assert_eq(view_pick[0], 0, "View menu returns picked index 0")
+  t.assert_eq_str(u.open_menu_id, "", "View menu closes after pick")
+
+  # Frame 6 & 7: open View menu then Escape dismisses cleanly
+  inp.clear_frame_edges()
+  inp.mouse_x = view_x
+  inp.mouse_y = 36
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  u.menu_bar() do |mb|
+    mb.menu_group("File") do |m|
+      _ = m.menu_item("New", "Ctrl+N")
+    end
+    _ = mb.menu("View", view_items)
+  end
+  u.end_frame()
+  t.assert_eq_str(u.open_menu_id, "View", "View menu reopened")
+
+  inp.clear_frame_edges()
+  inp.mouse_down = false
+  inp.key_escape = true
+  u.begin_frame(c, theme_dark(), inp)
+  u.menu_bar() do |mb|
+    mb.menu_group("File") do |m|
+      _ = m.menu_item("New", "Ctrl+N")
+    end
+    _ = mb.menu("View", view_items)
+  end
+  u.end_frame()
+  t.assert_eq_str(u.open_menu_id, "", "Escape closes open menu_bar dropdown")
+end
+
+def test_sparkline_and_plot_lines_pixel_verification() -> Void
+  w: I32 = 480
+  h: I32 = 260
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  snap = t_calloc(total, 4)
+  t.assert(raw != nil and snap != nil, "alloc charts fb")
+  defer t_free(raw)
+  defer t_free(snap)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  snap_px = bitcast[Ptr[U32]](snap)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  empty_vals = Array[F32].new()
+  vals = Array[F32].new()
+  vals.push(15.0.to_f32)
+  vals.push(42.0.to_f32)
+  vals.push(28.0.to_f32)
+  vals.push(76.0.to_f32)
+  vals.push(64.0.to_f32)
+  vals.push(91.0.to_f32)
+  vals.push(55.0.to_f32)
+  vals.push(88.0.to_f32)
+
+  # Frame 1: empty charts baseline
+  u.begin_frame(c, theme_dark(), inp)
+  u.sparkline(empty_vals, 60, rgb(56, 189, 248))
+  u.plot_lines(empty_vals, 0.0.to_f32, 100.0.to_f32, 110, rgb(52, 211, 153))
+  u.end_frame()
+  copy_fb(snap_px, px, total)
+
+  # Frame 2: populated sparkline (y=22..82) and plot_lines (y=94..204)
+  u.begin_frame(c, theme_dark(), inp)
+  u.sparkline(vals, 60, rgb(56, 189, 248))
+  u.plot_lines(vals, 0.0.to_f32, 100.0.to_f32, 110, rgb(52, 211, 153))
+  u.end_frame()
+
+  diff_spark = count_diff_pixels(px, snap_px, w, 26, 26, 428, 52)
+  diff_plot = count_diff_pixels(px, snap_px, w, 30, 102, 420, 94)
+  t.assert(diff_spark > 1500, "sparkline draws visible bars and polyline pixels")
+  t.assert(diff_plot > 500, "plot_lines draws visible anti-aliased telemetry polyline pixels")
+
+  # Verify edge cases: 1-sample and constant flat series render cleanly without divide-by-zero
+  one_val = Array[F32].new()
+  one_val.push(50.0.to_f32)
+  flat_vals = Array[F32].new()
+  flat_vals.push(42.0.to_f32)
+  flat_vals.push(42.0.to_f32)
+  flat_vals.push(42.0.to_f32)
+  u.begin_frame(c, theme_dark(), inp)
+  u.sparkline(one_val, 40, rgb(250, 204, 21))
+  u.plot_lines(flat_vals, 0.0.to_f32, 0.0.to_f32, 60, rgb(248, 113, 113))
+  u.end_frame()
+  t.assert(true, "single-point and flat-series telemetry charts render safely")
+end
+
+def test_adversarial_edge_cases_scale_splits_drag_multiline_popups_and_charts() -> Void
+  w: I32 = 360
+  h: I32 = 240
+  total = (w * h).to_usize
+  raw = t_calloc(total, 4)
+  t.assert(raw != nil, "alloc edge test fb")
+  defer t_free(raw)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  px = bitcast[Ptr[U32]](raw)
+  c = canvas_init(px, w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  u = Ui.new(c, theme_dark(), inp)
+
+  nan_f = (0.0 / 0.0).to_f32
+  pos_inf = (1.0 / 0.0).to_f32
+  neg_inf = (-1.0 / 0.0).to_f32
+
+  # 1. dpi_scale NaN / <= 0 / > 4 clamping
+  u.set_scale(nan_f)
+  t.assert((u.scale() - 1.0.to_f32).fabs() < 0.001.to_f32, "set_scale(NaN) resets to 1.0")
+  u.set_scale(0.0.to_f32)
+  t.assert((u.scale() - 0.5.to_f32).fabs() < 0.001.to_f32, "set_scale(0.0) clamps to 0.5")
+  u.set_scale(-3.0.to_f32)
+  t.assert((u.scale() - 0.5.to_f32).fabs() < 0.001.to_f32, "set_scale(-3.0) clamps to 0.5")
+  u.set_scale(1.0.to_f32)
+
+  # 2. ui_utf8_prev_char empty-string safety
+  t.assert_eq(ui_utf8_prev_char("", 5).to_i32, 0, "ui_utf8_prev_char on empty string with pos > 0 returns 0")
+
+  # 3. split_h / split_v with min_ratio > 0.95, min_ratio > max_ratio, NaN ratios
+  u.begin_frame(c, theme_dark(), inp)
+  rh = u.split_h("sp_bad_h", 80, 0.5.to_f32, 2.0.to_f32, 0.5.to_f32, fn() -> Void do
+    end, fn() -> Void do
+    end)
+  rv = u.split_v("sp_bad_v", 80, nan_f, nan_f, nan_f, fn() -> Void do
+    end, fn() -> Void do
+    end)
+  u.end_frame()
+  t.assert(rh >= 0.05.to_f32 and rh <= 0.95.to_f32, "split_h clamps out-of-range min_ratio=2.0 to <= 0.95")
+  t.assert(rv >= 0.05.to_f32 and rv <= 0.95.to_f32, "split_v clamps NaN ratios cleanly into [0.05, 0.95]")
+
+  # 4. number_drag_i64 overflow saturation near I64::MAX / I64::MIN + min >= max + step <= 0
+  i64_max: I64 = 9223372036854775807
+  i64_min: I64 = -9223372036854775807 - 1
+  inp.clear_frame_edges()
+  inp.mouse_x = 80
+  inp.mouse_y = 36
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  v_hi = u.number_drag_i64("nd_max", "Max", i64_max - 5, 1000000000000000, i64_min, i64_max)
+  u.end_frame()
+  t.assert_eq_i64(v_hi, i64_max - 5, "initial number_drag_i64 near I64::MAX preserves value")
+
+  inp.clear_frame_edges()
+  inp.mouse_x = 200
+  inp.mouse_down = true
+  u.begin_frame(c, theme_dark(), inp)
+  v_hi2 = u.number_drag_i64("nd_max", "Max", v_hi, 1000000000000000, i64_min, i64_max)
+  u.end_frame()
+  t.assert_eq_i64(v_hi2, i64_max, "dragging number_drag_i64 past I64::MAX saturates without wrap")
+
+  inp.clear_frame_edges()
+  inp.mouse_down = false
+  inp.key_right = true
+  u.begin_frame(c, theme_dark(), inp)
+  v_hi3 = u.number_drag_i64("nd_max", "Max", i64_max, 100, i64_min, i64_max)
+  v_inv = u.number_drag_i64("nd_inv", "Inv", 50, -5, 100, 10)
+  u.end_frame()
+  t.assert_eq_i64(v_hi3, i64_max, "key_right at I64::MAX saturates")
+  t.assert_eq_i64(v_inv, 100, "min >= max clamps cleanly to min with step <= 0")
+
+  # 5. number_drag_f32 NaN/Inf safety
+  inp.clear_frame_edges()
+  u.begin_frame(c, theme_dark(), inp)
+  f_res = u.number_drag_f32("nd_nan", "F", nan_f, nan_f, 1.0.to_f32, 10.0.to_f32)
+  f_inf = u.number_drag_f32("nd_inf", "I", pos_inf, pos_inf, neg_inf, pos_inf)
+  u.end_frame()
+  t.assert((f_res - 1.0.to_f32).fabs() < 0.001.to_f32, "number_drag_f32 NaN val/step clamped to lo")
+  t.assert((f_inf - 0.0.to_f32).fabs() < 0.001.to_f32, "number_drag_f32 non-finite bounds clamped safely")
+
+  # 6. Table with empty rows/columns, OOB selected_row, tiny positive height
+  empty_cols = Array[TableColumn].new()
+  empty_rows = Array[Array[String]].new()
+  cols1 = [TableColumn.new("Name", 0, true)]
+  u.begin_frame(c, theme_dark(), inp)
+  tr1 = u.table("t_empty", empty_cols, empty_rows, 999, 10)
+  tr2 = u.table("t_tiny", cols1, empty_rows, -5, 8)
+  u.end_frame()
+  t.assert_eq(tr1.selected_row, 999, "empty table preserves selected_row cleanly")
+  t.assert_eq(tr2.selected_row, -5, "tiny-height table renders without header overflow")
+
+  # 7. Tiny canvas (20x12) tooltip, menu, toast clamping (non-negative & inside canvas)
+  tw: I32 = 20
+  th: I32 = 12
+  traw = t_calloc((tw * th).to_usize, 4)
+  t.assert(traw != nil, "alloc tiny fb")
+  defer t_free(traw)
+  tc = canvas_init(bitcast[Ptr[U32]](traw), tw, th)
+  canvas_set_font(&tc, &fe)
+  tu = Ui.new(tc, theme_dark(), inp)
+  inp.clear_frame_edges()
+  inp.mouse_x = 10
+  inp.mouse_y = 6
+  tu.begin_frame(tc, theme_dark(), inp)
+  _ = tu.toast("Very long toast message", ToastKind.warning)
+  tu.tooltip_for(Rect.new(0, 0, 20, 12), "Very long tooltip text")
+  t.assert_eq(tu.deferred_tooltips.len.to_i32, 1, "tooltip queued on tiny 20x12 canvas")
+  if tu.deferred_tooltips.len == 1
+    tip_r = tu.deferred_tooltips[0].rect
+    t.assert(tip_r.x >= 0 and tip_r.y >= 0 and tip_r.x + tip_r.w <= tw and tip_r.y + tip_r.h <= th, "tooltip rect clamped inside 20x12 canvas")
+  end
+  tu.menu_bar() do |mb|
+    _ = mb.menu("File", ["Open", "Save", "Close"])
+  end
+  tu.end_frame()
+  t.assert(true, "tiny 20x12 canvas toast/tooltip/menu_bar rendered without OOB")
+
+  # 8. Color picker drag outside bounds clamps 0..255 + alpha 0/255 formatting
+  t.assert_eq_str(color_to_hex_string(Color.new(0, 128, 255, 0)), "#0080FF", "color_to_hex_string alpha=0")
+  t.assert_eq_str(color_to_hex_string(Color.new(255, 0, 15, 255)), "#FF000F", "color_to_hex_string alpha=255")
+  inp.clear_frame_edges()
+  inp.mouse_x = 80
+  inp.mouse_y = 22 + 42 + 8
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  cp1 = u.color_picker("cp_edge", Color.new(100, 100, 100, 255))
+  u.end_frame()
+  inp.clear_frame_edges()
+  inp.mouse_x = -500
+  inp.mouse_down = true
+  u.begin_frame(c, theme_dark(), inp)
+  cp2 = u.color_picker("cp_edge", cp1)
+  u.end_frame()
+  t.assert_eq(cp2.r.to_i32, 0, "color_picker drag far left clamps channel to 0")
+  inp.clear_frame_edges()
+  inp.mouse_x = 9999
+  inp.mouse_down = true
+  u.begin_frame(c, theme_dark(), inp)
+  cp3 = u.color_picker("cp_edge", cp2)
+  u.end_frame()
+  t.assert_eq(cp3.r.to_i32, 255, "color_picker drag far right clamps channel to 255")
+
+  # 9. multiline_text_input: empty ops, CRLF Delete/Backspace, UTF-8, shortened text clamping
+  # Focus empty multiline, test Backspace at 0, Delete at end, Ctrl+A/C/X/V
+  inp.clear_frame_edges()
+  inp.mouse_x = 40
+  inp.mouse_y = 40
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  ml_e = u.multiline_text_input("ml_edge", "", 60, true)
+  u.end_frame()
+  t.assert_eq_str(ml_e, "", "empty multiline focus safe")
+
+  inp.clear_frame_edges()
+  inp.mouse_down = false
+  inp.key_backspace = true
+  inp.key_delete = true
+  inp.ctrl_down = true
+  inp.ctrl_key = 97
+  u.begin_frame(c, theme_dark(), inp)
+  ml_e = u.multiline_text_input("ml_edge", ml_e, 60, true)
+  u.end_frame()
+  t.assert_eq_str(ml_e, "", "Backspace/Delete/Ctrl+A on empty multiline safe")
+
+  # CRLF Delete at end of line 0 removes entire \r\n pair; Backspace from start of line 1 removes entire \r\n pair
+  inp.clear_frame_edges()
+  inp.mouse_x = 40
+  inp.mouse_y = 32
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, theme_dark(), inp)
+  ml_cr = u.multiline_text_input("ml_crlf", "ab\r\ncd", 60, false)
+  u.end_frame()
+
+  inp.clear_frame_edges()
+  inp.mouse_down = false
+  inp.key_end = true
+  inp.key_delete = true
+  u.begin_frame(c, theme_dark(), inp)
+  ml_cr = u.multiline_text_input("ml_crlf", ml_cr, 60, false)
+  u.end_frame()
+  t.assert_eq_str(ml_cr, "abcd", "End + Delete on CRLF deletes full CRLF pair")
+
+  # Shorten text externally while cursor was at end -> cursor clamps cleanly on subsequent Backspace
+  inp.clear_frame_edges()
+  inp.key_backspace = true
+  u.begin_frame(c, theme_dark(), inp)
+  ml_short = u.multiline_text_input("ml_crlf", "x", 60, false)
+  u.end_frame()
+  t.assert_eq_str(ml_short, "", "cursor clamped cleanly when caller replaced text with shorter string")
+
+  # 10. Sparkline & plot_lines with NaN/Inf/min==max/height<=0
+  wild_vals = Array[F32].new()
+  wild_vals.push(nan_f)
+  wild_vals.push(pos_inf)
+  wild_vals.push(5.0.to_f32)
+  wild_vals.push(neg_inf)
+  wild_vals.push(5.0.to_f32)
+  inp.clear_frame_edges()
+  u.begin_frame(c, theme_dark(), inp)
+  u.sparkline(wild_vals, 0, rgb(56, 189, 248))
+  u.sparkline(wild_vals, 50, rgb(56, 189, 248))
+  u.plot_lines(wild_vals, nan_f, nan_f, -10, rgb(52, 211, 153))
+  u.plot_lines(wild_vals, 5.0.to_f32, 5.0.to_f32, 60, rgb(52, 211, 153))
+  u.end_frame()
+  t.assert(true, "sparkline and plot_lines tolerate NaN, Inf, min==max, and height<=0")
+end

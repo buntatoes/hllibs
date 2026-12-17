@@ -1,0 +1,357 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Named action mapping layer supporting single buttons, multi-button chords,
+# trigger thresholds, stick axis directions, edge detection, hold duration,
+# and configurable key-repeat timing.
+
+import "state" as st
+
+@[repr(U8)]
+enum ActionBindingKind
+  button_mask = 0
+  axis = 1
+end
+
+@[repr(U8)]
+enum GamepadAxis
+  lx = 0
+  ly = 1
+  rx = 2
+  ry = 3
+  lt = 4
+  rt = 5
+end
+
+struct ActionBinding
+  kind: ActionBindingKind
+  btn_mask: U32
+  axis: GamepadAxis
+  direction: I8
+  threshold: F32
+
+  @[nogc]
+  def read_axis(s: st.GamepadState) -> F32
+    match @axis
+    when .lx
+      s.lx
+    when .ly
+      s.ly
+    when .rx
+      s.rx
+    when .ry
+      s.ry
+    when .lt
+      s.lt
+    when .rt
+      s.rt
+    end
+  end
+
+  @[nogc]
+  def evaluate(s: st.GamepadState) -> F32
+    if @kind == ActionBindingKind.button_mask
+      if @btn_mask != 0 and (s.buttons & @btn_mask) == @btn_mask
+        return 1.0.to_f32
+      end
+      return 0.0.to_f32
+    end
+    raw = self.read_axis(s)
+    mag: F32 = 0.0.to_f32
+    if @direction > 0
+      if raw > 0.0.to_f32
+        mag = raw
+      end
+    elsif @direction < 0
+      if raw < 0.0.to_f32
+        mag = -raw
+      end
+    else
+      mag = raw.fabs()
+    end
+    st.clamp_unit_f32(mag, 0.0.to_f32, 1.0.to_f32)
+  end
+
+  @[nogc]
+  def is_triggered(s: st.GamepadState) -> Bool
+    if @kind == ActionBindingKind.button_mask
+      return @btn_mask != 0 and (s.buttons & @btn_mask) == @btn_mask
+    end
+    val = self.evaluate(s)
+    th = st.clamp_unit_f32(@threshold, 0.001.to_f32, 1.0.to_f32)
+    val >= th
+  end
+end
+
+@[nogc]
+def bind_button(mask: U32) -> ActionBinding
+  ActionBinding.new(ActionBindingKind.button_mask, mask, GamepadAxis.lx, 1, 0.5.to_f32)
+end
+
+@[nogc]
+def bind_chord(btn_mask: U32) -> ActionBinding
+  ActionBinding.new(ActionBindingKind.button_mask, btn_mask, GamepadAxis.lx, 1, 0.5.to_f32)
+end
+
+@[nogc]
+def bind_trigger(axis: GamepadAxis, threshold: F32 = 0.25.to_f32) -> ActionBinding
+  ActionBinding.new(ActionBindingKind.axis, 0, axis, 1, threshold)
+end
+
+@[nogc]
+def bind_axis(axis: GamepadAxis, direction: I8, threshold: F32 = 0.5.to_f32) -> ActionBinding
+  ActionBinding.new(ActionBindingKind.axis, 0, axis, direction, threshold)
+end
+
+struct ActionState
+  active: Bool
+  just_pressed: Bool
+  just_released: Bool
+  repeated: Bool
+  held_ms: U32
+  value: F32
+end
+
+@[nogc]
+def action_state_empty() -> ActionState
+  ActionState.new(false, false, false, false, 0, 0.0.to_f32)
+end
+
+priv def sat_add_u32(a: U32, b: U32) -> U32
+  sum = a.to_u64 + b.to_u64
+  if sum > 0xFFFFFFFF
+    return 0xFFFFFFFF
+  end
+  sum.to_u32
+end
+
+class ActionEntry
+  name: String
+  bindings: Array[ActionBinding]
+  state: ActionState
+  repeat_delay_ms: U32
+  repeat_interval_ms: U32
+  next_repeat_ms: U32
+  held_u64: U64
+  next_repeat_u64: U64
+
+  def initialize(@name: String, @repeat_delay_ms: U32, @repeat_interval_ms: U32)
+    @bindings = Array[ActionBinding].new()
+    @state = action_state_empty()
+    @next_repeat_ms = @repeat_delay_ms
+    @held_u64 = 0
+    @next_repeat_u64 = @repeat_delay_ms.to_u64
+  end
+end
+
+class InputMap
+  entries: Array[ActionEntry]
+  repeat_delay_ms: U32
+  repeat_interval_ms: U32
+
+  def initialize(@repeat_delay_ms: U32 = 400, @repeat_interval_ms: U32 = 100)
+    @entries = Array[ActionEntry].new()
+  end
+
+  priv def find_index(name: String) -> I64
+    i: Usize = 0
+    while i < @entries.len
+      if @entries[i].name == name
+        return i.to_i64
+      end
+      i += 1
+    end
+    -1
+  end
+
+  priv def get_or_create(name: String) -> ActionEntry
+    idx = self.find_index(name)
+    if idx >= 0
+      return @entries[idx.to_usize]
+    end
+    e = ActionEntry.new(name, @repeat_delay_ms, @repeat_interval_ms)
+    @entries.push(e)
+    e
+  end
+
+  def action_count() -> Usize
+    @entries.len
+  end
+
+  def bind(name: String, binding: ActionBinding) -> Void
+    if name.len == 0
+      return
+    end
+    e = self.get_or_create(name)
+    e.bindings.push(binding)
+  end
+
+  def bind_button(name: String, btn_mask: U32) -> Void
+    self.bind(name, bind_button(btn_mask))
+  end
+
+  def bind_chord(name: String, btn_mask: U32) -> Void
+    self.bind(name, bind_chord(btn_mask))
+  end
+
+  def bind_trigger(name: String, axis: GamepadAxis, threshold: F32 = 0.25.to_f32) -> Void
+    self.bind(name, bind_trigger(axis, threshold))
+  end
+
+  def bind_axis(name: String, axis: GamepadAxis, direction: I8, threshold: F32 = 0.5.to_f32) -> Void
+    self.bind(name, bind_axis(axis, direction, threshold))
+  end
+
+  def set_repeat(name: String, delay_ms: U32, interval_ms: U32) -> Bool
+    idx = self.find_index(name)
+    if idx < 0
+      return false
+    end
+    e = @entries[idx.to_usize]
+    e.repeat_delay_ms = delay_ms
+    e.repeat_interval_ms = interval_ms
+    if !e.state.active
+      e.next_repeat_ms = delay_ms
+      e.next_repeat_u64 = delay_ms.to_u64
+    end
+    true
+  end
+
+  def set_default_repeat(delay_ms: U32, interval_ms: U32) -> Void
+    @repeat_delay_ms = delay_ms
+    @repeat_interval_ms = interval_ms
+  end
+
+  def unbind(name: String) -> Bool
+    idx = self.find_index(name)
+    if idx < 0
+      return false
+    end
+    kept = Array[ActionEntry].new()
+    i: Usize = 0
+    while i < @entries.len
+      if i.to_i64 != idx
+        kept.push(@entries[i])
+      end
+      i += 1
+    end
+    @entries = kept
+    true
+  end
+
+  def clear() -> Void
+    @entries = Array[ActionEntry].new()
+  end
+
+  def reset_states() -> Void
+    i: Usize = 0
+    while i < @entries.len
+      e = @entries[i]
+      e.state = action_state_empty()
+      e.next_repeat_ms = e.repeat_delay_ms
+      e.held_u64 = 0
+      e.next_repeat_u64 = e.repeat_delay_ms.to_u64
+      i += 1
+    end
+  end
+
+  def update(s: st.GamepadState, dt_ms: U32) -> Void
+    i: Usize = 0
+    while i < @entries.len
+      e = @entries[i]
+      now_active = false
+      best_val: F32 = 0.0.to_f32
+      bi: Usize = 0
+      while bi < e.bindings.len
+        b = e.bindings[bi]
+        v = b.evaluate(s)
+        if v > best_val
+          best_val = v
+        end
+        if b.is_triggered(s)
+          now_active = true
+        end
+        bi += 1
+      end
+
+      was_active = e.state.active
+      e.state.value = best_val
+      e.state.active = now_active
+      e.state.just_pressed = now_active and !was_active
+      e.state.just_released = !now_active and was_active
+      e.state.repeated = false
+
+      if now_active
+        if !was_active
+          e.state.held_ms = 0
+          e.held_u64 = 0
+          e.next_repeat_ms = e.repeat_delay_ms
+          e.next_repeat_u64 = e.repeat_delay_ms.to_u64
+        elsif dt_ms > 0
+          e.state.held_ms = sat_add_u32(e.state.held_ms, dt_ms)
+          u64_max: U64 = 0xFFFFFFFFFFFFFFFF
+          if dt_ms.to_u64 > u64_max - e.held_u64
+            e.held_u64 = u64_max
+          else
+            e.held_u64 += dt_ms.to_u64
+          end
+          if e.repeat_interval_ms > 0 and e.held_u64 >= e.next_repeat_u64
+            e.state.repeated = true
+            iv = e.repeat_interval_ms.to_u64
+            elapsed_over = e.held_u64 - e.next_repeat_u64
+            steps = (elapsed_over / iv) + 1
+            if steps > (u64_max - e.next_repeat_u64) / iv
+              e.next_repeat_u64 = u64_max
+            else
+              e.next_repeat_u64 += steps * iv
+            end
+            if e.next_repeat_u64 > 0xFFFFFFFF
+              e.next_repeat_ms = 0xFFFFFFFF
+            else
+              e.next_repeat_ms = e.next_repeat_u64.to_u32
+            end
+          end
+        end
+      else
+        e.state.held_ms = 0
+        e.held_u64 = 0
+        e.next_repeat_ms = e.repeat_delay_ms
+        e.next_repeat_u64 = e.repeat_delay_ms.to_u64
+      end
+
+      i += 1
+    end
+  end
+
+  def state(name: String) -> ActionState
+    idx = self.find_index(name)
+    if idx < 0
+      return action_state_empty()
+    end
+    @entries[idx.to_usize].state
+  end
+
+  def is_active(name: String) -> Bool
+    self.state(name).active
+  end
+
+  def just_pressed(name: String) -> Bool
+    self.state(name).just_pressed
+  end
+
+  def just_released(name: String) -> Bool
+    self.state(name).just_released
+  end
+
+  def repeated(name: String) -> Bool
+    self.state(name).repeated
+  end
+
+  def held_ms(name: String) -> U32
+    self.state(name).held_ms
+  end
+
+  def value(name: String) -> F32
+    self.state(name).value
+  end
+end

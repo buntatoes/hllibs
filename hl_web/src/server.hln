@@ -1,0 +1,787 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Production HTTP/1.1 connection reader (Content-Length and Transfer-Encoding:
+# chunked with smuggling rejection and header/body limits), persistent
+# keep-alive loop, ServerHandle lifecycle control, and zero-dependency
+# std/thread + std/sync worker pool for hl_web.
+
+import "std/str" as str
+import "std/map" as map
+import "std/result" as result
+import "std/net" as net
+import "std/http" as http
+import "std/thread" as thread
+import "std/sync" as sync
+
+# ---------------------------------------------------------------------------
+# Server Configuration & Lifecycle Handle
+# ---------------------------------------------------------------------------
+
+struct ServerConfig
+  max_workers: Usize
+  read_timeout_ms: I64
+  write_timeout_ms: I64
+  keep_alive_max: Usize
+  max_header_bytes: Usize
+  max_body_bytes: Usize
+end
+
+def default_server_config() -> ServerConfig
+  ServerConfig {
+    max_workers: 8,
+    read_timeout_ms: 30000,
+    write_timeout_ms: 30000,
+    keep_alive_max: 100,
+    max_header_bytes: 65536,
+    max_body_bytes: 16777216,
+  }
+end
+
+class ServerHandle
+  running: sync.AtomicBool
+  active_conns: sync.AtomicUsize
+  served_reqs: sync.AtomicUsize
+  wake_mtx: thread.Mutex
+  wake_host: String
+  wake_port: U16
+  wake_close_fn: (Fn() -> Void)?
+
+  def initialize()
+    @running = sync.AtomicBool { raw: 1 }
+    @active_conns = sync.AtomicUsize { val: 0 }
+    @served_reqs = sync.AtomicUsize { val: 0 }
+    @wake_mtx = thread.Mutex.new()
+    @wake_host = ""
+    @wake_port = 0
+    @wake_close_fn = nil
+  end
+
+  def is_running() -> Bool
+    @running.load()
+  end
+
+  def active_connections() -> Usize
+    @active_conns.load()
+  end
+
+  def requests_served() -> Usize
+    @served_reqs.load()
+  end
+
+  def set_wakeup(host: String, port: U16) -> Void
+    @wake_mtx.lock()
+    @wake_host = host
+    @wake_port = port
+    @wake_mtx.unlock()
+  end
+
+  def clear_wakeup() -> Void
+    @wake_mtx.lock()
+    @wake_host = ""
+    @wake_port = 0
+    @wake_close_fn = nil
+    @wake_mtx.unlock()
+  end
+
+  def set_shutdown_hook(hook: (Fn() -> Void)?) -> Void
+    @wake_mtx.lock()
+    @wake_close_fn = hook
+    @wake_mtx.unlock()
+  end
+
+  def on_conn_open() -> Void
+    _ = @active_conns.fetch_add(1)
+  end
+
+  def on_conn_close() -> Void
+    _ = @active_conns.fetch_sub(1)
+  end
+
+  def on_request_served() -> Void
+    _ = @served_reqs.fetch_add(1)
+  end
+
+  def shutdown() -> Void
+    was_running = @running.swap(false)
+    if !was_running
+      return
+    end
+    @wake_mtx.lock()
+    wh = @wake_host
+    wp = @wake_port
+    hook = @wake_close_fn
+    if hook != nil
+      hook()
+    end
+    @wake_mtx.unlock()
+    if wp > 0 and wh.len > 0
+      wc = net.tcp_connect_timeout(wh, wp, 100)
+      match wc
+      when .ok(s)
+        s.close()
+      when .err(_)
+      end
+    end
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Buffered HTTP/1.1 Request Reader (Content-Length & Chunked)
+# ---------------------------------------------------------------------------
+
+struct WireRequest
+  method: String
+  path: String
+  query: String
+  http_version: String
+  headers: map.StrMap
+  body: String
+end
+
+enum WireReadResult
+  ok(WireRequest)
+  eof
+  http_err(I32, String)
+  io_err(String)
+end
+
+struct WireReply
+  wire_bytes: String
+  keep_alive: Bool
+end
+
+priv def header_has_token(val: String, target_lower: String) -> Bool
+  if val.len == 0
+    return false
+  end
+  parts = str.split(val, ',')
+  i: Usize = 0
+  while i < parts.len
+    tok = str.to_lower(str.trim(parts[i]))
+    if tok == target_lower
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+priv def error_status_reason(code: I32) -> String
+  if code == 400
+    return "Bad Request"
+  elsif code == 413
+    return "Payload Too Large"
+  elsif code == 431
+    return "Request Header Fields Too Large"
+  end
+  "Bad Request"
+end
+
+priv def format_error_response(code: I32, msg: String) -> String
+  reason = error_status_reason(code)
+  "HTTP/1.1 #{code} #{reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: #{msg.len}\r\nConnection: close\r\n\r\n#{msg}"
+end
+
+class BufferedConnReader
+  stream: net.TcpStream
+  buf: Array[U8]
+  pos: Usize
+
+  def initialize(@stream: net.TcpStream)
+    @buf = Array[U8].new()
+    @pos = 0
+  end
+
+  priv def compact(force: Bool = false) -> Void
+    if @pos == 0
+      return
+    end
+    if @pos >= @buf.len
+      @buf = Array[U8].new()
+      @pos = 0
+      return
+    end
+    if force or @pos >= 65536
+      rem = Array[U8].new()
+      i = @pos
+      while i < @buf.len
+        rem.push(@buf[i])
+        i += 1
+      end
+      @buf = rem
+      @pos = 0
+    end
+  end
+
+  priv def read_more() -> Result[Usize, String]
+    got: Usize = 0
+    with_arena(16384) do |a|
+      scratch = a.alloc_slice[U8](8192)
+      n = @stream.read_bytes(scratch)?
+      got = n
+      i: Usize = 0
+      while i < got
+        @buf.push(scratch[i])
+        i += 1
+      end
+    end
+    Result[Usize, String].ok(got)
+  end
+
+  def read_next(cfg: ServerConfig) -> WireReadResult
+    self.compact()
+    scan_from = @pos
+    sep: Usize = 0
+    while true
+      search_at = @pos
+      if scan_from > @pos + 3
+        search_at = scan_from - 3
+      end
+      if search_at < @buf.len
+        rel = http.find_crlf_crlf_bytes(@buf.as_slice.slice(search_at, @buf.len))
+        if rel >= 0
+          sep = search_at + rel.to_usize
+          if sep - @pos > cfg.max_header_bytes
+            return WireReadResult.http_err(413, "HTTP request headers exceed maximum size")
+          end
+          break
+        end
+      end
+      if @buf.len - @pos > cfg.max_header_bytes and (@buf.len - @pos - cfg.max_header_bytes) > 4
+        return WireReadResult.http_err(413, "HTTP request headers exceed maximum size")
+      end
+      scan_from = @buf.len
+      rm = self.read_more()
+      match rm
+      when .err(e)
+        return WireReadResult.io_err(e)
+      when .ok(got)
+        if got == 0
+          if @buf.len == @pos
+            return WireReadResult.eof
+          end
+          return WireReadResult.http_err(400, "incomplete HTTP request headers")
+        end
+      end
+    end
+
+    head = @buf.as_slice.slice(@pos, sep).to_string
+    lines_r = http.http_split_crlf_lines(head)
+    lines = Array[String].new()
+    match lines_r
+    when .ok(ls)
+      lines = ls
+    when .err(e)
+      return WireReadResult.http_err(400, e)
+    end
+    if lines.len == 0
+      return WireReadResult.http_err(400, "empty HTTP request")
+    end
+
+    val_r = http.http_validate_request_line(lines[0])
+    match val_r
+    when .ok(_)
+    when .err(e)
+      return WireReadResult.http_err(400, e)
+    end
+
+    info = http.http_validate_header_lines(lines, 1, 0, false)
+    if info.err_msg.len > 0
+      return WireReadResult.http_err(400, info.err_msg)
+    end
+
+    req_parts = str.split(lines[0], ' ')
+    method = req_parts[0]
+    target = req_parts[1]
+    http_ver = "HTTP/1.1"
+    if req_parts.len == 3
+      http_ver = str.to_upper(req_parts[2])
+    end
+
+    req_path = target
+    req_query = ""
+    qpos = str.index_of(target, "?")
+    if qpos != nil
+      req_path = target.slice(0, qpos).to_string
+      req_query = target.slice(qpos + 1, target.len).to_string
+    end
+
+    hdrs = map.StrMap.new()
+    hi: Usize = 1
+    while hi < lines.len
+      ln = lines[hi]
+      cpos = str.index_of(ln, ":")
+      if cpos != nil
+        k = str.to_lower(ln.slice(0, cpos).to_string)
+        v = str.trim(ln.slice(cpos + 1, ln.len).to_string)
+        prev = hdrs.get(k)
+        if prev != nil and k != "content-length"
+          if k == "cookie"
+            hdrs.set(k, prev + "; " + v)
+          else
+            hdrs.set(k, prev + ", " + v)
+          end
+        else
+          hdrs.set(k, v)
+        end
+      end
+      hi += 1
+    end
+
+    body_start = sep + 4
+    if info.is_chunked
+      te_raw = str.to_lower(str.trim(hdrs.get("transfer-encoding") ?? ""))
+      if te_raw != "chunked"
+        return WireReadResult.http_err(400, "unsupported Transfer-Encoding coding")
+      end
+      decoded = Array[U8].new()
+      cur = body_start
+      while true
+        le: I64 = -1
+        while true
+          le = http.find_crlf_at(@buf.as_slice, cur)
+          if le >= 0
+            if le.to_usize - cur > cfg.max_header_bytes
+              return WireReadResult.http_err(400, "chunk header line exceeds maximum size")
+            end
+            break
+          end
+          if @buf.len - cur > cfg.max_header_bytes
+            return WireReadResult.http_err(400, "chunk header line exceeds maximum size")
+          end
+          rm_c = self.read_more()
+          match rm_c
+          when .err(e)
+            return WireReadResult.io_err(e)
+          when .ok(got)
+            if got == 0
+              return WireReadResult.http_err(400, "truncated chunked HTTP body")
+            end
+          end
+        end
+
+        hdr_scan = cur
+        while hdr_scan < le.to_usize
+          hb = @buf[hdr_scan]
+          if hb == '\r' or hb == '\n' or hb == 0
+            return WireReadResult.http_err(400, "invalid control byte in chunk header line")
+          end
+          hdr_scan += 1
+        end
+
+        csz_r = http.parse_hex_chunk_size(@buf.as_slice.slice(cur, le.to_usize))
+        csz: Usize = 0
+        match csz_r
+        when .ok(v)
+          csz = v
+        when .err(e)
+          return WireReadResult.http_err(400, e)
+        end
+
+        after_hdr = le.to_usize + 2
+        if csz == 0
+          while true
+            rem_len = @buf.len - after_hdr
+            if rem_len >= 2 and @buf[after_hdr] == '\r' and @buf[after_hdr + 1] == '\n'
+              @pos = after_hdr + 2
+              self.compact()
+              return WireReadResult.ok(WireRequest {
+                method: method,
+                path: req_path,
+                query: req_query,
+                http_version: http_ver,
+                headers: hdrs,
+                body: decoded.as_slice.to_string,
+              })
+            end
+            tr_end = http.find_crlf_crlf_bytes(@buf.as_slice.slice(after_hdr, @buf.len))
+            if tr_end >= 0
+              if tr_end.to_usize > cfg.max_header_bytes
+                return WireReadResult.http_err(413, "HTTP chunked trailers exceed maximum header size")
+              end
+              tr_raw = @buf.as_slice.slice(after_hdr, after_hdr + tr_end.to_usize).to_string
+              tr_lines_r = http.http_split_crlf_lines(tr_raw)
+              match tr_lines_r
+              when .err(e)
+                return WireReadResult.http_err(400, e)
+              when .ok(tlines)
+                ti: Usize = 0
+                while ti < tlines.len
+                  tln = tlines[ti]
+                  tc = str.index_of(tln, ":")
+                  if tc == nil or tc == 0
+                    return WireReadResult.http_err(400, "malformed HTTP chunked trailer line")
+                  end
+                  if !http.http_valid_header_name(tln.slice(0, tc).to_string)
+                    return WireReadResult.http_err(400, "invalid HTTP chunked trailer name")
+                  end
+                  ti += 1
+                end
+              end
+              @pos = after_hdr + tr_end.to_usize + 4
+              self.compact()
+              return WireReadResult.ok(WireRequest {
+                method: method,
+                path: req_path,
+                query: req_query,
+                http_version: http_ver,
+                headers: hdrs,
+                body: decoded.as_slice.to_string,
+              })
+            end
+            if rem_len > cfg.max_header_bytes
+              return WireReadResult.http_err(413, "HTTP chunked trailers exceed maximum header size")
+            end
+            rm_t = self.read_more()
+            match rm_t
+            when .err(e)
+              return WireReadResult.io_err(e)
+            when .ok(got)
+              if got == 0
+                return WireReadResult.http_err(400, "truncated terminal HTTP chunk")
+              end
+            end
+          end
+        end
+
+        if csz > cfg.max_body_bytes or decoded.len > cfg.max_body_bytes - csz
+          return WireReadResult.http_err(413, "HTTP request body exceeds maximum size")
+        end
+
+        while (@buf.len - after_hdr) < csz or (@buf.len - after_hdr - csz) < 2
+          rm_d = self.read_more()
+          match rm_d
+          when .err(e)
+            return WireReadResult.io_err(e)
+          when .ok(got)
+            if got == 0
+              return WireReadResult.http_err(400, "truncated chunked HTTP body")
+            end
+          end
+        end
+
+        if @buf[after_hdr + csz] != '\r' or @buf[after_hdr + csz + 1] != '\n'
+          return WireReadResult.http_err(400, "missing CRLF after HTTP chunk")
+        end
+
+        ci: Usize = 0
+        while ci < csz
+          decoded.push(@buf[after_hdr + ci])
+          ci += 1
+        end
+        cur = after_hdr + csz + 2
+      end
+    elsif info.has_clen
+      need = info.clen
+      if need > cfg.max_body_bytes
+        return WireReadResult.http_err(413, "HTTP request body exceeds maximum size")
+      end
+      while @buf.len - body_start < need
+        rm_b = self.read_more()
+        match rm_b
+        when .err(e)
+          return WireReadResult.io_err(e)
+        when .ok(got)
+          if got == 0
+            return WireReadResult.http_err(400, "truncated HTTP request body")
+          end
+        end
+      end
+      body_str = @buf.as_slice.slice(body_start, body_start + need).to_string
+      @pos = body_start + need
+      self.compact()
+      return WireReadResult.ok(WireRequest {
+        method: method,
+        path: req_path,
+        query: req_query,
+        http_version: http_ver,
+        headers: hdrs,
+        body: body_str,
+      })
+    end
+
+    @pos = body_start
+    self.compact()
+    WireReadResult.ok(WireRequest {
+      method: method,
+      path: req_path,
+      query: req_query,
+      http_version: http_ver,
+      headers: hdrs,
+      body: "",
+    })
+  end
+end
+
+def read_wire_request_with_config(stream: net.TcpStream, cfg: ServerConfig = default_server_config()) -> WireReadResult
+  if cfg.read_timeout_ms > 0
+    _ = stream.set_timeout_ms(cfg.read_timeout_ms)
+  end
+  reader = BufferedConnReader.new(stream)
+  reader.read_next(cfg)
+end
+
+# ---------------------------------------------------------------------------
+# Persistent Keep-Alive Connection Loop
+# ---------------------------------------------------------------------------
+
+priv def notify_conn_close(handle: ServerHandle?) -> Void
+  if handle != nil
+    handle.on_conn_close()
+  end
+end
+
+def serve_conn_dispatch(
+    stream: net.TcpStream,
+    cfg: ServerConfig,
+    handle: ServerHandle?,
+    dispatch: Fn(WireRequest, Bool) -> WireReply
+  ) -> Result[Usize, String]
+  if handle != nil
+    handle.on_conn_open()
+  end
+  defer notify_conn_close(handle)
+
+  reader = BufferedConnReader.new(stream)
+  max_reqs = cfg.keep_alive_max
+  if max_reqs == 0
+    max_reqs = 1
+  end
+
+  handled: Usize = 0
+  while handled < max_reqs
+    if handle != nil and !handle.is_running()
+      break
+    end
+    if cfg.read_timeout_ms > 0
+      _ = stream.set_timeout_ms(cfg.read_timeout_ms)
+    end
+    rr = reader.read_next(cfg)
+    match rr
+    when .eof
+      return Result[Usize, String].ok(handled)
+    when .io_err(e)
+      if handled > 0
+        return Result[Usize, String].ok(handled)
+      end
+      return Result[Usize, String].err(e)
+    when .http_err(code, msg)
+      if cfg.write_timeout_ms > 0
+        _ = stream.set_timeout_ms(cfg.write_timeout_ms)
+      end
+      _ = stream.write_str(format_error_response(code, msg))
+      return Result[Usize, String].ok(handled)
+    when .ok(wreq)
+      req_conn = wreq.headers.get("connection") ?? ""
+      wants_close = header_has_token(req_conn, "close")
+      wants_ka = header_has_token(req_conn, "keep-alive")
+      keep_alive = !wants_close
+      if wreq.http_version == "HTTP/1.0"
+        keep_alive = wants_ka and !wants_close
+      end
+      if handled + 1 >= max_reqs
+        keep_alive = false
+      end
+      if handle != nil and !handle.is_running()
+        keep_alive = false
+      end
+
+      reply = dispatch(wreq, keep_alive)
+      if cfg.write_timeout_ms > 0 and cfg.write_timeout_ms != cfg.read_timeout_ms
+        _ = stream.set_timeout_ms(cfg.write_timeout_ms)
+      end
+      _ = stream.write_str(reply.wire_bytes)?
+      handled += 1
+      if handle != nil
+        handle.on_request_served()
+      end
+      if !reply.keep_alive
+        break
+      end
+    end
+  end
+
+  Result[Usize, String].ok(handled)
+end
+
+# ---------------------------------------------------------------------------
+# Zero-Dependency Bounded Worker Pool over std/thread & std/sync
+# ---------------------------------------------------------------------------
+
+priv class ConnQueue
+  mtx: thread.Mutex
+  not_empty: thread.CondVar
+  not_full: thread.CondVar
+  items: Array[net.TcpStream]
+  head: Usize
+  max_queued: Usize
+  closed: Bool
+
+  def initialize(@max_queued: Usize)
+    @mtx = thread.Mutex.new()
+    @not_empty = thread.CondVar.new()
+    @not_full = thread.CondVar.new()
+    @items = Array[net.TcpStream].new()
+    @head = 0
+    @closed = false
+  end
+
+  def enqueue(conn: net.TcpStream) -> Bool
+    @mtx.lock()
+    while !@closed and (@items.len - @head) >= @max_queued
+      @not_full.wait(@mtx)
+    end
+    if @closed
+      @mtx.unlock()
+      conn.close()
+      return false
+    end
+    @items.push(conn)
+    @not_empty.signal()
+    @mtx.unlock()
+    true
+  end
+
+  def dequeue() -> net.TcpStream?
+    @mtx.lock()
+    while @head >= @items.len and !@closed
+      @not_empty.wait(@mtx)
+    end
+    if @head < @items.len
+      conn = @items[@head]
+      @head += 1
+      if @head >= @items.len
+        @items = Array[net.TcpStream].new()
+        @head = 0
+      elsif @head >= 64 and @head * 2 >= @items.len
+        rem = Array[net.TcpStream].new()
+        i = @head
+        while i < @items.len
+          rem.push(@items[i])
+          i += 1
+        end
+        @items = rem
+        @head = 0
+      end
+      @not_full.signal()
+      @mtx.unlock()
+      return conn
+    end
+    @mtx.unlock()
+    nil
+  end
+
+  def close() -> Void
+    @mtx.lock()
+    @closed = true
+    @not_empty.broadcast()
+    @not_full.broadcast()
+    @mtx.unlock()
+  end
+
+  def destroy() -> Void
+    @not_empty.destroy()
+    @not_full.destroy()
+    @mtx.destroy()
+  end
+end
+
+def serve_listener_pool(
+    listener: net.TcpListener,
+    cfg: ServerConfig,
+    handle: ServerHandle?,
+    wake_host: String,
+    on_conn: Fn(net.TcpStream) -> Void
+  ) -> Result[Bool, String]
+  eff_handle = handle ?? ServerHandle.new()
+  if !eff_handle.is_running()
+    return Result[Bool, String].ok(true)
+  end
+
+  n_workers = cfg.max_workers
+  if n_workers == 0
+    n_workers = 1
+  end
+  max_queued = n_workers * 8
+  if max_queued < 16
+    max_queued = 16
+  end
+
+  port = listener.local_port()
+  wh = wake_host
+  if wh.len == 0 or wh == "0.0.0.0"
+    wh = "127.0.0.1"
+  elsif wh == "::"
+    wh = "::1"
+  end
+  if port > 0
+    eff_handle.set_wakeup(wh, port)
+  end
+
+  _ = listener.set_timeout_ms(50)
+
+  queue = ConnQueue.new(max_queued)
+  eff_handle.set_shutdown_hook(fn() -> Void do
+    queue.close()
+  end)
+  workers = Array[thread.Thread].new()
+  wi: Usize = 0
+  while wi < n_workers
+    th = thread.spawn(fn() -> Void do
+      while true
+        conn_opt = queue.dequeue()
+        if conn_opt == nil
+          break
+        end
+        conn = conn_opt
+        on_conn(conn)
+        conn.close()
+      end
+    end)
+    workers.push(th)
+    wi += 1
+  end
+
+  while eff_handle.is_running()
+    acc_r = listener.accept()
+    match acc_r
+    when .ok(conn)
+      if !eff_handle.is_running()
+        conn.close()
+        break
+      end
+      _ = queue.enqueue(conn)
+    when .err(_)
+      if !eff_handle.is_running()
+        break
+      end
+      if listener.raw_handle() < 0
+        break
+      end
+    end
+  end
+
+  eff_handle.clear_wakeup()
+  queue.close()
+  ji: Usize = 0
+  while ji < workers.len
+    _ = workers[ji].join()
+    ji += 1
+  end
+  queue.destroy()
+
+  Result[Bool, String].ok(true)
+end
+
+def serve_host_pool(
+    host: String,
+    port: U16,
+    cfg: ServerConfig,
+    handle: ServerHandle?,
+    on_conn: Fn(net.TcpStream) -> Void
+  ) -> Result[Bool, String]
+  ln = net.tcp_listen(host, port)?
+  defer ln.close()
+  serve_listener_pool(ln, cfg, handle, host, on_conn)
+end

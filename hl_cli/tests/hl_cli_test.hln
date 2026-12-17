@@ -5,6 +5,7 @@
 
 import "std/test" as t
 import "std/env" as env
+import "std/map" as map
 import "std/result" as result
 import "std/str" as str
 import "lib" as cli
@@ -465,4 +466,607 @@ def test_counts_multi_opts_f64_choices_aliases_rest_suggestions_and_completions(
     t.assert(!str.contains(fs_out, "internal"), "completions omit hidden option")
   when .err(_)
   end
+end
+
+def test_conflicts_requires_and_arg_groups() -> Void
+  _ = env.unset("HL_CLI_REQ_CERT")
+  app = CliApp.new("netctl", "1.0.0", "Network controller")
+  app.flag("verbose", "v", "verbose", "Verbose logs")
+  app.flag("quiet", "q", "quiet", "Quiet logs")
+  app.flag("tls", "", "tls", "Enable TLS")
+  app.opt("cert", "", "cert", "TLS certificate path", nil, "HL_CLI_REQ_CERT")
+  app.opt("mode", "m", "mode", "Defaulted mode", "auto")
+  app.flag("raw", "", "raw", "Raw output")
+  app.flag("json", "", "json", "JSON format")
+  app.flag("yaml", "", "yaml", "YAML format")
+  app.flag("toml", "", "toml", "TOML format")
+  app.opt("file", "", "file", "Input file")
+  app.opt("url", "", "url", "Input URL")
+
+  app.conflicts_with("verbose", "quiet")
+  app.conflicts_with("mode", "raw")
+  app.requires_arg("tls", "cert")
+  app.add_group("format", ["json", "yaml", "toml"], true, false)
+  app.add_group("source", ["file", "url"], true, true)
+
+  # Valid: one format, one source, verbose alone, --raw does not falsely conflict with defaulted --mode
+  match app.parse(["-v", "--raw", "--json", "--file", "in.txt"])
+  when .ok(m)
+    t.assert(m.get_flag("verbose"), "verbose active")
+    t.assert(m.get_flag("raw"), "raw active")
+    t.assert(m.get_flag("json"), "json active")
+    t.assert_eq_str(m.get_str("mode") ?? "", "auto", "defaulted mode still available")
+  when .err(e)
+    t.fail("expected valid group/conflict parse: #{e}")
+  end
+
+  # Multiple allowed in source group
+  match app.parse(["--yaml", "--file", "a.txt", "--url", "https://example.com"])
+  when .ok(m2)
+    t.assert_eq_str(m2.get_str("file") ?? "", "a.txt", "source file")
+    t.assert_eq_str(m2.get_str("url") ?? "", "https://example.com", "source url")
+  when .err(e)
+    t.fail("multiple-allowed group should accept both: #{e}")
+  end
+
+  # conflicts_with fails in either order
+  match app.parse(["-v", "-q", "--json", "--file", "a"])
+  when .ok(_)
+    t.fail("expected conflict error for -v -q")
+  when .err(msg)
+    t.assert(str.contains(msg, "conflicts"), "conflict message says conflicts")
+    t.assert(str.contains(msg, "--verbose"), "conflict message mentions --verbose")
+    t.assert(str.contains(msg, "--quiet"), "conflict message mentions --quiet")
+  end
+  t.assert(result.is_err(app.parse(["-q", "-v", "--json", "--file", "a"])), "reverse conflict order rejected")
+  t.assert(result.is_err(app.parse(["--mode", "fast", "--raw", "--json", "--file", "a"])), "explicit --mode + --raw conflicts")
+
+  # requires_arg fails when missing, passes when provided via CLI or env
+  match app.parse(["--tls", "--json", "--file", "a"])
+  when .ok(_)
+    t.fail("expected requires error for --tls without --cert")
+  when .err(msg)
+    t.assert(str.contains(msg, "requires"), "requires message says requires")
+    t.assert(str.contains(msg, "--cert"), "requires message mentions --cert")
+  end
+  t.assert(result.is_ok(app.parse(["--tls", "--cert", "c.pem", "--json", "--file", "a"])), "--tls with --cert succeeds")
+  t.assert(result.is_ok(app.parse(["--cert", "c.pem", "--json", "--file", "a"])), "--cert without --tls succeeds")
+
+  _ = env.set("HL_CLI_REQ_CERT", "/etc/cert.pem")
+  t.assert(result.is_ok(app.parse(["--tls", "--json", "--file", "a"])), "--tls satisfied by env HL_CLI_REQ_CERT")
+  _ = env.unset("HL_CLI_REQ_CERT")
+
+  # ArgGroup mutually exclusive & required checks
+  match app.parse(["--file", "a"])
+  when .ok(_)
+    t.fail("expected required format group error")
+  when .err(msg)
+    t.assert(str.contains(msg, "format"), "missing group mentions group name")
+  end
+  match app.parse(["--json", "--yaml", "--file", "a"])
+  when .ok(_)
+    t.fail("expected mutually exclusive group error")
+  when .err(msg)
+    t.assert(str.contains(msg, "mutually exclusive"), "exclusive group error text")
+    t.assert(str.contains(msg, "format"), "exclusive group mentions format")
+  end
+  t.assert(result.is_err(app.parse(["--json"])), "missing required source group fails")
+
+  # --help skips required group checks
+  match app.parse(["--help"])
+  when .ok(mh)
+    t.assert(mh.is_help(), "--help bypasses required group checks")
+  when .err(e)
+    t.fail("--help should not fail on required groups: #{e}")
+  end
+
+  # Optional mutually exclusive group & Subcommand constraints
+  sapp = CliApp.new("tool", "1.0.0")
+  sub = Subcommand.new("emit", "Emit artifacts")
+  sub.flag("fast", "", "fast", "Fast mode")
+  sub.flag("tiny", "", "tiny", "Tiny mode")
+  sub.flag("sign", "", "sign", "Sign output")
+  sub.opt("key", "", "key", "Signing key")
+  sub.add_group("opt_level", ["fast", "tiny"], false, false)
+  sub.requires_arg("sign", "key")
+  sapp.add_subcommand(sub)
+
+  t.assert(result.is_ok(sapp.parse(["emit"])), "optional exclusive group allows none")
+  t.assert(result.is_ok(sapp.parse(["emit", "--fast"])), "optional exclusive group allows one")
+  t.assert(result.is_err(sapp.parse(["emit", "--fast", "--tiny"])), "subcommand exclusive group rejects both")
+  t.assert(result.is_err(sapp.parse(["emit", "--sign"])), "subcommand requires_arg rejects missing --key")
+  t.assert(result.is_ok(sapp.parse(["emit", "--sign", "--key", "k.pem"])), "subcommand requires_arg accepts both")
+end
+
+def test_ranges_delimiter_default_missing_and_value_name() -> Void
+  app = CliApp.new("ccx", "1.0.0", "Compiler driver")
+  app.flag("verbose", "v", "verbose", "Verbose logs")
+  app.add_arg(cli.i64_arg("port", "p", "port", "Listen port").with_i64_range(1, 65535))
+  app.add_arg(cli.f64_arg("temp", "t", "temp", "Temperature").with_f64_range(-10.5, 42.5))
+  app.add_arg(cli.opt_arg("langs", "L", "langs", "Target languages").with_delimiter(',').with_choices(["c", "rs", "h", "zig"]))
+  app.add_arg(cli.i64_arg("ports", "", "ports", "Port list").with_delimiter(',').with_i64_range(1, 1000))
+  app.add_arg(cli.opt_arg("color", "c", "color", "Color mode", "auto").with_default_missing("always"))
+  app.add_arg(cli.opt_arg("output", "o", "output", "Output path").with_value_name("PATH"))
+  app.add_arg(cli.pos_arg("src", "Source file").with_value_name("SRC_FILE"))
+  app.add_arg(cli.pos_arg("retries", "Retry count").with_i64_range(0, 5))
+
+  # In-range inclusive boundaries + delimiter + value_name + default_missing bare
+  match app.parse(["-p", "1", "-t", "-10.5", "--langs", "c,rs,h", "--ports=80,443,1000", "--color", "-v", "-o", "a.out", "main.hln", "5"])
+  when .ok(m)
+    t.assert_eq_i64(m.get_i64("port") ?? 0, 1, "i64 lower bound 1")
+    tv = m.get_f64("temp")
+    t.assert(tv != nil and tv > -10.51 and tv < -10.49, "f64 lower bound -10.5")
+    ls = m.get_strs("langs")
+    t.assert_eq_i64(ls.len.to_i64, 3, "delimiter split 3 langs")
+    t.assert_eq_str(ls[0], "c", "langs[0] == c")
+    t.assert_eq_str(ls[1], "rs", "langs[1] == rs")
+    t.assert_eq_str(ls[2], "h", "langs[2] == h")
+    ps = m.get_strs("ports")
+    t.assert_eq_i64(ps.len.to_i64, 3, "delimiter split 3 ports")
+    t.assert_eq_str(m.get_str("color") ?? "", "always", "bare --color -> always")
+    t.assert(m.is_present("color"), "bare --color is_present")
+    t.assert(m.get_flag("verbose"), "-v after bare --color parsed")
+    t.assert_eq_str(m.get_str("output") ?? "", "a.out", "output value")
+    t.assert_eq_str(m.get_str("src") ?? "", "main.hln", "positional src")
+    t.assert_eq_i64(m.get_i64("retries") ?? -1, 5, "positional i64 upper bound 5")
+  when .err(e)
+    t.fail("expected valid range/delimiter/default_missing parse: #{e}")
+  end
+
+  # Upper inclusive boundaries + repeated delimited option + --color=never
+  match app.parse(["--port=65535", "--temp=42.5", "--langs=c,rs", "-L", "h", "--color=never"])
+  when .ok(m2)
+    t.assert_eq_i64(m2.get_i64("port") ?? 0, 65535, "i64 upper bound 65535")
+    t2 = m2.get_f64("temp")
+    t.assert(t2 != nil and t2 > 42.49 and t2 < 42.51, "f64 upper bound 42.5")
+    ls2 = m2.get_strs("langs")
+    t.assert_eq_i64(ls2.len.to_i64, 3, "repeated delimited collects 3")
+    t.assert_eq_str(ls2[2], "h", "repeated delimited appends h")
+    t.assert_eq_str(m2.get_str("color") ?? "", "never", "--color=never -> never")
+  when .err(e)
+    t.fail("upper bound parse failed: #{e}")
+  end
+
+  # default_missing omitted vs bare at end vs bundled -vc
+  match app.parse([])
+  when .ok(m3)
+    t.assert_eq_str(m3.get_str("color") ?? "", "auto", "omitted --color uses default_val auto")
+    t.assert(!m3.is_present("color"), "omitted --color not present")
+  when .err(e)
+    t.fail("empty parse failed: #{e}")
+  end
+  match app.parse(["--color"])
+  when .ok(m4)
+    t.assert_eq_str(m4.get_str("color") ?? "", "always", "bare --color at EOF -> always")
+    t.assert(m4.is_present("color"), "bare --color at EOF is_present")
+  when .err(e)
+    t.fail("bare --color at EOF failed: #{e}")
+  end
+  match app.parse(["-vc"])
+  when .ok(m5)
+    t.assert(m5.get_flag("verbose"), "bundled -vc sets verbose")
+    t.assert_eq_str(m5.get_str("color") ?? "", "always", "bundled -vc sets default_missing always")
+  when .err(e)
+    t.fail("bundled -vc failed: #{e}")
+  end
+
+  # Out-of-range i64, f64, non-finite float, bad delimited choice, bad delimited range, bad positional range
+  match app.parse(["--port", "0"])
+  when .ok(_)
+    t.fail("port 0 should fail range")
+  when .err(msg)
+    t.assert(str.contains(msg, "out of range"), "i64 range error text")
+  end
+  t.assert(result.is_err(app.parse(["--port", "65536"])), "port 65536 out of range")
+  t.assert(result.is_err(app.parse(["--temp", "-10.6"])), "temp -10.6 out of range")
+  t.assert(result.is_err(app.parse(["--temp", "42.6"])), "temp 42.6 out of range")
+  t.assert(result.is_err(app.parse(["--temp", "1e500"])), "overflow non-finite float rejected")
+  t.assert(result.is_err(app.parse(["--temp", "nan"])), "nan float rejected")
+  t.assert(result.is_err(app.parse(["--langs", "c,py"])), "invalid choice inside delimited list rejected")
+  t.assert(result.is_err(app.parse(["--ports", "80,1001"])), "out-of-range item inside delimited list rejected")
+  t.assert(result.is_err(app.parse(["main.hln", "6"])), "positional out-of-range rejected")
+
+  # default_missing before subcommand does not consume subcommand name
+  dapp = CliApp.new("gtool", "1.0.0")
+  dapp.add_arg(cli.opt_arg("color", "c", "color", "Color", "auto").with_default_missing("always"))
+  dapp.add_subcommand(Subcommand.new("run", "Run task"))
+  match dapp.parse(["--color", "run"])
+  when .ok(md)
+    t.assert_eq_str(md.get_str("color") ?? "", "always", "bare --color before subcommand -> always")
+    t.assert_eq_str(md.subcommand() ?? "", "run", "subcommand run still dispatched")
+  when .err(e)
+    t.fail("--color before subcommand failed: #{e}")
+  end
+
+  # Help renders custom value_name and ranges
+  ht = app.format_help()
+  t.assert(str.contains(ht, "--output <PATH>"), "help uses custom value_name <PATH>")
+  t.assert(!str.contains(ht, "--output <output>"), "help does not show default <output>")
+  t.assert(str.contains(ht, "[SRC_FILE]"), "help uses positional value_name SRC_FILE")
+  t.assert(str.contains(ht, "[range: 1..65535]"), "help shows i64 range")
+end
+
+def test_global_flags_and_options_nested_subcommands() -> Void
+  app = CliApp.new("gitx", "2.0.0", "Nested CLI")
+  app.global_flag("verbose", "v", "verbose", "Verbose output")
+  app.global_flag("quiet", "q", "quiet", "Quiet output")
+  app.global_opt("format", "f", "format", "Output format", "text")
+  app.add_arg(cli.opt_arg("profile", "", "profile", "Profile name").with_global(true))
+  app.conflicts_with("verbose", "quiet")
+
+  remote = Subcommand.new("remote", "Manage remotes")
+  add_cmd = Subcommand.new("add", "Add remote")
+  add_cmd.opt("url", "u", "url", "Remote URL", nil, nil, true)
+  remote.add_subcommand(add_cmd)
+  app.add_subcommand(remote)
+
+  # 1. Global flag & options BEFORE nested subcommands
+  match app.parse(["-v", "--format", "json", "--profile=dev", "remote", "add", "--url", "https://example.com/a.git"])
+  when .ok(m1)
+    t.assert(m1.get_flag("verbose"), "root sees -v passed before")
+    t.assert(m1.is_present("verbose"), "root is_present verbose")
+    t.assert_eq_str(m1.get_str("format") ?? "", "json", "root sees --format json")
+    t.assert_eq_str(m1.get_str("profile") ?? "", "dev", "root sees --profile dev")
+    sm1 = m1.subcommand_matches()
+    t.assert(sm1 != nil, "remote match present")
+    if sm1 != nil
+      t.assert(sm1.get_flag("verbose"), "remote sees inherited -v")
+      t.assert_eq_str(sm1.get_str("format") ?? "", "json", "remote sees inherited format")
+      pm1 = sm1.subcommand_matches()
+      t.assert(pm1 != nil, "add match present")
+      if pm1 != nil
+        t.assert(pm1.get_flag("verbose"), "add sees inherited -v")
+        t.assert(pm1.is_present("verbose"), "add is_present verbose")
+        t.assert_eq_str(pm1.get_str("format") ?? "", "json", "add sees inherited format")
+        t.assert_eq_str(pm1.get_str("profile") ?? "", "dev", "add sees inherited profile")
+        t.assert_eq_str(pm1.get_str("url") ?? "", "https://example.com/a.git", "add url")
+      end
+    end
+  when .err(e)
+    t.fail("global before nested subcommands failed: #{e}")
+  end
+
+  # 2. Global flag & options AFTER deepest nested subcommand
+  match app.parse(["remote", "add", "--url", "https://example.com/b.git", "-v", "-f", "yaml", "--profile", "release"])
+  when .ok(m2)
+    t.assert(m2.get_flag("verbose"), "root sees -v passed after nested subcommand")
+    t.assert(m2.is_present("verbose"), "root is_present verbose from nested")
+    t.assert_eq_str(m2.get_str("format") ?? "", "yaml", "root sees -f yaml from nested")
+    t.assert_eq_str(m2.get_str("profile") ?? "", "release", "root sees --profile release from nested")
+    sm2 = m2.subcommand_matches()
+    if sm2 != nil
+      pm2 = sm2.subcommand_matches()
+      t.assert(pm2 != nil, "nested add match present")
+      if pm2 != nil
+        t.assert(pm2.get_flag("verbose"), "add sees -v")
+        t.assert_eq_str(pm2.get_str("format") ?? "", "yaml", "add sees -f yaml")
+        t.assert_eq_str(pm2.get_str("profile") ?? "", "release", "add sees --profile release")
+      end
+    end
+  when .err(e)
+    t.fail("global after nested subcommands failed: #{e}")
+  end
+
+  # 3. Global passed BETWEEN intermediate and leaf subcommand, plus later override
+  match app.parse(["--format", "yaml", "remote", "-v", "add", "--url", "https://example.com/c.git", "--format", "json"])
+  when .ok(m3)
+    t.assert(m3.get_flag("verbose"), "root sees mid-level -v")
+    t.assert_eq_str(m3.get_str("format") ?? "", "json", "later nested --format overrides earlier")
+    sm3 = m3.subcommand_matches()
+    if sm3 != nil
+      pm3 = sm3.subcommand_matches()
+      if pm3 != nil
+        t.assert(pm3.get_flag("verbose"), "leaf sees mid-level -v")
+        t.assert_eq_str(pm3.get_str("format") ?? "", "json", "leaf sees overriding --format json")
+      end
+    end
+  when .err(e)
+    t.fail("global between subcommands failed: #{e}")
+  end
+
+  # 4. Unset global uses default and is_present == false
+  match app.parse(["remote", "add", "--url", "https://example.com/d.git"])
+  when .ok(m4)
+    t.assert_eq_str(m4.get_str("format") ?? "", "text", "unset global falls back to default text")
+    t.assert(!m4.is_present("format"), "unset global is_present == false")
+    t.assert(!m4.is_present("verbose"), "unset global flag is_present == false")
+  when .err(e)
+    t.fail("unset global default failed: #{e}")
+  end
+
+  # 5. Global conflict detected across root and nested subcommand
+  t.assert(result.is_err(app.parse(["-v", "remote", "add", "--url", "u", "-q"])), "global conflict across nested subcommands rejected")
+
+  # 6. Nested subcommand --help lists inherited global options
+  match app.parse(["remote", "add", "--help"])
+  when .ok(mh)
+    t.assert(mh.is_help(), "nested --help works")
+    t.assert(str.contains(mh.help_text, "--verbose"), "nested help includes global --verbose")
+    t.assert(str.contains(mh.help_text, "--format"), "nested help includes global --format")
+  when .err(e)
+    t.fail("nested --help failed: #{e}")
+  end
+
+  # 7. global_opt with empty default string and env var propagates to nested subcommands
+  _ = env.unset("HL_CLI_GLOBAL_TOKEN")
+  eapp = CliApp.new("envgit", "1.0.0")
+  eapp.global_opt("token", "t", "token", "Auth token", "", "HL_CLI_GLOBAL_TOKEN")
+  esub = Subcommand.new("push", "Push refs")
+  eapp.add_subcommand(esub)
+  match eapp.parse(["push"])
+  when .ok(me0)
+    t.assert(me0.get_str("token") == nil, "empty default_val in global_opt stays nil when unset")
+  when .err(e)
+    t.fail("global_opt empty default parse failed: #{e}")
+  end
+  _ = env.set("HL_CLI_GLOBAL_TOKEN", "tok-99")
+  match eapp.parse(["push"])
+  when .ok(me1)
+    t.assert_eq_str(me1.get_str("token") ?? "", "tok-99", "global_opt env fallback propagates")
+    t.assert(!me1.is_present("token"), "global_opt env fallback is_present == false")
+  when .err(e)
+    t.fail("global_opt env parse failed: #{e}")
+  end
+  _ = env.unset("HL_CLI_GLOBAL_TOKEN")
+end
+
+def test_typed_accessors_and_config_precedence() -> Void
+  _ = env.unset("HL_CLI_PREC_PORT")
+  _ = env.unset("HL_CLI_PREC_HOST")
+  _ = env.unset("HL_CLI_PREC_DEBUG")
+
+  app = CliApp.new("srvd", "1.0.0", "Daemon CLI")
+  app.flag("debug", "d", "debug", "Debug mode", "HL_CLI_PREC_DEBUG")
+  app.flag("tls", "", "tls", "Explicit default flag", nil, "false")
+  app.opt("enabled", "", "enabled", "String bool option")
+  app.opt("bytes", "b", "bytes", "Byte limit", "1024")
+  app.i64_opt("port", "p", "port", "Listen port", "8080", "HL_CLI_PREC_PORT")
+  app.opt("host", "H", "host", "Listen host", "127.0.0.1", "HL_CLI_PREC_HOST")
+  app.positional("entry", "Entry point", "index.hln")
+
+  sub = Subcommand.new("run", "Run worker")
+  sub.i64_opt("workers", "w", "workers", "Worker count", "2")
+  app.add_subcommand(sub)
+
+  # Typed accessors: get_u64, get_u64_or, get_bool_or, is_present
+  match app.parse(["--bytes", "18446744073709551615", "--enabled", "yes"])
+  when .ok(m)
+    bv = m.get_u64("bytes")
+    t.assert(bv != nil and bv == 18446744073709551615, "get_u64 parses max U64")
+    t.assert_eq_u64(m.get_u64_or("bytes", 0), 18446744073709551615, "get_u64_or returns parsed value")
+    t.assert_eq_u64(m.get_u64_or("missing", 42), 42, "get_u64_or returns fallback on missing")
+    t.assert_eq_bool(m.get_bool_or("debug", true), true, "get_bool_or returns fallback true for unset flag without default")
+    t.assert_eq_bool(m.get_bool_or("debug", false), false, "get_bool_or returns fallback false for unset flag without default")
+    t.assert_eq_bool(m.get_bool_or("tls", true), false, "get_bool_or honors explicit default_val=false")
+    t.assert_eq_bool(m.get_bool_or("enabled", false), true, "get_bool_or parses string option yes -> true")
+    t.assert(m.is_present("bytes"), "CLI --bytes is_present == true")
+    t.assert(!m.is_present("port"), "defaulted --port is_present == false")
+    t.assert(!m.is_present("entry"), "defaulted positional is_present == false")
+  when .err(e)
+    t.fail("typed accessors parse failed: #{e}")
+  end
+
+  match app.parse(["--bytes", "-5", "main.hln"])
+  when .ok(mn)
+    t.assert(mn.get_u64("bytes") == nil, "get_u64 returns nil for negative value")
+    t.assert_eq_u64(mn.get_u64_or("bytes", 99), 99, "get_u64_or returns fallback on negative")
+    t.assert(mn.is_present("entry"), "explicit positional is_present == true")
+  when .err(e)
+    t.fail("negative u64 parse failed: #{e}")
+  end
+
+  # Precedence Level 4: built-in defaults only
+  empty_cfg = map.Map[String, String].new()
+  match app.parse_with_defaults([], empty_cfg)
+  when .ok(m_def)
+    t.assert_eq_i64(m_def.get_i64("port") ?? 0, 8080, "default port 8080")
+    t.assert_eq_str(m_def.get_str("host") ?? "", "127.0.0.1", "default host")
+    t.assert_eq_bool(m_def.get_flag("debug"), false, "default debug false")
+    t.assert(!m_def.is_present("port"), "default port not present")
+  when .err(e)
+    t.fail("default precedence parse failed: #{e}")
+  end
+
+  # Precedence Level 3: config_defaults overrides built-in defaults
+  cfg = map.Map[String, String].new()
+  cfg.set("port", "7000")
+  cfg.set("host", "10.0.0.5")
+  cfg.set("debug", "true")
+  cfg.set("run.workers", "16")
+
+  match app.parse_with_defaults([], cfg)
+  when .ok(m_cfg)
+    t.assert_eq_i64(m_cfg.get_i64("port") ?? 0, 7000, "config overrides default port")
+    t.assert_eq_str(m_cfg.get_str("host") ?? "", "10.0.0.5", "config overrides default host")
+    t.assert_eq_bool(m_cfg.get_flag("debug"), true, "config sets debug flag true")
+    t.assert_eq_bool(m_cfg.get_bool_or("debug", false), true, "get_bool_or sees config true")
+    t.assert(!m_cfg.is_present("port"), "config port is_present == false")
+    t.assert(!m_cfg.is_present("debug"), "config debug is_present == false")
+  when .err(e)
+    t.fail("config precedence parse failed: #{e}")
+  end
+
+  # Scoped subcommand config default
+  match app.parse_with_defaults(["run"], cfg)
+  when .ok(m_sub)
+    t.assert_eq_i64(m_sub.get_i64("workers") ?? 0, 16, "scoped config run.workers overrides default")
+    t.assert(!m_sub.is_present("workers"), "config subcommand opt is_present == false")
+  when .err(e)
+    t.fail("scoped config parse failed: #{e}")
+  end
+
+  # Precedence Level 2: Env overrides Config & Default
+  _ = env.set("HL_CLI_PREC_PORT", "9000")
+  _ = env.set("HL_CLI_PREC_DEBUG", "false")
+  match app.parse_with_defaults([], cfg)
+  when .ok(m_env)
+    t.assert_eq_i64(m_env.get_i64("port") ?? 0, 9000, "env overrides config port")
+    t.assert_eq_bool(m_env.get_flag("debug"), false, "env overrides config debug")
+    t.assert_eq_str(m_env.get_str("host") ?? "", "10.0.0.5", "unset env still falls back to config host")
+    t.assert(!m_env.is_present("port"), "env port is_present == false")
+    t.assert(!m_env.is_present("debug"), "env debug is_present == false")
+  when .err(e)
+    t.fail("env precedence parse failed: #{e}")
+  end
+
+  # Precedence Level 1: CLI overrides Env, Config, & Default
+  match app.parse_with_defaults(["--port", "5050", "--debug"], cfg)
+  when .ok(m_cli)
+    t.assert_eq_i64(m_cli.get_i64("port") ?? 0, 5050, "CLI overrides env+config port")
+    t.assert_eq_bool(m_cli.get_flag("debug"), true, "CLI overrides env+config debug")
+    t.assert_eq_str(m_cli.get_str("host") ?? "", "10.0.0.5", "omitted CLI falls back to config host")
+    t.assert(m_cli.is_present("port"), "CLI port is_present == true")
+    t.assert(m_cli.is_present("debug"), "CLI debug is_present == true")
+    t.assert(!m_cli.is_present("host"), "config host is_present == false")
+  when .err(e)
+    t.fail("CLI precedence parse failed: #{e}")
+  end
+
+  _ = env.unset("HL_CLI_PREC_PORT")
+  _ = env.unset("HL_CLI_PREC_HOST")
+  _ = env.unset("HL_CLI_PREC_DEBUG")
+
+  # Config defaults undergo delimiter splitting and range validation
+  vapp = CliApp.new("valcfg", "1.0.0")
+  vapp.add_arg(cli.opt_arg("langs", "", "langs").with_delimiter(','))
+  vapp.add_arg(cli.i64_arg("port", "", "port").with_i64_range(1, 65535))
+  vcfg = map.Map[String, String].new()
+  vcfg.set("langs", "c,rs,h")
+  vcfg.set("port", "443")
+  match vapp.parse_with_defaults([], vcfg)
+  when .ok(mv)
+    vls = mv.get_strs("langs")
+    t.assert_eq_i64(vls.len.to_i64, 3, "config delimited splits into 3")
+    t.assert_eq_i64(mv.get_i64("port") ?? 0, 443, "config in-range port")
+  when .err(e)
+    t.fail("config delimited/range parse failed: #{e}")
+  end
+  bad_cfg = map.Map[String, String].new()
+  bad_cfg.set("port", "99999")
+  t.assert(result.is_err(vapp.parse_with_defaults([], bad_cfg)), "out-of-range config default rejected")
+end
+
+def test_render_manpage_and_markdown_help() -> Void
+  app = CliApp.new("dotctl", "1.5.0", "Manage .dotfile\\config entries.\n.NOTE: preserves backups.")
+  app.global_flag("verbose", "v", "verbose", "Enable verbose | detailed logs")
+  app.add_arg(cli.opt_arg("output", "o", "output", "Write to C:\\out\\dir", "out.json", "DOTCTL_OUT").with_value_name("PATH"))
+  app.add_arg(cli.choice_arg("format", ["json", "yaml"], "f", "format", "Serialization format", "json"))
+  app.add_arg(cli.i64_arg("port", "p", "port", "Server port", "8080").with_i64_range(1, 65535))
+  app.add_arg(cli.opt_arg("color", "", "color", "Color mode", "auto").with_default_missing("always"))
+  app.add_arg(cli.flag_arg("secret", "", "secret", "Internal debug").with_hidden(true))
+  app.add_arg(cli.pos_arg("target", "Target path", nil, nil, true).with_value_name("TARGET"))
+
+  remote = Subcommand.new("remote", "Manage remote sync targets")
+  add_cmd = Subcommand.new("add", "Register a new remote")
+  add_cmd.opt("token", "t", "token", "Auth token", nil, "DOTCTL_TOKEN", true)
+  remote.add_subcommand(add_cmd)
+  app.add_subcommand(remote)
+
+  # Troff man(1) generation
+  man = app.render_manpage("1", "2026-04-01")
+  t.assert(str.contains(man, ".TH \"DOTCTL\" \"1\" \"2026-04-01\" \"dotctl 1.5.0\""), "manpage .TH header")
+  t.assert(str.contains(man, ".SH NAME"), "manpage .SH NAME")
+  t.assert(str.contains(man, ".SH SYNOPSIS"), "manpage .SH SYNOPSIS")
+  t.assert(str.contains(man, ".SH DESCRIPTION"), "manpage .SH DESCRIPTION")
+  t.assert(str.contains(man, ".SH OPTIONS"), "manpage .SH OPTIONS")
+  t.assert(str.contains(man, ".SH SUBCOMMANDS"), "manpage .SH SUBCOMMANDS")
+  t.assert(str.contains(man, ".SH ENVIRONMENT"), "manpage .SH ENVIRONMENT")
+  t.assert(str.contains(man, "--output <PATH>"), "manpage uses custom value_name <PATH>")
+  t.assert(str.contains(man, "[default: out.json]"), "manpage shows default")
+  t.assert(str.contains(man, "[env: DOTCTL_OUT]"), "manpage shows env var")
+  t.assert(str.contains(man, "[possible: json, yaml]"), "manpage shows choices")
+  t.assert(str.contains(man, "[range: 1..65535]"), "manpage shows i64 range")
+  t.assert(str.contains(man, "dotctl remote"), "manpage lists subcommand")
+  t.assert(str.contains(man, "dotctl remote add"), "manpage lists nested subcommand")
+  t.assert(str.contains(man, "DOTCTL_TOKEN"), "manpage ENVIRONMENT lists subcommand env var")
+  t.assert(str.contains(man, "\\&.NOTE: preserves backups."), "manpage escapes leading dot safely")
+  t.assert(str.contains(man, "C:\\eout\\edir"), "manpage escapes backslashes safely")
+  t.assert(!str.contains(man, "\n.NOTE:"), "manpage has no unescaped leading dot macro")
+  t.assert(!str.contains(man, "--secret"), "manpage omits hidden options")
+
+  # Default render_manpage() arguments (section = "1", date = "")
+  man_def = app.render_manpage()
+  t.assert(str.contains(man_def, ".TH \"DOTCTL\" \"1\" \"\" \"dotctl 1.5.0\""), "render_manpage() defaults section=1 date=''")
+
+  # GitHub-Flavored Markdown generation
+  md = app.render_markdown_help()
+  t.assert(str.contains(md, "# dotctl"), "markdown title heading")
+  t.assert(str.contains(md, "## Usage"), "markdown Usage heading")
+  t.assert(str.contains(md, "```sh\ndotctl [OPTIONS] [COMMAND] <TARGET>\n```"), "markdown usage code fence")
+  t.assert(str.contains(md, "## Arguments"), "markdown Arguments heading")
+  t.assert(str.contains(md, "## Options"), "markdown Options heading")
+  t.assert(str.contains(md, "| Option | Description | Default | Env | Details |"), "markdown options table header")
+  t.assert(str.contains(md, "`-o, --output <PATH>`"), "markdown option uses custom value_name <PATH>")
+  t.assert(str.contains(md, "Enable verbose \\| detailed logs"), "markdown escapes pipe inside table cell")
+  t.assert(str.contains(md, "possible: json, yaml"), "markdown shows choices")
+  t.assert(str.contains(md, "range: 1..65535"), "markdown shows range")
+  t.assert(str.contains(md, "## Subcommands"), "markdown Subcommands heading")
+  t.assert(str.contains(md, "### `dotctl remote`"), "markdown subcommand subsection")
+  t.assert(str.contains(md, "### `dotctl remote add`"), "markdown nested subcommand subsection")
+  t.assert(str.contains(md, "## Environment"), "markdown Environment heading")
+  t.assert(str.contains(md, "`DOTCTL_OUT`"), "markdown env table lists DOTCTL_OUT")
+  t.assert(str.contains(md, "`DOTCTL_TOKEN`"), "markdown env table lists nested DOTCTL_TOKEN")
+  t.assert(!str.contains(md, "--secret"), "markdown omits hidden options")
+end
+
+def test_false_env_flag_help_bypass_and_doc_escaping() -> Void
+  # 1. ENV/config flag evaluating to false must NOT satisfy requires_arg or required ArgGroup
+  app = CliApp.new("sec", "1.0.0", "Security CLI")
+  app.flag("tls", "", "tls", "Enable TLS", "HL_CLI_TEST_TLS_FLAG")
+  app.flag("cert", "", "cert", "Use client cert", "HL_CLI_TEST_CERT_FLAG")
+  app.opt("mode", "", "mode", "Mode", nil, "HL_CLI_TEST_MODE_OPT")
+  app.requires_arg("tls", "cert")
+  app.add_group("auth", ["cert", "mode"], true, false)
+
+  _ = env.set("HL_CLI_TEST_CERT_FLAG", "false")
+  _ = env.unset("HL_CLI_TEST_MODE_OPT")
+  t.assert(result.is_err(app.parse(["--tls"])), "false env flag must not satisfy requires_arg")
+  t.assert(result.is_err(app.parse([])), "false env flag must not satisfy required ArgGroup")
+
+  _ = env.set("HL_CLI_TEST_CERT_FLAG", "true")
+  t.assert(result.is_ok(app.parse(["--tls"])), "true env flag satisfies requires_arg")
+  t.assert(result.is_ok(app.parse([])), "true env flag satisfies required ArgGroup")
+
+  _ = env.unset("HL_CLI_TEST_CERT_FLAG")
+  cfg_false = map.Map[String, String].new()
+  cfg_false.set("cert", "false")
+  t.assert(result.is_err(app.parse_with_defaults(["--tls"], cfg_false)), "false config flag must not satisfy requires_arg")
+  t.assert(result.is_err(app.parse_with_defaults([], cfg_false)), "false config flag must not satisfy required ArgGroup")
+
+  # 2. --help and --version must succeed even when env/config contains invalid values
+  vapp = CliApp.new("valcli", "2.0.0", "Validation CLI")
+  vapp.flag("debug", "", "debug", "Debug", "HL_CLI_TEST_BAD_BOOL")
+  vapp.add_arg(
+    cli.opt_arg("port", "p", "port", "Port", nil, "HL_CLI_TEST_BAD_PORT", false)
+      .with_i64_range(1, 65535)
+  )
+  _ = env.set("HL_CLI_TEST_BAD_BOOL", "not_a_bool")
+  _ = env.set("HL_CLI_TEST_BAD_PORT", "99999")
+  match vapp.parse(["--help"])
+  when .ok(mh)
+    t.assert(mh.is_help(), "--help succeeds despite invalid env values")
+  when .err(e)
+    t.fail("--help failed with invalid env values: #{e}")
+  end
+  match vapp.parse(["--version"])
+  when .ok(mv)
+    t.assert(mv.is_version(), "--version succeeds despite invalid env values")
+  when .err(e)
+    t.fail("--version failed with invalid env values: #{e}")
+  end
+  t.assert(result.is_err(vapp.parse([])), "normal parse still rejects invalid env values")
+  _ = env.unset("HL_CLI_TEST_BAD_BOOL")
+  _ = env.unset("HL_CLI_TEST_BAD_PORT")
+
+  # 3. Manpage .TH preserves lowercase \e escape and Markdown code cells escape backticks safely
+  dapp = CliApp.new("a\\b", "1.0.0", "Escaping CLI")
+  dapp.opt("fmt", "", "fmt", "Template", "foo`bar")
+  dapp.opt("tick", "", "tick", "Single tick", "`")
+  man = dapp.render_manpage("1", "2026-01-01")
+  t.assert(str.contains(man, ".TH \"A\\eB\" \"1\""), "manpage .TH preserves lowercase \\e backslash escape")
+  t.assert(!str.contains(man, "\\EB"), "manpage .TH does not uppercase \\e into \\E")
+
+  md = dapp.render_markdown_help()
+  t.assert(str.contains(md, "``foo`bar``"), "markdown code cell uses double-backtick fence around inner backtick")
+  t.assert(str.contains(md, "`` ` ``"), "markdown code cell pads leading/trailing backtick")
 end

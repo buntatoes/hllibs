@@ -1,6 +1,12 @@
+.PHONY: all build test clean
+
 HLC ?= hlc
 
-.PHONY: test clean
+all: build
+
+build:
+	mkdir -p build
+	$(HLC) -c -O2 -I src src/lib.hln -o build/hl_sqlite.o
 
 test:
 	$(HLC) test -I src tests/

@@ -1,0 +1,213 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Core normalized controller state, deadzone math, IMU, and battery fields.
+
+import "std/math" as math
+
+@[repr(U32)]
+enum GamepadButtons
+  none = 0
+  btn_a = 0x0001
+  btn_b = 0x0002
+  btn_x = 0x0004
+  btn_y = 0x0008
+  btn_lb = 0x0010
+  btn_rb = 0x0020
+  btn_back = 0x0040
+  btn_start = 0x0080
+  btn_guide = 0x0100
+  btn_ls = 0x0200
+  btn_rs = 0x0400
+  btn_dpad_up = 0x0800
+  btn_dpad_down = 0x1000
+  btn_dpad_left = 0x2000
+  btn_dpad_right = 0x4000
+end
+
+struct StickVec2
+  x: F32
+  y: F32
+end
+
+@[nogc]
+def clamp_unit_f32(v: F32, lo: F32, hi: F32) -> F32
+  if math.is_nan_f32(v)
+    if 0.0.to_f32 < lo
+      return lo
+    end
+    if 0.0.to_f32 > hi
+      return hi
+    end
+    return 0.0.to_f32
+  end
+  if v < lo
+    return lo
+  end
+  if v > hi
+    return hi
+  end
+  v
+end
+
+struct DeadzoneConfig
+  radial_deadzone: F32
+  outer_threshold: F32
+  axial_deadzone_x: F32
+  axial_deadzone_y: F32
+  trigger_threshold: F32
+  use_radial: Bool
+
+  @[nogc]
+  def apply_axial_1d(val: F32, dz: F32) -> F32
+    v = clamp_unit_f32(val, -1.0.to_f32, 1.0.to_f32)
+    d = clamp_unit_f32(dz, 0.0.to_f32, 0.99.to_f32)
+    outer = clamp_unit_f32(@outer_threshold, 0.01.to_f32, 1.0.to_f32)
+    if outer <= d
+      outer = 1.0.to_f32
+    end
+    mag = v.fabs()
+    if mag <= d
+      return 0.0.to_f32
+    end
+    scaled = (mag.min(outer) - d) / (outer - d)
+    if scaled > 1.0.to_f32
+      scaled = 1.0.to_f32
+    end
+    if v < 0.0.to_f32
+      return -scaled
+    end
+    scaled
+  end
+
+  @[nogc]
+  def apply_axial(x: F32, y: F32) -> StickVec2
+    StickVec2.new(self.apply_axial_1d(x, @axial_deadzone_x), self.apply_axial_1d(y, @axial_deadzone_y))
+  end
+
+  @[nogc]
+  def apply_radial(x: F32, y: F32) -> StickVec2
+    cx = clamp_unit_f32(x, -1.0.to_f32, 1.0.to_f32)
+    cy = clamp_unit_f32(y, -1.0.to_f32, 1.0.to_f32)
+    mag = (cx * cx + cy * cy).sqrt()
+    dz = clamp_unit_f32(@radial_deadzone, 0.0.to_f32, 0.99.to_f32)
+    if mag <= dz or mag <= 0.0.to_f32
+      return StickVec2.new(0.0.to_f32, 0.0.to_f32)
+    end
+    outer = clamp_unit_f32(@outer_threshold, 0.01.to_f32, 1.0.to_f32)
+    if outer <= dz
+      outer = 1.0.to_f32
+    end
+    clamped_mag = mag.min(outer)
+    scaled = (clamped_mag - dz) / (outer - dz)
+    if scaled > 1.0.to_f32
+      scaled = 1.0.to_f32
+    end
+    inv_mag = 1.0.to_f32 / mag
+    StickVec2.new(cx * inv_mag * scaled, cy * inv_mag * scaled)
+  end
+
+  @[nogc]
+  def apply_stick(x: F32, y: F32) -> StickVec2
+    vx = clamp_unit_f32(x, -1.0.to_f32, 1.0.to_f32)
+    vy = clamp_unit_f32(y, -1.0.to_f32, 1.0.to_f32)
+    if @axial_deadzone_x > 0.0.to_f32 or @axial_deadzone_y > 0.0.to_f32
+      ax = self.apply_axial(vx, vy)
+      vx = ax.x
+      vy = ax.y
+    end
+    if @use_radial and @radial_deadzone > 0.0.to_f32
+      return self.apply_radial(vx, vy)
+    end
+    StickVec2.new(vx, vy)
+  end
+
+  @[nogc]
+  def apply_trigger(val: F32) -> F32
+    v = clamp_unit_f32(val, 0.0.to_f32, 1.0.to_f32)
+    th = clamp_unit_f32(@trigger_threshold, 0.0.to_f32, 0.99.to_f32)
+    if v <= th
+      return 0.0.to_f32
+    end
+    scaled = (v - th) / (1.0.to_f32 - th)
+    if scaled > 1.0.to_f32
+      return 1.0.to_f32
+    end
+    scaled
+  end
+end
+
+@[nogc]
+def deadzone_default() -> DeadzoneConfig
+  DeadzoneConfig.new(0.15.to_f32, 0.98.to_f32, 0.0.to_f32, 0.0.to_f32, 0.05.to_f32, true)
+end
+
+@[nogc]
+def deadzone_none() -> DeadzoneConfig
+  DeadzoneConfig.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, false)
+end
+
+struct GamepadState
+  lx: F32
+  ly: F32
+  rx: F32
+  ry: F32
+  lt: F32
+  rt: F32
+  buttons: U32
+  prev_buttons: U32
+  connected: Bool
+  vendor: U16
+  product: U16
+  name: String
+  gyro_x: F32
+  gyro_y: F32
+  gyro_z: F32
+  accel_x: F32
+  accel_y: F32
+  accel_z: F32
+  has_imu: Bool
+  battery_pct: I8
+  charging: Bool
+
+  @[nogc]
+  def is_down(mask: U32) -> Bool
+    (self.buttons & mask) != 0
+  end
+
+  @[nogc]
+  def just_pressed(mask: U32) -> Bool
+    ((self.buttons & (~self.prev_buttons)) & mask) != 0
+  end
+
+  @[nogc]
+  def just_released(mask: U32) -> Bool
+    (((~self.buttons) & self.prev_buttons) & mask) != 0
+  end
+end
+
+@[nogc]
+def gamepad_state_empty() -> GamepadState
+  GamepadState.new(
+    0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32,
+    0, 0, false, 0, 0, "",
+    0.0.to_f32, 0.0.to_f32, 0.0.to_f32,
+    0.0.to_f32, 0.0.to_f32, 0.0.to_f32,
+    false, -1, false
+  )
+end
+
+@[nogc]
+def is_down(st: GamepadState, mask: U32) -> Bool
+  st.is_down(mask)
+end
+
+@[nogc]
+def just_pressed(st: GamepadState, mask: U32) -> Bool
+  st.just_pressed(mask)
+end
+
+@[nogc]
+def just_released(st: GamepadState, mask: U32) -> Bool
+  st.just_released(mask)
+end

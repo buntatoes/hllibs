@@ -1,0 +1,310 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Thread-safe Redis connection pool using std/thread Mutex and CondVar.
+
+import "std/result" as result
+import "std/thread" as thread
+import "client" as client
+
+struct RedisPoolConfig
+  host: String
+  port: U16
+  use_tls: Bool
+  insecure_tls: Bool
+  username: String
+  password: String
+  db: I64
+  has_db: Bool
+  max_idle: Usize
+  max_open: Usize
+  timeout_ms: I64
+  health_check_ping: Bool
+end
+
+def pool_config_default(host: String = "127.0.0.1", port: U16 = 6379) -> RedisPoolConfig
+  RedisPoolConfig {
+    host: host,
+    port: port,
+    use_tls: false,
+    insecure_tls: false,
+    username: "",
+    password: "",
+    db: 0,
+    has_db: false,
+    max_idle: 4,
+    max_open: 16,
+    timeout_ms: 5000,
+    health_check_ping: true
+  }
+end
+
+def pool_config_from_url(
+  url: String,
+  max_idle: Usize = 4,
+  max_open: Usize = 16,
+  timeout_ms: I64 = 5000,
+  health_check_ping: Bool = true
+) -> Result[RedisPoolConfig, String]
+  u = client.parse_redis_url(url)?
+  Result[RedisPoolConfig, String].ok(RedisPoolConfig {
+    host: u.host,
+    port: u.port,
+    use_tls: u.use_tls,
+    insecure_tls: false,
+    username: u.username,
+    password: u.password,
+    db: u.db,
+    has_db: u.has_db,
+    max_idle: max_idle,
+    max_open: max_open,
+    timeout_ms: timeout_ms,
+    health_check_ping: health_check_ping
+  })
+end
+
+class RedisPool
+  cfg: RedisPoolConfig
+  mtx: thread.Mutex
+  cv: thread.CondVar
+  idle: Array[client.RedisClient]
+  open_conns: Usize
+  closed: Bool
+
+  def initialize(@cfg: RedisPoolConfig)
+    @mtx = thread.Mutex.new()
+    @cv = thread.CondVar.new()
+    @idle = Array[client.RedisClient].new()
+    @open_conns = 0
+    @closed = false
+  end
+
+  priv def dial_new() -> Result[client.RedisClient, String]
+    cli = client.RedisClient.new(nil, nil, false)
+    if @cfg.use_tls
+      if @cfg.insecure_tls
+        cli = client.connect_tls_insecure(@cfg.host, @cfg.port, @cfg.timeout_ms)?
+      else
+        cli = client.connect_tls_timeout(@cfg.host, @cfg.port, @cfg.timeout_ms)?
+      end
+    else
+      if @cfg.timeout_ms > 0
+        cli = client.connect_timeout(@cfg.host, @cfg.port, @cfg.timeout_ms)?
+      else
+        cli = client.connect(@cfg.host, @cfg.port)?
+      end
+    end
+
+    if @cfg.username.len > 0
+      ar = cli.auth_user(@cfg.username, @cfg.password)
+      match ar
+      when .err(e)
+        cli.close()
+        return Result[client.RedisClient, String].err(e)
+      when .ok(_)
+      end
+    elsif @cfg.password.len > 0
+      ar = cli.auth(@cfg.password)
+      match ar
+      when .err(e)
+        cli.close()
+        return Result[client.RedisClient, String].err(e)
+      when .ok(_)
+      end
+    end
+
+    if @cfg.has_db
+      sr = cli.select_db(@cfg.db)
+      match sr
+      when .err(e)
+        cli.close()
+        return Result[client.RedisClient, String].err(e)
+      when .ok(_)
+      end
+    end
+
+    Result[client.RedisClient, String].ok(cli)
+  end
+
+  def acquire() -> Result[client.RedisClient, String]
+    @mtx.lock()
+    while true
+      if @closed
+        @mtx.unlock()
+        return Result[client.RedisClient, String].err("redis pool is closed")
+      end
+
+      if @idle.len > 0
+        c_opt = @idle.pop()
+        @mtx.unlock()
+        if c_opt == nil
+          @mtx.lock()
+          next
+        end
+        conn = c_opt
+        healthy = conn.is_open() and !conn.has_buffered_unread()
+        if healthy and @cfg.health_check_ping
+          pr = conn.ping()
+          match pr
+          when .ok(pong)
+            if pong != "PONG"
+              healthy = false
+            end
+          when .err(_)
+            healthy = false
+          end
+        end
+        if healthy
+          @mtx.lock()
+          if @closed
+            if @open_conns > 0
+              @open_conns -= 1
+            end
+            @cv.broadcast()
+            @mtx.unlock()
+            conn.close()
+            return Result[client.RedisClient, String].err("redis pool is closed")
+          end
+          conn.pool_owned = true
+          @mtx.unlock()
+          return Result[client.RedisClient, String].ok(conn)
+        end
+        conn.close()
+        @mtx.lock()
+        if @open_conns > 0
+          @open_conns -= 1
+        end
+        @cv.signal()
+        next
+      end
+
+      if @cfg.max_open == 0 or @open_conns < @cfg.max_open
+        @open_conns += 1
+        @mtx.unlock()
+        dr = self.dial_new()
+        match dr
+        when .ok(c)
+          @mtx.lock()
+          if @closed
+            if @open_conns > 0
+              @open_conns -= 1
+            end
+            @cv.broadcast()
+            @mtx.unlock()
+            c.close()
+            return Result[client.RedisClient, String].err("redis pool is closed")
+          end
+          c.pool_owned = true
+          @mtx.unlock()
+          return Result[client.RedisClient, String].ok(c)
+        when .err(e)
+          @mtx.lock()
+          if @open_conns > 0
+            @open_conns -= 1
+          end
+          @cv.signal()
+          @mtx.unlock()
+          return Result[client.RedisClient, String].err(e)
+        end
+      end
+
+      @cv.wait(@mtx)
+    end
+    Result[client.RedisClient, String].err("unreachable")
+  end
+
+  def release(conn: client.RedisClient) -> Void
+    if !conn.is_open() or conn.has_buffered_unread()
+      self.discard(conn)
+      return
+    end
+    should_close = false
+    @mtx.lock()
+    if !conn.pool_owned
+      @mtx.unlock()
+      return
+    end
+    conn.pool_owned = false
+    if @closed or @idle.len >= @cfg.max_idle
+      if @open_conns > 0
+        @open_conns -= 1
+      end
+      should_close = true
+    else
+      @idle.push(conn)
+    end
+    @cv.signal()
+    @mtx.unlock()
+    if should_close
+      conn.close()
+    end
+  end
+
+  def discard(conn: client.RedisClient) -> Void
+    @mtx.lock()
+    if conn.pool_owned
+      conn.pool_owned = false
+      if @open_conns > 0
+        @open_conns -= 1
+      end
+      @cv.signal()
+    end
+    @mtx.unlock()
+    conn.close()
+  end
+
+  def idle_count() -> Usize
+    @mtx.lock()
+    n = @idle.len
+    @mtx.unlock()
+    n
+  end
+
+  def open_count() -> Usize
+    @mtx.lock()
+    n = @open_conns
+    @mtx.unlock()
+    n
+  end
+
+  def is_closed() -> Bool
+    @mtx.lock()
+    c = @closed
+    @mtx.unlock()
+    c
+  end
+
+  def close_all() -> Void
+    to_close = Array[client.RedisClient].new()
+    @mtx.lock()
+    @closed = true
+    while @idle.len > 0
+      c_opt = @idle.pop()
+      if c_opt != nil
+        c_opt.pool_owned = false
+        if @open_conns > 0
+          @open_conns -= 1
+        end
+        to_close.push(c_opt)
+      end
+    end
+    @cv.broadcast()
+    @mtx.unlock()
+    i: Usize = 0
+    while i < to_close.len
+      to_close[i].close()
+      i += 1
+    end
+  end
+end
+
+def with_client[T](pool: RedisPool, work: Fn(client.RedisClient) -> Result[T, String]) -> Result[T, String]
+  conn = pool.acquire()?
+  res = work(conn)
+  if !conn.is_open() or conn.has_buffered_unread()
+    pool.discard(conn)
+  else
+    pool.release(conn)
+  end
+  res
+end

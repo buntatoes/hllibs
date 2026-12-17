@@ -433,6 +433,18 @@ def evdev_query_abs(fd: I32, abs_code: U16, fallback: AbsInfo) -> AbsInfo
   info
 end
 
+def evdev_query_id(fd: I32) -> Result[EvdevInputId, String]
+  if fd < 0
+    return Result[EvdevInputId, String].err("invalid evdev descriptor")
+  end
+  id = EvdevInputId.zero()
+  rc = os_ev_ioctl(fd, eviocgid.to_u64, bitcast[Ptr[Void]?](&id))
+  if rc < 0
+    return Result[EvdevInputId, String].err("EVIOCGID ioctl failed (errno #{os_ev_errno_val()})")
+  end
+  Result[EvdevInputId, String].ok(id)
+end
+
 def evdev_open_index(index: Usize, read_write: Bool = false) -> Result[EvdevDeviceInfo, String]
   if Target.os != "linux" and Target.os != "freebsd"
     return Result[EvdevDeviceInfo, String].err("evdev is only supported on Linux and FreeBSD")

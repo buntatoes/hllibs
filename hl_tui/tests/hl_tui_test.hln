@@ -430,3 +430,722 @@ def test_progress_bar_nan_guard() -> Void
     x += 1
   end
 end
+
+def test_wide_char_display_width_and_buffer_cells() -> Void
+  # char_display_width checks
+  t.assert_eq_i64(tui.char_display_width('A'.to_u32).to_i64, 1, "ASCII width 1")
+  t.assert_eq_i64(tui.char_display_width(0x00E9).to_i64, 1, "Latin é width 1")
+  t.assert_eq_i64(tui.char_display_width(0x2500).to_i64, 1, "box drawing width 1")
+  t.assert_eq_i64(tui.char_display_width(0x28FF).to_i64, 1, "braille width 1")
+  t.assert_eq_i64(tui.char_display_width(0xE0A0).to_i64, 1, "Nerd Font PUA width 1")
+  t.assert_eq_i64(tui.char_display_width(0x0301).to_i64, 0, "combining acute width 0")
+  t.assert_eq_i64(tui.char_display_width(0x200D).to_i64, 0, "ZWJ width 0")
+  t.assert_eq_i64(tui.char_display_width(0xFE0F).to_i64, 0, "variation selector width 0")
+  t.assert_eq_i64(tui.char_display_width(0x4E2D).to_i64, 2, "CJK 中 width 2")
+  t.assert_eq_i64(tui.char_display_width(0x3042).to_i64, 2, "Hiragana あ width 2")
+  t.assert_eq_i64(tui.char_display_width(0xD55C).to_i64, 2, "Hangul 한 width 2")
+  t.assert_eq_i64(tui.char_display_width(0xFF21).to_i64, 2, "Fullwidth Ａ width 2")
+  t.assert_eq_i64(tui.char_display_width(0x1F600).to_i64, 2, "Emoji 😀 width 2")
+  t.assert_eq_i64(tui.char_display_width(0x1F680).to_i64, 2, "Emoji 🚀 width 2")
+  t.assert_eq_i64(tui.char_display_width(0x2615).to_i64, 2, "Emoji ☕ width 2")
+
+  # str_display_width checks
+  t.assert_eq_i64(tui.str_display_width("hello").to_i64, 5, "ASCII string width")
+  t.assert_eq_i64(tui.str_display_width("A中🚀B").to_i64, 6, "mixed ASCII + CJK + Emoji width")
+  comb_buf = io.ByteBuf.new()
+  comb_buf.write_byte('e')
+  comb_buf.write_byte(0xCC)
+  comb_buf.write_byte(0x81)
+  t.assert_eq_i64(tui.str_display_width(comb_buf.to_string()).to_i64, 1, "combining mark adds 0 width")
+
+  # Buffer placement and continuation cells
+  buf = tui.Buffer.new(8, 2)
+  written = buf.put_str(0, 0, "A中🚀B", tui.style_default())
+  t.assert_eq_i64(written.to_i64, 6, "put_str returns display columns written")
+  t.assert_eq_i64(buf.get_cell(0, 0).ch.to_i64, 'A'.to_i64, "col 0 is A")
+  t.assert(!buf.get_cell(0, 0).wide_cont, "col 0 not wide_cont")
+  t.assert_eq_i64(buf.get_cell(1, 0).ch.to_i64, 0x4E2D, "col 1 is 中")
+  t.assert(!buf.get_cell(1, 0).wide_cont, "col 1 not wide_cont")
+  t.assert(buf.get_cell(2, 0).wide_cont, "col 2 is wide_cont for 中")
+  t.assert_eq_i64(buf.get_cell(3, 0).ch.to_i64, 0x1F680, "col 3 is 🚀")
+  t.assert(buf.get_cell(4, 0).wide_cont, "col 4 is wide_cont for 🚀")
+  t.assert_eq_i64(buf.get_cell(5, 0).ch.to_i64, 'B'.to_i64, "col 5 is B")
+  t.assert_eq_str(buf.line_text(0), "A中🚀B  ", "line_text omits continuation placeholders")
+
+  # Right-edge clipping writes blank instead of splitting wide glyph
+  clip_buf = tui.Buffer.new(5, 1)
+  w_clip = clip_buf.put_str(0, 0, "ABCD中", tui.style_default())
+  t.assert_eq_i64(w_clip.to_i64, 5, "clipped wide char returns 5")
+  t.assert_eq_i64(clip_buf.get_cell(4, 0).ch.to_i64, 32, "right edge wide char becomes blank space")
+  t.assert(!clip_buf.get_cell(4, 0).wide_cont, "right edge blank is not wide_cont")
+  t.assert_eq_str(clip_buf.line_text(0), "ABCD ", "right edge never splits wide glyph")
+
+  clip_buf2 = tui.Buffer.new(8, 1)
+  w_clip2 = clip_buf2.put_str_clipped(0, 0, 3, "AB中", tui.style_default())
+  t.assert_eq_i64(w_clip2.to_i64, 3, "put_str_clipped clips wide char at max_w")
+  t.assert_eq_i64(clip_buf2.get_cell(2, 0).ch.to_i64, 32, "max_w edge wide char becomes space")
+
+  # Overwriting left half clears orphaned right wide_cont
+  ov = tui.Buffer.new(6, 1)
+  _ = ov.put_str(2, 0, "中", tui.style_default())
+  ov.put_char(2, 0, 'X'.to_u32, tui.style_default())
+  t.assert_eq_i64(ov.get_cell(2, 0).ch.to_i64, 'X'.to_i64, "left overwrite places X")
+  t.assert_eq_i64(ov.get_cell(3, 0).ch.to_i64, 32, "right orphan cleared to space")
+  t.assert(!ov.get_cell(3, 0).wide_cont, "right orphan wide_cont cleared")
+  t.assert_eq_str(ov.line_text(0), "  X   ", "line_text clean after left overwrite")
+
+  # Overwriting right half clears orphaned left lead cell
+  _ = ov.put_str(2, 0, "中", tui.style_default())
+  ov.put_char(3, 0, 'Y'.to_u32, tui.style_default())
+  t.assert_eq_i64(ov.get_cell(2, 0).ch.to_i64, 32, "left orphan cleared to space")
+  t.assert(!ov.get_cell(2, 0).wide_cont, "left orphan not wide_cont")
+  t.assert_eq_i64(ov.get_cell(3, 0).ch.to_i64, 'Y'.to_i64, "right overwrite places Y")
+  t.assert_eq_str(ov.line_text(0), "   Y  ", "line_text clean after right overwrite")
+
+  # Overwriting straddling wide glyph with another wide glyph cleans tail orphan
+  _ = ov.put_str(2, 0, "中", tui.style_default())
+  _ = ov.put_str(1, 0, "あ", tui.style_default())
+  t.assert_eq_i64(ov.get_cell(1, 0).ch.to_i64, 0x3042, "new wide glyph at col 1")
+  t.assert(ov.get_cell(2, 0).wide_cont, "col 2 is wide_cont of あ")
+  t.assert_eq_i64(ov.get_cell(3, 0).ch.to_i64, 32, "col 3 orphan cleared")
+  t.assert(!ov.get_cell(3, 0).wide_cont, "col 3 wide_cont cleared")
+
+  # render_diff and render_full skip continuation cells and track cursor column by +2
+  prev = tui.Buffer.new(6, 1)
+  curr = prev.clone()
+  _ = curr.put_str(0, 0, "中A", tui.style_default())
+  diff_wide = tui.render_diff(prev, curr)
+  t.assert_eq_str(diff_wide, make_esc("[1;1H") + "中A", "render_diff emits 中A with no extra space or cursor move")
+
+  prev2 = curr.clone()
+  curr.put_char(1, 0, 'Z'.to_u32, tui.style_default())
+  diff_fix = tui.render_diff(prev2, curr)
+  t.assert_eq_str(diff_fix, make_esc("[1;1H") + " Z", "render_diff repaints cleared left half and new right char")
+
+  full = tui.render_full(prev2)
+  t.assert_eq_str(full, make_esc("[1;1H") + "中A   ", "render_full omits continuation placeholder")
+
+  # fill_rect over right half and resize clipping wide char
+  fr = tui.Buffer.new(6, 1)
+  _ = fr.put_str(1, 0, "中あ", tui.style_default())
+  fr.fill_rect(2, 0, 2, 1, tui.cell_from_char('.'.to_u32, tui.style_default()))
+  t.assert_eq_str(fr.line_text(0), "  ..  ", "fill_rect clears wide orphans on both boundaries")
+
+  rsz = tui.Buffer.new(5, 1)
+  _ = rsz.put_str(3, 0, "中", tui.style_default())
+  rsz.resize(4, 1)
+  t.assert_eq_i64(rsz.get_cell(3, 0).ch.to_i64, 32, "resize clears wide lead clipped at new right edge")
+end
+
+def test_term_events_mouse_paste_focus() -> Void
+  # SGR 1006 left press at 1-based (10, 5) -> 0-based (9, 4)
+  s_press = make_esc("[<0;10;5M")
+  r0 = tui.parse_term_event(s_press.slice(0, s_press.len))
+  t.assert(r0.ok and r0.consumed == s_press.len, "SGR press consumed")
+  exp_press = tui.MouseEvent { kind: tui.MouseKind.press, button: tui.MouseButton.left, col: 9, row: 4, ctrl: false, alt: false, shift: false }
+  match r0.event
+  when .mouse(me)
+    t.assert(me == exp_press, "SGR left press decoded accurately")
+  else
+    t.assert(false, "expected mouse press event")
+  end
+
+  # SGR 1006 left release
+  s_rel = make_esc("[<0;10;5m")
+  r1 = tui.parse_term_event(s_rel.slice(0, s_rel.len))
+  t.assert(r1.ok, "SGR release parsed")
+  exp_rel = tui.MouseEvent { kind: tui.MouseKind.release, button: tui.MouseButton.left, col: 9, row: 4, ctrl: false, alt: false, shift: false }
+  match r1.event
+  when .mouse(me)
+    t.assert(me == exp_rel, "SGR left release decoded accurately")
+  else
+    t.assert(false, "expected mouse release event")
+  end
+
+  # SGR 1006 right press with Shift(4) + Alt(8) + Ctrl(16) -> Cb = 30
+  s_mod = make_esc("[<30;25;12M")
+  r2 = tui.parse_term_event(s_mod.slice(0, s_mod.len))
+  exp_mod = tui.MouseEvent { kind: tui.MouseKind.press, button: tui.MouseButton.right, col: 24, row: 11, ctrl: true, alt: true, shift: true }
+  match r2.event
+  when .mouse(me)
+    t.assert(me == exp_mod, "SGR modified right press decoded")
+  else
+    t.assert(false, "expected modified mouse press")
+  end
+
+  # SGR 1006 drag (motion bit 32 + left 0) and wheel up (64) / wheel down (65 + ctrl 16 = 81)
+  s_drag = make_esc("[<32;15;8M")
+  s_wu = make_esc("[<64;1;1M")
+  s_wd = make_esc("[<81;3;4M")
+  stream = io.ByteBuf.new()
+  stream.write_str(s_drag)
+  stream.write_str(s_wu)
+  stream.write_str(s_wd)
+  # Legacy X10 left press at col=10, row=5 -> raw bytes (32+0, 33+10=43, 33+5=38)
+  stream.write_str(make_esc("[M"))
+  stream.write_byte(32)
+  stream.write_byte(43)
+  stream.write_byte(38)
+  # Legacy X10 release -> raw bytes (32+3=35, 33+2=35, 33+3=36)
+  stream.write_str(make_esc("[M"))
+  stream.write_byte(35)
+  stream.write_byte(35)
+  stream.write_byte(36)
+  # Bracketed paste
+  stream.write_str(make_esc("[200~"))
+  stream.write_str("hello\nworld!")
+  stream.write_str(make_esc("[201~"))
+  # Focus gained & lost
+  stream.write_str(make_esc("[I"))
+  stream.write_str(make_esc("[O"))
+  # Key fallback: Up arrow + 'q'
+  stream.write_str(make_esc("[A"))
+  stream.write_byte('q')
+
+  evs = tui.parse_all_events(stream.as_slice())
+  t.assert_eq_i64(evs.len.to_i64, 10, "parsed 10 mixed terminal events")
+
+  match evs[0]
+  when .mouse(me)
+    t.assert(me == tui.MouseEvent { kind: tui.MouseKind.drag, button: tui.MouseButton.left, col: 14, row: 7, ctrl: false, alt: false, shift: false }, "event 0: SGR drag")
+  else
+    t.assert(false, "event 0 expected mouse drag")
+  end
+  match evs[1]
+  when .mouse(me)
+    t.assert(me == tui.MouseEvent { kind: tui.MouseKind.wheel_up, button: tui.MouseButton.none, col: 0, row: 0, ctrl: false, alt: false, shift: false }, "event 1: SGR wheel up")
+  else
+    t.assert(false, "event 1 expected wheel up")
+  end
+  match evs[2]
+  when .mouse(me)
+    t.assert(me == tui.MouseEvent { kind: tui.MouseKind.wheel_down, button: tui.MouseButton.none, col: 2, row: 3, ctrl: true, alt: false, shift: false }, "event 2: SGR Ctrl+wheel down")
+  else
+    t.assert(false, "event 2 expected wheel down")
+  end
+  match evs[3]
+  when .mouse(me)
+    t.assert(me == tui.MouseEvent { kind: tui.MouseKind.press, button: tui.MouseButton.left, col: 10, row: 5, ctrl: false, alt: false, shift: false }, "event 3: X10 left press")
+  else
+    t.assert(false, "event 3 expected X10 press")
+  end
+  match evs[4]
+  when .mouse(me)
+    t.assert(me == tui.MouseEvent { kind: tui.MouseKind.release, button: tui.MouseButton.none, col: 2, row: 3, ctrl: false, alt: false, shift: false }, "event 4: X10 release")
+  else
+    t.assert(false, "event 4 expected X10 release")
+  end
+  match evs[5]
+  when .paste(txt)
+    t.assert_eq_str(txt, "hello\nworld!", "event 5: bracketed paste text")
+  else
+    t.assert(false, "event 5 expected paste")
+  end
+  match evs[6]
+  when .focus_gained
+    t.assert(true, "event 6: focus_gained")
+  else
+    t.assert(false, "event 6 expected focus_gained")
+  end
+  match evs[7]
+  when .focus_lost
+    t.assert(true, "event 7: focus_lost")
+  else
+    t.assert(false, "event 7 expected focus_lost")
+  end
+  match evs[8]
+  when .key(ke)
+    t.assert(ke == tui.key_code(tui.KeyCode.up), "event 8: Up key fallback")
+  else
+    t.assert(false, "event 8 expected key Up")
+  end
+  match evs[9]
+  when .key(ke)
+    t.assert(ke == tui.key_char('q'.to_u32), "event 9: 'q' key fallback")
+  else
+    t.assert(false, "event 9 expected key 'q'")
+  end
+
+  # Mode escape sequence helpers
+  t.assert(str.contains(tui.seq_enable_mouse(), make_esc("[?1006h")), "enable_mouse sets SGR 1006")
+  t.assert(str.contains(tui.seq_disable_mouse(), make_esc("[?1006l")), "disable_mouse clears SGR 1006")
+  t.assert_eq_str(tui.seq_enable_bracketed_paste(), make_esc("[?2004h"), "enable bracketed paste seq")
+  t.assert_eq_str(tui.seq_disable_bracketed_paste(), make_esc("[?2004l"), "disable bracketed paste seq")
+  t.assert_eq_str(tui.seq_enable_focus(), make_esc("[?1004h"), "enable focus seq")
+  t.assert_eq_str(tui.seq_disable_focus(), make_esc("[?1004l"), "disable focus seq")
+
+  # Terminal buffered read_event and safe mode toggles on non-TTY
+  tm = tui.Terminal.new(-1, -1)
+  tm.enable_mouse()
+  tm.enable_bracketed_paste()
+  t.assert(tm.mouse_enabled and tm.bracketed_paste_enabled, "mode flags set on Terminal")
+  tm.disable_mouse()
+  tm.disable_bracketed_paste()
+  t.assert(!tm.mouse_enabled and !tm.bracketed_paste_enabled, "mode flags cleared on Terminal")
+
+  ebuf = io.ByteBuf.new()
+  ebuf.write_str(make_esc("[I"))
+  ebuf.write_str(make_esc("[<0;2;3M"))
+  tm.push_input_bytes(ebuf.as_slice())
+  e0 = tm.read_event()
+  e1 = tm.read_event()
+  e2 = tm.read_event()
+  t.assert(e0 != nil, "read_event 0 non-nil")
+  if e0 != nil
+    match e0
+    when .focus_gained
+      t.assert(true, "read_event 0 focus_gained")
+    else
+      t.assert(false, "read_event 0 expected focus_gained")
+    end
+  end
+  t.assert(e1 != nil, "read_event 1 non-nil")
+  if e1 != nil
+    match e1
+    when .mouse(me)
+      t.assert(me.col == 1 and me.row == 2 and me.kind == tui.MouseKind.press, "read_event 1 mouse press")
+    else
+      t.assert(false, "read_event 1 expected mouse")
+    end
+  end
+  t.assert(e2 == nil, "read_event drains to nil safely on non-TTY")
+end
+
+def test_layout_min_max_ratio_centered_and_grid() -> Void
+  r = tui.rect_new(0, 0, 80, 24)
+
+  # Ratio constraints (including safe den=0 guard)
+  rat = r.split_h([tui.constraint_ratio(1, 4), tui.constraint_ratio(3, 4)])
+  t.assert(rat[0] == tui.rect_new(0, 0, 20, 24), "ratio 1/4 = 20")
+  t.assert(rat[1] == tui.rect_new(20, 0, 60, 24), "ratio 3/4 = 60")
+
+  rat_zero = r.split_h([tui.constraint_ratio(1, 0), tui.constraint_fill(1)])
+  t.assert(rat_zero[0].w == 0 and rat_zero[1].w == 80, "ratio with den=0 safely yields 0")
+
+  # Min + Max + Fill constraints
+  r50 = tui.rect_new(0, 0, 50, 10)
+  mm1 = r50.split_h([tui.constraint_min(15), tui.constraint_fill(1)])
+  t.assert(mm1[0].w == 15 and mm1[1].w == 35, "min(15) + fill(1) on 50 -> 15, 35")
+
+  mm2 = r50.split_h([tui.constraint_max(12), tui.constraint_fill(1)])
+  t.assert(mm2[0].w == 12 and mm2[1].w == 38, "max(12) + fill(1) on 50 -> 12, 38")
+
+  mm3 = r50.split_h([tui.constraint_min(10), tui.constraint_max(20)])
+  t.assert(mm3[0].w == 30 and mm3[1].w == 20, "min(10) + max(20) on 50 -> 30, 20")
+
+  r25 = tui.rect_new(0, 0, 25, 10)
+  mm4 = r25.split_h([tui.constraint_min(10), tui.constraint_max(20)])
+  t.assert(mm4[0].w == 10 and mm4[1].w == 15, "min(10) + max(20) on 25 -> 10, 15")
+
+  mm5 = r50.split_h([tui.constraint_min(10), tui.constraint_min(20)])
+  t.assert(mm5[0].w == 20 and mm5[1].w == 30, "min(10) + min(20) on 50 -> 20, 30")
+
+  # Centered rect
+  c = r.centered(40, 10)
+  t.assert(c == tui.rect_new(20, 7, 40, 10), "centered(40, 10) inside 80x24")
+  c_clamp = tui.rect_new(5, 5, 10, 6).centered(30, 20)
+  t.assert(c_clamp == tui.rect_new(5, 5, 10, 6), "centered clamps to container size")
+
+  # Grid split (row-major)
+  grid = tui.rect_new(0, 0, 10, 6).split_grid(2, 3)
+  t.assert_eq_i64(grid.len.to_i64, 6, "2x3 grid produces 6 rects")
+  t.assert(grid[0] == tui.rect_new(0, 0, 5, 2), "grid (0,0)")
+  t.assert(grid[1] == tui.rect_new(5, 0, 5, 2), "grid (1,0)")
+  t.assert(grid[2] == tui.rect_new(0, 2, 5, 2), "grid (0,1)")
+  t.assert(grid[5] == tui.rect_new(5, 4, 5, 2), "grid (1,2)")
+
+  grid_rem = tui.rect_new(0, 0, 10, 5).split_grid(3, 2)
+  t.assert_eq_i64(grid_rem.len.to_i64, 6, "3x2 uneven grid produces 6 rects")
+  t.assert(grid_rem[0].w == 3 and grid_rem[1].w == 3 and grid_rem[2].w == 4, "grid distributes horizontal remainder")
+  t.assert(grid_rem[0].h == 2 and grid_rem[3].h == 3, "grid distributes vertical remainder")
+
+  t.assert_eq_i64(r.split_grid(0, 2).len.to_i64, 0, "0-col grid returns empty array")
+end
+
+def test_widgets_tabs_scrollbar_modal_tree_viewport() -> Void
+  norm = tui.style_default()
+  act = tui.style_default().with_fg(tui.color_yellow()).with_bold(true)
+  hi = tui.style_default().with_bg(tui.color_red()).with_bold(true)
+
+  # Tabs
+  tbuf = tui.Buffer.new(24, 1)
+  tui.draw_tabs(tbuf, tui.rect_new(0, 0, 24, 1), ["Overview", "Logs", "CPU"], 1, norm, act)
+  t.assert_eq_str(tbuf.line_text(0), "Overview │ Logs │ CPU   ", "tabs text and default separator")
+  t.assert(tbuf.get_cell(0, 0).style == norm, "inactive tab 0 uses normal style")
+  t.assert(tbuf.get_cell(11, 0).ch == 'L'.to_u32 and tbuf.get_cell(11, 0).style == act, "active tab 1 uses active style")
+  t.assert(tbuf.get_cell(9, 0).ch == 0x2502 and tbuf.get_cell(9, 0).style == norm, "separator uses normal style")
+
+  # Scrollbar
+  sbuf = tui.Buffer.new(2, 10)
+  tr_st = tui.style_default().with_fg(tui.color_bright_black())
+  th_st = tui.style_default().with_fg(tui.color_cyan())
+  tui.draw_scrollbar(sbuf, tui.rect_new(0, 0, 2, 10), 100, 20, 0, tr_st, th_st)
+  t.assert_eq_i64(sbuf.get_cell(1, 0).ch.to_i64, 0x2588, "scrollbar top offset thumb at row 0")
+  t.assert_eq_i64(sbuf.get_cell(1, 1).ch.to_i64, 0x2588, "scrollbar top offset thumb at row 1")
+  t.assert_eq_i64(sbuf.get_cell(1, 2).ch.to_i64, 0x2502, "scrollbar track below thumb")
+  t.assert(sbuf.get_cell(1, 0).style == th_st and sbuf.get_cell(1, 2).style == tr_st, "scrollbar styles")
+
+  tui.draw_scrollbar(sbuf, tui.rect_new(0, 0, 2, 10), 100, 20, 80, tr_st, th_st)
+  t.assert_eq_i64(sbuf.get_cell(1, 0).ch.to_i64, 0x2502, "scrollbar bottom offset track at top")
+  t.assert_eq_i64(sbuf.get_cell(1, 8).ch.to_i64, 0x2588, "scrollbar bottom offset thumb at row 8")
+  t.assert_eq_i64(sbuf.get_cell(1, 9).ch.to_i64, 0x2588, "scrollbar bottom offset thumb at row 9")
+
+  # Modal
+  mbuf = tui.Buffer.new(20, 10)
+  mbuf.fill_rect(0, 0, 20, 10, tui.cell_from_char('#'.to_u32, norm))
+  modal_st = tui.style_default().with_fg(tui.color_white())
+  inner = tui.draw_modal(mbuf, tui.rect_new(0, 0, 20, 10), 12, 6, "Help", tui.BorderStyle.rounded, modal_st)
+  t.assert(inner == tui.rect_new(5, 3, 10, 4), "draw_modal returns centered inner rect")
+  t.assert_eq_i64(mbuf.get_cell(0, 0).ch.to_i64, '#'.to_i64, "background outside modal untouched")
+  t.assert_eq_i64(mbuf.get_cell(4, 2).ch.to_i64, 0x256D, "modal top-left rounded corner")
+  t.assert_eq_i64(mbuf.get_cell(5, 3).ch.to_i64, 32, "modal interior cleared to space")
+  t.assert(str.contains(mbuf.line_text(2), " Help "), "modal title rendered on top border")
+
+  # Tree
+  trbuf = tui.Buffer.new(16, 4)
+  tree_items = [
+    tui.TreeItem { label: "src", depth: 0, expanded: true, has_children: true },
+    tui.TreeItem { label: "cell.hln", depth: 1, expanded: false, has_children: false },
+    tui.TreeItem { label: "tests", depth: 0, expanded: false, has_children: true }
+  ]
+  tui.draw_tree(trbuf, tui.rect_new(0, 0, 16, 4), tree_items, 1, 0, norm, act)
+  t.assert_eq_str(trbuf.line_text(0), "▾ src           ", "tree expanded branch row 0")
+  t.assert_eq_str(trbuf.line_text(1), "    cell.hln    ", "tree nested leaf row 1")
+  t.assert_eq_str(trbuf.line_text(2), "▸ tests         ", "tree collapsed branch row 2")
+  t.assert(trbuf.get_cell(0, 1).style == act, "tree selected row highlighted")
+  t.assert(trbuf.get_cell(0, 0).style == norm, "tree unselected row normal")
+
+  # ViewportState: wrapping, scrolling, page up/down, scroll_to_bottom, highlight
+  vbuf = tui.Buffer.new(12, 3)
+  vp = tui.ViewportState.new()
+  vp.set_content("line0 alpha\nline1 error here\nline2 beta\nline3 gamma\nline4 error")
+  vp.set_highlight_query("error")
+  vp.draw(vbuf, tui.rect_new(0, 0, 12, 3), norm, hi)
+  t.assert_eq_str(vbuf.line_text(0), "line0 alpha ", "viewport initial row 0")
+  t.assert_eq_str(vbuf.line_text(1), "line1 error ", "viewport wrapped row 1")
+  t.assert_eq_str(vbuf.line_text(2), "here        ", "viewport wrapped row 2")
+  t.assert(vbuf.get_cell(6, 1).ch == 'e'.to_u32 and vbuf.get_cell(6, 1).style == hi, "viewport highlights matched query")
+  t.assert(vbuf.get_cell(0, 1).style == norm, "viewport keeps non-match normal style")
+
+  vp.scroll_down(1)
+  vp.draw(vbuf, tui.rect_new(0, 0, 12, 3), norm, hi)
+  t.assert_eq_str(vbuf.line_text(0), "line1 error ", "viewport after scroll_down(1)")
+
+  vp.page_down()
+  vp.draw(vbuf, tui.rect_new(0, 0, 12, 3), norm, hi)
+  t.assert_eq_str(vbuf.line_text(2), "line4 error ", "viewport after page_down reaches bottom")
+
+  vp.page_up()
+  vp.draw(vbuf, tui.rect_new(0, 0, 12, 3), norm, hi)
+  t.assert_eq_str(vbuf.line_text(0), "line0 alpha ", "viewport after page_up returns to top")
+
+  vp.scroll_to_bottom()
+  vp.draw(vbuf, tui.rect_new(0, 0, 12, 3), norm, hi)
+  t.assert_eq_str(vbuf.line_text(2), "line4 error ", "viewport scroll_to_bottom shows last line")
+  t.assert(vbuf.get_cell(6, 2).style == hi, "viewport bottom match highlighted")
+
+  vp.scroll_up(2)
+  vp.draw(vbuf, tui.rect_new(0, 0, 12, 3), norm, hi)
+  t.assert_eq_str(vbuf.line_text(0), "line1 error ", "viewport scroll_up(2) from bottom")
+
+  # ViewportState scroll_to_bottom before first draw + multi-match CJK highlight
+  vp2 = tui.ViewportState.new("a\nb\nc\n中err/err")
+  vp2.set_highlight_query("err")
+  vp2.scroll_to_bottom()
+  vbuf2 = tui.Buffer.new(12, 2)
+  vp2.draw(vbuf2, tui.rect_new(0, 0, 12, 2), norm, hi)
+  t.assert_eq_str(vbuf2.line_text(0), "c           ", "pre-draw scroll_to_bottom row 0")
+  t.assert_eq_str(vbuf2.line_text(1), "中err/err   ", "pre-draw scroll_to_bottom row 1")
+  t.assert(vbuf2.get_cell(2, 1).ch == 'e'.to_u32 and vbuf2.get_cell(2, 1).style == hi, "first match after wide CJK highlighted")
+  t.assert(vbuf2.get_cell(5, 1).ch == '/'.to_u32 and vbuf2.get_cell(5, 1).style == norm, "separator between matches unhighlighted")
+  t.assert(vbuf2.get_cell(6, 1).ch == 'e'.to_u32 and vbuf2.get_cell(6, 1).style == hi, "second match on same line highlighted")
+end
+
+def test_charts_sparkline_bar_gauge_and_braille_canvas() -> Void
+  st = tui.style_default().with_fg(tui.color_cyan())
+  f_st = tui.style_default().with_fg(tui.color_green())
+  e_st = tui.style_default().with_fg(tui.color_bright_black())
+
+  # Sparkline 1-row ascending 0..7 -> exact U+2581..U+2588
+  spbuf = tui.Buffer.new(8, 1)
+  tui.draw_sparkline(spbuf, tui.rect_new(0, 0, 8, 1), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], st)
+  t.assert_eq_str(spbuf.line_text(0), "▁▂▃▄▅▆▇█", "sparkline ascending 8 levels")
+  t.assert(spbuf.get_cell(7, 0).style == st, "sparkline applies style")
+
+  # Sparkline tail window when values exceed width
+  spbuf2 = tui.Buffer.new(3, 1)
+  tui.draw_sparkline(spbuf2, tui.rect_new(0, 0, 3, 1), [100.0, 0.0, 5.0, 10.0], st)
+  t.assert_eq_i64(spbuf2.get_cell(0, 0).ch.to_i64, 0x2581, "sparkline tail min")
+  t.assert_eq_i64(spbuf2.get_cell(2, 0).ch.to_i64, 0x2588, "sparkline tail max")
+
+  # Multi-row sparkline + NaN safety
+  zero = 0.0
+  nan_v = zero / zero
+  spbuf3 = tui.Buffer.new(3, 2)
+  tui.draw_sparkline(spbuf3, tui.rect_new(0, 0, 3, 2), [0.0, nan_v, 10.0], st)
+  t.assert_eq_i64(spbuf3.get_cell(0, 1).ch.to_i64, 0x2581, "multi-row sparkline min at bottom")
+  t.assert_eq_i64(spbuf3.get_cell(1, 0).ch.to_i64, 32, "multi-row sparkline NaN renders space")
+  t.assert_eq_i64(spbuf3.get_cell(2, 0).ch.to_i64, 0x2588, "multi-row sparkline max reaches top")
+
+  # Bar chart auto-scaling when max_val <= 0
+  abuf = tui.Buffer.new(5, 3)
+  abars = [
+    tui.BarItem { label: "X", value: 20.0, style: f_st },
+    tui.BarItem { label: "Y", value: 40.0, style: st }
+  ]
+  tui.draw_bar_chart(abuf, tui.rect_new(0, 0, 5, 3), abars, 0.0, tui.style_default())
+  t.assert_eq_i64(abuf.get_cell(0, 1).ch.to_i64, 0x2588, "auto-scale 20/40 fills bottom row")
+  t.assert_eq_i64(abuf.get_cell(0, 0).ch.to_i64, 32, "auto-scale 20/40 leaves top row empty")
+  t.assert_eq_i64(abuf.get_cell(3, 0).ch.to_i64, 0x2588, "auto-scale 40/40 fills top row")
+
+  # Gauge NaN safety
+  gbuf_nan = tui.Buffer.new(4, 1)
+  tui.draw_gauge(gbuf_nan, tui.rect_new(0, 0, 4, 1), nan_v, "", f_st, e_st)
+  t.assert_eq_i64(gbuf_nan.get_cell(0, 0).ch.to_i64, 0x2591, "gauge NaN safely renders empty")
+
+  # Bar chart with 3 bars on 11x5 (bar_w=3, gap=1, bar_h=4 + 1 label row)
+  bbuf = tui.Buffer.new(11, 5)
+  bars = [
+    tui.BarItem { label: "A", value: 100.0, style: f_st },
+    tui.BarItem { label: "B", value: 50.0, style: st },
+    tui.BarItem { label: "C", value: 12.5, style: e_st }
+  ]
+  tui.draw_bar_chart(bbuf, tui.rect_new(0, 0, 11, 5), bars, 100.0, tui.style_default())
+  t.assert_eq_i64(bbuf.get_cell(0, 0).ch.to_i64, 0x2588, "bar A 100% fills top row")
+  t.assert_eq_i64(bbuf.get_cell(4, 1).ch.to_i64, 32, "bar B 50% empty on row 1")
+  t.assert_eq_i64(bbuf.get_cell(4, 2).ch.to_i64, 0x2588, "bar B 50% fills row 2")
+  t.assert_eq_i64(bbuf.get_cell(8, 3).ch.to_i64, 0x2584, "bar C 12.5% half-block on bottom bar row")
+  t.assert_eq_i64(bbuf.get_cell(1, 4).ch.to_i64, 'A'.to_i64, "bar A centered label")
+  t.assert_eq_i64(bbuf.get_cell(5, 4).ch.to_i64, 'B'.to_i64, "bar B centered label")
+  t.assert_eq_i64(bbuf.get_cell(9, 4).ch.to_i64, 'C'.to_i64, "bar C centered label")
+
+  # Smooth eighth-block horizontal gauge
+  gbuf = tui.Buffer.new(10, 1)
+  tui.draw_gauge(gbuf, tui.rect_new(0, 0, 10, 1), 0.25, "", f_st, e_st)
+  t.assert_eq_i64(gbuf.get_cell(0, 0).ch.to_i64, 0x2588, "gauge 25% col 0 full block")
+  t.assert_eq_i64(gbuf.get_cell(1, 0).ch.to_i64, 0x2588, "gauge 25% col 1 full block")
+  t.assert_eq_i64(gbuf.get_cell(2, 0).ch.to_i64, 0x258C, "gauge 25% col 2 left half block ▌")
+  t.assert_eq_i64(gbuf.get_cell(3, 0).ch.to_i64, 0x2591, "gauge 25% col 3 empty")
+
+  gbuf2 = tui.Buffer.new(10, 1)
+  tui.draw_gauge(gbuf2, tui.rect_new(0, 0, 10, 1), 0.1375, "14%", f_st, e_st)
+  t.assert_eq_i64(gbuf2.get_cell(0, 0).ch.to_i64, 0x2588, "gauge 11/8 col 0 full")
+  t.assert_eq_i64(gbuf2.get_cell(1, 0).ch.to_i64, 0x258D, "gauge 11/8 col 1 left 3/8 block ▍")
+  t.assert_eq_i64(gbuf2.get_cell(3, 0).ch.to_i64, '1'.to_i64, "gauge label centered")
+
+  # BrailleCanvas sub-pixel bit mapping, primitives, and render_into
+  cv = tui.BrailleCanvas.new(4, 2)
+  t.assert_eq_i64(cv.pixel_width.to_i64, 8, "braille pixel width = 4*2")
+  t.assert_eq_i64(cv.pixel_height.to_i64, 8, "braille pixel height = 2*4")
+
+  # Set all 8 dots of cell (0,0) -> U+28FF
+  py: I32 = 0
+  while py < 4
+    cv.set_pixel(0, py)
+    cv.set_pixel(1, py)
+    py += 1
+  end
+  t.assert_eq_i64(cv.cell_char(0, 0).to_i64, 0x28FF, "all 8 dots set -> U+28FF")
+  cv.unset_pixel(1, 3)
+  t.assert_eq_i64(cv.cell_char(0, 0).to_i64, 0x287F, "unset bottom-right dot clears 0x80")
+
+  cv.clear()
+  t.assert_eq_i64(cv.cell_char(0, 0).to_i64, 0x2800, "clear resets to empty braille")
+
+  cv.draw_line(0, 0, 7, 7)
+  t.assert(cv.get_pixel(0, 0) and cv.get_pixel(3, 3) and cv.get_pixel(7, 7), "draw_line plots diagonal")
+  t.assert(!cv.get_pixel(7, 0), "draw_line leaves off-line pixels clear")
+
+  cv.clear()
+  cv.draw_rect(1, 1, 4, 4)
+  t.assert(cv.get_pixel(1, 1) and cv.get_pixel(4, 1) and cv.get_pixel(1, 4) and cv.get_pixel(4, 4), "draw_rect corners set")
+  t.assert(!cv.get_pixel(2, 2), "draw_rect interior hollow")
+
+  cv.clear()
+  cv.draw_circle(4, 4, 3)
+  t.assert(cv.get_pixel(7, 4) and cv.get_pixel(1, 4) and cv.get_pixel(4, 7) and cv.get_pixel(4, 1), "draw_circle cardinal points set")
+  t.assert(!cv.get_pixel(4, 4), "draw_circle center unset")
+
+  cbuf = tui.Buffer.new(4, 2)
+  cv.render_into(cbuf, tui.rect_new(0, 0, 4, 2), st)
+  t.assert(cbuf.get_cell(2, 1).ch >= 0x2800 and cbuf.get_cell(2, 1).ch <= 0x28FF, "render_into writes Unicode Braille range")
+  t.assert(cbuf.get_cell(2, 1).style == st, "render_into applies style")
+end
+
+def test_charts_inf_wide_cell_split_seqs_layout_ratio_and_tiny_widgets() -> Void
+  st = tui.style_default()
+  pos_inf = 1.0 / 0.0
+  neg_inf = -1.0 / 0.0
+  huge_pos = bitcast[F64](0x7FE0000000000000)
+  huge_neg = -huge_pos
+
+  # 1. Sparkline with +Inf/-Inf, extreme finite span overflow, all-equal negative, empty, 0x0
+  sp1 = tui.Buffer.new(4, 1)
+  tui.draw_sparkline(sp1, tui.rect_new(0, 0, 4, 1), [1.0, pos_inf, neg_inf, 10.0], st)
+  t.assert_eq_i64(sp1.get_cell(0, 0).ch.to_i64, 0x2581, "sparkline min finite sample with Inf peers")
+  t.assert_eq_i64(sp1.get_cell(1, 0).ch.to_i64, 32, "sparkline +Inf renders space")
+  t.assert_eq_i64(sp1.get_cell(2, 0).ch.to_i64, 32, "sparkline -Inf renders space")
+  t.assert_eq_i64(sp1.get_cell(3, 0).ch.to_i64, 0x2588, "sparkline max finite sample with Inf peers")
+
+  sp2 = tui.Buffer.new(3, 1)
+  tui.draw_sparkline(sp2, tui.rect_new(0, 0, 3, 1), [huge_neg, 0.0, huge_pos], st)
+  t.assert_eq_i64(sp2.get_cell(0, 0).ch.to_i64, 0x2581, "sparkline extreme finite min")
+  t.assert(sp2.get_cell(1, 0).ch >= 0x2584 and sp2.get_cell(1, 0).ch <= 0x2585, "sparkline extreme finite midpoint")
+  t.assert_eq_i64(sp2.get_cell(2, 0).ch.to_i64, 0x2588, "sparkline extreme finite max")
+
+  sp3 = tui.Buffer.new(2, 1)
+  tui.draw_sparkline(sp3, tui.rect_new(0, 0, 2, 1), [-5.0, -5.0], st)
+  t.assert_eq_i64(sp3.get_cell(0, 0).ch.to_i64, 0x2581, "sparkline equal negative values render safely")
+  tui.draw_sparkline(sp3, tui.rect_new(0, 0, 0, 0), [1.0, 2.0], st)
+  tui.draw_sparkline(sp3, tui.rect_new(0, 0, 2, 1), Array[F64].new(), st)
+
+  # 2. Bar chart with +Inf max_val / +Inf bar value / negative values
+  bbuf = tui.Buffer.new(6, 3)
+  inf_bars = [
+    tui.BarItem { label: "A", value: 10.0, style: st },
+    tui.BarItem { label: "B", value: pos_inf, style: st },
+    tui.BarItem { label: "C", value: -5.0, style: st }
+  ]
+  tui.draw_bar_chart(bbuf, tui.rect_new(0, 0, 6, 3), inf_bars, pos_inf, st)
+  t.assert_eq_i64(bbuf.get_cell(0, 0).ch.to_i64, 0x2588, "bar chart ignores +Inf max_val and auto-scales finite 10.0")
+  t.assert_eq_i64(bbuf.get_cell(2, 1).ch.to_i64, 32, "bar chart skips +Inf bar value safely")
+
+  # BrailleCanvas OOB pixel writes & 0x0 canvas
+  bcv = tui.BrailleCanvas.new(2, 2)
+  bcv.set_pixel(-10, -10)
+  bcv.set_pixel(100, 100)
+  t.assert(!bcv.get_pixel(-1, 0) and !bcv.get_pixel(100, 100), "BrailleCanvas OOB pixels ignored")
+  bcv0 = tui.BrailleCanvas.new(0, 0)
+  bcv0.set_pixel(0, 0)
+  bcv0.render_into(bbuf, tui.rect_new(0, 0, 0, 0), st)
+
+  # 3. Buffer.set_cell rejects dangling wide_cont and put_char sanitizes control chars
+  cb = tui.Buffer.new(4, 1)
+  cb.set_cell(1, 0, tui.Cell { ch: 32, style: st, wide_cont: true })
+  t.assert(!cb.get_cell(1, 0).wide_cont and cb.get_cell(1, 0).ch == 32, "set_cell normalizes raw wide_cont to blank")
+  cb.put_char(2, 0, 7, st)
+  t.assert_eq_i64(cb.get_cell(2, 0).ch.to_i64, 32, "put_char sanitizes BEL control char to space")
+
+  # 4. Split escape sequences, X10 byte < 32, empty/ESC paste, corrupted SGR followed by ESC
+  tm = tui.Terminal.new(-1, -1)
+  sgr1 = make_esc("[<0;1")
+  sgr2 = "0;20M"
+  tm.push_input_bytes(sgr1.slice(0, sgr1.len))
+  t.assert(tm.read_event() == nil, "partial SGR mouse buffered without dropping")
+  tm.push_input_bytes(sgr2.slice(0, sgr2.len))
+  ev_sgr = tm.read_event()
+  t.assert(ev_sgr != nil, "completed split SGR mouse parsed")
+  if ev_sgr != nil
+    match ev_sgr
+    when .mouse(me)
+      t.assert(me.col == 9 and me.row == 19 and me.kind == tui.MouseKind.press, "split SGR mouse coords (9,19)")
+    else
+      t.assert(false, "expected split SGR mouse event")
+    end
+  end
+
+  # Split X10 mouse with out-of-range byte < 32
+  x10_a = io.ByteBuf.new()
+  x10_a.write_byte(0x1B)
+  x10_a.write_byte('[')
+  x10_a.write_byte('M')
+  x10_a.write_byte(10)
+  tm.push_input_bytes(x10_a.as_slice())
+  t.assert(tm.read_event() == nil, "partial X10 mouse buffered")
+  x10_b = io.ByteBuf.new()
+  x10_b.write_byte(5)
+  x10_b.write_byte(20)
+  tm.push_input_bytes(x10_b.as_slice())
+  ev_x10 = tm.read_event()
+  t.assert(ev_x10 != nil, "split X10 mouse with byte < 32 parsed")
+  if ev_x10 != nil
+    match ev_x10
+    when .mouse(me)
+      t.assert(me.col == 0 and me.row == 0, "X10 byte < 32 clamped to (0,0)")
+    else
+      t.assert(false, "expected X10 mouse event")
+    end
+  end
+
+  # Split bracketed paste containing embedded ESC sequence + empty bracketed paste
+  p_a = make_esc("[200~hi ") + make_esc("[31m")
+  p_b = "red" + make_esc("[201~") + make_esc("[200~") + make_esc("[201~")
+  tm.push_input_bytes(p_a.slice(0, p_a.len))
+  t.assert(tm.read_event() == nil, "partial bracketed paste buffered")
+  tm.push_input_bytes(p_b.slice(0, p_b.len))
+  ev_p1 = tm.read_event()
+  ev_p2 = tm.read_event()
+  t.assert(ev_p1 != nil and ev_p2 != nil, "both split paste and empty paste delivered")
+  if ev_p1 != nil
+    match ev_p1
+    when .paste(txt)
+      t.assert_eq_str(txt, "hi " + make_esc("[31m") + "red", "paste preserves embedded escape sequence")
+    else
+      t.assert(false, "expected paste event 1")
+    end
+  end
+  if ev_p2 != nil
+    match ev_p2
+    when .paste(txt)
+      t.assert_eq_str(txt, "", "empty bracketed paste returns empty string")
+    else
+      t.assert(false, "expected empty paste event")
+    end
+  end
+
+  # Corrupted SGR mouse immediately followed by ESC [ A preserves Up key
+  bad_then_up = make_esc("[<0;1") + make_esc("[A")
+  evs_rec = tui.parse_all_events(bad_then_up.slice(0, bad_then_up.len))
+  t.assert_eq_i64(evs_rec.len.to_i64, 1, "Up key recovered after aborted SGR mouse")
+  if evs_rec.len == 1
+    match evs_rec[0]
+    when .key(ke)
+      t.assert(ke == tui.key_code(tui.KeyCode.up), "recovered event is KeyCode.up")
+    else
+      t.assert(false, "expected KeyCode.up")
+    end
+  end
+
+  # 5. Layout ratio overflow guard + 0x0 / negative rects
+  huge_r = tui.rect_new(0, 0, 50000, 10)
+  rs_big = huge_r.split_h([tui.constraint_ratio(65535, 1), tui.constraint_fill(1)])
+  t.assert_eq_i64(rs_big[0].w.to_i64, 50000, "huge ratio clamped to rem without I32 wrap")
+  t.assert_eq_i64(rs_big[1].w.to_i64, 0, "remaining fill gets 0")
+  neg_r = tui.rect_new(0, 0, -5, -5)
+  t.assert_eq_i64(neg_r.split_grid(2, 2).len.to_i64, 4, "negative rect split_grid safe")
+  t.assert_eq_i64(huge_r.split_grid(2, 0).len.to_i64, 0, "0-row grid returns empty")
+
+  # 6. Wide chars in draw_progress_bar and draw_text_input + ViewportState scroll_down overflow + 1x1/0x0 widgets
+  pbuf = tui.Buffer.new(8, 1)
+  tui.draw_progress_bar(pbuf, tui.rect_new(0, 0, 8, 1), 0.5, "中文", st, st)
+  t.assert(pbuf.get_cell(2, 0).ch == 0x4E2D and pbuf.get_cell(3, 0).wide_cont, "progress bar preserves first CJK wide char")
+  t.assert(pbuf.get_cell(4, 0).ch == 0x6587 and pbuf.get_cell(5, 0).wide_cont, "progress bar preserves second CJK wide char")
+
+  tibuf = tui.Buffer.new(6, 1)
+  ti_st = tui.TextInputState.new("中a文")
+  tui.draw_text_input(tibuf, tui.rect_new(0, 0, 6, 1), ti_st, st, st, true)
+  t.assert(tibuf.get_cell(0, 0).ch == 0x4E2D and tibuf.get_cell(1, 0).wide_cont, "text input preserves wide char 0")
+  t.assert(tibuf.get_cell(2, 0).ch == 'a'.to_u32 and !tibuf.get_cell(2, 0).wide_cont, "text input places ASCII after wide char")
+  t.assert(tibuf.get_cell(3, 0).ch == 0x6587 and tibuf.get_cell(4, 0).wide_cont, "text input preserves wide char 2")
+
+  # Tiny 1x1 and 0x0 buffers on modal, tabs, tree, scrollbar, viewport + Usize::MAX scroll_down
+  b1 = tui.Buffer.new(1, 1)
+  b0 = tui.Buffer.new(0, 0)
+  r1 = tui.rect_new(0, 0, 1, 1)
+  r0 = tui.rect_new(0, 0, 0, 0)
+  _ = tui.draw_modal(b1, r1, 10, 10, "M", tui.BorderStyle.single, st)
+  _ = tui.draw_modal(b0, r0, 10, 10, "M", tui.BorderStyle.single, st)
+  tui.draw_tabs(b1, r1, ["A", "B"], 0, st, st)
+  tui.draw_tabs(b0, r0, ["A", "B"], 0, st, st)
+  tui.draw_tree(b1, r1, [tui.TreeItem { label: "x", depth: 0, expanded: false, has_children: true }], 0, 0, st, st)
+  tui.draw_tree(b0, r0, [tui.TreeItem { label: "x", depth: 0, expanded: false, has_children: true }], 0, 0, st, st)
+  tui.draw_scrollbar(b1, r1, 10, 1, 0, st, st)
+  tui.draw_scrollbar(b0, r0, 10, 1, 0, st, st)
+  vp_tiny = tui.ViewportState.new("hello\nworld")
+  z: Usize = 0
+  vp_tiny.scroll_down(~z)
+  vp_tiny.scroll_down(10)
+  vp_tiny.draw(b1, r1, st, st)
+  vp_tiny.draw(b0, r0, st, st)
+  t.assert(true, "1x1 and 0x0 widget draws and saturating scroll_down succeeded cleanly")
+end

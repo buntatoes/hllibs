@@ -705,4 +705,1270 @@ def test_glb_unaligned_length_rejection() -> Void
   t.assert(gltf.parse_glb(unaligned_chunk.as_slice).is_err(), "reject unaligned GLB chunk_len")
 end
 
+def test_uri_percent_decoding_and_traversal() -> Void
+  # Direct percent_decode_uri tests
+  d1 = gltf.percent_decode_uri("my%20mesh%20file.bin")
+  t.assert(d1.is_ok() and d1.expect("ok") == "my mesh file.bin", "decode %20 spaces")
+  d2 = gltf.percent_decode_uri("tex%2Bmap%21%281%29.png")
+  t.assert(d2.is_ok() and d2.expect("ok") == "tex+map!(1).png", "decode mixed hex escapes")
+  t.assert(gltf.percent_decode_uri("bad%").is_err(), "reject trailing %")
+  t.assert(gltf.percent_decode_uri("bad%2").is_err(), "reject short %2")
+  t.assert(gltf.percent_decode_uri("bad%GG.bin").is_err(), "reject invalid hex %GG")
+  t.assert(gltf.percent_decode_uri("bad%00.bin").is_err(), "reject %00 NUL")
+
+  # Filesystem percent-decoded external buffer load via load_gltf_file
+  root_dir = "/tmp/hl_gltf_pct_root"
+  _ = fs.remove_all(root_dir)
+  t.assert(fs.mkdir_all(root_dir + "/sub dir"), "create sub dir with space")
+
+  bin = Array[U8].new()
+  push_f32_le(bin, 1.0.to_f32)
+  push_f32_le(bin, 2.0.to_f32)
+  push_f32_le(bin, 3.0.to_f32)
+  _ = fs.write_file(root_dir + "/sub dir/my mesh.bin", bin.as_slice.to_string)
+
+  res_ok = gltf.resolve_safe_uri(root_dir, "sub%20dir/my%20mesh.bin")
+  t.assert(res_ok.is_ok(), "resolve_safe_uri decodes %20 for existing file")
+
+  gltf_path = root_dir + "/scene.gltf"
+  gltf_txt = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"uri\":\"sub%20dir/my%20mesh.bin\",\"byteLength\":12}]," + \
+    "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":12}]," + \
+    "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":1,\"type\":\"VEC3\"}]}"
+  _ = fs.write_file(gltf_path, gltf_txt)
+
+  loaded = gltf.load_gltf_file(gltf_path)
+  t.assert(loaded.is_ok(), "load_gltf_file resolves %20 external buffer URI")
+  if loaded.is_ok()
+    pos_res = gltf.read_positions(loaded.expect("ok"), 0)
+    t.assert(pos_res.is_ok(), "read_positions from %20 buffer ok")
+    if pos_res.is_ok()
+      pts = pos_res.expect("ok")
+      t.assert_eq_i64(pts.len.to_i64, 1, "1 position from %20 buffer")
+      t.assert(pts[0].approx_eq(la.vec3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32), 0.0001.to_f32), "decoded buffer position")
+    end
+  end
+
+  # Exhaustive encoded traversal / unsafe path rejections
+  t.assert(gltf.resolve_safe_uri(root_dir, "%2E%2E/secret.bin").is_err(), "reject uppercase %2E%2E")
+  t.assert(gltf.resolve_safe_uri(root_dir, "sub%20dir/%2e%2e/%2e%2e/secret.bin").is_err(), "reject nested encoded ..")
+  t.assert(gltf.resolve_safe_uri(root_dir, "%2fetc/passwd").is_err(), "reject %2f leading slash")
+  t.assert(gltf.resolve_safe_uri(root_dir, "C%3A/Windows/win.ini").is_err(), "reject encoded drive letter C%3A")
+  t.assert(gltf.resolve_safe_uri(root_dir, "sub%5cfile.bin").is_err(), "reject encoded backslash %5c")
+  t.assert(gltf.resolve_safe_uri(root_dir, "file%3A%2F%2F/etc/passwd").is_err(), "reject encoded file:// scheme")
+  t.assert(gltf.resolve_safe_uri(root_dir, "my%2mesh.bin").is_err(), "reject malformed %2m")
+  t.assert(gltf.resolve_safe_uri(root_dir, "my%").is_err(), "reject dangling %")
+
+  _ = fs.remove_all(root_dir)
+end
+
+def test_sparse_accessors_with_and_without_base_and_bounds() -> Void
+  # Binary layout:
+  # BV0 (off 0, len 48):   4 base Vec3 positions: (1,0,0), (2,0,0), (3,0,0), (4,0,0)
+  # BV1 (off 48, len 4):   2 U16 sparse indices: [1, 3]
+  # BV2 (off 52, len 24):  2 Vec3 sparse values: (20,21,22), (40,41,42)
+  # BV3 (off 76, len 2):   2 U8 sparse indices: [0, 2]
+  # BV4 (off 78, len 2):   pad to 80
+  # BV5 (off 80, len 8):   2 U32 sparse indices: [1, 3]
+  # BV6 (off 88, len 8):   2 F32 sparse scalar values: [7.5, 9.25]
+  # BV7 (off 96, len 8):   2 U32 sparse index values (for read_indices): [11, 22]
+  # BV8 (off 104, len 2):  1 U16 out-of-bounds sparse index: [4] (accessor count is 4)
+  # BV9 (off 106, len 2):  pad to 108
+  # BV10 (off 108, len 8): 2 U8x4 sparse joints: [1,2,3,4], [5,6,7,8]
+  # BV11 (off 116, len 8): 2 U8x4 normalized sparse weights: [255,0,0,0], [0,255,0,0]
+  # BV12 (off 124, len 64): 1 MAT4 sparse IBM (translate 5,6,7)
+  buf = Array[U8].new()
+
+  # BV0: 4 base Vec3
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 2.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 3.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 4.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+
+  # BV1 (off 48, len 4): U16 indices [1, 3]
+  push_u16_le(buf, 1)
+  push_u16_le(buf, 3)
+
+  # BV2 (off 52, len 24): 2 Vec3 values
+  push_f32_le(buf, 20.0.to_f32)
+  push_f32_le(buf, 21.0.to_f32)
+  push_f32_le(buf, 22.0.to_f32)
+  push_f32_le(buf, 40.0.to_f32)
+  push_f32_le(buf, 41.0.to_f32)
+  push_f32_le(buf, 42.0.to_f32)
+
+  # BV3 (off 76, len 2): U8 indices [0, 2]
+  buf.push(0)
+  buf.push(2)
+  buf.push(0)
+  buf.push(0)
+
+  # BV4 (off 80, len 8): U32 sparse indices [1, 3]
+  push_u32_le(buf, 1)
+  push_u32_le(buf, 3)
+
+  # BV5 (off 88, len 8): 2 F32 scalars [7.5, 9.25]
+  push_f32_le(buf, 7.5.to_f32)
+  push_f32_le(buf, 9.25.to_f32)
+
+  # BV6 (off 96, len 8): 2 U32 index values [11, 22]
+  push_u32_le(buf, 11)
+  push_u32_le(buf, 22)
+
+  # BV7 (off 104, len 2): OOB U16 sparse index [4]
+  push_u16_le(buf, 4)
+  buf.push(0)
+  buf.push(0)
+
+  # BV8 (off 108, len 8): 2 U8x4 joints
+  buf.push(1)
+  buf.push(2)
+  buf.push(3)
+  buf.push(4)
+  buf.push(5)
+  buf.push(6)
+  buf.push(7)
+  buf.push(8)
+
+  # BV9 (off 116, len 8): 2 U8x4 weights
+  buf.push(255)
+  buf.push(0)
+  buf.push(0)
+  buf.push(0)
+  buf.push(0)
+  buf.push(255)
+  buf.push(0)
+  buf.push(0)
+
+  # BV10 (off 124, len 64): 1 MAT4 (translate 5, 6, 7)
+  m_tr = la.mat4_translate(la.vec3(5.0.to_f32, 6.0.to_f32, 7.0.to_f32))
+  mi: Usize = 0
+  while mi < 16
+    push_f32_le(buf, m_tr.m[mi])
+    mi += 1
+  end
+
+  t.assert_eq_i64(buf.len.to_i64, 188, "sparse test buffer byte length")
+
+  doc_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"byteLength\":188}]," + \
+    "\"bufferViews\":[" + \
+      "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":48}," + \
+      "{\"buffer\":0,\"byteOffset\":48,\"byteLength\":4}," + \
+      "{\"buffer\":0,\"byteOffset\":52,\"byteLength\":24}," + \
+      "{\"buffer\":0,\"byteOffset\":76,\"byteLength\":2}," + \
+      "{\"buffer\":0,\"byteOffset\":80,\"byteLength\":8}," + \
+      "{\"buffer\":0,\"byteOffset\":88,\"byteLength\":8}," + \
+      "{\"buffer\":0,\"byteOffset\":96,\"byteLength\":8}," + \
+      "{\"buffer\":0,\"byteOffset\":104,\"byteLength\":2}," + \
+      "{\"buffer\":0,\"byteOffset\":108,\"byteLength\":8}," + \
+      "{\"buffer\":0,\"byteOffset\":116,\"byteLength\":8}," + \
+      "{\"buffer\":0,\"byteOffset\":124,\"byteLength\":64}" + \
+    "]," + \
+    "\"accessors\":[" + \
+      "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"," + \
+        "\"sparse\":{\"count\":2,\"indices\":{\"bufferView\":1,\"componentType\":5123},\"values\":{\"bufferView\":2}}}," + \
+      "{\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"," + \
+        "\"sparse\":{\"count\":2,\"indices\":{\"bufferView\":3,\"componentType\":5121},\"values\":{\"bufferView\":2}}}," + \
+      "{\"componentType\":5126,\"count\":4,\"type\":\"SCALAR\"," + \
+        "\"sparse\":{\"count\":2,\"indices\":{\"bufferView\":4,\"componentType\":5125},\"values\":{\"bufferView\":5}}}," + \
+      "{\"componentType\":5125,\"count\":4,\"type\":\"SCALAR\"," + \
+        "\"sparse\":{\"count\":2,\"indices\":{\"bufferView\":4,\"componentType\":5125},\"values\":{\"bufferView\":6}}}," + \
+      "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"," + \
+        "\"sparse\":{\"count\":1,\"indices\":{\"bufferView\":7,\"componentType\":5123},\"values\":{\"bufferView\":2}}}," + \
+      "{\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"," + \
+        "\"sparse\":{\"count\":2,\"indices\":{\"bufferView\":3,\"componentType\":5121},\"values\":{\"bufferView\":8}}}," + \
+      "{\"componentType\":5121,\"normalized\":true,\"count\":3,\"type\":\"VEC4\"," + \
+        "\"sparse\":{\"count\":2,\"indices\":{\"bufferView\":3,\"componentType\":5121},\"values\":{\"bufferView\":9}}}," + \
+      "{\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"," + \
+        "\"sparse\":{\"count\":1,\"indices\":{\"bufferView\":3,\"byteOffset\":0,\"componentType\":5121},\"values\":{\"bufferView\":10}}}" + \
+    "]}"
+
+  res = gltf.parse_gltf(doc_json, buf.as_slice)
+  t.assert(res.is_ok(), "sparse glTF parses")
+  if res.is_err()
+    return
+  end
+  doc = res.expect("ok")
+
+  # Acc 0: base bufferView + U16 sparse overlay at [1, 3]
+  p0_res = gltf.read_positions(doc, 0)
+  t.assert(p0_res.is_ok(), "sparse with base bufferView ok")
+  if p0_res.is_ok()
+    p0 = p0_res.expect("ok")
+    t.assert_eq_i64(p0.len.to_i64, 4, "4 sparse positions")
+    t.assert(p0[0].approx_eq(la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "base[0] preserved")
+    t.assert(p0[1].approx_eq(la.vec3(20.0.to_f32, 21.0.to_f32, 22.0.to_f32), 0.0001.to_f32), "sparse[1] applied")
+    t.assert(p0[2].approx_eq(la.vec3(3.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "base[2] preserved")
+    t.assert(p0[3].approx_eq(la.vec3(40.0.to_f32, 41.0.to_f32, 42.0.to_f32), 0.0001.to_f32), "sparse[3] applied")
+  end
+
+  # Acc 1: omitted bufferView (zero-filled base) + U8 sparse overlay at [0, 2]
+  p1_res = gltf.read_positions(doc, 1)
+  t.assert(p1_res.is_ok(), "sparse without base bufferView ok")
+  if p1_res.is_ok()
+    p1 = p1_res.expect("ok")
+    t.assert(p1[0].approx_eq(la.vec3(20.0.to_f32, 21.0.to_f32, 22.0.to_f32), 0.0001.to_f32), "zero-base sparse[0]")
+    t.assert(p1[1].approx_eq(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "zero-base [1] is zero")
+    t.assert(p1[2].approx_eq(la.vec3(40.0.to_f32, 41.0.to_f32, 42.0.to_f32), 0.0001.to_f32), "zero-base sparse[2]")
+    t.assert(p1[3].approx_eq(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "zero-base [3] is zero")
+  end
+
+  # Acc 2: sparse scalars F32
+  sc_res = gltf.read_scalars_f32(doc, 2)
+  t.assert(sc_res.is_ok(), "sparse scalars ok")
+  if sc_res.is_ok()
+    sc = sc_res.expect("ok")
+    t.assert(near_f32(sc[0], 0.0.to_f32, 0.0001.to_f32), "scalar[0] == 0")
+    t.assert(near_f32(sc[1], 7.5.to_f32, 0.0001.to_f32), "scalar[1] == 7.5")
+    t.assert(near_f32(sc[2], 0.0.to_f32, 0.0001.to_f32), "scalar[2] == 0")
+    t.assert(near_f32(sc[3], 9.25.to_f32, 0.0001.to_f32), "scalar[3] == 9.25")
+  end
+
+  # Acc 3: sparse indices U32
+  ix_res = gltf.read_indices(doc, 3)
+  t.assert(ix_res.is_ok(), "sparse indices ok")
+  if ix_res.is_ok()
+    ix = ix_res.expect("ok")
+    t.assert_eq_i64(ix[0].to_i64, 0, "sparse idx[0] == 0")
+    t.assert_eq_i64(ix[1].to_i64, 11, "sparse idx[1] == 11")
+    t.assert_eq_i64(ix[3].to_i64, 22, "sparse idx[3] == 22")
+  end
+
+  # Acc 4: out-of-bounds sparse index (4 >= count 4) must be rejected
+  t.assert(gltf.read_positions(doc, 4).is_err(), "reject out-of-bounds sparse index")
+
+  # Acc 5: sparse joints
+  j_res = gltf.read_joints(doc, 5)
+  t.assert(j_res.is_ok(), "sparse joints ok")
+  if j_res.is_ok()
+    js = j_res.expect("ok")
+    t.assert_eq_i64(js.len.to_i64, 12, "3 vertices * 4 joints")
+    t.assert_eq_i64(js[0].to_i64, 1, "joint v0[0]")
+    t.assert_eq_i64(js[3].to_i64, 4, "joint v0[3]")
+    t.assert_eq_i64(js[4].to_i64, 0, "joint v1[0] zero-filled")
+    t.assert_eq_i64(js[8].to_i64, 5, "joint v2[0]")
+    t.assert_eq_i64(js[11].to_i64, 8, "joint v2[3]")
+  end
+
+  # Acc 6: sparse weights
+  w_res = gltf.read_weights(doc, 6)
+  t.assert(w_res.is_ok(), "sparse weights ok")
+  if w_res.is_ok()
+    ws = w_res.expect("ok")
+    t.assert(ws[0].approx_eq(la.vec4(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.005.to_f32), "sparse weight[0]")
+    t.assert(ws[1].approx_eq(la.vec4(0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.005.to_f32), "zero-base weight[1]")
+    t.assert(ws[2].approx_eq(la.vec4(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.005.to_f32), "sparse weight[2]")
+  end
+
+  # Acc 7: sparse inverseBindMatrices
+  ibm_res = gltf.read_inverse_bind_matrices(doc, 7)
+  t.assert(ibm_res.is_ok(), "sparse IBMs ok")
+  if ibm_res.is_ok()
+    ibms = ibm_res.expect("ok")
+    t.assert_eq_i64(ibms.len.to_i64, 2, "2 IBMs")
+    t.assert(ibms[0].approx_eq(m_tr, 0.0001.to_f32), "sparse IBM[0] == translate(5,6,7)")
+    t.assert(ibms[1].approx_eq(la.Mat4.zero(), 0.0001.to_f32), "zero-base IBM[1] == zero")
+  end
+
+  # Reject sparse count > accessor count at parse time
+  bad_cnt_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"byteLength\":188}]," + \
+    "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":48,\"byteLength\":4},{\"buffer\":0,\"byteOffset\":52,\"byteLength\":24}]," + \
+    "\"accessors\":[{\"componentType\":5126,\"count\":1,\"type\":\"VEC3\"," + \
+      "\"sparse\":{\"count\":2,\"indices\":{\"bufferView\":0,\"componentType\":5123},\"values\":{\"bufferView\":1}}}]}"
+  t.assert(gltf.parse_gltf(bad_cnt_json, buf.as_slice).is_err(), "reject sparse.count > accessor.count")
+
+  # Reject invalid sparse index componentType (F32)
+  bad_ict_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"byteLength\":188}]," + \
+    "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":48,\"byteLength\":4},{\"buffer\":0,\"byteOffset\":52,\"byteLength\":24}]," + \
+    "\"accessors\":[{\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"," + \
+      "\"sparse\":{\"count\":1,\"indices\":{\"bufferView\":0,\"componentType\":5126},\"values\":{\"bufferView\":1}}}]}"
+  t.assert(gltf.parse_gltf(bad_ict_json, buf.as_slice).is_err(), "reject F32 sparse indices componentType")
+end
+
+def test_cameras_perspective_and_orthographic() -> Void
+  half_pi = (math.pi * 0.5).to_f32
+  doc_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"cameras\":[" + \
+      "{\"name\":\"PerspFinite\",\"type\":\"perspective\",\"perspective\":{\"aspectRatio\":2.0,\"yfov\":#{half_pi},\"znear\":1.0,\"zfar\":101.0}}," + \
+      "{\"name\":\"PerspInf\",\"type\":\"perspective\",\"perspective\":{\"yfov\":#{half_pi},\"znear\":1.0}}," + \
+      "{\"name\":\"Ortho\",\"type\":\"orthographic\",\"orthographic\":{\"xmag\":2.0,\"ymag\":4.0,\"znear\":1.0,\"zfar\":11.0}}" + \
+    "]," + \
+    "\"nodes\":[" + \
+      "{\"name\":\"CamNode\",\"camera\":2}" + \
+    "]}"
+
+  res = gltf.load_gltf_json(doc_json)
+  t.assert(res.is_ok(), "cameras JSON parses")
+  if res.is_err()
+    return
+  end
+  doc = res.expect("ok")
+
+  t.assert_eq_i64(doc.cameras.len.to_i64, 3, "3 cameras")
+  t.assert(doc.cameras[0].kind == gltf.CameraKind.perspective, "cam 0 perspective")
+  t.assert(doc.cameras[2].kind == gltf.CameraKind.orthographic, "cam 2 orthographic")
+  t.assert(doc.nodes[0].has_camera, "node 0 has_camera")
+  t.assert_eq_i64(doc.nodes[0].camera.to_i64, 2, "node 0 camera index == 2")
+
+  # Finite perspective OpenGL vs Vulkan
+  p_gl = gltf.camera_projection_matrix(doc.cameras[0], 1.5.to_f32)
+  p_vk = gltf.camera_projection_matrix_vk(doc.cameras[0], 1.5.to_f32)
+  # Camera aspectRatio=2.0 overrides viewport_aspect=1.5; f=1/tan(45 deg)=1.0
+  t.assert(near_f32(p_gl.m[0], 0.5.to_f32, 0.001.to_f32), "finite persp GL m[0] == 0.5")
+  t.assert(near_f32(p_gl.m[5], 1.0.to_f32, 0.001.to_f32), "finite persp GL m[5] == 1.0")
+  t.assert(near_f32(p_vk.m[5], -1.0.to_f32, 0.001.to_f32), "finite persp VK m[5] == -1.0")
+  near_gl = p_gl.transform_point(la.vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  far_gl = p_gl.transform_point(la.vec3(0.0.to_f32, 0.0.to_f32, -101.0.to_f32))
+  near_vk = p_vk.transform_point(la.vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  far_vk = p_vk.transform_point(la.vec3(0.0.to_f32, 0.0.to_f32, -101.0.to_f32))
+  t.assert(near_f32(near_gl.z, -1.0.to_f32, 0.001.to_f32), "finite persp GL near Z == -1")
+  t.assert(near_f32(far_gl.z, 1.0.to_f32, 0.001.to_f32), "finite persp GL far Z == +1")
+  t.assert(near_f32(near_vk.z, 0.0.to_f32, 0.001.to_f32), "finite persp VK near Z == 0")
+  t.assert(near_f32(far_vk.z, 1.0.to_f32, 0.001.to_f32), "finite persp VK far Z == +1")
+
+  # Infinite perspective uses viewport_aspect (4.0) when aspectRatio omitted
+  inf_gl = gltf.camera_projection_matrix(doc.cameras[1], 4.0.to_f32)
+  inf_vk = gltf.camera_projection_matrix_vk(doc.cameras[1], 4.0.to_f32)
+  t.assert(near_f32(inf_gl.m[0], 0.25.to_f32, 0.001.to_f32), "inf persp GL uses viewport_aspect")
+  t.assert(near_f32(inf_gl.transform_point(la.vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)).z, -1.0.to_f32, 0.001.to_f32), "inf persp GL near == -1")
+  t.assert(near_f32(inf_vk.transform_point(la.vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)).z, 0.0.to_f32, 0.001.to_f32), "inf persp VK near == 0")
+  t.assert(near_f32(inf_vk.transform_point(la.vec3(0.0.to_f32, 0.0.to_f32, -10000.0.to_f32)).z, 1.0.to_f32, 0.001.to_f32), "inf persp VK far -> 1")
+
+  # Orthographic OpenGL vs Vulkan
+  o_gl = gltf.camera_projection_matrix(doc.cameras[2], 1.0.to_f32)
+  o_vk = gltf.camera_projection_matrix_vk(doc.cameras[2], 1.0.to_f32)
+  t.assert(o_gl.transform_point(la.vec3(2.0.to_f32, 4.0.to_f32, -1.0.to_f32)).approx_eq(la.vec3(1.0.to_f32, 1.0.to_f32, -1.0.to_f32), 0.001.to_f32), "ortho GL near corner")
+  t.assert(o_gl.transform_point(la.vec3(-2.0.to_f32, -4.0.to_f32, -11.0.to_f32)).approx_eq(la.vec3(-1.0.to_f32, -1.0.to_f32, 1.0.to_f32), 0.001.to_f32), "ortho GL far corner")
+  t.assert(o_vk.transform_point(la.vec3(2.0.to_f32, 4.0.to_f32, -1.0.to_f32)).approx_eq(la.vec3(1.0.to_f32, -1.0.to_f32, 0.0.to_f32), 0.001.to_f32), "ortho VK near corner")
+  t.assert(o_vk.transform_point(la.vec3(-2.0.to_f32, -4.0.to_f32, -11.0.to_f32)).approx_eq(la.vec3(-1.0.to_f32, 1.0.to_f32, 1.0.to_f32), 0.001.to_f32), "ortho VK far corner")
+  t.assert(near_f32(o_vk.transform_point(la.vec3(0.0.to_f32, 0.0.to_f32, -6.0.to_f32)).z, 0.5.to_f32, 0.001.to_f32), "ortho VK mid Z == 0.5")
+end
+
+def test_morph_targets_and_mesh_attributes() -> Void
+  # Binary layout:
+  # BV0 (off 0, len 32):   2 TANGENT Vec4 F32: (1,0,0,1), (0,1,0,-1)
+  # BV1 (off 32, len 8):   2 JOINTS_0 Vec4 U8: [0,1,2,3], [4,5,6,7]
+  # BV2 (off 40, len 16):  2 JOINTS_0 Vec4 U16: [10,20,30,40], [300,400,500,600]
+  # BV3 (off 56, len 32):  2 WEIGHTS_0 Vec4 F32: (0.75,0.25,0,0), (0.5,0.5,0,0)
+  # BV4 (off 88, len 8):   2 WEIGHTS_0 Vec4 U8 norm: [255,0,0,0], [0,128,127,0]
+  # BV5 (off 96, len 16):  2 WEIGHTS_0 Vec4 U16 norm: [65535,0,0,0], [32768,32767,0,0]
+  # BV6 (off 112, len 128): 2 IBM MAT4 F32 (identity, translate(-2,-3,-4))
+  # BV7 (off 240, len 24): 2 morph target POSITION delta Vec3 F32
+  buf = Array[U8].new()
+
+  # BV0: 2 tangents
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, -1.0.to_f32)
+
+  # BV1: U8 joints
+  buf.push(0)
+  buf.push(1)
+  buf.push(2)
+  buf.push(3)
+  buf.push(4)
+  buf.push(5)
+  buf.push(6)
+  buf.push(7)
+
+  # BV2: U16 joints
+  push_u16_le(buf, 10)
+  push_u16_le(buf, 20)
+  push_u16_le(buf, 30)
+  push_u16_le(buf, 40)
+  push_u16_le(buf, 300)
+  push_u16_le(buf, 400)
+  push_u16_le(buf, 500)
+  push_u16_le(buf, 600)
+
+  # BV3: F32 weights
+  push_f32_le(buf, 0.75.to_f32)
+  push_f32_le(buf, 0.25.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.5.to_f32)
+  push_f32_le(buf, 0.5.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+
+  # BV4: U8 weights
+  buf.push(255)
+  buf.push(0)
+  buf.push(0)
+  buf.push(0)
+  buf.push(0)
+  buf.push(128)
+  buf.push(127)
+  buf.push(0)
+
+  # BV5: U16 weights
+  push_u16_le(buf, 65535)
+  push_u16_le(buf, 0)
+  push_u16_le(buf, 0)
+  push_u16_le(buf, 0)
+  push_u16_le(buf, 32768)
+  push_u16_le(buf, 32767)
+  push_u16_le(buf, 0)
+  push_u16_le(buf, 0)
+
+  # BV6: 2 IBMs
+  m0 = la.mat4_identity()
+  m1 = la.mat4_translate(la.vec3(-2.0.to_f32, -3.0.to_f32, -4.0.to_f32))
+  k: Usize = 0
+  while k < 16
+    push_f32_le(buf, m0.m[k])
+    k += 1
+  end
+  k = 0
+  while k < 16
+    push_f32_le(buf, m1.m[k])
+    k += 1
+  end
+
+  # BV7: 2 morph deltas
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.5.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, -0.5.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+
+  t.assert_eq_i64(buf.len.to_i64, 264, "attributes test buffer len")
+
+  doc_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"byteLength\":264}]," + \
+    "\"bufferViews\":[" + \
+      "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":32}," + \
+      "{\"buffer\":0,\"byteOffset\":32,\"byteLength\":8}," + \
+      "{\"buffer\":0,\"byteOffset\":40,\"byteLength\":16}," + \
+      "{\"buffer\":0,\"byteOffset\":56,\"byteLength\":32}," + \
+      "{\"buffer\":0,\"byteOffset\":88,\"byteLength\":8}," + \
+      "{\"buffer\":0,\"byteOffset\":96,\"byteLength\":16}," + \
+      "{\"buffer\":0,\"byteOffset\":112,\"byteLength\":128}," + \
+      "{\"buffer\":0,\"byteOffset\":240,\"byteLength\":24}" + \
+    "]," + \
+    "\"accessors\":[" + \
+      "{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"}," + \
+      "{\"bufferView\":1,\"componentType\":5121,\"count\":2,\"type\":\"VEC4\"}," + \
+      "{\"bufferView\":2,\"componentType\":5123,\"count\":2,\"type\":\"VEC4\"}," + \
+      "{\"bufferView\":3,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"}," + \
+      "{\"bufferView\":4,\"componentType\":5121,\"normalized\":true,\"count\":2,\"type\":\"VEC4\"}," + \
+      "{\"bufferView\":5,\"componentType\":5123,\"normalized\":true,\"count\":2,\"type\":\"VEC4\"}," + \
+      "{\"bufferView\":6,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"}," + \
+      "{\"bufferView\":7,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}" + \
+    "]," + \
+    "\"meshes\":[{\"name\":\"Morphed\",\"weights\":[0.25,0.75],\"primitives\":[{" + \
+      "\"attributes\":{\"POSITION\":7,\"TANGENT\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":3}," + \
+      "\"targets\":[{\"POSITION\":7,\"NORMAL\":7},{\"POSITION\":7,\"TANGENT\":7}]" + \
+    "}]}]," + \
+    "\"nodes\":[{\"name\":\"Inst\",\"mesh\":0,\"weights\":[0.1,0.9]}]}"
+
+  res = gltf.parse_gltf(doc_json, buf.as_slice)
+  t.assert(res.is_ok(), "morph & attrs glTF parses")
+  if res.is_err()
+    return
+  end
+  doc = res.expect("ok")
+
+  # Morph targets & weights
+  mesh = doc.meshes[0]
+  t.assert_eq_i64(mesh.weights.len.to_i64, 2, "mesh has 2 default weights")
+  t.assert(near_f32(mesh.weights[0], 0.25.to_f32, 0.0001.to_f32), "mesh weight[0]")
+  t.assert(near_f32(mesh.weights[1], 0.75.to_f32, 0.0001.to_f32), "mesh weight[1]")
+  t.assert_eq_i64(doc.nodes[0].weights.len.to_i64, 2, "node has 2 override weights")
+  t.assert(near_f32(doc.nodes[0].weights[1], 0.9.to_f32, 0.0001.to_f32), "node weight[1]")
+
+  prim = mesh.primitives[0]
+  t.assert_eq_i64(prim.targets.len.to_i64, 2, "primitive has 2 morph targets")
+  t.assert_eq_i64(prim.targets[0].position(), 7, "target 0 POSITION")
+  t.assert_eq_i64(prim.targets[0].normal(), 7, "target 0 NORMAL")
+  t.assert_eq_i64(prim.targets[0].tangent(), -1, "target 0 TANGENT absent")
+  t.assert_eq_i64(prim.targets[1].tangent(), 7, "target 1 TANGENT")
+  t.assert(prim.targets[1].attributes.has("POSITION"), "target 1 map has POSITION")
+
+  # Tangents
+  tan_res = gltf.read_tangents(doc, 0)
+  t.assert(tan_res.is_ok(), "read_tangents ok")
+  if tan_res.is_ok()
+    tans = tan_res.expect("ok")
+    t.assert(tans[0].approx_eq(la.vec4(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32), 0.0001.to_f32), "tangent[0]")
+    t.assert(tans[1].approx_eq(la.vec4(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, -1.0.to_f32), 0.0001.to_f32), "tangent[1]")
+  end
+
+  # Joints U8 and U16
+  ju8 = gltf.read_joints(doc, 1).expect("ok")
+  t.assert_eq_i64(ju8.len.to_i64, 8, "U8 joints len == 8")
+  t.assert_eq_i64(ju8[0].to_i64, 0, "U8 j[0]")
+  t.assert_eq_i64(ju8[7].to_i64, 7, "U8 j[7]")
+
+  ju16 = gltf.read_joints(doc, 2).expect("ok")
+  t.assert_eq_i64(ju16.len.to_i64, 8, "U16 joints len == 8")
+  t.assert_eq_i64(ju16[0].to_i64, 10, "U16 j[0]")
+  t.assert_eq_i64(ju16[4].to_i64, 300, "U16 j[4] == 300")
+  t.assert_eq_i64(ju16[7].to_i64, 600, "U16 j[7] == 600")
+  t.assert(gltf.read_joints(doc, 0).is_err(), "reject F32 in read_joints")
+
+  # Weights F32, normalized U8, normalized U16
+  wf32 = gltf.read_weights(doc, 3).expect("ok")
+  t.assert(wf32[0].approx_eq(la.vec4(0.75.to_f32, 0.25.to_f32, 0.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "F32 weight[0]")
+  wu8 = gltf.read_weights(doc, 4).expect("ok")
+  t.assert(wu8[0].approx_eq(la.vec4(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.005.to_f32), "U8 weight[0]")
+  t.assert(wu8[1].approx_eq(la.vec4(0.0.to_f32, (128.0 / 255.0).to_f32, (127.0 / 255.0).to_f32, 0.0.to_f32), 0.005.to_f32), "U8 weight[1]")
+  wu16 = gltf.read_weights(doc, 5).expect("ok")
+  t.assert(wu16[0].approx_eq(la.vec4(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "U16 weight[0]")
+  t.assert(wu16[1].approx_eq(la.vec4(0.5.to_f32, 0.5.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "U16 weight[1]")
+
+  # Inverse bind matrices
+  ibms = gltf.read_inverse_bind_matrices(doc, 6).expect("ok")
+  t.assert_eq_i64(ibms.len.to_i64, 2, "2 IBMs")
+  t.assert(ibms[0].approx_eq(m0, 0.0001.to_f32), "IBM[0] identity")
+  t.assert(ibms[1].approx_eq(m1, 0.0001.to_f32), "IBM[1] translate(-2,-3,-4)")
+  t.assert(gltf.read_inverse_bind_matrices(doc, 0).is_err(), "reject VEC4 in read_inverse_bind_matrices")
+end
+
+def test_geometry_aabb_and_normal_generation() -> Void
+  # Folded L-shape sharing vertices 1 and 2:
+  # Tri 0: (0,0,0), (1,0,0), (1,1,0) -> face normal +Z (0,0,1)
+  # Tri 1: (1,0,0), (1,0,-1), (1,1,0) -> face normal +X (1,0,0)
+  pos = Array[la.Vec3].new()
+  pos.push(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  pos.push(la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  pos.push(la.vec3(1.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  pos.push(la.vec3(1.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+
+  idx = Array[U32].new()
+  idx.push(0)
+  idx.push(1)
+  idx.push(2)
+  idx.push(1)
+  idx.push(3)
+  idx.push(2)
+
+  smooth = gltf.generate_smooth_normals(pos, idx)
+  t.assert_eq_i64(smooth.len.to_i64, 4, "smooth normal count == 4")
+  inv_sqrt2 = (1.0 / math.sqrt2).to_f32
+  t.assert(smooth[0].approx_eq(la.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), 0.001.to_f32), "smooth[0] == +Z")
+  t.assert(smooth[3].approx_eq(la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "smooth[3] == +X")
+  t.assert(smooth[1].approx_eq(la.vec3(inv_sqrt2, 0.0.to_f32, inv_sqrt2), 0.001.to_f32), "smooth[1] averaged 45 deg")
+  t.assert(smooth[2].approx_eq(la.vec3(inv_sqrt2, 0.0.to_f32, inv_sqrt2), 0.001.to_f32), "smooth[2] averaged 45 deg")
+
+  # Flat normals on unshared 6-vertex L-shape (non-indexed)
+  unshared = Array[la.Vec3].new()
+  unshared.push(pos[0])
+  unshared.push(pos[1])
+  unshared.push(pos[2])
+  unshared.push(pos[1])
+  unshared.push(pos[3])
+  unshared.push(pos[2])
+  empty_idx = Array[U32].new()
+  flat = gltf.generate_flat_normals(unshared, empty_idx)
+  t.assert_eq_i64(flat.len.to_i64, 6, "flat normal count == 6")
+  t.assert(flat[0].approx_eq(la.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), 0.001.to_f32), "flat tri 0 normal +Z")
+  t.assert(flat[2].approx_eq(la.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), 0.001.to_f32), "flat tri 0 v2 +Z")
+  t.assert(flat[3].approx_eq(la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "flat tri 1 normal +X")
+  t.assert(flat[5].approx_eq(la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "flat tri 1 v2 +X")
+
+  # Primitive & Scene AABB through builder + loader
+  b = gltf.GltfBuilder.new()
+  m_idx = b.add_mesh_primitive("LShape", pos, smooth, Array[la.Vec2].new(), idx)
+  # Child node has mesh; parent translates (10, 0, 0) and scales (2, 2, 2)
+  # Transformed vertices: (10,0,0), (12,0,0), (12,2,0), (12,0,-2) -> min=(10,0,-2), max=(12,2,0)
+  child_n = b.add_node("Child", m_idx.to_i64, la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.quat_identity(), la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32), Array[Usize].new())
+  ch_arr = Array[Usize].new()
+  ch_arr.push(child_n)
+  parent_n = b.add_node("Parent", -1, la.vec3(10.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.quat_identity(), la.vec3(2.0.to_f32, 2.0.to_f32, 2.0.to_f32), ch_arr)
+  roots = Array[Usize].new()
+  roots.push(parent_n)
+  _ = b.add_scene("Main", roots)
+
+  doc = gltf.load_gltf_json(b.build_gltf_json_embedded()).expect("ok")
+  paabb = gltf.compute_primitive_aabb(doc, doc.meshes[0].primitives[0]).expect("ok")
+  t.assert(paabb.min.approx_eq(la.vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32), 0.001.to_f32), "primitive AABB min")
+  t.assert(paabb.max.approx_eq(la.vec3(1.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.001.to_f32), "primitive AABB max")
+
+  saabb = gltf.compute_scene_aabb(doc, 0).expect("ok")
+  t.assert(saabb.min.approx_eq(la.vec3(10.0.to_f32, 0.0.to_f32, -2.0.to_f32), 0.001.to_f32), "scene AABB min")
+  t.assert(saabb.max.approx_eq(la.vec3(12.0.to_f32, 2.0.to_f32, 0.0.to_f32), 0.001.to_f32), "scene AABB max")
+  t.assert(gltf.compute_scene_aabb(doc, 5).is_err(), "reject OOB scene index in compute_scene_aabb")
+end
+
+def test_animation_sampling_step_linear_slerp_cubicspline_and_weights() -> Void
+  # Build binary buffer for an animation with duration 2.0s:
+  # Acc 0 (off 0, len 16):   4 timestamps [0.0, 0.5, 1.5, 2.0] (tests binary search!)
+  # Acc 1 (off 16, len 48):  4 Vec3 translations for LINEAR: (0,0,0), (1,0,0), (3,0,0), (5,0,0)
+  # Acc 2 (off 64, len 8):   2 timestamps [0.0, 2.0]
+  # Acc 3 (off 72, len 24):  2 Vec3 translations for STEP: (1,2,3), (9,8,7)
+  # Acc 4 (off 96, len 32):  2 Vec4 rotations for LINEAR slerp (opposite hemisphere!):
+  #                          q0 = (0,0,0,1), q1 = -(0, sin45, 0, cos45) = (0, -0.70710678, 0, -0.70710678)
+  # Acc 5 (off 128, len 72): 2*3 = 6 Vec3 for CUBICSPLINE translation over [0.0, 2.0] (dt=2.0):
+  #                          k=0: a0=(0,0,0), v0=(0,0,0), b0=(3,0,0)
+  #                          k=1: a1=(1,0,0), v1=(4,0,0), b1=(0,0,0)
+  #                          Analytical: p(t=1.0, u=0.5) = 2.5; p(t=0.5, u=0.25) = 1.375
+  # Acc 6 (off 200, len 48): 2*3*2 = 12 F32 for CUBICSPLINE weights (2 morph targets) over [0.0, 2.0]:
+  #                          k=0: a=[0,0], v=[0,1], b=[0,0]
+  #                          k=1: a=[0,0], v=[1,0], b=[0,0]
+  #                          At u=0.5 (t=1.0): h00=0.5, h01=0.5 -> [0.5, 0.5]
+  # Acc 7 (off 248, len 24): 2 Vec3 scale for LINEAR over [0.0, 2.0]: (1,1,1) -> (3,5,7)
+  buf = Array[U8].new()
+
+  # Acc 0: [0.0, 0.5, 1.5, 2.0]
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.5.to_f32)
+  push_f32_le(buf, 1.5.to_f32)
+  push_f32_le(buf, 2.0.to_f32)
+
+  # Acc 1: 4 Vec3
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 3.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 5.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+
+  # Acc 2: [0.0, 2.0]
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 2.0.to_f32)
+
+  # Acc 3: STEP Vec3
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 2.0.to_f32)
+  push_f32_le(buf, 3.0.to_f32)
+  push_f32_le(buf, 9.0.to_f32)
+  push_f32_le(buf, 8.0.to_f32)
+  push_f32_le(buf, 7.0.to_f32)
+
+  # Acc 4: opposite-hemisphere rotation quaternions
+  s45 = (1.0 / math.sqrt2).to_f32
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32 - s45)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32 - s45)
+
+  # Acc 5: CUBICSPLINE translation (a0, v0, b0, a1, v1, b1)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 3.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 4.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+
+  # Acc 6: CUBICSPLINE weights (2 morph targets)
+  # k=0: a=[0,0], v=[0,1], b=[0,0]
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  # k=1: a=[0,0], v=[1,0], b=[0,0]
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+
+  # Acc 7: LINEAR scale
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 3.0.to_f32)
+  push_f32_le(buf, 5.0.to_f32)
+  push_f32_le(buf, 7.0.to_f32)
+
+  t.assert_eq_i64(buf.len.to_i64, 272, "anim test buffer len")
+
+  doc_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"byteLength\":272}]," + \
+    "\"bufferViews\":[" + \
+      "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":16}," + \
+      "{\"buffer\":0,\"byteOffset\":16,\"byteLength\":48}," + \
+      "{\"buffer\":0,\"byteOffset\":64,\"byteLength\":8}," + \
+      "{\"buffer\":0,\"byteOffset\":72,\"byteLength\":24}," + \
+      "{\"buffer\":0,\"byteOffset\":96,\"byteLength\":32}," + \
+      "{\"buffer\":0,\"byteOffset\":128,\"byteLength\":72}," + \
+      "{\"buffer\":0,\"byteOffset\":200,\"byteLength\":48}," + \
+      "{\"buffer\":0,\"byteOffset\":248,\"byteLength\":24}" + \
+    "]," + \
+    "\"accessors\":[" + \
+      "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"SCALAR\"}," + \
+      "{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"}," + \
+      "{\"bufferView\":2,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"}," + \
+      "{\"bufferView\":3,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}," + \
+      "{\"bufferView\":4,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"}," + \
+      "{\"bufferView\":5,\"componentType\":5126,\"count\":6,\"type\":\"VEC3\"}," + \
+      "{\"bufferView\":6,\"componentType\":5126,\"count\":12,\"type\":\"SCALAR\"}," + \
+      "{\"bufferView\":7,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}" + \
+    "]," + \
+    "\"scene\":0,\"scenes\":[{\"nodes\":[0,1,2]}]," + \
+    "\"nodes\":[" + \
+      "{\"name\":\"LinearNode\",\"children\":[3]}," + \
+      "{\"name\":\"StepNode\"}," + \
+      "{\"name\":\"CubicNode\",\"weights\":[0.0,1.0]}," + \
+      "{\"name\":\"ChildNode\",\"translation\":[0,1,0]}" + \
+    "]," + \
+    "\"animations\":[{" + \
+      "\"name\":\"AllModes\"," + \
+      "\"samplers\":[" + \
+        "{\"input\":0,\"output\":1,\"interpolation\":\"LINEAR\"}," + \
+        "{\"input\":2,\"output\":3,\"interpolation\":\"STEP\"}," + \
+        "{\"input\":2,\"output\":4,\"interpolation\":\"LINEAR\"}," + \
+        "{\"input\":2,\"output\":5,\"interpolation\":\"CUBICSPLINE\"}," + \
+        "{\"input\":2,\"output\":6,\"interpolation\":\"CUBICSPLINE\"}," + \
+        "{\"input\":2,\"output\":7,\"interpolation\":\"LINEAR\"}" + \
+      "]," + \
+      "\"channels\":[" + \
+        "{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"translation\"}}," + \
+        "{\"sampler\":2,\"target\":{\"node\":0,\"path\":\"rotation\"}}," + \
+        "{\"sampler\":5,\"target\":{\"node\":0,\"path\":\"scale\"}}," + \
+        "{\"sampler\":1,\"target\":{\"node\":1,\"path\":\"translation\"}}," + \
+        "{\"sampler\":3,\"target\":{\"node\":2,\"path\":\"translation\"}}," + \
+        "{\"sampler\":4,\"target\":{\"node\":2,\"path\":\"weights\"}}" + \
+      "]" + \
+    "}]}"
+
+  doc = gltf.parse_gltf(doc_json, buf.as_slice).expect("ok")
+
+  # Sample at t = 1.0 (midpoint)
+  poses1 = gltf.sample_animation(doc, 0, 1.0.to_f32, false).expect("ok")
+  t.assert_eq_i64(poses1.len.to_i64, 4, "4 node poses")
+  # Node 0 translation: between t=0.5 (x=1) and t=1.5 (x=3) -> x=2.0
+  t.assert(poses1[0].translation.approx_eq(la.vec3(2.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "LINEAR multi-keyframe translation at t=1.0")
+  # Node 0 rotation: shortest-path slerp at t=1.0 -> +45 deg around Y
+  # Rotating (1,0,0) by +45 deg around Y gives (cos45, 0, -sin45)
+  rot_pt = poses1[0].rotation.rotate_vec3(la.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  t.assert(rot_pt.approx_eq(la.vec3(s45, 0.0.to_f32, 0.0.to_f32 - s45), 0.002.to_f32), "LINEAR shortest-path slerp opposite hemisphere")
+  # Node 0 scale: midpoint of (1,1,1) -> (3,5,7) is (2,3,4)
+  t.assert(poses1[0].scale.approx_eq(la.vec3(2.0.to_f32, 3.0.to_f32, 4.0.to_f32), 0.001.to_f32), "LINEAR scale at t=1.0")
+  # Node 1 translation (STEP): holds (1,2,3) until t=2.0
+  t.assert(poses1[1].translation.approx_eq(la.vec3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32), 0.001.to_f32), "STEP holds first keyframe at t=1.0")
+  # Node 2 translation (CUBICSPLINE): analytical p(0.5) = 2.5
+  t.assert(poses1[2].translation.approx_eq(la.vec3(2.5.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "CUBICSPLINE translation at t=1.0 == 2.5")
+  # Node 2 weights (CUBICSPLINE): [0.5, 0.5]
+  t.assert_eq_i64(poses1[2].weights.len.to_i64, 2, "2 morph weights")
+  t.assert(near_f32(poses1[2].weights[0], 0.5.to_f32, 0.001.to_f32), "CUBICSPLINE weight[0] == 0.5")
+  t.assert(near_f32(poses1[2].weights[1], 0.5.to_f32, 0.001.to_f32), "CUBICSPLINE weight[1] == 0.5")
+
+  # Sample at t = 0.5 (u = 0.25 on [0, 2]) -> analytical CUBICSPLINE p(0.25) = 1.375
+  poses_q = gltf.sample_animation(doc, 0, 0.5.to_f32, false).expect("ok")
+  t.assert(poses_q[2].translation.approx_eq(la.vec3(1.375.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "CUBICSPLINE translation at t=0.5 == 1.375")
+
+  # Clamping when looping=false (t=3.5 >= 2.0 -> final keyframe)
+  poses_clamp = gltf.sample_animation(doc, 0, 3.5.to_f32, false).expect("ok")
+  t.assert(poses_clamp[0].translation.approx_eq(la.vec3(5.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "clamped LINEAR at t=3.5")
+  t.assert(poses_clamp[1].translation.approx_eq(la.vec3(9.0.to_f32, 8.0.to_f32, 7.0.to_f32), 0.001.to_f32), "clamped STEP at t=3.5 reaches last key")
+  t.assert(poses_clamp[2].translation.approx_eq(la.vec3(4.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "clamped CUBICSPLINE at t=3.5")
+
+  # Looping when looping=true (t=3.0 wraps to 1.0, t=-1.0 wraps to 1.0)
+  poses_loop = gltf.sample_animation(doc, 0, 3.0.to_f32, true).expect("ok")
+  t.assert(poses_loop[0].translation.approx_eq(la.vec3(2.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "looping t=3.0 wraps to t=1.0")
+  poses_neg = gltf.sample_animation(doc, 0, -1.0.to_f32, true).expect("ok")
+  t.assert(poses_neg[2].translation.approx_eq(la.vec3(2.5.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "looping t=-1.0 wraps to t=1.0")
+
+  # Posed world transforms: ChildNode (0,1,0) under LinearNode (translate (2,0,0), rotY +45, scale (2,3,4))
+  # Local (0,1,0) * scale -> (0,3,0), rotY -> (0,3,0), translate -> (2,3,0)
+  pworlds = gltf.compute_pose_world_transforms(doc, poses1).expect("ok")
+  child_w = pworlds[3].transform_point(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  t.assert(child_w.approx_eq(la.vec3(2.0.to_f32, 3.0.to_f32, 0.0.to_f32), 0.002.to_f32), "compute_pose_world_transforms child world pos")
+
+  # Direct NodePose construction & to_local_mat4
+  direct_pose = gltf.NodePose.new(
+    la.vec3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32),
+    la.quat_identity(),
+    la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32),
+    Array[F32].new()
+  )
+  dp_o = direct_pose.to_local_mat4().transform_point(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  t.assert(dp_o.approx_eq(la.vec3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32), 0.0001.to_f32), "direct NodePose to_local_mat4")
+end
+
+def test_skinning_joint_matrices() -> Void
+  # 2-bone skeleton:
+  # Node 0: MeshNode at (10, 0, 0), skin 0
+  # Node 1: RootJoint at (10, 0, 0), children [2]
+  # Node 2: ChildJoint at local (0, 2, 0) (bind world (10, 2, 0))
+  # IBMs:
+  #   ibm[0] = I
+  #   ibm[1] = translate(0, -2, 0)
+  # Animation rotates Node 2 from identity (t=0) to +90 deg around Z (t=1)
+  buf = Array[U8].new()
+
+  # BV0 (off 0, len 128): 2 IBMs
+  ibm0 = la.mat4_identity()
+  ibm1 = la.mat4_translate(la.vec3(0.0.to_f32, -2.0.to_f32, 0.0.to_f32))
+  k: Usize = 0
+  while k < 16
+    push_f32_le(buf, ibm0.m[k])
+    k += 1
+  end
+  k = 0
+  while k < 16
+    push_f32_le(buf, ibm1.m[k])
+    k += 1
+  end
+
+  # BV1 (off 128, len 8): timestamps [0.0, 1.0]
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+
+  # BV2 (off 136, len 32): rotations [ident, rotZ(+90 deg)]
+  s45 = (1.0 / math.sqrt2).to_f32
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, s45)
+  push_f32_le(buf, s45)
+
+  doc_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"byteLength\":168}]," + \
+    "\"bufferViews\":[" + \
+      "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":128}," + \
+      "{\"buffer\":0,\"byteOffset\":128,\"byteLength\":8}," + \
+      "{\"buffer\":0,\"byteOffset\":136,\"byteLength\":32}" + \
+    "]," + \
+    "\"accessors\":[" + \
+      "{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"}," + \
+      "{\"bufferView\":1,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"}," + \
+      "{\"bufferView\":2,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"}" + \
+    "]," + \
+    "\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}]," + \
+    "\"nodes\":[" + \
+      "{\"name\":\"SkinnedMesh\",\"translation\":[10,0,0],\"skin\":0}," + \
+      "{\"name\":\"RootJoint\",\"translation\":[10,0,0],\"children\":[2]}," + \
+      "{\"name\":\"ChildJoint\",\"translation\":[0,2,0]}" + \
+    "]," + \
+    "\"skins\":[" + \
+      "{\"name\":\"Arm\",\"inverseBindMatrices\":0,\"skeleton\":1,\"joints\":[1,2]}," + \
+      "{\"name\":\"NoIbmSkin\",\"joints\":[1,2]}" + \
+    "]," + \
+    "\"animations\":[{\"name\":\"Bend\"," + \
+      "\"samplers\":[{\"input\":1,\"output\":2,\"interpolation\":\"LINEAR\"}]," + \
+      "\"channels\":[{\"sampler\":0,\"target\":{\"node\":2,\"path\":\"rotation\"}}]" + \
+    "}]}"
+
+  doc = gltf.parse_gltf(doc_json, buf.as_slice).expect("ok")
+
+  t.assert_eq_i64(doc.skins.len.to_i64, 2, "2 skins parsed")
+  t.assert(doc.skins[0].name == "Arm", "skin 0 name")
+  t.assert(doc.skins[0].has_inverse_bind_matrices, "skin 0 has IBM")
+  t.assert(doc.skins[0].has_skeleton and doc.skins[0].skeleton == 1, "skin 0 skeleton == 1")
+  t.assert(doc.nodes[0].has_skin and doc.nodes[0].skin == 0, "node 0 has_skin == 0")
+
+  # Rest pose: both joint matrices must be identity
+  rest_worlds = gltf.compute_world_transforms(doc)
+  rest_jm = gltf.compute_joint_matrices(doc, 0, rest_worlds, 0).expect("ok")
+  t.assert_eq_i64(rest_jm.len.to_i64, 2, "2 joint matrices")
+  t.assert(rest_jm[0].approx_eq(la.mat4_identity(), 0.001.to_f32), "rest joint[0] == identity")
+  t.assert(rest_jm[1].approx_eq(la.mat4_identity(), 0.001.to_f32), "rest joint[1] == identity")
+
+  # Animated pose at t = 1.0: ChildJoint rotated +90 deg around Z
+  poses = gltf.sample_animation(doc, 0, 1.0.to_f32, false).expect("ok")
+  posed_worlds = gltf.compute_pose_world_transforms(doc, poses).expect("ok")
+  jm = gltf.compute_joint_matrices(doc, 0, posed_worlds, 0).expect("ok")
+
+  # Mesh-local vertex (0, 3, 0) is 1 unit above ChildJoint pivot (0, 2, 0) -> moves to (-1, 2, 0)
+  v_local = la.vec3(0.0.to_f32, 3.0.to_f32, 0.0.to_f32)
+  v_skinned = jm[1].transform_point(v_local)
+  t.assert(v_skinned.approx_eq(la.vec3(-1.0.to_f32, 2.0.to_f32, 0.0.to_f32), 0.002.to_f32), "skinned vertex with inv(mesh_world)")
+
+  # Without mesh_node_idx (nil -> identity inverse): world-space skinned vertex is (9, 2, 0)
+  jm_world = gltf.compute_joint_matrices(doc, 0, posed_worlds, nil).expect("ok")
+  v_world = jm_world[1].transform_point(v_local)
+  t.assert(v_world.approx_eq(la.vec3(9.0.to_f32, 2.0.to_f32, 0.0.to_f32), 0.002.to_f32), "skinned vertex without inv(mesh_world)")
+
+  # Skin without IBMs defaults to identity IBMs
+  jm_no_ibm = gltf.compute_joint_matrices(doc, 1, rest_worlds, 0).expect("ok")
+  t.assert(jm_no_ibm[0].approx_eq(la.mat4_identity(), 0.001.to_f32), "no-IBM joint[0] == I")
+  t.assert(jm_no_ibm[1].transform_point(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)).approx_eq(la.vec3(0.0.to_f32, 2.0.to_f32, 0.0.to_f32), 0.001.to_f32), "no-IBM joint[1] offset (0,2,0)")
+end
+
+def test_gltf_builder_json_and_glb_roundtrip() -> Void
+  b = gltf.new_gltf_builder("hl_gltf_exporter_test")
+
+  mat_idx = b.add_pbr_material(
+    "Copper",
+    la.vec4(0.9.to_f32, 0.5.to_f32, 0.3.to_f32, 1.0.to_f32),
+    0.95.to_f32,
+    0.2.to_f32,
+    true
+  )
+
+  pos = Array[la.Vec3].new()
+  pos.push(la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  pos.push(la.vec3(2.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  pos.push(la.vec3(0.0.to_f32, 3.0.to_f32, 0.0.to_f32))
+
+  uvs = Array[la.Vec2].new()
+  uvs.push(la.vec2(0.0.to_f32, 0.0.to_f32))
+  uvs.push(la.vec2(1.0.to_f32, 0.0.to_f32))
+  uvs.push(la.vec2(0.0.to_f32, 1.0.to_f32))
+
+  idx = Array[U32].new()
+  idx.push(0)
+  idx.push(1)
+  idx.push(2)
+
+  norms = gltf.generate_flat_normals(pos, idx)
+  mesh_idx = b.add_mesh_primitive("CopperTri", pos, norms, uvs, idx, mat_idx.to_i64)
+
+  cam_idx = b.add_camera_perspective("MainCam", 1.0.to_f32, 0.1.to_f32, 100.0.to_f32, 1.5.to_f32)
+
+  mesh_node = b.add_node(
+    "TriNode",
+    mesh_idx.to_i64,
+    la.vec3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32),
+    la.quat_identity(),
+    la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32),
+    Array[Usize].new()
+  )
+  cam_node = b.add_node(
+    "CamNode",
+    -1,
+    la.vec3(0.0.to_f32, 0.0.to_f32, 5.0.to_f32),
+    la.quat_identity(),
+    la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32),
+    Array[Usize].new(),
+    cam_idx.to_i64
+  )
+  roots = Array[Usize].new()
+  roots.push(mesh_node)
+  roots.push(cam_node)
+  _ = b.add_scene("ExportScene", roots)
+
+  # Round-trip 1: embedded base64 glTF JSON
+  embedded_json = b.build_gltf_json_embedded()
+  jdoc_res = gltf.load_gltf_json(embedded_json)
+  t.assert(jdoc_res.is_ok(), "load_gltf_json on embedded export ok")
+  if jdoc_res.is_ok()
+    jdoc = jdoc_res.expect("ok")
+    t.assert(jdoc.asset.generator == "hl_gltf_exporter_test", "embedded generator")
+    t.assert_eq_i64(jdoc.materials.len.to_i64, 1, "embedded 1 material")
+    t.assert(jdoc.materials[0].name == "Copper", "embedded material name")
+    t.assert(jdoc.materials[0].double_sided, "embedded doubleSided")
+    t.assert(near_f32(jdoc.materials[0].pbr.metallic_factor, 0.95.to_f32, 0.001.to_f32), "embedded metallic")
+    t.assert_eq_i64(jdoc.cameras.len.to_i64, 1, "embedded 1 camera")
+    t.assert(jdoc.cameras[0].name == "MainCam", "embedded camera name")
+    t.assert(jdoc.nodes[1].has_camera and jdoc.nodes[1].camera == 0, "embedded camera node link")
+    jp = gltf.read_positions(jdoc, jdoc.meshes[0].primitives[0].position.to_usize).expect("ok")
+    t.assert_eq_i64(jp.len.to_i64, 3, "embedded 3 positions")
+    t.assert(jp[1].approx_eq(la.vec3(2.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "embedded pos[1]")
+    jn = gltf.read_normals(jdoc, jdoc.meshes[0].primitives[0].normal.to_usize).expect("ok")
+    t.assert(jn[0].approx_eq(la.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), 0.001.to_f32), "embedded norm[0]")
+    ju = gltf.read_uvs(jdoc, jdoc.meshes[0].primitives[0].texcoord_0.to_usize).expect("ok")
+    t.assert(ju[2].approx_eq(la.vec2(0.0.to_f32, 1.0.to_f32), 0.0001.to_f32), "embedded uv[2]")
+    ji = gltf.read_indices(jdoc, jdoc.meshes[0].primitives[0].indices.to_usize).expect("ok")
+    t.assert_eq_i64(ji[2].to_i64, 2, "embedded idx[2]")
+  end
+
+  # Round-trip 2: packed GLB binary
+  glb_res = b.build_glb()
+  t.assert(glb_res.is_ok(), "build_glb ok")
+  if glb_res.is_ok()
+    glb_bytes = glb_res.expect("ok")
+    t.assert((glb_bytes.len & 3) == 0, "exported GLB 4-byte aligned")
+    gdoc_res = gltf.load_glb(glb_bytes.as_slice)
+    t.assert(gdoc_res.is_ok(), "load_glb on exported GLB ok")
+    if gdoc_res.is_ok()
+      gdoc = gdoc_res.expect("ok")
+      t.assert_eq_i64(gdoc.scenes.len.to_i64, 1, "GLB 1 scene")
+      t.assert(gdoc.scenes[0].name == "ExportScene", "GLB scene name")
+      t.assert_eq_i64(gdoc.meshes.len.to_i64, 1, "GLB 1 mesh")
+      t.assert(gdoc.meshes[0].name == "CopperTri", "GLB mesh name")
+      gp = gltf.read_positions(gdoc, gdoc.meshes[0].primitives[0].position.to_usize).expect("ok")
+      t.assert(gp[2].approx_eq(la.vec3(0.0.to_f32, 3.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "GLB pos[2]")
+      saabb = gltf.compute_scene_aabb(gdoc, 0).expect("ok")
+      t.assert(saabb.min.approx_eq(la.vec3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32), 0.001.to_f32), "GLB scene AABB min")
+      t.assert(saabb.max.approx_eq(la.vec3(3.0.to_f32, 5.0.to_f32, 3.0.to_f32), 0.001.to_f32), "GLB scene AABB max")
+    end
+  end
+end
+
+def test_edge_cases_sparse_anim_skin_and_builder() -> Void
+  # 1. Sparse UVs, sparse tangents, byteOffset-without-bufferView rejection, byteStride rejection
+  buf = Array[U8].new()
+  # BV0 (off 0, len 2): U8 indices [1, 2]
+  buf.push(1)
+  buf.push(2)
+  buf.push(0)
+  buf.push(0)
+  # BV1 (off 4, len 16): 2 Vec2 UVs: (0.25, 0.75), (0.5, 1.0)
+  push_f32_le(buf, 0.25.to_f32)
+  push_f32_le(buf, 0.75.to_f32)
+  push_f32_le(buf, 0.5.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  # BV2 (off 20, len 32): 2 Vec4 tangents: (1,0,0,1), (0,1,0,-1)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, 1.0.to_f32)
+  push_f32_le(buf, 0.0.to_f32)
+  push_f32_le(buf, -1.0.to_f32)
+
+  sp_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"byteLength\":52}]," + \
+    "\"bufferViews\":[" + \
+      "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":2}," + \
+      "{\"buffer\":0,\"byteOffset\":4,\"byteLength\":16}," + \
+      "{\"buffer\":0,\"byteOffset\":20,\"byteLength\":32}," + \
+      "{\"buffer\":0,\"byteOffset\":4,\"byteLength\":16,\"byteStride\":8}" + \
+    "]," + \
+    "\"accessors\":[" + \
+      "{\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"," + \
+        "\"sparse\":{\"count\":2,\"indices\":{\"bufferView\":0,\"componentType\":5121},\"values\":{\"bufferView\":1}}}," + \
+      "{\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"," + \
+        "\"sparse\":{\"count\":2,\"indices\":{\"bufferView\":0,\"componentType\":5121},\"values\":{\"bufferView\":2}}}," + \
+      "{\"byteOffset\":4,\"componentType\":5126,\"count\":1,\"type\":\"VEC2\"}," + \
+      "{\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"," + \
+        "\"sparse\":{\"count\":2,\"indices\":{\"bufferView\":0,\"componentType\":5121},\"values\":{\"bufferView\":3}}}" + \
+    "]}"
+
+  sdoc = gltf.parse_gltf(sp_json, buf.as_slice).expect("ok")
+  suvs = gltf.read_uvs(sdoc, 0).expect("ok")
+  t.assert(suvs[0].approx_eq(la.vec2(0.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "sparse uv[0] zero")
+  t.assert(suvs[1].approx_eq(la.vec2(0.25.to_f32, 0.75.to_f32), 0.0001.to_f32), "sparse uv[1]")
+  t.assert(suvs[2].approx_eq(la.vec2(0.5.to_f32, 1.0.to_f32), 0.0001.to_f32), "sparse uv[2]")
+
+  stans = gltf.read_tangents(sdoc, 1).expect("ok")
+  t.assert(stans[0].approx_eq(la.vec4(0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.0001.to_f32), "sparse tan[0] zero")
+  t.assert(stans[1].approx_eq(la.vec4(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32), 0.0001.to_f32), "sparse tan[1]")
+  t.assert(stans[2].approx_eq(la.vec4(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, -1.0.to_f32), 0.0001.to_f32), "sparse tan[2]")
+
+  t.assert(gltf.read_uvs(sdoc, 2).is_err(), "reject byteOffset without bufferView")
+  t.assert(gltf.read_uvs(sdoc, 3).is_err(), "reject byteStride on sparse values bufferView")
+
+  # 2. CUBICSPLINE rotation normalization + STEP/LINEAR weights + mesh.weights inheritance
+  abuf = Array[U8].new()
+  # BV0 (off 0, len 8): timestamps [0.0, 1.0]
+  push_f32_le(abuf, 0.0.to_f32)
+  push_f32_le(abuf, 1.0.to_f32)
+  # BV1 (off 8, len 96): 2*3 Vec4 for CUBICSPLINE rotation: identity -> +90 deg Y with zero tangents
+  s45 = (1.0 / math.sqrt2).to_f32
+  # k=0: a0=(0,0,0,0), v0=(0,0,0,1), b0=(0,0,0,0)
+  k: Usize = 0
+  while k < 4
+    push_f32_le(abuf, 0.0.to_f32)
+    k += 1
+  end
+  push_f32_le(abuf, 0.0.to_f32)
+  push_f32_le(abuf, 0.0.to_f32)
+  push_f32_le(abuf, 0.0.to_f32)
+  push_f32_le(abuf, 1.0.to_f32)
+  k = 0
+  while k < 4
+    push_f32_le(abuf, 0.0.to_f32)
+    k += 1
+  end
+  # k=1: a1=(0,0,0,0), v1=(0,s45,0,s45), b1=(0,0,0,0)
+  k = 0
+  while k < 4
+    push_f32_le(abuf, 0.0.to_f32)
+    k += 1
+  end
+  push_f32_le(abuf, 0.0.to_f32)
+  push_f32_le(abuf, s45)
+  push_f32_le(abuf, 0.0.to_f32)
+  push_f32_le(abuf, s45)
+  k = 0
+  while k < 4
+    push_f32_le(abuf, 0.0.to_f32)
+    k += 1
+  end
+  # BV2 (off 104, len 16): 2*2 F32 weights [0.2, 0.8] -> [0.6, 0.4]
+  push_f32_le(abuf, 0.2.to_f32)
+  push_f32_le(abuf, 0.8.to_f32)
+  push_f32_le(abuf, 0.6.to_f32)
+  push_f32_le(abuf, 0.4.to_f32)
+
+  ajson = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"byteLength\":120}]," + \
+    "\"bufferViews\":[" + \
+      "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":8}," + \
+      "{\"buffer\":0,\"byteOffset\":8,\"byteLength\":96}," + \
+      "{\"buffer\":0,\"byteOffset\":104,\"byteLength\":16}" + \
+    "]," + \
+    "\"accessors\":[" + \
+      "{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"}," + \
+      "{\"bufferView\":1,\"componentType\":5126,\"count\":6,\"type\":\"VEC4\"}," + \
+      "{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"SCALAR\"}" + \
+    "]," + \
+    "\"meshes\":[{\"name\":\"WMesh\",\"weights\":[0.3,0.7],\"primitives\":[]}]," + \
+    "\"nodes\":[" + \
+      "{\"name\":\"CubicRot\",\"mesh\":0}," + \
+      "{\"name\":\"SingularNode\",\"scale\":[0,0,0]}" + \
+    "]," + \
+    "\"skins\":[{\"name\":\"S0\",\"joints\":[0]}]," + \
+    "\"animations\":[{" + \
+      "\"name\":\"CubicRotAndWeights\"," + \
+      "\"samplers\":[" + \
+        "{\"input\":0,\"output\":1,\"interpolation\":\"CUBICSPLINE\"}," + \
+        "{\"input\":0,\"output\":2,\"interpolation\":\"LINEAR\"}" + \
+      "]," + \
+      "\"channels\":[" + \
+        "{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"rotation\"}}," + \
+        "{\"sampler\":1,\"target\":{\"node\":0,\"path\":\"weights\"}}" + \
+      "]" + \
+    "}]}"
+
+  adoc = gltf.parse_gltf(ajson, abuf.as_slice).expect("ok")
+  aposes = gltf.sample_animation(adoc, 0, 0.5.to_f32, false).expect("ok")
+  t.assert(near_f32(aposes[0].rotation.length(), 1.0.to_f32, 0.001.to_f32), "CUBICSPLINE rotation is normalized unit quat")
+  t.assert(near_f32(aposes[0].weights[0], 0.4.to_f32, 0.001.to_f32), "LINEAR weight[0] at t=0.5 == 0.4")
+  t.assert(near_f32(aposes[0].weights[1], 0.6.to_f32, 0.001.to_f32), "LINEAR weight[1] at t=0.5 == 0.6")
+
+  # Singular mesh world transform rejected in compute_joint_matrices
+  aworlds = gltf.compute_world_transforms(adoc)
+  t.assert(gltf.compute_joint_matrices(adoc, 0, aworlds, 1).is_err(), "reject singular mesh node in compute_joint_matrices")
+  t.assert(gltf.compute_joint_matrices(adoc, 9, aworlds, nil).is_err(), "reject OOB skin_idx")
+  t.assert(gltf.compute_pose_world_transforms(adoc, Array[gltf.NodePose].new()).is_err(), "reject mismatched poses length")
+
+  # 3. Degenerate triangle normal generation & OOB indices safety
+  deg_pos = Array[la.Vec3].new()
+  deg_pos.push(la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32))
+  deg_pos.push(la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32))
+  deg_pos.push(la.vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32))
+  deg_idx = Array[U32].new()
+  deg_idx.push(0)
+  deg_idx.push(1)
+  deg_idx.push(2)
+  deg_idx.push(0)
+  deg_idx.push(99)
+  deg_idx.push(2)
+  df = gltf.generate_flat_normals(deg_pos, deg_idx)
+  ds = gltf.generate_smooth_normals(deg_pos, deg_idx)
+  t.assert(df[0].approx_eq(la.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), 0.001.to_f32), "degenerate flat normal fallback")
+  t.assert(ds[0].approx_eq(la.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), 0.001.to_f32), "degenerate smooth normal fallback")
+
+  # 4. Builder with orthographic camera, JSON-escaped name, positions-only mesh, and rotation/scale
+  eb = gltf.GltfBuilder.new()
+  oc = eb.add_camera_orthographic("Ortho \"Top\" \\ View", 5.0.to_f32, 3.0.to_f32, 0.5.to_f32, 50.0.to_f32)
+  p_only = Array[la.Vec3].new()
+  p_only.push(la.vec3(-1.0.to_f32, -2.0.to_f32, -3.0.to_f32))
+  p_only.push(la.vec3(4.0.to_f32, 5.0.to_f32, 6.0.to_f32))
+  p_only.push(la.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  pm = eb.add_mesh_primitive("PosOnly", p_only, Array[la.Vec3].new(), Array[la.Vec2].new(), Array[U32].new())
+  n0 = eb.add_node("RotNode", pm.to_i64, la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), la.quat_from_axis_angle(la.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), (math.pi * 0.5).to_f32), la.vec3(2.0.to_f32, 2.0.to_f32, 2.0.to_f32), Array[Usize].new(), oc.to_i64)
+  rs = Array[Usize].new()
+  rs.push(n0)
+  _ = eb.add_scene("OrthoScene", rs)
+
+  edoc = gltf.load_glb(eb.build_glb().expect("ok").as_slice).expect("ok")
+  t.assert(edoc.cameras[0].name == "Ortho \"Top\" \\ View", "escaped camera name round-trips")
+  t.assert(edoc.cameras[0].kind == gltf.CameraKind.orthographic, "exported ortho camera kind")
+  t.assert(near_f32(edoc.cameras[0].xmag, 5.0.to_f32, 0.001.to_f32), "exported ortho xmag")
+  t.assert_eq_i64(edoc.meshes[0].primitives[0].normal, -1, "positions-only mesh omits normal")
+  t.assert_eq_i64(edoc.meshes[0].primitives[0].indices, -1, "positions-only mesh omits indices")
+  t.assert(edoc.accessors[0].min.len == 3 and edoc.accessors[0].max.len == 3, "exported POSITION accessor includes min/max")
+end
+
+def test_spec_validation_bounds_skin_uri_and_u32() -> Void
+  # 1. Explicit inverseBindMatrices accessor with count=0 must fail when joints.len > 0
+  ibm_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"byteLength\":64}]," + \
+    "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":64}]," + \
+    "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":0,\"type\":\"MAT4\"}]," + \
+    "\"nodes\":[{\"name\":\"J0\"}]," + \
+    "\"skins\":[{\"inverseBindMatrices\":0,\"joints\":[0]}]}"
+  zero_buf = Array[U8].new()
+  k: Usize = 0
+  while k < 64
+    zero_buf.push(0)
+    k += 1
+  end
+  ibm_doc = gltf.parse_gltf(ibm_json, zero_buf.as_slice).expect("ok")
+  ibm_worlds = gltf.compute_world_transforms(ibm_doc)
+  t.assert(gltf.compute_joint_matrices(ibm_doc, 0, ibm_worlds, nil).is_err(), "reject 0-count IBM accessor for non-empty skin")
+
+  # 2. Data URI must place ;base64, in the media header before the first comma
+  bad_uri_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"byteLength\":3,\"uri\":\"data:text/plain,abc;base64,AAAA\"}]}"
+  t.assert(gltf.load_gltf_json(bad_uri_json).is_err(), "reject non-base64 data URI containing ;base64, in payload")
+
+  ok_uri_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"byteLength\":3,\"uri\":\"data:;base64,AAAA\"}]}"
+  t.assert(gltf.load_gltf_json(ok_uri_json).is_ok(), "accept valid minimal data:;base64, URI")
+
+  # 3. bufferView cannot read past declared buffer.byteLength into trailing/padding bytes
+  pad_buf = Array[U8].new()
+  k = 0
+  while k < 16
+    pad_buf.push(0)
+    k += 1
+  end
+  pad_json = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"buffers\":[{\"byteLength\":8}]," + \
+    "\"bufferViews\":[" + \
+      "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":12}," + \
+      "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":4}," + \
+      "{\"buffer\":0,\"byteOffset\":8,\"byteLength\":4}" + \
+    "]," + \
+    "\"accessors\":[" + \
+      "{\"bufferView\":0,\"componentType\":5126,\"count\":1,\"type\":\"VEC3\"}," + \
+      "{\"componentType\":5126,\"count\":1,\"type\":\"SCALAR\"," + \
+        "\"sparse\":{\"count\":1,\"indices\":{\"bufferView\":1,\"componentType\":5121},\"values\":{\"bufferView\":2}}}" + \
+    "]," + \
+    "\"images\":[{\"bufferView\":0,\"mimeType\":\"image/png\"}]}"
+  pad_doc = gltf.parse_gltf(pad_json, pad_buf.as_slice).expect("ok")
+  t.assert(gltf.read_positions(pad_doc, 0).is_err(), "reject accessor bufferView exceeding buffer.byteLength")
+  t.assert(gltf.read_scalars_f32(pad_doc, 1).is_err(), "reject sparse values bufferView exceeding buffer.byteLength")
+  t.assert(gltf.decode_image(pad_doc, 0).is_err(), "reject image bufferView exceeding buffer.byteLength")
+
+  # 4. Reject integers > U32::MAX instead of silently truncating to valid enums
+  # 4294972422 == (1 << 32) + 5126 (comp_f32)
+  trunc_ct = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"accessors\":[{\"componentType\":4294972422,\"count\":0,\"type\":\"SCALAR\"}]}"
+  t.assert(gltf.load_gltf_json(trunc_ct).is_err(), "reject >U32::MAX accessor componentType")
+
+  trunc_mode = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"meshes\":[{\"primitives\":[{\"attributes\":{},\"mode\":4294967300}]}]}"
+  t.assert(gltf.load_gltf_json(trunc_mode).is_err(), "reject >U32::MAX primitive mode")
+
+  trunc_wrap = "{\"asset\":{\"version\":\"2.0\"}," + \
+    "\"samplers\":[{\"wrapS\":4294977793}]}"
+  t.assert(gltf.load_gltf_json(trunc_wrap).is_err(), "reject >U32::MAX sampler wrapS")
+end
+
+
 

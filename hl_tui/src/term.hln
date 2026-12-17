@@ -85,6 +85,64 @@ struct ParseKeyResult
   ok: Bool
 end
 
+@[repr(U8)]
+enum MouseButton
+  left = 0
+  middle = 1
+  right = 2
+  none = 3
+end
+
+@[repr(U8)]
+enum MouseKind
+  press = 0
+  release = 1
+  drag = 2
+  wheel_up = 3
+  wheel_down = 4
+end
+
+struct MouseEvent
+  kind: MouseKind
+  button: MouseButton
+  col: U16
+  row: U16
+  ctrl: Bool
+  alt: Bool
+  shift: Bool
+
+  @[nogc]
+  def ==(other: MouseEvent) -> Bool
+    @kind == other.kind and @button == other.button and @col == other.col and @row == other.row and @ctrl == other.ctrl and @alt == other.alt and @shift == other.shift
+  end
+end
+
+struct TermSize
+  width: I32
+  height: I32
+
+  @[nogc]
+  def ==(other: TermSize) -> Bool
+    @width == other.width and @height == other.height
+  end
+end
+
+enum TermEvent
+  none
+  key(KeyEvent)
+  mouse(MouseEvent)
+  paste(String)
+  focus_gained
+  focus_lost
+  resize(TermSize)
+end
+
+struct ParseTermEventResult
+  event: TermEvent
+  consumed: Usize
+  ok: Bool
+end
+
 priv def decode_xterm_mods(mod_param: I32) -> StaticArray[Bool, 3]
   # Returns [shift, alt, ctrl]
   flags = StaticArray[Bool, 3].zero()
@@ -311,6 +369,269 @@ def parse_all_keys(data: Slice[U8]) -> Array[KeyEvent]
   out
 end
 
+priv def decode_mouse_button(bits: U32) -> MouseButton
+  if bits == 0
+    return MouseButton.left
+  elsif bits == 1
+    return MouseButton.middle
+  elsif bits == 2
+    return MouseButton.right
+  end
+  MouseButton.none
+end
+
+priv def make_mouse_event(cb: U32, col: U16, row: U16, is_sgr_release: Bool) -> MouseEvent
+  sh = (cb & 4) != 0
+  al = (cb & 8) != 0
+  ct = (cb & 16) != 0
+  is_motion = (cb & 32) != 0
+  is_wheel = (cb & 64) != 0
+  btn_bits = cb & 3
+  btn = decode_mouse_button(btn_bits)
+  kind = MouseKind.press
+  if is_wheel
+    btn = MouseButton.none
+    if (cb & 1) == 0
+      kind = MouseKind.wheel_up
+    else
+      kind = MouseKind.wheel_down
+    end
+  elsif is_sgr_release
+    kind = MouseKind.release
+  elsif is_motion
+    kind = MouseKind.drag
+  elsif btn_bits == 3
+    kind = MouseKind.release
+    btn = MouseButton.none
+  end
+  MouseEvent { kind: kind, button: btn, col: col, row: row, ctrl: ct, alt: al, shift: sh }
+end
+
+priv def parse_sgr_mouse(bytes: Slice[U8]) -> ParseTermEventResult
+  # bytes[0] == 0x1B, bytes[1] == '[', bytes[2] == '<'
+  cb: U32 = 0
+  cx: U32 = 0
+  cy: U32 = 0
+  has_p0 = false
+  has_p1 = false
+  has_p2 = false
+  param_idx: I32 = 0
+  i: Usize = 3
+  while i < bytes.len
+    b = bytes[i]
+    if b >= '0' and b <= '9'
+      d = (b - '0').to_u32
+      if param_idx == 0
+        if cb < 65535
+          cb = cb * 10 + d
+          if cb > 65535
+            cb = 65535
+          end
+        end
+        has_p0 = true
+      elsif param_idx == 1
+        if cx < 65535
+          cx = cx * 10 + d
+          if cx > 65535
+            cx = 65535
+          end
+        end
+        has_p1 = true
+      elsif param_idx == 2
+        if cy < 65535
+          cy = cy * 10 + d
+          if cy > 65535
+            cy = 65535
+          end
+        end
+        has_p2 = true
+      end
+      i += 1
+    elsif b == ';'
+      param_idx += 1
+      i += 1
+    elsif b == 'M' or b == 'm'
+      consumed = i + 1
+      if param_idx != 2 or !has_p0 or !has_p1 or !has_p2
+        return ParseTermEventResult { event: TermEvent.none, consumed: consumed, ok: false }
+      end
+      col: U16 = 0
+      if cx > 0
+        col = (cx - 1).to_u16
+      end
+      row: U16 = 0
+      if cy > 0
+        row = (cy - 1).to_u16
+      end
+      me = make_mouse_event(cb, col, row, b == 'm')
+      return ParseTermEventResult { event: TermEvent.mouse(me), consumed: consumed, ok: true }
+    else
+      if b == 0x1B
+        return ParseTermEventResult { event: TermEvent.none, consumed: i, ok: false }
+      end
+      return ParseTermEventResult { event: TermEvent.none, consumed: i + 1, ok: false }
+    end
+  end
+  ParseTermEventResult { event: TermEvent.none, consumed: bytes.len, ok: false }
+end
+
+priv def parse_x10_mouse(bytes: Slice[U8]) -> ParseTermEventResult
+  # bytes[0] == 0x1B, bytes[1] == '[', bytes[2] == 'M', followed by Cb, Cx, Cy
+  if bytes.len < 6
+    return ParseTermEventResult { event: TermEvent.none, consumed: bytes.len, ok: false }
+  end
+  raw_cb = bytes[3]
+  raw_cx = bytes[4]
+  raw_cy = bytes[5]
+  cb: U32 = 0
+  if raw_cb >= 32
+    cb = (raw_cb - 32).to_u32
+  end
+  col: U16 = 0
+  if raw_cx >= 33
+    col = (raw_cx - 33).to_u16
+  end
+  row: U16 = 0
+  if raw_cy >= 33
+    row = (raw_cy - 33).to_u16
+  end
+  me = make_mouse_event(cb, col, row, false)
+  ParseTermEventResult { event: TermEvent.mouse(me), consumed: 6, ok: true }
+end
+
+priv def match_bytes_at(bytes: Slice[U8], off: Usize, lit: String) -> Bool
+  if off + lit.len > bytes.len
+    return false
+  end
+  j: Usize = 0
+  while j < lit.len
+    if bytes[off + j] != lit[j]
+      return false
+    end
+    j += 1
+  end
+  true
+end
+
+priv def parse_bracketed_paste(bytes: Slice[U8]) -> ParseTermEventResult
+  # bytes starts with "\x1b[200~" (6 bytes)
+  i: Usize = 6
+  while i + 6 <= bytes.len
+    if bytes[i] == 0x1B and match_bytes_at(bytes, i + 1, "[201~")
+      payload = io.ByteBuf.new()
+      k: Usize = 6
+      while k < i
+        payload.write_byte(bytes[k])
+        k += 1
+      end
+      return ParseTermEventResult { event: TermEvent.paste(payload.to_string()), consumed: i + 6, ok: true }
+    end
+    i += 1
+  end
+  ParseTermEventResult { event: TermEvent.none, consumed: bytes.len, ok: false }
+end
+
+priv def is_incomplete_term_seq(rem: Slice[U8]) -> Bool
+  if rem.len < 2 or rem[0] != 0x1B or rem[1] != '['
+    return false
+  end
+  if rem.len == 2
+    return true
+  end
+  b2 = rem[2]
+  if b2 == 'M'
+    return rem.len < 6
+  end
+  if b2 == '<'
+    if rem.len >= 64
+      return false
+    end
+    i: Usize = 3
+    while i < rem.len
+      b = rem[i]
+      if b == 'M' or b == 'm'
+        return false
+      elsif (b >= '0' and b <= '9') or b == ';'
+        i += 1
+      else
+        return false
+      end
+    end
+    return true
+  end
+  if rem.len >= 6 and match_bytes_at(rem, 1, "[200~")
+    i: Usize = 6
+    while i + 6 <= rem.len
+      if rem[i] == 0x1B and match_bytes_at(rem, i + 1, "[201~")
+        return false
+      end
+      i += 1
+    end
+    return rem.len < 1048576
+  end
+  if rem.len < 64
+    i: Usize = 2
+    while i < rem.len
+      b = rem[i]
+      if b >= 0x40 and b <= 0x7E
+        return false
+      elsif b >= 0x20 and b <= 0x3F
+        i += 1
+      else
+        return false
+      end
+    end
+    return true
+  end
+  false
+end
+
+# Parse a single TermEvent (SGR 1006 mouse, legacy X10 mouse, bracketed paste,
+# focus gain/loss, or keyboard sequence) from raw terminal input bytes.
+def parse_term_event(bytes: Slice[U8]) -> ParseTermEventResult
+  if bytes.len == 0
+    return ParseTermEventResult { event: TermEvent.none, consumed: 0, ok: false }
+  end
+  if bytes.len >= 3 and bytes[0] == 0x1B and bytes[1] == '['
+    b2 = bytes[2]
+    if b2 == '<'
+      return parse_sgr_mouse(bytes)
+    elsif b2 == 'M'
+      return parse_x10_mouse(bytes)
+    elsif b2 == 'I'
+      return ParseTermEventResult { event: TermEvent.focus_gained, consumed: 3, ok: true }
+    elsif b2 == 'O'
+      return ParseTermEventResult { event: TermEvent.focus_lost, consumed: 3, ok: true }
+    elsif bytes.len >= 6 and match_bytes_at(bytes, 1, "[200~")
+      return parse_bracketed_paste(bytes)
+    end
+  end
+  kr = parse_key_sequence(bytes)
+  if kr.ok
+    return ParseTermEventResult { event: TermEvent.key(kr.event), consumed: kr.consumed, ok: true }
+  end
+  ParseTermEventResult { event: TermEvent.none, consumed: kr.consumed, ok: false }
+end
+
+# Parse all TermEvents from a raw terminal byte buffer.
+def parse_all_events(bytes: Slice[U8]) -> Array[TermEvent]
+  out = Array[TermEvent].new()
+  pos: Usize = 0
+  while pos < bytes.len
+    sub = bytes.slice(pos, bytes.len)
+    res = parse_term_event(sub)
+    if res.ok
+      out.push(res.event)
+    end
+    if res.consumed == 0
+      pos += 1
+    else
+      pos += res.consumed
+    end
+  end
+  out
+end
+
 # --- Terminal Control Escape Sequences ---
 
 priv def esc_seq(rest: String) -> String
@@ -359,6 +680,44 @@ def seq_move_cursor(x: I32, y: I32) -> String
     cy = 0
   end
   esc_seq("[#{cy + 1};#{cx + 1}H")
+end
+
+def seq_enable_mouse() -> String
+  buf = io.ByteBuf.new()
+  buf.write_byte(0x1B)
+  buf.write_str("[?1000h")
+  buf.write_byte(0x1B)
+  buf.write_str("[?1002h")
+  buf.write_byte(0x1B)
+  buf.write_str("[?1006h")
+  buf.to_string()
+end
+
+def seq_disable_mouse() -> String
+  buf = io.ByteBuf.new()
+  buf.write_byte(0x1B)
+  buf.write_str("[?1006l")
+  buf.write_byte(0x1B)
+  buf.write_str("[?1002l")
+  buf.write_byte(0x1B)
+  buf.write_str("[?1000l")
+  buf.to_string()
+end
+
+def seq_enable_bracketed_paste() -> String
+  esc_seq("[?2004h")
+end
+
+def seq_disable_bracketed_paste() -> String
+  esc_seq("[?2004l")
+end
+
+def seq_enable_focus() -> String
+  esc_seq("[?1004h")
+end
+
+def seq_disable_focus() -> String
+  esc_seq("[?1004l")
 end
 
 # --- POSIX Terminal Control (safe when stdin/stdout is not a TTY) ---
@@ -472,11 +831,6 @@ struct PosixTermios
   c_ospeed: U64
 end
 
-struct TermSize
-  width: I32
-  height: I32
-end
-
 def is_tty(fd: I32 = 1) -> Bool
   isatty(fd) != 0
 end
@@ -502,6 +856,9 @@ class Terminal
   raw_active: Bool
   alt_screen_active: Bool
   cursor_hidden: Bool
+  mouse_enabled: Bool
+  bracketed_paste_enabled: Bool
+  focus_enabled: Bool
   saved_termios: PosixTermios
   front: cell.Buffer
   back: cell.Buffer
@@ -514,6 +871,9 @@ class Terminal
     @raw_active = false
     @alt_screen_active = false
     @cursor_hidden = false
+    @mouse_enabled = false
+    @bracketed_paste_enabled = false
+    @focus_enabled = false
     @saved_termios = PosixTermios.zero()
     sz = get_terminal_size(stdout_fd)
     @front = cell.Buffer.new(sz.width, sz.height)
@@ -621,6 +981,48 @@ class Terminal
     end
   end
 
+  def enable_mouse() -> Void
+    if !@mouse_enabled
+      self.write_str(seq_enable_mouse())
+      @mouse_enabled = true
+    end
+  end
+
+  def disable_mouse() -> Void
+    if @mouse_enabled
+      self.write_str(seq_disable_mouse())
+      @mouse_enabled = false
+    end
+  end
+
+  def enable_bracketed_paste() -> Void
+    if !@bracketed_paste_enabled
+      self.write_str(seq_enable_bracketed_paste())
+      @bracketed_paste_enabled = true
+    end
+  end
+
+  def disable_bracketed_paste() -> Void
+    if @bracketed_paste_enabled
+      self.write_str(seq_disable_bracketed_paste())
+      @bracketed_paste_enabled = false
+    end
+  end
+
+  def enable_focus() -> Void
+    if !@focus_enabled
+      self.write_str(seq_enable_focus())
+      @focus_enabled = true
+    end
+  end
+
+  def disable_focus() -> Void
+    if @focus_enabled
+      self.write_str(seq_disable_focus())
+      @focus_enabled = false
+    end
+  end
+
   def buffer() -> cell.Buffer
     @back
   end
@@ -692,7 +1094,59 @@ class Terminal
     self.pop_pending_key()
   end
 
+  def pop_pending_event() -> TermEvent?
+    while @pending_off < @pending_in.len
+      rem = @pending_in.as_slice.slice(@pending_off, @pending_in.len)
+      if is_incomplete_term_seq(rem)
+        return nil
+      end
+      res = parse_term_event(rem)
+      step = res.consumed
+      if step == 0
+        step = 1
+      end
+      @pending_off += step
+      if @pending_off >= @pending_in.len
+        @pending_in = Array[U8].new()
+        @pending_off = 0
+      end
+      if res.ok
+        return res.event
+      end
+    end
+    nil
+  end
+
+  def read_event() -> TermEvent?
+    if @pending_off < @pending_in.len
+      ev = self.pop_pending_event()
+      if ev != nil
+        return ev
+      end
+    end
+    if Target.os != "linux" and Target.os != "freebsd" and Target.os != "macos"
+      return nil
+    end
+    if isatty(@stdin_fd) == 0
+      return nil
+    end
+    buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+    n = read(@stdin_fd, &buf[0], 256)
+    if n <= 0
+      return nil
+    end
+    i: Usize = 0
+    while i < n.to_usize
+      @pending_in.push(buf[i])
+      i += 1
+    end
+    self.pop_pending_event()
+  end
+
   def close() -> Void
+    self.disable_focus()
+    self.disable_bracketed_paste()
+    self.disable_mouse()
     self.show_cursor()
     self.leave_alt_screen()
     _ = self.leave_raw_mode()

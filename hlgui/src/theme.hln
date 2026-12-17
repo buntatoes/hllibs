@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Theme presets and accent customization helpers for hlgui.
+
+import "hlgraphics/color" as color
+
+@[nogc]
+def theme_dark() -> color.Theme
+  color.theme_dark()
+end
+
+@[nogc]
+def theme_light() -> color.Theme
+  color.theme_light()
+end
+
+@[nogc]
+def theme_high_contrast() -> color.Theme
+  color.Theme.new(
+    color.color_from_hex(0x000000),
+    color.color_from_hex(0x05070B),
+    color.color_from_hex(0x0A0D14),
+    color.color_from_hex(0x111827),
+    color.color_from_hex(0xF8FAFC),
+    color.rgba(255, 255, 255, 70),
+    color.color_from_hex(0xFFFFFF),
+    color.color_from_hex(0xE2E8F0),
+    color.color_from_hex(0x00E5FF),
+    color.color_from_hex(0x38F8FF),
+    color.color_from_hex(0x7DF9FF),
+    color.color_from_hex(0x00B8D4),
+    color.color_from_hex(0x000000),
+    color.color_from_hex(0x141A26),
+    color.color_from_hex(0x243044),
+    color.color_from_hex(0x0D121C),
+    color.color_from_hex(0x000000),
+    color.color_from_hex(0xFFEA00),
+    color.color_from_hex(0x00E676),
+    color.color_from_hex(0xFFEA00),
+    color.color_from_hex(0xFF5252),
+    color.rgba(0, 0, 0, 210),
+    6,
+    true
+  )
+end
+
+@[nogc]
+def theme_with_accent(t: color.Theme, accent: color.Color) -> color.Theme
+  accent_end = color.color_lerp(accent, color.rgb(255, 255, 255), 0.20.to_f32)
+  accent_hover = color.color_lerp(accent, color.rgb(255, 255, 255), 0.25.to_f32)
+  accent_active = color.color_lerp(accent, color.rgb(0, 0, 0), 0.22.to_f32)
+  if !t.is_dark
+    accent_end = color.color_lerp(accent, color.rgb(0, 0, 0), 0.16.to_f32)
+    accent_hover = color.color_lerp(accent, color.rgb(0, 0, 0), 0.14.to_f32)
+    accent_active = color.color_lerp(accent, color.rgb(0, 0, 0), 0.28.to_f32)
+  end
+  lum = accent.r.to_i32 * 299 + accent.g.to_i32 * 587 + accent.b.to_i32 * 114
+  accent_text = color.color_from_hex(0xFFFFFF)
+  if lum >= 140000
+    accent_text = color.color_from_hex(0x08101C)
+  end
+  color.Theme.new(
+    t.bg,
+    t.bg_bottom,
+    t.panel_bg,
+    t.panel_header_bg,
+    t.panel_border,
+    t.panel_highlight,
+    t.text,
+    t.text_muted,
+    accent,
+    accent_end,
+    accent_hover,
+    accent_active,
+    accent_text,
+    t.surface,
+    t.surface_hover,
+    t.surface_active,
+    t.input_bg,
+    accent,
+    t.success,
+    t.warning,
+    t.danger,
+    t.shadow,
+    t.corner_radius,
+    t.is_dark
+  )
+end

@@ -1,0 +1,410 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Portable @[nogc] USB HID gamepad report decoders (generic 8-byte HID,
+# DualSense 64-byte USB report 0x01, DualShock 4 64-byte USB report 0x01)
+# with IMU/battery extraction, plus dynamic macOS IOKit/CoreFoundation probe.
+
+import "std/binary" as binary
+import "std/ffi" as ffi
+import "buttons" as btn
+import "state" as st
+
+# Sony DualSense / DualShock 4 IMU full-scale conversion factors:
+# Gyro: +/-2000 deg/s over signed 16-bit (2000/32768 * pi/180 rad/s per LSB)
+# Accel: +/-4g over signed 16-bit (1/8192 g per LSB)
+const hid_gyro_rad_per_lsb: F32 = 0.0010652644
+const hid_accel_g_per_lsb: F32 = 0.0001220703125
+
+@[repr(U8)]
+enum HidReportKind
+  generic_usb = 0
+  dualsense_usb = 1
+  dualshock4_usb = 2
+end
+
+struct MacOsIoKitProbeInfo
+  available: Bool
+  iokit_loaded: Bool
+  cf_loaded: Bool
+  symbols_ok: Bool
+  detail: String
+end
+
+@[nogc]
+def hid_norm_u8_axis(raw: U8) -> F32
+  if raw == 128
+    return 0.0.to_f32
+  end
+  if raw < 128
+    return (raw.to_f32 - 128.0.to_f32) / 128.0.to_f32
+  end
+  (raw.to_f32 - 128.0.to_f32) / 127.0.to_f32
+end
+
+@[nogc]
+def hid_norm_u8_trigger(raw: U8) -> F32
+  raw.to_f32 / 255.0.to_f32
+end
+
+@[nogc]
+def hid_decode_hat(nibble: U8) -> U32
+  match nibble & 0x0F
+  when 0
+    btn.btn_dpad_up
+  when 1
+    btn.btn_dpad_up | btn.btn_dpad_right
+  when 2
+    btn.btn_dpad_right
+  when 3
+    btn.btn_dpad_down | btn.btn_dpad_right
+  when 4
+    btn.btn_dpad_down
+  when 5
+    btn.btn_dpad_down | btn.btn_dpad_left
+  when 6
+    btn.btn_dpad_left
+  when 7
+    btn.btn_dpad_up | btn.btn_dpad_left
+  else
+    0
+  end
+end
+
+@[nogc]
+def hid_decode_ps_face_and_shoulder(hat_face: U8, shoulder_misc: U8, ps_byte: U8) -> U32
+  btns = hid_decode_hat(hat_face & 0x0F)
+  if (hat_face & 0x10) != 0
+    btns = btns | btn.btn_x
+  end
+  if (hat_face & 0x20) != 0
+    btns = btns | btn.btn_a
+  end
+  if (hat_face & 0x40) != 0
+    btns = btns | btn.btn_b
+  end
+  if (hat_face & 0x80) != 0
+    btns = btns | btn.btn_y
+  end
+  if (shoulder_misc & 0x01) != 0
+    btns = btns | btn.btn_lb
+  end
+  if (shoulder_misc & 0x02) != 0
+    btns = btns | btn.btn_rb
+  end
+  if (shoulder_misc & 0x10) != 0
+    btns = btns | btn.btn_back
+  end
+  if (shoulder_misc & 0x20) != 0
+    btns = btns | btn.btn_start
+  end
+  if (shoulder_misc & 0x40) != 0
+    btns = btns | btn.btn_ls
+  end
+  if (shoulder_misc & 0x80) != 0
+    btns = btns | btn.btn_rs
+  end
+  if (ps_byte & 0x01) != 0
+    btns = btns | btn.btn_guide
+  end
+  btns
+end
+
+# Decodes a standard 8-byte USB HID gamepad report:
+#   buf[0..3]: 4 unsigned 8-bit axes (LX, LY, RX, RY, center = 128)
+#   buf[4]:    low nibble = 8-way hat (0..7, >=8 neutral), high nibble = A/B/X/Y
+#   buf[5]:    8 buttons (LB, RB, L2, R2, Back, Start, LS, RS)
+@[nogc]
+def decode_hid_generic_report(buf: Slice[U8], dz: st.DeadzoneConfig, out: Ptr[st.GamepadState]) -> Bool
+  if buf.len < 8
+    return false
+  end
+
+  rlx = hid_norm_u8_axis(buf[0])
+  rly = hid_norm_u8_axis(buf[1])
+  rrx = hid_norm_u8_axis(buf[2])
+  rry = hid_norm_u8_axis(buf[3])
+
+  b4 = buf[4]
+  b5 = buf[5]
+  btns = hid_decode_hat(b4 & 0x0F)
+  if (b4 & 0x10) != 0
+    btns = btns | btn.btn_a
+  end
+  if (b4 & 0x20) != 0
+    btns = btns | btn.btn_b
+  end
+  if (b4 & 0x40) != 0
+    btns = btns | btn.btn_x
+  end
+  if (b4 & 0x80) != 0
+    btns = btns | btn.btn_y
+  end
+  if (b5 & 0x01) != 0
+    btns = btns | btn.btn_lb
+  end
+  if (b5 & 0x02) != 0
+    btns = btns | btn.btn_rb
+  end
+  rlt: F32 = 0.0.to_f32
+  if (b5 & 0x04) != 0
+    rlt = 1.0.to_f32
+  end
+  rrt: F32 = 0.0.to_f32
+  if (b5 & 0x08) != 0
+    rrt = 1.0.to_f32
+  end
+  if (b5 & 0x10) != 0
+    btns = btns | btn.btn_back
+  end
+  if (b5 & 0x20) != 0
+    btns = btns | btn.btn_start
+  end
+  if (b5 & 0x40) != 0
+    btns = btns | btn.btn_ls
+  end
+  if (b5 & 0x80) != 0
+    btns = btns | btn.btn_rs
+  end
+
+  ls = dz.apply_stick(rlx, rly)
+  rs = dz.apply_stick(rrx, rry)
+
+  out.prev_buttons = out.buttons
+  out.buttons = btns
+  out.lx = ls.x
+  out.ly = ls.y
+  out.rx = rs.x
+  out.ry = rs.y
+  out.lt = dz.apply_trigger(rlt)
+  out.rt = dz.apply_trigger(rrt)
+  out.connected = true
+  out.has_imu = false
+  out.gyro_x = 0.0.to_f32
+  out.gyro_y = 0.0.to_f32
+  out.gyro_z = 0.0.to_f32
+  out.accel_x = 0.0.to_f32
+  out.accel_y = 0.0.to_f32
+  out.accel_z = 0.0.to_f32
+  out.battery_pct = -1
+  out.charging = false
+  true
+end
+
+# Decodes a 64-byte Sony DualSense USB input report (Report ID 0x01):
+#   buf[1..4]:   LX, LY, RX, RY (unsigned 8-bit)
+#   buf[5..6]:   L2, R2 triggers (unsigned 8-bit)
+#   buf[8..10]:  hat/face, shoulder/misc, PS/touchpad/mute buttons
+#   buf[16..21]: 16-bit LE signed gyro X/Y/Z (scaled to rad/s)
+#   buf[22..27]: 16-bit LE signed accel X/Y/Z (scaled to g)
+#   buf[53]:     low nibble battery level (0..10), high nibble charging/status
+@[nogc]
+def decode_dualsense_usb_report(buf: Slice[U8], dz: st.DeadzoneConfig, out: Ptr[st.GamepadState]) -> Bool
+  if buf.len < 64 or buf[0] != 0x01
+    return false
+  end
+
+  rlx = hid_norm_u8_axis(buf[1])
+  rly = hid_norm_u8_axis(buf[2])
+  rrx = hid_norm_u8_axis(buf[3])
+  rry = hid_norm_u8_axis(buf[4])
+
+  rlt = hid_norm_u8_trigger(buf[5])
+  rrt = hid_norm_u8_trigger(buf[6])
+  if buf[5] == 0 and (buf[9] & 0x04) != 0
+    rlt = 1.0.to_f32
+  end
+  if buf[6] == 0 and (buf[9] & 0x08) != 0
+    rrt = 1.0.to_f32
+  end
+
+  btns = hid_decode_ps_face_and_shoulder(buf[8], buf[9], buf[10])
+
+  gx_raw = binary.get_u16_le(buf, 16).to_i16
+  gy_raw = binary.get_u16_le(buf, 18).to_i16
+  gz_raw = binary.get_u16_le(buf, 20).to_i16
+  ax_raw = binary.get_u16_le(buf, 22).to_i16
+  ay_raw = binary.get_u16_le(buf, 24).to_i16
+  az_raw = binary.get_u16_le(buf, 26).to_i16
+
+  bat_byte = buf[53]
+  bat_lvl = (bat_byte & 0x0F).to_i32
+  bat_status = (bat_byte >> 4) & 0x0F
+  pct = bat_lvl * 10
+  if pct > 100
+    pct = 100
+  end
+  bat_pct: I8 = pct.to_i8
+  is_charging = false
+  if bat_status == 0x01
+    is_charging = true
+  elsif bat_status == 0x02
+    bat_pct = 100
+    is_charging = false
+  elsif bat_status >= 0x0A
+    bat_pct = -1
+    is_charging = false
+  elsif (bat_status & 0x01) != 0
+    is_charging = true
+  end
+
+  ls = dz.apply_stick(rlx, rly)
+  rs = dz.apply_stick(rrx, rry)
+
+  out.prev_buttons = out.buttons
+  out.buttons = btns
+  out.lx = ls.x
+  out.ly = ls.y
+  out.rx = rs.x
+  out.ry = rs.y
+  out.lt = dz.apply_trigger(rlt)
+  out.rt = dz.apply_trigger(rrt)
+  out.connected = true
+  out.gyro_x = gx_raw.to_f32 * hid_gyro_rad_per_lsb
+  out.gyro_y = gy_raw.to_f32 * hid_gyro_rad_per_lsb
+  out.gyro_z = gz_raw.to_f32 * hid_gyro_rad_per_lsb
+  out.accel_x = ax_raw.to_f32 * hid_accel_g_per_lsb
+  out.accel_y = ay_raw.to_f32 * hid_accel_g_per_lsb
+  out.accel_z = az_raw.to_f32 * hid_accel_g_per_lsb
+  out.has_imu = true
+  out.battery_pct = bat_pct
+  out.charging = is_charging
+  true
+end
+
+# Decodes a 64-byte Sony DualShock 4 USB input report (Report ID 0x01):
+#   buf[1..4]:   LX, LY, RX, RY (unsigned 8-bit)
+#   buf[5..7]:   hat/face, shoulder/misc, PS/touchpad/counter
+#   buf[8..9]:   L2, R2 triggers (unsigned 8-bit)
+#   buf[13..18]: 16-bit LE signed gyro X/Y/Z (scaled to rad/s)
+#   buf[19..24]: 16-bit LE signed accel X/Y/Z (scaled to g)
+#   buf[30]:     low nibble battery level (0..10, 11=full on USB), bit 4 = USB cable
+@[nogc]
+def decode_dualshock4_usb_report(buf: Slice[U8], dz: st.DeadzoneConfig, out: Ptr[st.GamepadState]) -> Bool
+  if buf.len < 64 or buf[0] != 0x01
+    return false
+  end
+
+  rlx = hid_norm_u8_axis(buf[1])
+  rly = hid_norm_u8_axis(buf[2])
+  rrx = hid_norm_u8_axis(buf[3])
+  rry = hid_norm_u8_axis(buf[4])
+
+  btns = hid_decode_ps_face_and_shoulder(buf[5], buf[6], buf[7])
+
+  rlt = hid_norm_u8_trigger(buf[8])
+  rrt = hid_norm_u8_trigger(buf[9])
+  if buf[8] == 0 and (buf[6] & 0x04) != 0
+    rlt = 1.0.to_f32
+  end
+  if buf[9] == 0 and (buf[6] & 0x08) != 0
+    rrt = 1.0.to_f32
+  end
+
+  gx_raw = binary.get_u16_le(buf, 13).to_i16
+  gy_raw = binary.get_u16_le(buf, 15).to_i16
+  gz_raw = binary.get_u16_le(buf, 17).to_i16
+  ax_raw = binary.get_u16_le(buf, 19).to_i16
+  ay_raw = binary.get_u16_le(buf, 21).to_i16
+  az_raw = binary.get_u16_le(buf, 23).to_i16
+
+  bat_byte = buf[30]
+  bat_lvl = (bat_byte & 0x0F).to_i32
+  usb_cable = (bat_byte & 0x10) != 0
+  bat_pct: I8 = 0
+  is_charging = false
+  if usb_cable
+    if bat_lvl >= 11
+      bat_pct = 100
+      is_charging = false
+    else
+      pct = bat_lvl * 10
+      if pct > 100
+        pct = 100
+      end
+      bat_pct = pct.to_i8
+      is_charging = true
+    end
+  else
+    pct = bat_lvl * 10
+    if pct > 100
+      pct = 100
+    end
+    bat_pct = pct.to_i8
+    is_charging = false
+  end
+
+  ls = dz.apply_stick(rlx, rly)
+  rs = dz.apply_stick(rrx, rry)
+
+  out.prev_buttons = out.buttons
+  out.buttons = btns
+  out.lx = ls.x
+  out.ly = ls.y
+  out.rx = rs.x
+  out.ry = rs.y
+  out.lt = dz.apply_trigger(rlt)
+  out.rt = dz.apply_trigger(rrt)
+  out.connected = true
+  out.gyro_x = gx_raw.to_f32 * hid_gyro_rad_per_lsb
+  out.gyro_y = gy_raw.to_f32 * hid_gyro_rad_per_lsb
+  out.gyro_z = gz_raw.to_f32 * hid_gyro_rad_per_lsb
+  out.accel_x = ax_raw.to_f32 * hid_accel_g_per_lsb
+  out.accel_y = ay_raw.to_f32 * hid_accel_g_per_lsb
+  out.accel_z = az_raw.to_f32 * hid_accel_g_per_lsb
+  out.has_imu = true
+  out.battery_pct = bat_pct
+  out.charging = is_charging
+  true
+end
+
+@[nogc]
+def decode_hid_report(kind: HidReportKind, buf: Slice[U8], dz: st.DeadzoneConfig, out: Ptr[st.GamepadState]) -> Bool
+  match kind
+  when .generic_usb
+    decode_hid_generic_report(buf, dz, out)
+  when .dualsense_usb
+    decode_dualsense_usb_report(buf, dz, out)
+  when .dualshock4_usb
+    decode_dualshock4_usb_report(buf, dz, out)
+  end
+end
+
+# Dynamic macOS IOKit + CoreFoundation dlopen probe (no link-time frameworks).
+@[cfg(macos)]
+def probe_macos_iokit() -> MacOsIoKitProbeInfo
+  iokit_path = "/System/Library/Frameworks/IOKit.framework/IOKit"
+  cf_path = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+
+  iokit_opt = ffi.open(iokit_path)
+  if iokit_opt == nil
+    return MacOsIoKitProbeInfo.new(false, false, false, false, "failed to open IOKit.framework: #{ffi.last_error()}")
+  end
+  iokit_lib = iokit_opt
+
+  cf_opt = ffi.open(cf_path)
+  if cf_opt == nil
+    _ = iokit_lib.close()
+    return MacOsIoKitProbeInfo.new(false, true, false, false, "failed to open CoreFoundation.framework: #{ffi.last_error()}")
+  end
+  cf_lib = cf_opt
+
+  io_ok = iokit_lib.sym("IOHIDManagerCreate") != nil \
+    and iokit_lib.sym("IOHIDManagerOpen") != nil \
+    and iokit_lib.sym("IOHIDManagerClose") != nil \
+    and iokit_lib.sym("IOHIDManagerSetDeviceMatchingMultiple") != nil
+  cf_ok = cf_lib.sym("CFRelease") != nil and cf_lib.sym("CFRunLoopGetCurrent") != nil
+
+  _ = cf_lib.close()
+  _ = iokit_lib.close()
+
+  if io_ok and cf_ok
+    return MacOsIoKitProbeInfo.new(true, true, true, true, "ok")
+  end
+  MacOsIoKitProbeInfo.new(false, true, true, false, "missing required IOHIDManager or CoreFoundation symbols")
+end
+
+@[cfg(not(macos))]
+def probe_macos_iokit() -> MacOsIoKitProbeInfo
+  MacOsIoKitProbeInfo.new(false, false, false, false, "IOKit HID is macOS-only")
+end

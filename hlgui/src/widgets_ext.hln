@@ -1,0 +1,550 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Extended desktop widget types, state records, and canvas rendering helpers for hlgui.
+
+import "hlgraphics/color"
+import "hlgraphics/canvas"
+
+struct TableColumn
+  title: String
+  width: I32
+  sortable: Bool
+end
+
+struct TableResult
+  selected_row: I32
+  sort_col: I32
+  sort_asc: Bool
+  clicked: Bool
+end
+
+@[repr(U32)]
+enum ToastKind
+  info = 0
+  success = 1
+  warning = 2
+  error = 3
+end
+
+class TreeNodeState
+  id: String
+  open: Bool
+
+  def initialize(id: String, open: Bool)
+    @id = id
+    @open = open
+  end
+end
+
+class SplitState
+  id: String
+  ratio: F32
+  dragging: Bool
+
+  def initialize(id: String, ratio: F32)
+    @id = id
+    @ratio = ratio
+    @dragging = false
+  end
+end
+
+class TableState
+  id: String
+  sort_col: I32
+  sort_asc: Bool
+
+  def initialize(id: String)
+    @id = id
+    @sort_col = -1
+    @sort_asc = true
+  end
+end
+
+class NumberDragState
+  id: String
+  start_x: I32
+  start_i64: I64
+  start_f32: F32
+  active: Bool
+
+  def initialize(id: String)
+    @id = id
+    @start_x = 0
+    @start_i64 = 0
+    @start_f32 = 0.0.to_f32
+    @active = false
+  end
+end
+
+class MultilineState
+  id: String
+  cursor: Usize
+  sel_anchor: Usize
+  scroll_y: I32
+  initialized: Bool
+
+  def initialize(id: String)
+    @id = id
+    @cursor = 0
+    @sel_anchor = 0
+    @scroll_y = 0
+    @initialized = false
+  end
+end
+
+class DeferredTooltip
+  rect: Rect
+  text: String
+
+  def initialize(rect: Rect, text: String)
+    @rect = rect
+    @text = text
+  end
+end
+
+struct LineSpan
+  start: Usize
+  end_pos: Usize
+end
+
+@[nogc]
+def ui_hex_nibble(v: U8) -> U8
+  n = v & 0x0F
+  if n < 10
+    return 48 + n
+  end
+  55 + n
+end
+
+def color_to_hex_string(c: Color) -> String
+  buf = Array[U8].new()
+  buf.push(35)
+  buf.push(ui_hex_nibble(c.r >> 4))
+  buf.push(ui_hex_nibble(c.r))
+  buf.push(ui_hex_nibble(c.g >> 4))
+  buf.push(ui_hex_nibble(c.g))
+  buf.push(ui_hex_nibble(c.b >> 4))
+  buf.push(ui_hex_nibble(c.b))
+  buf.as_slice.to_string
+end
+
+@[nogc]
+def is_finite_f32(v: F32) -> Bool
+  ((bitcast[U32](v) >> 23) & 0xFF) != 0xFF
+end
+
+def ui_format_f32_2(v: F32) -> String
+  if !is_finite_f32(v)
+    if v != v
+      return "NaN"
+    elsif v < 0.0.to_f32
+      return "-Inf"
+    end
+    return "Inf"
+  end
+  neg = v < 0.0.to_f32
+  av = v.to_f64
+  if neg
+    av = 0.0 - av
+  end
+  if av > 90000000000000000.0
+    if neg
+      return "-90000000000000000.00"
+    end
+    return "90000000000000000.00"
+  end
+  scaled = (av * 100.0 + 0.5).to_i64
+  whole = scaled / 100
+  frac = scaled % 100
+  sign_str = ""
+  if neg and scaled > 0
+    sign_str = "-"
+  end
+  if frac < 10
+    return "#{sign_str}#{whole}.0#{frac}"
+  end
+  "#{sign_str}#{whole}.#{frac}"
+end
+
+@[nogc]
+def toast_accent_color(theme: Theme, kind: ToastKind) -> Color
+  match kind
+  when .info
+    theme.accent
+  when .success
+    theme.success
+  when .warning
+    theme.warning
+  when .error
+    theme.danger
+  end
+end
+
+def toast_badge_glyph(kind: ToastKind) -> String
+  match kind
+  when .info
+    "i"
+  when .success
+    "ok"
+  when .warning
+    "!"
+  when .error
+    "x"
+  end
+end
+
+@[nogc]
+def draw_disclosure_triangle(c: Ptr[Canvas], cx: I32, cy: I32, open: Bool, col: Color) -> Void
+  if open
+    canvas_fill_rect(c, Rect.new(cx - 4, cy - 2, 9, 2), col)
+    canvas_fill_rect(c, Rect.new(cx - 2, cy, 5, 2), col)
+    canvas_fill_rect(c, Rect.new(cx, cy + 2, 1, 2), col)
+  else
+    canvas_fill_rect(c, Rect.new(cx - 2, cy - 4, 2, 9), col)
+    canvas_fill_rect(c, Rect.new(cx, cy - 2, 2, 5), col)
+    canvas_fill_rect(c, Rect.new(cx + 2, cy, 2, 1), col)
+  end
+end
+
+@[nogc]
+def draw_sort_arrow(c: Ptr[Canvas], cx: I32, cy: I32, asc: Bool, col: Color) -> Void
+  if asc
+    canvas_fill_rect(c, Rect.new(cx, cy - 3, 1, 2), col)
+    canvas_fill_rect(c, Rect.new(cx - 2, cy - 1, 5, 2), col)
+    canvas_fill_rect(c, Rect.new(cx - 4, cy + 1, 9, 2), col)
+  else
+    canvas_fill_rect(c, Rect.new(cx - 4, cy - 2, 9, 2), col)
+    canvas_fill_rect(c, Rect.new(cx - 2, cy, 5, 2), col)
+    canvas_fill_rect(c, Rect.new(cx, cy + 2, 1, 2), col)
+  end
+end
+
+@[nogc]
+def compute_tooltip_rect(
+    mx: I32,
+    my: I32,
+    tw: I32,
+    th: I32,
+    pad_x: I32,
+    pad_y: I32,
+    canvas_w: I32,
+    canvas_h: I32
+  ) -> Rect
+  if canvas_w <= 0 or canvas_h <= 0
+    return Rect.new(0, 0, 0, 0)
+  end
+  bw = tw + pad_x * 2
+  bh = th + pad_y * 2
+  if bw < 24
+    bw = 24
+  end
+  if bh < 18
+    bh = 18
+  end
+  if bw > canvas_w
+    bw = canvas_w
+  end
+  if bh > canvas_h
+    bh = canvas_h
+  end
+  margin_x: I32 = 4
+  if canvas_w < bw + 8
+    margin_x = 0
+  end
+  margin_y: I32 = 4
+  if canvas_h < bh + 8
+    margin_y = 0
+  end
+  tx = mx + 12
+  ty = my + 18
+  max_x = canvas_w - bw - margin_x
+  max_y = canvas_h - bh - margin_y
+  if tx > max_x
+    tx = max_x
+  end
+  if ty > max_y
+    above = my - bh - 10
+    if above >= margin_y and above <= max_y
+      ty = above
+    else
+      ty = max_y
+    end
+  end
+  if tx < margin_x
+    tx = margin_x
+  end
+  if ty < margin_y
+    ty = margin_y
+  end
+  Rect.new(tx, ty, bw, bh)
+end
+
+def ml_compute_line_spans(s: String) -> Array[LineSpan]
+  spans = Array[LineSpan].new()
+  line_start: Usize = 0
+  i: Usize = 0
+  while i < s.len
+    if s[i] == 10
+      line_end = i
+      if line_end > line_start and s[line_end - 1] == 13
+        line_end -= 1
+      end
+      spans.push(LineSpan.new(line_start, line_end))
+      line_start = i + 1
+    end
+    i += 1
+  end
+  spans.push(LineSpan.new(line_start, s.len))
+  spans
+end
+
+def ml_pos_to_line_idx(spans: Array[LineSpan], pos: Usize) -> Usize
+  if spans.len == 0
+    return 0
+  end
+  i: Usize = 0
+  while i < spans.len
+    sp = spans[i]
+    if pos >= sp.start and pos <= sp.end_pos
+      return i
+    end
+    i += 1
+  end
+  spans.len - 1
+end
+
+priv def norm_f32_unit(v: F32, lo: F32, hi: F32) -> F32
+  span = hi.to_f64 - lo.to_f64
+  if span <= 0.0
+    return 0.5.to_f32
+  end
+  t = (v.to_f64 - lo.to_f64) / span
+  if t != t or t < 0.0
+    return 0.0.to_f32
+  elsif t > 1.0
+    return 1.0.to_f32
+  end
+  t.to_f32
+end
+
+def draw_sparkline_canvas(c: Ptr[Canvas], inner: Rect, values: Array[F32], color: Color) -> Void
+  n = values.len
+  if n == 0 or inner.w <= 2 or inner.h <= 2
+    return
+  end
+
+  lo: F32 = 0.0.to_f32
+  hi: F32 = 0.0.to_f32
+  found = false
+  i: Usize = 0
+  while i < n
+    v = values[i]
+    if is_finite_f32(v)
+      if !found
+        lo = v
+        hi = v
+        found = true
+      else
+        if v < lo
+          lo = v
+        end
+        if v > hi
+          hi = v
+        end
+      end
+    end
+    i += 1
+  end
+  if !found
+    return
+  end
+  if hi.to_f64 - lo.to_f64 < 0.0001
+    lo = lo - 1.0.to_f32
+    hi = hi + 1.0.to_f32
+  end
+
+  canvas_push_clip(c, inner)
+  bar_col = color_with_alpha(color, 76)
+  if n == 1
+    t = norm_f32_unit(values[0], lo, hi)
+    py = inner.y + inner.h - 1 - ((inner.h - 1).to_f32 * t + 0.5.to_f32).to_i32
+    bh = (inner.y + inner.h) - py
+    if bh < 2
+      bh = 2
+    end
+    bw = inner.w / 3
+    if bw < 2
+      bw = 2
+    end
+    bx = inner.x + (inner.w - bw) / 2
+    canvas_fill_rect(c, Rect.new(bx, py, bw, bh), bar_col)
+    canvas_fill_circle(c, inner.x + inner.w / 2, py, 3, color)
+    canvas_pop_clip(c)
+    return
+  end
+
+  bar_w = (inner.w.to_i64 / n.to_i64).to_i32
+  if bar_w < 1
+    bar_w = 1
+  end
+  prev_x: I32 = 0
+  prev_y: I32 = 0
+  has_prev = false
+  last_x: I32 = 0
+  last_y: I32 = 0
+  has_last = false
+  j: Usize = 0
+  while j < n
+    v = values[j]
+    if !is_finite_f32(v)
+      has_prev = false
+      j += 1
+      next
+    end
+    t = norm_f32_unit(v, lo, hi)
+    px = inner.x + ((j.to_i64 * (inner.w - 1).to_i64) / (n.to_i64 - 1)).to_i32
+    py = inner.y + inner.h - 1 - ((inner.h - 1).to_f32 * t + 0.5.to_f32).to_i32
+    bx = inner.x + ((j.to_i64 * inner.w.to_i64) / n.to_i64).to_i32
+    bw = bar_w
+    if bw > 2
+      bw = bw - 1
+    end
+    bh = (inner.y + inner.h) - py
+    if bh > 0
+      canvas_fill_rect(c, Rect.new(bx, py, bw, bh), bar_col)
+    end
+    if has_prev
+      canvas_draw_line_aa(c, prev_x, prev_y, px, py, 1.8.to_f32, color)
+    end
+    prev_x = px
+    prev_y = py
+    has_prev = true
+    last_x = px
+    last_y = py
+    has_last = true
+    j += 1
+  end
+  if has_last
+    canvas_fill_circle(c, last_x, last_y, 2, color)
+  end
+  canvas_pop_clip(c)
+end
+
+def draw_plot_lines_canvas(
+    c: Ptr[Canvas],
+    inner: Rect,
+    values: Array[F32],
+    min_v: F32,
+    max_v: F32,
+    line_color: Color,
+    grid_col: Color,
+    label_col: Color
+  ) -> Void
+  if inner.w <= 2 or inner.h <= 2
+    return
+  end
+
+  canvas_push_clip(c, inner)
+  # Horizontal reference gridlines at 25%, 50%, 75%
+  g: I32 = 1
+  while g <= 3
+    gy = inner.y + (inner.h * g) / 4
+    canvas_fill_rect(c, Rect.new(inner.x, gy, inner.w, 1), grid_col)
+    g += 1
+  end
+
+  n = values.len
+  if n == 0
+    canvas_pop_clip(c)
+    return
+  end
+
+  lo = min_v
+  hi = max_v
+  if !is_finite_f32(lo) or !is_finite_f32(hi) or !(hi > lo)
+    found = false
+    i: Usize = 0
+    while i < n
+      v = values[i]
+      if is_finite_f32(v)
+        if !found
+          lo = v
+          hi = v
+          found = true
+        else
+          if v < lo
+            lo = v
+          end
+          if v > hi
+            hi = v
+          end
+        end
+      end
+      i += 1
+    end
+    if !found
+      canvas_pop_clip(c)
+      return
+    end
+    if hi.to_f64 - lo.to_f64 < 0.0001
+      lo = lo - 1.0.to_f32
+      hi = hi + 1.0.to_f32
+    end
+  end
+
+  if n == 1
+    if is_finite_f32(values[0])
+      t = norm_f32_unit(values[0], lo, hi)
+      py = inner.y + inner.h - 1 - ((inner.h - 1).to_f32 * t + 0.5.to_f32).to_i32
+      canvas_draw_line_aa(c, inner.x, py, inner.x + inner.w - 1, py, 2.0.to_f32, line_color)
+      canvas_fill_circle(c, inner.x + inner.w / 2, py, 3, line_color)
+    end
+  else
+    prev_x: I32 = 0
+    prev_y: I32 = 0
+    has_prev = false
+    j: Usize = 0
+    while j < n
+      v = values[j]
+      if !is_finite_f32(v)
+        has_prev = false
+        j += 1
+        next
+      end
+      t = norm_f32_unit(v, lo, hi)
+      px = inner.x + ((j.to_i64 * (inner.w - 1).to_i64) / (n.to_i64 - 1)).to_i32
+      py = inner.y + inner.h - 1 - ((inner.h - 1).to_f32 * t + 0.5.to_f32).to_i32
+      if has_prev
+        canvas_draw_line_aa(c, prev_x, prev_y, px, py, 2.0.to_f32, line_color)
+      end
+      prev_x = px
+      prev_y = py
+      has_prev = true
+      j += 1
+    end
+    if n <= 32
+      k: Usize = 0
+      while k < n
+        v = values[k]
+        if is_finite_f32(v)
+          t = norm_f32_unit(v, lo, hi)
+          px = inner.x + ((k.to_i64 * (inner.w - 1).to_i64) / (n.to_i64 - 1)).to_i32
+          py = inner.y + inner.h - 1 - ((inner.h - 1).to_f32 * t + 0.5.to_f32).to_i32
+          canvas_fill_circle(c, px, py, 2, line_color)
+        end
+        k += 1
+      end
+    end
+  end
+
+  if inner.h >= 34 and inner.w >= 60
+    max_lbl = ui_format_f32_2(hi)
+    min_lbl = ui_format_f32_2(lo)
+    mw = canvas_measure_text_px(c, max_lbl, 10, false)
+    nw = canvas_measure_text_px(c, min_lbl, 10, false)
+    canvas_draw_text_px(c, inner.x + inner.w - mw - 2, inner.y + 1, max_lbl, 10, false, label_col)
+    canvas_draw_text_px(c, inner.x + inner.w - nw - 2, inner.y + inner.h - 12, min_lbl, 10, false, label_col)
+  end
+  canvas_pop_clip(c)
+end

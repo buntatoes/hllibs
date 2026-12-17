@@ -323,3 +323,475 @@ def test_gamepad_manager_multislot_virtual_injection_and_rumble() -> Void
   t.assert(mgr.disconnect(0), "disconnect slot 0")
   t.assert(!mgr.state(0).connected, "slot 0 state disconnected after disconnect()")
 end
+
+@[nogc]
+def verify_nogc_mapping_and_hid_paths(m: gp.ControllerMapping, generic_buf: Slice[U8], ds5_buf: Slice[U8], ds4_buf: Slice[U8]) -> Bool
+  dz = gp.deadzone_none()
+  s_map = gp.gamepad_state_empty()
+  axes = StaticArray[F32, 6].zero()
+  axes[0] = 0.5.to_f32
+  axes[1] = 0.5.to_f32
+  gp.apply_raw_state(m, 1, axes.as_slice, 1, dz, &s_map)
+  if !s_map.is_down(gp.btn_a)
+    return false
+  end
+
+  s_gen = gp.gamepad_state_empty()
+  if !gp.decode_hid_generic_report(generic_buf, dz, &s_gen)
+    return false
+  end
+
+  s_ds5 = gp.gamepad_state_empty()
+  if !gp.decode_dualsense_usb_report(ds5_buf, dz, &s_ds5)
+    return false
+  end
+
+  s_ds4 = gp.gamepad_state_empty()
+  if !gp.decode_dualshock4_usb_report(ds4_buf, dz, &s_ds4)
+    return false
+  end
+
+  b = gp.bind_chord(gp.btn_a | gp.btn_b)
+  _ = b.evaluate(s_ds5)
+  _ = b.is_triggered(s_ds5)
+  true
+end
+
+def test_sdl_guid_and_gamecontrollerdb_parser() -> Void
+  # Exact 32-char lowercase hex SDL2 GUID layout (LE bustype, 0, vendor, 0, product, 0, version, 0)
+  t.assert_eq_str(gp.sdl_guid_from_ids(0x0003, 0x045E, 0x028E, 0x0114), "030000005e0400008e02000014010000", "Xbox 360 Linux SDL GUID")
+  t.assert_eq_str(gp.sdl_guid_from_ids(0x0003, 0x054C, 0x0CE6, 0x0111), "030000004c050000e60c000011010000", "DualSense Linux SDL GUID")
+  t.assert_eq_str(gp.sdl_guid_from_ids(0x0003, 0x057E, 0x2009, 0x0111), "030000007e0500000920000011010000", "Switch Pro Linux SDL GUID")
+  t.assert_eq_str(gp.sdl_guid_from_ids(0x0003, 0x28DE, 0x1205, 0x0111), "03000000de2800000512000011010000", "Steam Deck Linux SDL GUID")
+  t.assert_eq_str(gp.sdl_guid_from_ids(0x0003, 0x2DC8, 0x6003, 0x0111), "03000000c82d00000360000011010000", "8BitDo Pro 2 Linux SDL GUID")
+
+  # Comments, blank lines, and malformed lines return nil
+  t.assert(gp.parse_mapping_line("") == nil, "empty line returns nil")
+  t.assert(gp.parse_mapping_line("   \t\r\n") == nil, "whitespace line returns nil")
+  t.assert(gp.parse_mapping_line("# comment line") == nil, "comment line returns nil")
+  t.assert(gp.parse_mapping_line("   # indented comment") == nil, "indented comment returns nil")
+  t.assert(gp.parse_mapping_line("030000005e0400008e02000014010000,OnlyName") == nil, "missing bindings rejected")
+  t.assert(gp.parse_mapping_line("030000005e0400008e02000014010000,NoColons,foo,bar") == nil, "invalid tokens rejected")
+
+  # Full SDL mapping line with inverted axis, half-pos, half-neg, hats, unknown extra key, and platform
+  sample = "030000005E0400008E02000014010000,Custom Pad,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,guide:b8,leftstick:b9,rightstick:b10,leftx:a0,lefty:a1~,rightx:a3,righty:a4,lefttrigger:+a2,righttrigger:a5-,dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,misc1:b15,platform:Linux,"
+  parsed_opt = gp.parse_mapping_line(sample)
+  t.assert(parsed_opt != nil, "sample mapping line parses")
+  if parsed_opt != nil
+    m = parsed_opt
+    t.assert_eq_str(m.guid, "030000005e0400008e02000014010000", "guid lowercased")
+    t.assert_eq_str(m.name, "Custom Pad", "parsed controller name")
+    t.assert_eq_str(m.platform, "Linux", "parsed platform")
+    t.assert_eq_u64(m.btn_a.kind.to_u64, gp.MappingSourceKind.button.to_u64, "a is button")
+    t.assert_eq_u64(m.btn_a.index.to_u64, 0, "a index == 0")
+    t.assert_eq_u64(m.axis_ly.kind.to_u64, gp.MappingSourceKind.axis.to_u64, "lefty is axis")
+    t.assert(m.axis_ly.invert, "lefty:a1~ sets invert")
+    t.assert(m.axis_lt.half_pos and !m.axis_lt.half_neg, "lefttrigger:+a2 sets half_pos")
+    t.assert(m.axis_rt.half_neg and !m.axis_rt.half_pos, "righttrigger:a5- sets half_neg")
+    t.assert_eq_u64(m.btn_dpad_up.kind.to_u64, gp.MappingSourceKind.hat.to_u64, "dpup is hat")
+    t.assert_eq_u64(m.btn_dpad_up.hat_mask.to_u64, 1, "dpup hat mask == 1")
+    t.assert_eq_u64(m.btn_dpad_left.hat_mask.to_u64, 8, "dpleft hat mask == 8")
+
+    # Apply raw state frame 1: buttons b0 (A) + b4 (LB), hat up+right (0x03), axes with inverted Y & half triggers
+    st = gp.gamepad_state_empty()
+    axes = StaticArray[F32, 6].zero()
+    axes[0] = 0.6.to_f32
+    axes[1] = 0.8.to_f32
+    axes[2] = 0.75.to_f32
+    axes[3] = -0.4.to_f32
+    axes[4] = 0.25.to_f32
+    axes[5] = -0.6.to_f32
+    raw_btns: U64 = (1 << 0) | (1 << 4)
+    gp.apply_raw_state(m, raw_btns, axes.as_slice, 0x03, gp.deadzone_none(), &st)
+    t.assert(st.connected, "apply_raw_state marks connected")
+    t.assert_eq_str(st.name, "Custom Pad", "apply_raw_state populates empty name")
+    t.assert(st.just_pressed(gp.btn_a) and st.just_pressed(gp.btn_lb), "mapped A and LB just_pressed")
+    t.assert(st.is_down(gp.btn_dpad_up) and st.is_down(gp.btn_dpad_right), "hat 0x03 sets up+right")
+    t.assert(!st.is_down(gp.btn_dpad_down) and !st.is_down(gp.btn_dpad_left), "hat down/left clear")
+    t.assert((st.lx - 0.6.to_f32).fabs() < 0.001.to_f32, "mapped lx == 0.6")
+    t.assert((st.ly + 0.8.to_f32).fabs() < 0.001.to_f32, "inverted lefty == -0.8")
+    t.assert((st.lt - 0.75.to_f32).fabs() < 0.001.to_f32, "half-pos +a2 trigger == 0.75")
+    t.assert((st.rt - 0.6.to_f32).fabs() < 0.001.to_f32, "half-neg a5- trigger == 0.6")
+
+    # Apply raw state frame 2: release A, press B, negative on +a2 clamps LT to 0, positive on a5- clamps RT to 0
+    axes[2] = -0.5.to_f32
+    axes[5] = 0.5.to_f32
+    gp.apply_raw_state(m, (1 << 1), axes.as_slice, 0x00, gp.deadzone_none(), &st)
+    t.assert(st.just_released(gp.btn_a) and st.just_pressed(gp.btn_b), "edge transition across apply_raw_state frames")
+    t.assert(st.lt == 0.0.to_f32 and st.rt == 0.0.to_f32, "wrong-sign halves clamp triggers to 0.0")
+  end
+
+  # Built-in MappingDb contains all 7 controller families across Linux, Windows, and Mac OS X
+  db = gp.mapping_db_with_builtins()
+  t.assert(db.len() >= 24, "builtin DB pre-loaded with multi-platform mappings")
+
+  db2 = gp.MappingDb.new().with_builtins()
+  t.assert_eq_u64(db2.len().to_u64, db.len().to_u64, "MappingDb.new().with_builtins() matches helper")
+
+  t.assert(db.find_by_guid(gp.sdl_guid_from_ids(3, 0x045E, 0x028E, 0x0114), "Linux") != nil, "Xbox 360 Linux")
+  t.assert(db.find_by_guid(gp.sdl_guid_from_ids(3, 0x045E, 0x028E, 0x0000), "Windows") != nil, "Xbox 360 Windows")
+  t.assert(db.find_by_guid(gp.sdl_guid_from_ids(3, 0x045E, 0x028E, 0x0000), "Mac OS X") != nil, "Xbox 360 macOS")
+  t.assert(db.find_by_guid(gp.sdl_guid_from_ids(3, 0x045E, 0x02EA, 0x0301), "Linux") != nil, "Xbox One Linux")
+  t.assert(db.find_by_guid(gp.sdl_guid_from_ids(3, 0x045E, 0x0B12, 0x0505), "Linux") != nil, "Xbox Series Linux")
+  t.assert(db.find_by_guid(gp.sdl_guid_from_ids(3, 0x054C, 0x05C4, 0x0111), "Linux") != nil, "DualShock 4 v1 Linux")
+  t.assert(db.find_by_guid(gp.sdl_guid_from_ids(3, 0x054C, 0x09CC, 0x0000), "Windows") != nil, "DualShock 4 v2 Windows")
+  t.assert(db.find_by_guid(gp.sdl_guid_from_ids(3, 0x054C, 0x0CE6, 0x0111), "Linux") != nil, "DualSense Linux")
+  t.assert(db.find_by_guid(gp.sdl_guid_from_ids(3, 0x054C, 0x0CE6, 0x0000), "macos") != nil, "DualSense macOS alias")
+  t.assert(db.find_by_guid(gp.sdl_guid_from_ids(3, 0x057E, 0x2009, 0x0111), "Linux") != nil, "Switch Pro Linux")
+  t.assert(db.find_by_guid(gp.sdl_guid_from_ids(3, 0x28DE, 0x1205, 0x0111), "Linux") != nil, "Steam Deck Linux")
+  t.assert(db.find_by_guid(gp.sdl_guid_from_ids(3, 0x2DC8, 0x6003, 0x0111), "Linux") != nil, "8BitDo Pro 2 Linux")
+  t.assert(db.find_by_guid("ffffffffffffffffffffffffffffffff", "Linux") == nil, "unknown GUID returns nil")
+
+  # Platform filtering & load_db_text with comments, CRLF, and fallback
+  custom_db = gp.MappingDb.new()
+  db_txt = "# Header comment\r\n\r\n03000000112200003344000001000000,Test Pad Linux,a:b0,platform:Linux,\r\n03000000112200003344000001000000,Test Pad Win,a:b2,platform:Windows,\n03000000aaaabbbbccccdddd00000001,Generic Pad,a:b1,\n"
+  loaded = custom_db.load_db_text(db_txt)
+  t.assert_eq_u64(loaded.to_u64, 3, "load_db_text parsed 3 mappings")
+
+  lin_opt = custom_db.find_by_guid("03000000112200003344000001000000", "Linux")
+  win_opt = custom_db.find_by_guid("03000000112200003344000001000000", "Windows")
+  mac_opt = custom_db.find_by_guid("03000000112200003344000001000000", "Mac OS X")
+  gen_opt = custom_db.find_by_guid("03000000aaaabbbbccccdddd00000001", "Mac OS X")
+  t.assert(lin_opt != nil and lin_opt.btn_a.index == 0, "Linux entry picked for Linux")
+  t.assert(win_opt != nil and win_opt.btn_a.index == 2, "Windows entry picked for Windows")
+  t.assert(mac_opt == nil, "no macOS entry when only Linux/Windows exist")
+  t.assert(gen_opt != nil and gen_opt.btn_a.index == 1, "platform-agnostic entry matches any platform")
+
+  # GamepadManager exposes pre-loaded mapping_db()
+  mgr = gp.GamepadManager.new(2)
+  defer mgr.close()
+  t.assert(mgr.mapping_db().len() >= 24, "GamepadManager.mapping_db() has built-in entries")
+end
+
+def test_hid_generic_ds4_dualsense_reports_and_macos_probe() -> Void
+  # Empty state initializes additive IMU & battery fields safely
+  empty = gp.gamepad_state_empty()
+  t.assert(!empty.has_imu, "empty state has_imu == false")
+  t.assert_eq_i64(empty.battery_pct.to_i64, -1, "empty state battery_pct == -1")
+  t.assert(!empty.charging, "empty state charging == false")
+  t.assert(empty.gyro_x == 0.0.to_f32 and empty.accel_z == 0.0.to_f32, "empty IMU axes zero")
+
+  # 1. Generic 8-byte USB HID gamepad report
+  gen = StaticArray[U8, 8].zero()
+  gen[0] = 255   # LX = +1.0
+  gen[1] = 0     # LY = -1.0
+  gen[2] = 128   # RX = 0.0
+  gen[3] = 64    # RY = -0.5
+  gen[4] = 0x51  # hat = 1 (NE: up+right), buttons A (0x10) + X (0x40)
+  gen[5] = 0xA9  # LB (0x01) + R2 digital (0x08) + Start (0x20) + RS (0x80)
+
+  s_gen = gp.gamepad_state_empty()
+  t.assert(!gp.decode_hid_generic_report(gen.as_slice.slice(0, 7), gp.deadzone_none(), &s_gen), "reject 7-byte generic HID report")
+  t.assert(gp.decode_hid_generic_report(gen.as_slice, gp.deadzone_none(), &s_gen), "decode 8-byte generic HID report")
+  t.assert(s_gen.connected and !s_gen.has_imu, "generic HID connected without IMU")
+  t.assert_eq_i64(s_gen.battery_pct.to_i64, -1, "generic HID battery unknown")
+  t.assert((s_gen.lx - 1.0.to_f32).fabs() < 0.001.to_f32, "generic LX == +1.0")
+  t.assert((s_gen.ly + 1.0.to_f32).fabs() < 0.001.to_f32, "generic LY == -1.0")
+  t.assert(s_gen.rx == 0.0.to_f32, "generic RX == 0.0")
+  t.assert((s_gen.ry + 0.5.to_f32).fabs() < 0.001.to_f32, "generic RY == -0.5")
+  t.assert(s_gen.lt == 0.0.to_f32 and (s_gen.rt - 1.0.to_f32).fabs() < 0.001.to_f32, "generic digital R2 sets RT=1.0")
+  t.assert(s_gen.is_down(gp.btn_dpad_up) and s_gen.is_down(gp.btn_dpad_right), "generic hat NE")
+  t.assert(s_gen.is_down(gp.btn_a) and s_gen.is_down(gp.btn_x) and !s_gen.is_down(gp.btn_b), "generic face buttons")
+  t.assert(s_gen.is_down(gp.btn_lb) and s_gen.is_down(gp.btn_start) and s_gen.is_down(gp.btn_rs), "generic shoulder/misc buttons")
+
+  # 2. DualSense 64-byte USB report ID 0x01
+  ds5 = StaticArray[U8, 64].zero()
+  ds5[0] = 0x01
+  ds5[1] = 0     # LX = -1.0
+  ds5[2] = 255   # LY = +1.0
+  ds5[3] = 128   # RX = 0.0
+  ds5[4] = 192   # RY = +64/127 ~= +0.5039
+  ds5[5] = 255   # LT = 1.0
+  ds5[6] = 128   # RT ~= 0.502
+  ds5[8] = 0xA6  # hat = 6 (West/Left) + Cross (0x20 -> A) + Triangle (0x80 -> Y)
+  ds5[9] = 0x52  # R1 (0x02 -> RB) + Create (0x10 -> Back) + L3 (0x40 -> LS)
+  ds5[10] = 0x01 # PS (Guide)
+  # Gyro: +1000, -500, +2000 (16-bit LE at offsets 16, 18, 20)
+  binary.ptr_put_u16_le(&ds5[0], 16, 1000.to_u16)
+  binary.ptr_put_u16_le(&ds5[0], 18, (-500).to_i16.to_u16)
+  binary.ptr_put_u16_le(&ds5[0], 20, 2000.to_u16)
+  # Accel: +8192 (+1.0g), -4096 (-0.5g), +2048 (+0.25g) at offsets 22, 24, 26
+  binary.ptr_put_u16_le(&ds5[0], 22, 8192.to_u16)
+  binary.ptr_put_u16_le(&ds5[0], 24, (-4096).to_i16.to_u16)
+  binary.ptr_put_u16_le(&ds5[0], 26, 2048.to_u16)
+  # Battery: 0x18 -> status 1 (charging), level 8 (80%)
+  ds5[53] = 0x18
+
+  s_ds5 = gp.gamepad_state_empty()
+  t.assert(!gp.decode_dualsense_usb_report(ds5.as_slice.slice(0, 63), gp.deadzone_none(), &s_ds5), "reject 63-byte DualSense report")
+  ds5[0] = 0x02
+  t.assert(!gp.decode_dualsense_usb_report(ds5.as_slice, gp.deadzone_none(), &s_ds5), "reject wrong DualSense report ID")
+  ds5[0] = 0x01
+  t.assert(gp.decode_dualsense_usb_report(ds5.as_slice, gp.deadzone_none(), &s_ds5), "decode 64-byte DualSense report")
+  t.assert(s_ds5.connected and s_ds5.has_imu, "DualSense connected with IMU")
+  t.assert((s_ds5.lx + 1.0.to_f32).fabs() < 0.001.to_f32 and (s_ds5.ly - 1.0.to_f32).fabs() < 0.001.to_f32, "DualSense left stick")
+  t.assert((s_ds5.lt - 1.0.to_f32).fabs() < 0.001.to_f32 and (s_ds5.rt - 0.502.to_f32).fabs() < 0.01.to_f32, "DualSense triggers")
+  t.assert(s_ds5.is_down(gp.btn_dpad_left) and s_ds5.is_down(gp.btn_a) and s_ds5.is_down(gp.btn_y), "DualSense hat & face buttons")
+  t.assert(s_ds5.is_down(gp.btn_rb) and s_ds5.is_down(gp.btn_back) and s_ds5.is_down(gp.btn_ls) and s_ds5.is_down(gp.btn_guide), "DualSense shoulder/misc/PS buttons")
+  t.assert((s_ds5.gyro_x - (1000.0.to_f32 * gp.hid_gyro_rad_per_lsb)).fabs() < 0.0001.to_f32, "DualSense gyro X rad/s")
+  t.assert((s_ds5.gyro_y - (-500.0.to_f32 * gp.hid_gyro_rad_per_lsb)).fabs() < 0.0001.to_f32, "DualSense gyro Y rad/s")
+  t.assert((s_ds5.gyro_z - (2000.0.to_f32 * gp.hid_gyro_rad_per_lsb)).fabs() < 0.0001.to_f32, "DualSense gyro Z rad/s")
+  t.assert((s_ds5.accel_x - 1.0.to_f32).fabs() < 0.0005.to_f32, "DualSense accel X == +1.0g")
+  t.assert((s_ds5.accel_y + 0.5.to_f32).fabs() < 0.0005.to_f32, "DualSense accel Y == -0.5g")
+  t.assert((s_ds5.accel_z - 0.25.to_f32).fabs() < 0.0005.to_f32, "DualSense accel Z == +0.25g")
+  t.assert_eq_i64(s_ds5.battery_pct.to_i64, 80, "DualSense battery 80%")
+  t.assert(s_ds5.charging, "DualSense charging == true")
+
+  # DualSense battery full (0x20) and discharging (0x04)
+  ds5[53] = 0x20
+  _ = gp.decode_dualsense_usb_report(ds5.as_slice, gp.deadzone_none(), &s_ds5)
+  t.assert_eq_i64(s_ds5.battery_pct.to_i64, 100, "DualSense battery full 100%")
+  t.assert(!s_ds5.charging, "DualSense full not charging")
+  ds5[53] = 0x04
+  _ = gp.decode_dualsense_usb_report(ds5.as_slice, gp.deadzone_none(), &s_ds5)
+  t.assert_eq_i64(s_ds5.battery_pct.to_i64, 40, "DualSense battery 40% discharging")
+  t.assert(!s_ds5.charging, "DualSense discharging == false")
+  ds5[53] = 0x18
+
+  # 3. DualShock 4 64-byte USB report ID 0x01
+  ds4 = StaticArray[U8, 64].zero()
+  ds4[0] = 0x01
+  ds4[1] = 128   # LX = 0.0
+  ds4[2] = 0     # LY = -1.0
+  ds4[3] = 255   # RX = +1.0
+  ds4[4] = 128   # RY = 0.0
+  ds4[5] = 0x54  # hat = 4 (South/Down) + Square (0x10 -> X) + Circle (0x40 -> B)
+  ds4[6] = 0xA1  # L1 (0x01 -> LB) + Options (0x20 -> Start) + R3 (0x80 -> RS)
+  ds4[7] = 0x01  # PS (Guide)
+  ds4[8] = 64    # LT ~= 0.251
+  ds4[9] = 255   # RT = 1.0
+  # DS4 gyro at 13..18, accel at 19..24
+  binary.ptr_put_u16_le(&ds4[0], 13, (-1000).to_i16.to_u16)
+  binary.ptr_put_u16_le(&ds4[0], 15, 0)
+  binary.ptr_put_u16_le(&ds4[0], 17, 500.to_u16)
+  binary.ptr_put_u16_le(&ds4[0], 19, 0)
+  binary.ptr_put_u16_le(&ds4[0], 21, 8192.to_u16)
+  binary.ptr_put_u16_le(&ds4[0], 23, (-8192).to_i16.to_u16)
+  # DS4 battery byte 30: USB cable (0x10) + level 7 (70% charging)
+  ds4[30] = 0x17
+
+  s_ds4 = gp.gamepad_state_empty()
+  t.assert(!gp.decode_dualshock4_usb_report(ds4.as_slice.slice(0, 32), gp.deadzone_none(), &s_ds4), "reject short DS4 report")
+  t.assert(gp.decode_dualshock4_usb_report(ds4.as_slice, gp.deadzone_none(), &s_ds4), "decode 64-byte DS4 report")
+  t.assert(s_ds4.connected and s_ds4.has_imu, "DS4 connected with IMU")
+  t.assert((s_ds4.ly + 1.0.to_f32).fabs() < 0.001.to_f32 and (s_ds4.rx - 1.0.to_f32).fabs() < 0.001.to_f32, "DS4 sticks")
+  t.assert((s_ds4.lt - 0.251.to_f32).fabs() < 0.01.to_f32 and (s_ds4.rt - 1.0.to_f32).fabs() < 0.001.to_f32, "DS4 triggers")
+  t.assert(s_ds4.is_down(gp.btn_dpad_down) and s_ds4.is_down(gp.btn_x) and s_ds4.is_down(gp.btn_b), "DS4 hat & face buttons")
+  t.assert(s_ds4.is_down(gp.btn_lb) and s_ds4.is_down(gp.btn_start) and s_ds4.is_down(gp.btn_rs) and s_ds4.is_down(gp.btn_guide), "DS4 shoulder/misc/PS")
+  t.assert((s_ds4.gyro_x - (-1000.0.to_f32 * gp.hid_gyro_rad_per_lsb)).fabs() < 0.0001.to_f32, "DS4 gyro X")
+  t.assert((s_ds4.accel_y - 1.0.to_f32).fabs() < 0.0005.to_f32 and (s_ds4.accel_z + 1.0.to_f32).fabs() < 0.0005.to_f32, "DS4 accel Y/Z")
+  t.assert_eq_i64(s_ds4.battery_pct.to_i64, 70, "DS4 battery 70%")
+  t.assert(s_ds4.charging, "DS4 charging == true")
+
+  # DS4 full on USB (0x1B) and unplugged (0x06)
+  ds4[30] = 0x1B
+  _ = gp.decode_dualshock4_usb_report(ds4.as_slice, gp.deadzone_none(), &s_ds4)
+  t.assert_eq_i64(s_ds4.battery_pct.to_i64, 100, "DS4 full 100% on USB")
+  t.assert(!s_ds4.charging, "DS4 full not charging")
+  ds4[30] = 0x06
+  _ = gp.decode_dualshock4_usb_report(ds4.as_slice, gp.deadzone_none(), &s_ds4)
+  t.assert_eq_i64(s_ds4.battery_pct.to_i64, 60, "DS4 unplugged 60%")
+  t.assert(!s_ds4.charging, "DS4 unplugged not charging")
+  ds4[30] = 0x17
+
+  # 4. Verify @[nogc] static compatibility of mapping + HID decoders
+  m_opt = gp.parse_mapping_line("030000005e0400008e02000014010000,NoGC Pad,a:b0,leftx:a0,lefty:a1,dpup:h0.1,")
+  t.assert(m_opt != nil, "parse nogc mapping")
+  if m_opt != nil
+    t.assert(verify_nogc_mapping_and_hid_paths(m_opt, gen.as_slice, ds5.as_slice, ds4.as_slice), "@[nogc] mapping and HID decoders succeed")
+  end
+
+  # 5. GamepadManager.feed_hid_report integration + poll() edge lifecycle
+  mgr = gp.GamepadManager.new(4)
+  defer mgr.close()
+  _ = mgr.set_deadzone(0, gp.deadzone_none())
+  t.assert(!mgr.feed_hid_report(99, gp.HidReportKind.dualsense_usb, ds5.as_slice), "out-of-range HID slot rejected")
+  t.assert(!mgr.feed_hid_report(0, gp.HidReportKind.dualsense_usb, ds5.as_slice.slice(0, 10)), "truncated DualSense report rejected")
+  t.assert(!mgr.state(0).connected, "failed HID decode leaves slot disconnected")
+
+  t.assert(mgr.feed_hid_report(0, gp.HidReportKind.dualsense_usb, ds5.as_slice), "feed DualSense report to slot 0")
+  st0_imm = mgr.state(0)
+  t.assert(st0_imm.connected and st0_imm.has_imu, "slot 0 connected with IMU immediately")
+  t.assert(st0_imm.just_pressed(gp.btn_a), "slot 0 Cross just_pressed immediately")
+  t.assert_eq_u64(st0_imm.vendor.to_u64, 0x054C, "DualSense default vendor")
+  t.assert_eq_u64(st0_imm.product.to_u64, 0x0CE6, "DualSense default product")
+
+  mgr.poll()
+  st0_p1 = mgr.state(0)
+  t.assert(st0_p1.just_pressed(gp.btn_a), "first poll preserves HID just_pressed edge")
+  t.assert_eq_i64(st0_p1.battery_pct.to_i64, 80, "poll preserves battery_pct")
+
+  mgr.poll()
+  st0_p2 = mgr.state(0)
+  t.assert(st0_p2.is_down(gp.btn_a) and !st0_p2.just_pressed(gp.btn_a), "second poll clears edge while button held")
+
+  # Feed release report (hat neutral = 8, no buttons)
+  ds5_rel = StaticArray[U8, 64].zero()
+  ds5_rel[0] = 0x01
+  ds5_rel[1] = 128
+  ds5_rel[2] = 128
+  ds5_rel[3] = 128
+  ds5_rel[4] = 128
+  ds5_rel[8] = 0x08
+  ds5_rel[53] = 0x18
+  t.assert(mgr.feed_hid_report(0, gp.HidReportKind.dualsense_usb, ds5_rel.as_slice), "feed DualSense release report")
+  mgr.poll()
+  t.assert(mgr.state(0).just_released(gp.btn_a), "Cross just_released after release report")
+
+  # 6. macOS IOKit dynamic probe
+  mp = gp.probe_macos_iokit()
+  if Target.os != "macos"
+    t.assert(!mp.available and !mp.iokit_loaded and !mp.cf_loaded, "macOS IOKit probe safely unavailable on non-macOS")
+    t.assert(mp.detail.len > 0, "macOS IOKit probe returns detail message")
+  end
+end
+
+def test_input_map_actions_chords_axes_hold_and_repeat() -> Void
+  imap = gp.InputMap.new(300, 100)
+  imap.bind_button("jump", gp.btn_a)
+  imap.bind_chord("ultimate", gp.btn_lb | gp.btn_rb | gp.btn_y)
+  imap.bind_trigger("fire", gp.GamepadAxis.rt, 0.3.to_f32)
+  imap.bind_axis("move_left", gp.GamepadAxis.lx, -1, 0.5.to_f32)
+  imap.bind_axis("move_right", gp.GamepadAxis.lx, 1, 0.5.to_f32)
+  imap.bind_button("menu_down", gp.btn_dpad_down)
+  t.assert(imap.set_repeat("menu_down", 300, 100), "configure menu_down repeat")
+  imap.bind_button("confirm", gp.btn_a)
+  imap.bind_button("confirm", gp.btn_start)
+  t.assert(imap.set_repeat("jump", 200, 0), "disable repeat on jump with interval 0")
+  t.assert_eq_u64(imap.action_count().to_u64, 7, "7 named actions registered")
+
+  # Unknown action returns empty state safely
+  unk = imap.state("missing")
+  t.assert(!unk.active and !unk.just_pressed and unk.held_ms == 0, "unknown action returns empty state")
+
+  # Frame 0: Press A + partial chord (LB|RB without Y) + light RT (0.2 < 0.3) + stick left (-0.8)
+  st = gp.gamepad_state_empty()
+  st.connected = true
+  st.buttons = gp.btn_a | gp.btn_lb | gp.btn_rb
+  st.rt = 0.2.to_f32
+  st.lx = -0.8.to_f32
+  imap.update(st, 16)
+
+  t.assert(imap.is_active("jump") and imap.just_pressed("jump") and !imap.repeated("jump"), "jump pressed on frame 0")
+  t.assert(imap.is_active("confirm") and imap.just_pressed("confirm"), "multi-binding confirm triggered by A")
+  t.assert(!imap.is_active("ultimate"), "partial chord does not activate ultimate")
+  t.assert(!imap.is_active("fire") and (imap.value("fire") - 0.2.to_f32).fabs() < 0.001.to_f32, "trigger below threshold inactive with analog value")
+  t.assert(imap.is_active("move_left") and imap.just_pressed("move_left") and (imap.value("move_left") - 0.8.to_f32).fabs() < 0.001.to_f32, "negative stick axis activates move_left")
+  t.assert(!imap.is_active("move_right") and imap.value("move_right") == 0.0.to_f32, "move_right inactive when pushing left")
+
+  # Frame 1: Complete chord (LB|RB|Y), squeeze RT to 0.75, push stick right (+0.9), start holding dpad_down
+  st.buttons = gp.btn_a | gp.btn_lb | gp.btn_rb | gp.btn_y | gp.btn_dpad_down
+  st.rt = 0.75.to_f32
+  st.lx = 0.9.to_f32
+  imap.update(st, 250)
+
+  t.assert(imap.is_active("jump") and !imap.just_pressed("jump") and !imap.repeated("jump"), "jump held with repeat disabled")
+  t.assert_eq_u64(imap.held_ms("jump").to_u64, 250, "jump held_ms == 250")
+  t.assert(imap.is_active("ultimate") and imap.just_pressed("ultimate") and (imap.value("ultimate") - 1.0.to_f32).fabs() < 0.001.to_f32, "full chord activates ultimate")
+  t.assert(imap.is_active("fire") and imap.just_pressed("fire") and (imap.value("fire") - 0.75.to_f32).fabs() < 0.001.to_f32, "RT >= 0.3 activates fire")
+  t.assert(imap.just_released("move_left") and !imap.is_active("move_left"), "move_left released")
+  t.assert(imap.is_active("move_right") and imap.just_pressed("move_right") and (imap.value("move_right") - 0.9.to_f32).fabs() < 0.001.to_f32, "move_right activated")
+  t.assert(imap.just_pressed("menu_down") and !imap.repeated("menu_down") and imap.held_ms("menu_down") == 0, "menu_down initial press")
+
+  # Frame 2..6: Key repeat timing for menu_down (delay=300ms, interval=100ms)
+  # Release Y to verify chord releases even while LB|RB remain down
+  st.buttons = gp.btn_lb | gp.btn_rb | gp.btn_dpad_down | gp.btn_start
+  st.rt = 0.1.to_f32
+  imap.update(st, 150)
+  t.assert(imap.just_released("jump"), "jump released")
+  t.assert(imap.is_active("confirm") and !imap.just_released("confirm"), "confirm stays active via secondary Start binding")
+  t.assert(imap.just_released("ultimate"), "chord released when one button lifts")
+  t.assert(imap.just_released("fire"), "fire released when RT drops below threshold")
+  t.assert(imap.is_active("menu_down") and !imap.repeated("menu_down") and imap.held_ms("menu_down") == 150, "menu_down at 150ms < 300ms delay")
+
+  imap.update(st, 150)
+  t.assert(imap.repeated("menu_down") and imap.held_ms("menu_down") == 300, "menu_down first repeat at 300ms")
+
+  imap.update(st, 50)
+  t.assert(!imap.repeated("menu_down") and imap.held_ms("menu_down") == 350, "menu_down silent between repeats at 350ms")
+
+  imap.update(st, 50)
+  t.assert(imap.repeated("menu_down") and imap.held_ms("menu_down") == 400, "menu_down second repeat at 400ms")
+
+  imap.update(st, 100)
+  t.assert(imap.repeated("menu_down") and imap.held_ms("menu_down") == 500, "menu_down third repeat at 500ms")
+
+  # Release menu_down
+  st.buttons = 0
+  imap.update(st, 16)
+  t.assert(imap.just_released("menu_down") and !imap.repeated("menu_down") and imap.held_ms("menu_down") == 0, "menu_down released resets held_ms")
+
+  # Reset states & unbind
+  imap.reset_states()
+  t.assert(!imap.is_active("move_right"), "reset_states clears active flags")
+  t.assert(imap.unbind("ultimate") and !imap.unbind("ultimate"), "unbind removes action once")
+  t.assert_eq_u64(imap.action_count().to_u64, 6, "6 actions remain after unbind")
+end
+
+def test_inputmap_repeat_overflow_nan_thresholds_and_mapping_edge_cases() -> Void
+  # 1. InputMap with dt_ms == 0 and repeat_delay_ms == 0 does not spuriously fire repeat
+  imap = gp.InputMap.new(0, 50)
+  imap.bind_button("fire", gp.btn_a)
+  st = gp.gamepad_state_empty()
+  st.connected = true
+  st.buttons = gp.btn_a
+
+  imap.update(st, 0)
+  t.assert(imap.just_pressed("fire") and !imap.repeated("fire"), "initial press with dt=0 does not repeat")
+  imap.update(st, 0)
+  t.assert(!imap.repeated("fire"), "held frame with dt_ms == 0 does not spuriously repeat")
+
+  # Huge dt_ms == 0xFFFFFFFF with repeat_interval_ms == 1 does not overflow U32 steps or spam repeat on subsequent small frames
+  imap2 = gp.InputMap.new(0, 1)
+  imap2.bind_button("spam", gp.btn_a)
+  imap2.update(st, 16)
+  imap2.update(st, 0xFFFFFFFF)
+  t.assert(imap2.repeated("spam"), "huge dt triggers single repeat on that frame")
+  imap2.update(st, 0)
+  t.assert(!imap2.repeated("spam"), "dt=0 after U32 saturation does not repeat")
+
+  imap3 = gp.InputMap.new(100, 100)
+  imap3.bind_button("long", gp.btn_a)
+  imap3.update(st, 16)
+  imap3.update(st, 0xFFFFFFFF)
+  t.assert(imap3.repeated("long"), "long hold repeats once on huge jump")
+  imap3.update(st, 4)
+  t.assert(!imap3.repeated("long"), "4ms after U32 saturation stays silent before next 100ms boundary")
+  imap3.update(st, 1)
+  t.assert(imap3.repeated("long"), "exact next 100ms boundary after U32 saturation fires once")
+  imap3.update(st, 50)
+  t.assert(!imap3.repeated("long"), "50ms past boundary stays silent instead of spamming")
+
+  # 2. NaN threshold in ActionBinding does not falsely trigger on neutral stick/trigger
+  nan_f = (0.0 / 0.0).to_f32
+  t.assert(gp.clamp_unit_f32(nan_f, 0.001.to_f32, 1.0.to_f32) >= 0.001.to_f32, "clamp_unit_f32(NaN, 0.001, 1.0) respects lo")
+  t.assert(gp.clamp_unit_f32(nan_f, -1.0.to_f32, -0.5.to_f32) <= -0.5.to_f32, "clamp_unit_f32(NaN, -1.0, -0.5) respects hi")
+  imap_nan = gp.InputMap.new()
+  imap_nan.bind_trigger("rt_nan", gp.GamepadAxis.rt, nan_f)
+  imap_nan.bind_axis("lx_nan", gp.GamepadAxis.lx, 1, nan_f)
+  neutral = gp.gamepad_state_empty()
+  neutral.connected = true
+  imap_nan.update(neutral, 16)
+  t.assert(!imap_nan.is_active("rt_nan"), "NaN trigger threshold does not trigger at 0.0")
+  t.assert(!imap_nan.is_active("lx_nan"), "NaN axis threshold does not trigger at 0.0")
+
+  # 3. Deadzone >= 1.0 does not divide by zero or produce NaN
+  dz = gp.DeadzoneConfig.new(1.5.to_f32, 0.5.to_f32, 1.5.to_f32, 1.5.to_f32, 1.5.to_f32, true)
+  sv = dz.apply_stick(0.5.to_f32, -0.5.to_f32)
+  t.assert(!math.is_nan_f32(sv.x) and !math.is_nan_f32(sv.y), "radial deadzone >= 1.0 produces finite stick values")
+  ax = dz.apply_axial_1d(0.5.to_f32, 1.5.to_f32)
+  t.assert(!math.is_nan_f32(ax), "axial deadzone >= 1.0 produces finite value")
+
+  # 4. Contradictory half-axes and platform-only mapping lines rejected
+  t.assert(gp.parse_mapping_source("+a0-") == nil, "+a0- contradictory half-axes rejected")
+  t.assert(gp.parse_mapping_source("-a0+") == nil, "-a0+ contradictory half-axes rejected")
+  t.assert(gp.parse_mapping_line("030000004c050000e60c000000010000,Empty,platform:Linux") == nil, "platform-only mapping line rejected")
+
+  # 5. Empty 0-byte HID reports return cleanly without OOB
+  empty_buf = Array[U8].new()
+  hid_st = gp.gamepad_state_empty()
+  t.assert(!gp.decode_dualsense_usb_report(empty_buf.as_slice, gp.deadzone_none(), &hid_st), "empty buffer rejected by DualSense USB decoder")
+  t.assert(!gp.decode_dualshock4_usb_report(empty_buf.as_slice, gp.deadzone_none(), &hid_st), "empty buffer rejected by DS4 USB decoder")
+  t.assert(!gp.decode_hid_generic_report(empty_buf.as_slice, gp.deadzone_none(), &hid_st), "empty buffer rejected by generic HID decoder")
+  t.assert(!gp.decode_hid_report(gp.HidReportKind.dualsense_usb, empty_buf.as_slice, gp.deadzone_none(), &hid_st), "empty buffer rejected by decode_hid_report")
+end

@@ -2,13 +2,18 @@
 # Copyright (c) 2026 buntatoes
 #
 # hl_gamepad: Normalized controller input, radial/axial deadzones,
-# Linux evdev backend, Windows XInput probe, and multi-slot GamepadManager.
+# Linux/FreeBSD evdev backend, Windows XInput probe, SDL gamecontrollerdb
+# mapping parser & database, USB HID report decoders with IMU/battery,
+# macOS IOKit probe, named action/chord/repeat mapping, and GamepadManager.
 
-import "std/math" as math
 import "std/result"
 import "buttons" as btn
+import "state" as st
 import "evdev_linux" as evdev
 import "xinput_win" as xinput
+import "mapping" as mapping
+import "hid_macos" as hid
+import "actions" as actions
 
 # Normalized GamepadButtons bitmask constants
 const btn_a: U32 = btn.btn_a
@@ -27,192 +32,68 @@ const btn_dpad_down: U32 = btn.btn_dpad_down
 const btn_dpad_left: U32 = btn.btn_dpad_left
 const btn_dpad_right: U32 = btn.btn_dpad_right
 
-@[repr(U32)]
-enum GamepadButtons
-  none = 0
-  btn_a = 0x0001
-  btn_b = 0x0002
-  btn_x = 0x0004
-  btn_y = 0x0008
-  btn_lb = 0x0010
-  btn_rb = 0x0020
-  btn_back = 0x0040
-  btn_start = 0x0080
-  btn_guide = 0x0100
-  btn_ls = 0x0200
-  btn_rs = 0x0400
-  btn_dpad_up = 0x0800
-  btn_dpad_down = 0x1000
-  btn_dpad_left = 0x2000
-  btn_dpad_right = 0x4000
-end
+# HID IMU scale constants
+const hid_gyro_rad_per_lsb: F32 = hid.hid_gyro_rad_per_lsb
+const hid_accel_g_per_lsb: F32 = hid.hid_accel_g_per_lsb
 
-struct StickVec2
-  x: F32
-  y: F32
-end
+# Re-exported core types
+type GamepadButtons = st.GamepadButtons
+type StickVec2 = st.StickVec2
+type DeadzoneConfig = st.DeadzoneConfig
+type GamepadState = st.GamepadState
+
+# Re-exported SDL mapping types
+type MappingSourceKind = mapping.MappingSourceKind
+type MappingSource = mapping.MappingSource
+type ControllerMapping = mapping.ControllerMapping
+type MappingDb = mapping.MappingDb
+
+# Re-exported HID & macOS probe types
+type HidReportKind = hid.HidReportKind
+type MacOsIoKitProbeInfo = hid.MacOsIoKitProbeInfo
+
+# Re-exported action mapping types
+type ActionBindingKind = actions.ActionBindingKind
+type GamepadAxis = actions.GamepadAxis
+type ActionBinding = actions.ActionBinding
+type ActionState = actions.ActionState
+type InputMap = actions.InputMap
+
+# --- Core State & Deadzone Helpers ---
 
 @[nogc]
 def clamp_unit_f32(v: F32, lo: F32, hi: F32) -> F32
-  if math.is_nan_f32(v)
-    return 0.0.to_f32
-  end
-  if v < lo
-    return lo
-  end
-  if v > hi
-    return hi
-  end
-  v
-end
-
-struct DeadzoneConfig
-  radial_deadzone: F32
-  outer_threshold: F32
-  axial_deadzone_x: F32
-  axial_deadzone_y: F32
-  trigger_threshold: F32
-  use_radial: Bool
-
-  @[nogc]
-  def apply_axial_1d(val: F32, dz: F32) -> F32
-    v = clamp_unit_f32(val, -1.0.to_f32, 1.0.to_f32)
-    d = clamp_unit_f32(dz, 0.0.to_f32, 0.99.to_f32)
-    outer = clamp_unit_f32(@outer_threshold, 0.01.to_f32, 1.0.to_f32)
-    if outer <= d
-      outer = 1.0.to_f32
-    end
-    mag = v.fabs()
-    if mag <= d
-      return 0.0.to_f32
-    end
-    scaled = (mag.min(outer) - d) / (outer - d)
-    if scaled > 1.0.to_f32
-      scaled = 1.0.to_f32
-    end
-    if v < 0.0.to_f32
-      return -scaled
-    end
-    scaled
-  end
-
-  @[nogc]
-  def apply_axial(x: F32, y: F32) -> StickVec2
-    StickVec2.new(self.apply_axial_1d(x, @axial_deadzone_x), self.apply_axial_1d(y, @axial_deadzone_y))
-  end
-
-  @[nogc]
-  def apply_radial(x: F32, y: F32) -> StickVec2
-    cx = clamp_unit_f32(x, -1.0.to_f32, 1.0.to_f32)
-    cy = clamp_unit_f32(y, -1.0.to_f32, 1.0.to_f32)
-    mag = (cx * cx + cy * cy).sqrt()
-    dz = clamp_unit_f32(@radial_deadzone, 0.0.to_f32, 0.99.to_f32)
-    if mag <= dz or mag <= 0.0.to_f32
-      return StickVec2.new(0.0.to_f32, 0.0.to_f32)
-    end
-    outer = clamp_unit_f32(@outer_threshold, 0.01.to_f32, 1.0.to_f32)
-    if outer <= dz
-      outer = 1.0.to_f32
-    end
-    clamped_mag = mag.min(outer)
-    scaled = (clamped_mag - dz) / (outer - dz)
-    if scaled > 1.0.to_f32
-      scaled = 1.0.to_f32
-    end
-    inv_mag = 1.0.to_f32 / mag
-    StickVec2.new(cx * inv_mag * scaled, cy * inv_mag * scaled)
-  end
-
-  @[nogc]
-  def apply_stick(x: F32, y: F32) -> StickVec2
-    vx = clamp_unit_f32(x, -1.0.to_f32, 1.0.to_f32)
-    vy = clamp_unit_f32(y, -1.0.to_f32, 1.0.to_f32)
-    if @axial_deadzone_x > 0.0.to_f32 or @axial_deadzone_y > 0.0.to_f32
-      ax = self.apply_axial(vx, vy)
-      vx = ax.x
-      vy = ax.y
-    end
-    if @use_radial and @radial_deadzone > 0.0.to_f32
-      return self.apply_radial(vx, vy)
-    end
-    StickVec2.new(vx, vy)
-  end
-
-  @[nogc]
-  def apply_trigger(val: F32) -> F32
-    v = clamp_unit_f32(val, 0.0.to_f32, 1.0.to_f32)
-    th = clamp_unit_f32(@trigger_threshold, 0.0.to_f32, 0.99.to_f32)
-    if v <= th
-      return 0.0.to_f32
-    end
-    scaled = (v - th) / (1.0.to_f32 - th)
-    if scaled > 1.0.to_f32
-      return 1.0.to_f32
-    end
-    scaled
-  end
+  st.clamp_unit_f32(v, lo, hi)
 end
 
 @[nogc]
 def deadzone_default() -> DeadzoneConfig
-  DeadzoneConfig.new(0.15.to_f32, 0.98.to_f32, 0.0.to_f32, 0.0.to_f32, 0.05.to_f32, true)
+  st.deadzone_default()
 end
 
 @[nogc]
 def deadzone_none() -> DeadzoneConfig
-  DeadzoneConfig.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, false)
+  st.deadzone_none()
 end
 
-struct GamepadState
-  lx: F32
-  ly: F32
-  rx: F32
-  ry: F32
-  lt: F32
-  rt: F32
-  buttons: U32
-  prev_buttons: U32
-  connected: Bool
-  vendor: U16
-  product: U16
-  name: String
-
-  @[nogc]
-  def is_down(mask: U32) -> Bool
-    (self.buttons & mask) != 0
-  end
-
-  @[nogc]
-  def just_pressed(mask: U32) -> Bool
-    ((self.buttons & (~self.prev_buttons)) & mask) != 0
-  end
-
-  @[nogc]
-  def just_released(mask: U32) -> Bool
-    (((~self.buttons) & self.prev_buttons) & mask) != 0
-  end
-end
-
+@[nogc]
 def gamepad_state_empty() -> GamepadState
-  GamepadState.new(
-    0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32,
-    0, 0, false, 0, 0, ""
-  )
+  st.gamepad_state_empty()
 end
 
 @[nogc]
-def is_down(st: GamepadState, mask: U32) -> Bool
-  st.is_down(mask)
+def is_down(s: GamepadState, mask: U32) -> Bool
+  st.is_down(s, mask)
 end
 
 @[nogc]
-def just_pressed(st: GamepadState, mask: U32) -> Bool
-  st.just_pressed(mask)
+def just_pressed(s: GamepadState, mask: U32) -> Bool
+  st.just_pressed(s, mask)
 end
 
 @[nogc]
-def just_released(st: GamepadState, mask: U32) -> Bool
-  st.just_released(mask)
+def just_released(s: GamepadState, mask: U32) -> Bool
+  st.just_released(s, mask)
 end
 
 def make_abs_info(minimum: I32, maximum: I32, flat: I32 = 0, fuzz: I32 = 0) -> evdev.AbsInfo
@@ -222,6 +103,89 @@ end
 def probe_xinput() -> xinput.XInputProbeInfo
   xinput.xinput_probe()
 end
+
+def probe_macos_iokit() -> MacOsIoKitProbeInfo
+  hid.probe_macos_iokit()
+end
+
+# --- SDL gamecontrollerdb Mapping Re-Exports ---
+
+def sdl_guid_from_ids(bustype: U16, vendor: U16, product: U16, version: U16) -> String
+  mapping.sdl_guid_from_ids(bustype, vendor, product, version)
+end
+
+@[nogc]
+def mapping_source_none() -> MappingSource
+  mapping.mapping_source_none()
+end
+
+def parse_mapping_source(spec: String) -> MappingSource?
+  mapping.parse_mapping_source(spec)
+end
+
+def parse_mapping_line(line: String) -> ControllerMapping?
+  mapping.parse_mapping_line(line)
+end
+
+def mapping_db_with_builtins() -> MappingDb
+  mapping.mapping_db_with_builtins()
+end
+
+@[nogc]
+def apply_raw_state(m: ControllerMapping, raw_buttons: U64, raw_axes: Slice[F32], raw_hat_mask: U8, dz: DeadzoneConfig, out_state: Ptr[GamepadState]) -> Void
+  mapping.apply_raw_state(m, raw_buttons, raw_axes, raw_hat_mask, dz, out_state)
+end
+
+# --- USB HID Report Decoder Re-Exports ---
+
+@[nogc]
+def decode_hid_generic_report(buf: Slice[U8], dz: DeadzoneConfig, out: Ptr[GamepadState]) -> Bool
+  hid.decode_hid_generic_report(buf, dz, out)
+end
+
+@[nogc]
+def decode_dualsense_usb_report(buf: Slice[U8], dz: DeadzoneConfig, out: Ptr[GamepadState]) -> Bool
+  hid.decode_dualsense_usb_report(buf, dz, out)
+end
+
+@[nogc]
+def decode_dualshock4_usb_report(buf: Slice[U8], dz: DeadzoneConfig, out: Ptr[GamepadState]) -> Bool
+  hid.decode_dualshock4_usb_report(buf, dz, out)
+end
+
+@[nogc]
+def decode_hid_report(kind: HidReportKind, buf: Slice[U8], dz: DeadzoneConfig, out: Ptr[GamepadState]) -> Bool
+  hid.decode_hid_report(kind, buf, dz, out)
+end
+
+# --- Action Layer Re-Exports ---
+
+@[nogc]
+def action_state_empty() -> ActionState
+  actions.action_state_empty()
+end
+
+@[nogc]
+def bind_button(mask: U32) -> ActionBinding
+  actions.bind_button(mask)
+end
+
+@[nogc]
+def bind_chord(btn_mask: U32) -> ActionBinding
+  actions.bind_chord(btn_mask)
+end
+
+@[nogc]
+def bind_trigger(axis: GamepadAxis, threshold: F32 = 0.25.to_f32) -> ActionBinding
+  actions.bind_trigger(axis, threshold)
+end
+
+@[nogc]
+def bind_axis(axis: GamepadAxis, direction: I8, threshold: F32 = 0.5.to_f32) -> ActionBinding
+  actions.bind_axis(axis, direction, threshold)
+end
+
+# --- Multi-Slot GamepadSlot & GamepadManager ---
 
 class GamepadSlot
   state: GamepadState
@@ -248,6 +212,8 @@ class GamepadSlot
   rumble_right: F32
   last_evdev_rumble: StaticArray[U8, 48]
   last_xinput_vib: StaticArray[U8, 4]
+  hid_mode: Bool
+  hid_dirty: Bool
 
   def initialize()
     @state = gamepad_state_empty()
@@ -274,6 +240,8 @@ class GamepadSlot
     @rumble_right = 0.0.to_f32
     @last_evdev_rumble = StaticArray[U8, 48].zero()
     @last_xinput_vib = StaticArray[U8, 4].zero()
+    @hid_mode = false
+    @hid_dirty = false
   end
 
   def reset_disconnected() -> Void
@@ -294,6 +262,8 @@ class GamepadSlot
     @raw_buttons = 0
     @rumble_left = 0.0.to_f32
     @rumble_right = 0.0.to_f32
+    @hid_mode = false
+    @hid_dirty = false
     @state = gamepad_state_empty()
   end
 
@@ -351,6 +321,14 @@ class GamepadSlot
   end
 
   def commit_frame() -> Void
+    if @hid_mode
+      if @hid_dirty
+        @hid_dirty = false
+      else
+        @state.prev_buttons = @state.buttons
+      end
+      return
+    end
     @state.prev_buttons = @state.buttons
     @state.buttons = @raw_buttons
     ls = @deadzone.apply_stick(@raw_lx, @raw_ly)
@@ -367,6 +345,7 @@ end
 class GamepadManager
   slots: Array[GamepadSlot]
   xinput_api: xinput.XInputApi?
+  db: MappingDb
 
   def initialize(slot_count: Usize = 4)
     n = slot_count
@@ -382,10 +361,15 @@ class GamepadManager
       i += 1
     end
     @xinput_api = nil
+    @db = mapping_db_with_builtins()
   end
 
   def slot_count() -> Usize
     @slots.len
+  end
+
+  def mapping_db() -> MappingDb
+    @db
   end
 
   def state(slot: Usize) -> GamepadState
@@ -465,6 +449,8 @@ class GamepadManager
     end
     evs = evdev.evdev_decode_events(bytes)?
     sl = @slots[slot]
+    sl.hid_mode = false
+    sl.hid_dirty = false
     if !sl.state.connected
       sl.state.connected = true
       if sl.state.name.len == 0
@@ -485,6 +471,8 @@ class GamepadManager
     end
     xr = xinput.xinput_decode_state(bytes)?
     sl = @slots[slot]
+    sl.hid_mode = false
+    sl.hid_dirty = false
     if !sl.state.connected
       sl.state.connected = true
       if sl.state.name.len == 0
@@ -493,6 +481,39 @@ class GamepadManager
     end
     sl.apply_xinput_raw(xr)
     Result[U32, String].ok(xr.packet_number)
+  end
+
+  def feed_hid_report(slot: Usize, kind: HidReportKind, bytes: Slice[U8]) -> Bool
+    if slot >= @slots.len
+      return false
+    end
+    sl = @slots[slot]
+    tmp = sl.state
+    if !hid.decode_hid_report(kind, bytes, sl.deadzone, &tmp)
+      return false
+    end
+    if tmp.name.len == 0
+      match kind
+      when .generic_usb
+        tmp.name = "USB HID Gamepad"
+      when .dualsense_usb
+        tmp.name = "Sony DualSense"
+        if tmp.vendor == 0 and tmp.product == 0
+          tmp.vendor = 0x054C
+          tmp.product = 0x0CE6
+        end
+      when .dualshock4_usb
+        tmp.name = "Sony DualShock 4"
+        if tmp.vendor == 0 and tmp.product == 0
+          tmp.vendor = 0x054C
+          tmp.product = 0x09CC
+        end
+      end
+    end
+    sl.state = tmp
+    sl.hid_mode = true
+    sl.hid_dirty = true
+    true
   end
 
   def scan_linux_evdev() -> Usize

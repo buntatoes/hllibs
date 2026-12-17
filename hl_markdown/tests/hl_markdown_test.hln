@@ -251,3 +251,751 @@ def test_edge_cases_deep_nesting_crlf_and_nested_blocks() -> Void
   deep_doc = md.parse(deep)
   t.assert(deep_doc.blocks.len == 1, "deep blockquote parsed safely within depth bound")
 end
+
+def test_commonmark_headings_conformance() -> Void
+  # ATX edge cases: 7 hashes, missing space, escaped hash, 4-space indent, closing hashes
+  src = "####### Seven hashes\n\n" + \
+    "#5 bolt\n\n" + \
+    "#hashtag\n\n" + \
+    "\\## escaped hash\n\n" + \
+    "   ### Indented 3 spaces ###   \n\n" + \
+    "    # Four spaces is code\n\n" + \
+    "## foo ### b\n\n" + \
+    "# foo#\n\n" + \
+    "### foo \\###\n\n" + \
+    "## ###\n\n" + \
+    "# \n"
+
+  html = md.to_html(md.parse(src))
+  t.assert(str.contains(html, "<p>####### Seven hashes</p>\n"), "7 hashes is paragraph")
+  t.assert(str.contains(html, "<p>#5 bolt</p>\n"), "hash followed by digit is paragraph")
+  t.assert(str.contains(html, "<p>#hashtag</p>\n"), "hashtag is paragraph")
+  t.assert(str.contains(html, "<p>## escaped hash</p>\n"), "escaped leading hash is paragraph")
+  t.assert(str.contains(html, "<h3>Indented 3 spaces</h3>\n"), "3-space indent ATX heading with closing hashes")
+  t.assert(str.contains(html, "<pre><code># Four spaces is code\n</code></pre>\n"), "4-space indent is code block not heading")
+  t.assert(str.contains(html, "<h2>foo ### b</h2>\n"), "closing hashes not stripped when text follows")
+  t.assert(str.contains(html, "<h1>foo#</h1>\n"), "trailing hash without space not stripped")
+  t.assert(str.contains(html, "<h3>foo ###</h3>\n"), "escaped closing hashes preserved")
+  t.assert(str.contains(html, "<h2></h2>\n"), "closing-only hashes produce empty h2")
+  t.assert(str.contains(html, "<h1></h1>\n"), "bare hash produces empty h1")
+
+  # Setext edge cases: multi-line, 3-space indent, 4-space indent not setext, spaced underline
+  setext_src = "Foo *bar*\nbaz\n====\n\n" + \
+    "Sub title\n   ---   \n\n" + \
+    "Not Setext\n    ---\n\n" + \
+    "Also Not Setext\n= =\n\n" + \
+    "Para Before HR\n- - -\n\n" + \
+    "   *  *  *  \n\n" + \
+    "    ---\n\n" + \
+    "-*-\n\n" + \
+    "*-*\n\n" + \
+    "--\n\n" + \
+    "--- a\n"
+
+  s_html = md.to_html(md.parse(setext_src))
+  t.assert(str.contains(s_html, "<h1>Foo <em>bar</em>\nbaz</h1>\n"), "multi-line setext h1 with emphasis")
+  t.assert(str.contains(s_html, "<h2>Sub title</h2>\n"), "3-space indented setext h2 underline")
+  t.assert(str.contains(s_html, "<p>Not Setext\n---</p>\n"), "4-space indented underline is not setext")
+  t.assert(str.contains(s_html, "<p>Also Not Setext\n= =</p>\n"), "spaced equals is not setext")
+  t.assert(str.contains(s_html, "<p>Para Before HR</p>\n<hr />\n"), "spaced dashes form thematic break")
+  t.assert(str.contains(s_html, "<pre><code>---\n</code></pre>\n"), "4-space dashes are indented code block")
+  t.assert(str.contains(s_html, "<p>-*-</p>\n"), "mixed chars -*- not thematic break")
+  t.assert(str.contains(s_html, "<p><em>-</em></p>\n"), "*-* is emphasis not thematic break")
+  t.assert(str.contains(s_html, "<p>--</p>\n"), "two dashes not thematic break")
+  t.assert(str.contains(s_html, "<p>--- a</p>\n"), "trailing letter invalidates thematic break")
+end
+
+def test_commonmark_code_blocks_and_blockquotes() -> Void
+  # Fenced code edge cases: indentation stripping, mismatch char, unclosed fence, tilde with backtick info
+  src = "   ```\n" + \
+    "   aaa\n" + \
+    "  bbb\n" + \
+    "    ccc\n" + \
+    "   ```\n\n" + \
+    "```h\n" + \
+    "~~~\n" + \
+    "still code\n" + \
+    "```\n\n" + \
+    "~~~lang`meta\n" + \
+    "tilde allows backtick in info\n" + \
+    "~~~\n\n" + \
+    "```\n" + \
+    "    ```\n" + \
+    "not closed by 4-space fence\n" + \
+    "```\n\n" + \
+    "```unclosed\n" + \
+    "runs to eof"
+
+  html = md.to_html(md.parse(src))
+  t.assert(str.contains(html, "<pre><code>aaa\nbbb\n ccc\n</code></pre>\n"), "indented opening fence strips up to opening indent")
+  t.assert(str.contains(html, "<pre><code class=\"language-h\">~~~\nstill code\n</code></pre>\n"), "tilde line does not close backtick fence")
+  t.assert(str.contains(html, "<pre><code class=\"language-lang`meta\">tilde allows backtick in info\n</code></pre>\n"), "tilde fence allows backtick in info string")
+  t.assert(str.contains(html, "<pre><code>    ```\nnot closed by 4-space fence\n</code></pre>\n"), "4-space indented closing fence treated as content")
+  t.assert(str.contains(html, "<pre><code class=\"language-unclosed\">runs to eof\n</code></pre>\n"), "unclosed fence extends to EOF")
+
+  # Indented code blocks: interior blank lines kept, leading/trailing blank lines dropped
+  ind_src = "    line 1\n\n    line 2\n    \n\n" + \
+    "sep\n\n" + \
+    "\tfrom tab\n"
+  ind_html = md.to_html(md.parse(ind_src))
+  t.assert(str.contains(ind_html, "<pre><code>line 1\n\nline 2\n</code></pre>\n"), "indented code keeps internal blank line and trims trailing")
+  t.assert(str.contains(ind_html, "<pre><code>from tab\n</code></pre>\n"), "tab-indented line starts indented code block")
+
+  # Blockquote lazy continuation and interrupts
+  bq_src = "> First line\n" + \
+    "lazy second\n" + \
+    "lazy third\n\n" + \
+    "> Quoted\n" + \
+    "# Heading breaks lazy quote\n\n" + \
+    "> > > Triple nested\n\n" + \
+    ">     indented code in quote\n"
+
+  bq_html = md.to_html(md.parse(bq_src))
+  t.assert(str.contains(bq_html, "<blockquote>\n<p>First line\nlazy second\nlazy third</p>\n</blockquote>\n"), "blockquote lazy continuation")
+  t.assert(str.contains(bq_html, "<blockquote>\n<p>Quoted</p>\n</blockquote>\n<h1>Heading breaks lazy quote</h1>\n"), "ATX heading interrupts lazy blockquote")
+  t.assert(str.contains(bq_html, "<blockquote>\n<blockquote>\n<blockquote>\n<p>Triple nested</p>\n</blockquote>\n</blockquote>\n</blockquote>\n"), "triple nested blockquote")
+  t.assert(str.contains(bq_html, "<blockquote>\n<pre><code>indented code in quote\n</code></pre>\n</blockquote>\n"), "indented code block inside blockquote")
+end
+
+def test_commonmark_lists_conformance() -> Void
+  # Custom start numbers, 0 start, 10-digit not a list, paragraph interruption rules
+  src = "0. zero item\n" + \
+    "1. next item\n\n" + \
+    "sep1\n\n" + \
+    "123456789. nine digits ok\n\n" + \
+    "1234567890. ten digits paragraph\n\n" + \
+    "Paragraph line\n" + \
+    "2. does not interrupt\n\n" + \
+    "Paragraph line 2\n" + \
+    "1. interrupts paragraph\n\n" + \
+    "Paragraph line 3\n" + \
+    "* \n\n" + \
+    "Setext dash\n" + \
+    "- \n\n" + \
+    "- item a\n" + \
+    "+ item b\n" + \
+    "* item c\n"
+
+  html = md.to_html(md.parse(src))
+  t.assert(str.contains(html, "<ol start=\"0\">\n<li>zero item</li>\n<li>next item</li>\n</ol>\n"), "ordered list starting at 0")
+  t.assert(str.contains(html, "<ol start=\"123456789\">\n<li>nine digits ok</li>\n</ol>\n"), "9-digit ordered list allowed")
+  t.assert(str.contains(html, "<p>1234567890. ten digits paragraph</p>\n"), "10-digit marker is not a list")
+  t.assert(str.contains(html, "<p>Paragraph line\n2. does not interrupt</p>\n"), "ordered start != 1 cannot interrupt paragraph")
+  t.assert(str.contains(html, "<p>Paragraph line 2</p>\n<ol>\n<li>interrupts paragraph</li>\n</ol>\n"), "ordered start == 1 interrupts paragraph")
+  t.assert(str.contains(html, "<p>Paragraph line 3\n*</p>\n"), "empty list item cannot interrupt paragraph")
+  t.assert(str.contains(html, "<h2>Setext dash</h2>\n"), "dash after paragraph is Setext H2 per CommonMark")
+  t.assert(str.contains(html, "<ul>\n<li>item a</li>\n</ul>\n<ul>\n<li>item b</li>\n</ul>\n<ul>\n<li>item c</li>\n</ul>\n"), "different bullet markers start separate lists")
+
+  # Multi-paragraph loose item, blockquote & indented code inside list item, top-level [ ] not task
+  nested_src = "- first para\n\n" + \
+    "  second para\n\n" + \
+    "  > quote inside item\n\n" + \
+    "      indented code in item\n\n" + \
+    "[ ] top-level bracket is not a task\n\n" + \
+    "- [y] invalid task char\n"
+
+  n_html = md.to_html(md.parse(nested_src))
+  t.assert(str.contains(n_html, "<li>\n<p>first para</p>\n<p>second para</p>\n<blockquote>\n<p>quote inside item</p>\n</blockquote>\n<pre><code>indented code in item\n</code></pre>\n</li>\n"), "multi-block loose list item with quote and indented code")
+  t.assert(str.contains(n_html, "<p>[ ] top-level bracket is not a task</p>\n"), "top-level paragraph [ ] preserved literally")
+  t.assert(str.contains(n_html, "<li>[y] invalid task char</li>\n"), "[y] is not treated as task checkbox")
+end
+
+def test_commonmark_inlines_conformance() -> Void
+  # Emphasis flanking, intraword rules, rule-of-3, nested strong+em
+  t.assert_eq_str(md.to_html(md.parse("foo*bar*baz")), "<p>foo<em>bar</em>baz</p>\n", "intraword asterisk allowed")
+  t.assert_eq_str(md.to_html(md.parse("foo_bar_baz")), "<p>foo_bar_baz</p>\n", "intraword underscore disallowed")
+  t.assert_eq_str(md.to_html(md.parse("(_foo_)")), "<p>(<em>foo</em>)</p>\n", "underscore flanked by punctuation opens and closes")
+  t.assert_eq_str(md.to_html(md.parse("a*\"foo\"*")), "<p>a*&quot;foo&quot;*</p>\n", "non-left-flanking asterisk does not open")
+  t.assert_eq_str(md.to_html(md.parse("foo***bar***baz")), "<p>foo<em><strong>bar</strong></em>baz</p>\n", "rule of 3 allows 3+3")
+  t.assert_eq_str(md.to_html(md.parse("foo*bar**baz")), "<p>foo*bar**baz</p>\n", "rule of 3 blocks 1+2 both-flanking match")
+  t.assert_eq_str(md.to_html(md.parse("foo**bar*baz")), "<p>foo**bar*baz</p>\n", "rule of 3 blocks 2+1 both-flanking match")
+  t.assert_eq_str(md.to_html(md.parse("***a* b**")), "<p><strong><em>a</em> b</strong></p>\n", "nested ***a* b**")
+  t.assert_eq_str(md.to_html(md.parse("*a **b** c*")), "<p><em>a <strong>b</strong> c</em></p>\n", "strong inside em")
+  t.assert_eq_str(md.to_html(md.parse("~not strike~ and ~~~~also not~~~~")), "<p>~not strike~ and ~~~~also not~~~~</p>\n", "only double-tilde is strikethrough")
+
+  # Code span vs link precedence & space normalization
+  t.assert_eq_str(md.to_html(md.parse("`[not a link](https://example.com)`")), "<p><code>[not a link](https://example.com)</code></p>\n", "code span beats link")
+  t.assert_eq_str(md.to_html(md.parse("[foo `bar](baz)`")), "<p>[foo <code>bar](baz)</code></p>\n", "code span closing bracket prevents link match")
+  t.assert_eq_str(md.to_html(md.parse("[a `b`](https://example.com)")), "<p><a href=\"https://example.com\">a <code>b</code></a></p>\n", "code span inside link text")
+  t.assert_eq_str(md.to_html(md.parse("` ` and `  ` and ` a ` and `  a  `")), "<p><code> </code> and <code>  </code> and <code>a</code> and <code> a </code></p>\n", "code span space stripping rules")
+  t.assert_eq_str(md.to_html(md.parse("`line1\nline2`")), "<p><code>line1 line2</code></p>\n", "newline inside code span becomes space")
+
+  # Backslash escapes and breaks
+  t.assert_eq_str(md.to_html(md.parse("\\!\\#\\$\\%\\&\\(\\)\\*\\+\\,\\-\\.\\/\\:\\;\\<\\=\\>\\?\\@\\[\\\\\\]\\^\\_\\`\\{\\|\\}\\~")), "<p>!#$%&amp;()*+,-./:;&lt;=&gt;?@[\\]^_`{|}~</p>\n", "ASCII punctuation backslash escapes")
+  t.assert_eq_str(md.to_html(md.parse("\\a \\1 `\\*`")), "<p>\\a \\1 <code>\\*</code></p>\n", "non-punct and code-span backslashes stay literal")
+  t.assert_eq_str(md.to_html(md.parse("soft \n  next\nhard  \n  after\nslash\\\n  after2\\")), "<p>soft\nnext\nhard<br />\nafter\nslash<br />\nafter2\\</p>\n", "soft/hard breaks strip surrounding spaces and keep EOF backslash")
+
+  # Reference links & images: normalization, first-wins precedence, collapsed & shortcut
+  ref_src = "Full [click][FOO   bar], collapsed [Foo Bar][], shortcut [foo\tbar], " + \
+    "dup [d][dup], img ![alt][pic], shortimg ![pic].\n\n" + \
+    "[foo bar]: https://example.com/norm \"Norm Title\"\n" + \
+    "[dup]: https://example.com/first\n" + \
+    "[DUP]: https://example.com/second\n" + \
+    "[PIC]: <https://example.com/my pic.png> (Pic Title)\n"
+
+  ref_html = md.to_html(md.parse(ref_src))
+  t.assert(str.contains(ref_html, "<a href=\"https://example.com/norm\" title=\"Norm Title\">click</a>"), "case/ws normalized full ref link")
+  t.assert(str.contains(ref_html, "<a href=\"https://example.com/norm\" title=\"Norm Title\">Foo Bar</a>"), "collapsed ref link")
+  t.assert(str.contains(ref_html, "<a href=\"https://example.com/norm\" title=\"Norm Title\">foo\tbar</a>"), "shortcut ref link")
+  t.assert(str.contains(ref_html, "<a href=\"https://example.com/first\">d</a>"), "first ref def wins precedence")
+  t.assert(str.contains(ref_html, "<img src=\"https://example.com/my pic.png\" alt=\"alt\" title=\"Pic Title\" />"), "full ref image with angle url and paren title")
+  t.assert(str.contains(ref_html, "<img src=\"https://example.com/my pic.png\" alt=\"pic\" title=\"Pic Title\" />"), "shortcut ref image")
+end
+
+def test_security_xss_comprehensive() -> Void
+  # Direct URL safety checks across schemes and obfuscations
+  t.assert(!md.is_safe_url("javascript:alert(1)"), "blocks javascript:")
+  t.assert(!md.is_safe_url("JaVaScRiPt:alert(1)"), "blocks mixed-case javascript:")
+  t.assert(!md.is_safe_url("vbscript:msgbox(1)"), "blocks vbscript:")
+  t.assert(!md.is_safe_url("VbScRiPt:msgbox(1)"), "blocks mixed-case vbscript:")
+  t.assert(!md.is_safe_url("data:text/html,<script>alert(1)</script>"), "blocks data:text/html")
+  t.assert(!md.is_safe_url("data:image/svg+xml,<svg onload=alert(1)>"), "blocks data:image/svg+xml")
+  t.assert(!md.is_safe_url("file:///etc/passwd"), "blocks file: scheme")
+  t.assert(!md.is_safe_url("  \t\n javascript:alert(1)"), "blocks leading ws javascript:")
+  t.assert(!md.is_safe_url("java\tscript:alert(1)"), "blocks embedded tab javascript:")
+  t.assert(!md.is_safe_url("javascript&#58;alert(1)"), "blocks decimal entity colon")
+  t.assert(!md.is_safe_url("javascript&#x3a;alert(1)"), "blocks hex entity colon")
+  t.assert(!md.is_safe_url("javascript&#X3A;alert(1)"), "blocks uppercase hex entity colon")
+  t.assert(!md.is_safe_url("javascript&#000000000000058;alert(1)"), "blocks zero-padded entity colon")
+  t.assert(!md.is_safe_url("javascript&#58alert(1)"), "blocks semicolon-less numeric entity")
+  t.assert(!md.is_safe_url("&#106;avascript:alert(1)"), "blocks encoded scheme letter")
+  t.assert(!md.is_safe_url("java&Tab;script:alert(1)"), "blocks named &Tab; entity")
+  t.assert(!md.is_safe_url("java&NewLine;script:alert(1)"), "blocks named &NewLine; entity")
+  t.assert(!md.is_safe_url("javascript&colon;alert(1)"), "blocks named &colon; entity")
+  t.assert(!md.is_safe_url("javascript&COLON;alert(1)"), "blocks uppercase &COLON; entity")
+
+  # Allowed safe URLs
+  t.assert(md.is_safe_url("https://example.com/a?x=1"), "allows https:")
+  t.assert(md.is_safe_url("http://example.com"), "allows http:")
+  t.assert(md.is_safe_url("mailto:dev@example.com"), "allows mailto:")
+  t.assert(md.is_safe_url("tel:+15551234567"), "allows tel:")
+  t.assert(md.is_safe_url("ftp://files.example.com/a"), "allows ftp:")
+  t.assert(md.is_safe_url("/relative/path?q=javascript:ok"), "allows relative path with colon in query")
+  t.assert(md.is_safe_url("#section-1"), "allows fragment link")
+  t.assert(md.is_safe_url("./local.html"), "allows dot-relative path")
+
+  # End-to-end rendering XSS tests (links, images, reference defs, autolinks, raw HTML)
+  xss_md = "<script>alert('block')</script>\n\n" + \
+    "<!-- <script>comment</script> -->\n\n" + \
+    "Text <img src=x onerror=alert(1)> " + \
+    "[v](vbscript:msgbox(1)) " + \
+    "[z](javascript&#000000000058;alert(1)) " + \
+    "[c](javascript&colon;alert(1)) " + \
+    "[ref][badref] " + \
+    "![badimg](data:text/html,<svg>) " + \
+    "![vbsimg](VbScRiPt:1) " + \
+    "<vbscript:alert(2)>\n\n" + \
+    "[badref]: JaVaScRiPt:alert(9)\n"
+
+  safe = md.to_html(md.parse(xss_md))
+  t.assert(str.contains(safe, "&lt;script&gt;alert('block')&lt;/script&gt;"), "raw script block escaped")
+  t.assert(str.contains(safe, "&lt;!-- &lt;script&gt;comment&lt;/script&gt; --&gt;"), "HTML comment block escaped")
+  t.assert(str.contains(safe, "&lt;img src=x onerror=alert(1)&gt;"), "inline raw HTML img tag escaped")
+  t.assert(!str.contains(safe, "href=\"vbscript:"), "vbscript href stripped")
+  t.assert(!str.contains(safe, "src=\"vbscript:"), "vbscript src stripped")
+  t.assert(!str.contains(safe, "VbScRiPt:"), "mixed-case vbscript stripped")
+  t.assert(str.contains(safe, "<a href=\"\">vbscript:alert(2)</a>"), "vbscript autolink href stripped to empty")
+  t.assert(!str.contains(safe, "javascript"), "no javascript scheme leaked in href/src")
+  t.assert(!str.contains(safe, "JaVaScRiPt"), "reference link javascript: stripped")
+  t.assert(!str.contains(safe, "data:text/html"), "image data:text/html stripped")
+  t.assert(str.contains(safe, "<a href=\"\">v</a>"), "blocked link emits empty href")
+  t.assert(str.contains(safe, "<img src=\"\" alt=\"badimg\" />"), "blocked image emits empty src")
+end
+
+def test_frontmatter_yaml_and_toml() -> Void
+  # Standard YAML frontmatter (--- ... ---)
+  yaml_src = "---\n" + \
+    "title: Hello World\n" + \
+    "tags: [h, markdown]\n" + \
+    "---\n" + \
+    "# Body Heading\n\nParagraph.\n"
+
+  yr = md.parse_with_frontmatter(yaml_src)
+  t.assert(yr.frontmatter.kind == md.FrontmatterKind.yaml, "YAML kind detected")
+  t.assert_eq_str(yr.frontmatter.raw, "title: Hello World\ntags: [h, markdown]", "YAML raw content extracted")
+  t.assert_eq_i64(yr.frontmatter.body_start_line.to_i64, 4, "YAML body_start_line is 4")
+  t.assert_eq_str(md.to_html(yr.doc), "<h1>Body Heading</h1>\n<p>Paragraph.</p>\n", "YAML body rendered cleanly")
+
+  # YAML closed with '...' and trailing spaces on fence lines
+  dots_src = "---   \nauthor: Dev\n...  \nBody text\n"
+  dr = md.parse_with_frontmatter(dots_src)
+  t.assert(dr.frontmatter.kind == md.FrontmatterKind.yaml, "YAML ... closer detected")
+  t.assert_eq_str(dr.frontmatter.raw, "author: Dev", "YAML ... raw extracted")
+  t.assert_eq_i64(dr.frontmatter.body_start_line.to_i64, 3, "YAML ... body_start_line is 3")
+  t.assert_eq_str(md.to_html(dr.doc), "<p>Body text</p>\n", "YAML ... body parsed")
+
+  # TOML frontmatter with UTF-8 BOM and CRLF
+  bom_bytes = Array[U8].new()
+  bom_bytes.push(0xEF)
+  bom_bytes.push(0xBB)
+  bom_bytes.push(0xBF)
+  bom = bom_bytes.as_slice.to_string
+  toml_src = bom + "+++\r\ntitle = \"Guide\"\r\ndraft = false\r\n+++\r\n## Section\r\n"
+  tr = md.parse_with_frontmatter(toml_src)
+  t.assert(tr.frontmatter.kind == md.FrontmatterKind.toml, "TOML kind detected with BOM + CRLF")
+  t.assert_eq_str(tr.frontmatter.raw, "title = \"Guide\"\ndraft = false", "TOML raw CRLF normalized")
+  t.assert_eq_i64(tr.frontmatter.body_start_line.to_i64, 4, "TOML body_start_line is 4")
+  t.assert_eq_str(md.to_html(tr.doc), "<h2>Section</h2>\n", "TOML body parsed")
+
+  # Empty frontmatter
+  empty_fm = "---\n---\nAfter\n"
+  efr = md.parse_with_frontmatter(empty_fm)
+  t.assert(efr.frontmatter.kind == md.FrontmatterKind.yaml, "empty YAML frontmatter recognized")
+  t.assert_eq_str(efr.frontmatter.raw, "", "empty YAML raw is empty string")
+  t.assert_eq_i64(efr.frontmatter.body_start_line.to_i64, 2, "empty YAML body_start_line is 2")
+  t.assert_eq_str(md.to_html(efr.doc), "<p>After</p>\n", "body after empty YAML parsed")
+
+  # Unclosed YAML and TOML fences fall back cleanly to normal Markdown
+  unclosed_yaml = "---\ntitle: Unclosed\n# Real Heading\n"
+  uy = md.parse_with_frontmatter(unclosed_yaml)
+  t.assert(uy.frontmatter.kind == md.FrontmatterKind.none, "unclosed YAML falls back to none")
+  t.assert_eq_str(uy.frontmatter.raw, "", "unclosed YAML raw is empty")
+  t.assert_eq_i64(uy.frontmatter.body_start_line.to_i64, 0, "unclosed YAML body_start_line is 0")
+  t.assert_eq_str(md.to_html(uy.doc), "<hr />\n<p>title: Unclosed</p>\n<h1>Real Heading</h1>\n", "unclosed YAML parsed as normal Markdown")
+
+  unclosed_toml = "+++\ntitle = \"nope\"\n"
+  ut = md.parse_with_frontmatter(unclosed_toml)
+  t.assert(ut.frontmatter.kind == md.FrontmatterKind.none, "unclosed TOML falls back to none")
+  t.assert(str.contains(md.to_html(ut.doc), "+++"), "unclosed TOML kept in paragraph")
+
+  # No frontmatter & BOM-only normal Markdown
+  no_fm = md.parse_with_frontmatter(bom + "# Plain\n")
+  t.assert(no_fm.frontmatter.kind == md.FrontmatterKind.none, "plain doc has no frontmatter")
+  t.assert_eq_i64(no_fm.frontmatter.body_start_line.to_i64, 0, "plain doc body_start_line is 0")
+  t.assert_eq_str(md.to_html(no_fm.doc), "<h1>Plain</h1>\n", "BOM stripped for plain Markdown")
+end
+
+def test_gfm_footnotes() -> Void
+  # Numbering by 1-based appearance order, repeated ref, unreferenced ignored, undefined literal, adjacent refs
+  src = "First[^b] then[^a] again[^b], adjacent[^a][^nested], missing[^unknown], " + \
+    "escaped\\[^a], code`[^a]`, link[^a](https://example.com).\n\n" + \
+    "[^unused]: Never referenced anywhere.\n\n" + \
+    "[^a]: Footnote A with **bold**.\n\n" + \
+    "[^b]: First paragraph of B.\n\n" + \
+    "    Second paragraph of B.\n\n" + \
+    "    ```h\n" + \
+    "    y = 7\n" + \
+    "    ```\n\n" + \
+    "[^nested]: Points to[^leaf] and back to[^b].\n\n" + \
+    "[^leaf]:\n" + \
+    "    Defined on indented next line.\n"
+
+  doc = md.parse(src)
+  t.assert_eq_i64(doc.footnotes.len.to_i64, 4, "only 4 referenced footnotes included (unused ignored)")
+  t.assert_eq_str(doc.footnotes[0].label, "b", "first referenced is b")
+  t.assert_eq_i64(doc.footnotes[0].number.to_i64, 1, "b assigned #1")
+  t.assert_eq_str(doc.footnotes[1].label, "a", "second referenced is a")
+  t.assert_eq_i64(doc.footnotes[1].number.to_i64, 2, "a assigned #2")
+  t.assert_eq_str(doc.footnotes[2].label, "nested", "third referenced is nested")
+  t.assert_eq_i64(doc.footnotes[2].number.to_i64, 3, "nested assigned #3")
+  t.assert_eq_str(doc.footnotes[3].label, "leaf", "fourth referenced (from nested) is leaf")
+  t.assert_eq_i64(doc.footnotes[3].number.to_i64, 4, "leaf assigned #4")
+
+  html = md.to_html(doc)
+  t.assert(str.contains(html, "First<sup class=\"footnote-ref\"><a href=\"#fn-1\" id=\"fnref-1\">1</a></sup>"), "b rendered as sup #1")
+  t.assert(str.contains(html, "then<sup class=\"footnote-ref\"><a href=\"#fn-2\" id=\"fnref-2\">2</a></sup>"), "a rendered as sup #2")
+  t.assert(str.contains(html, "again<sup class=\"footnote-ref\"><a href=\"#fn-1\" id=\"fnref-1\">1</a></sup>"), "repeated b keeps #1")
+  t.assert(str.contains(html, "adjacent<sup class=\"footnote-ref\"><a href=\"#fn-2\" id=\"fnref-2\">2</a></sup><sup class=\"footnote-ref\"><a href=\"#fn-3\" id=\"fnref-3\">3</a></sup>"), "adjacent footnotes both render")
+  t.assert(str.contains(html, "missing[^unknown]"), "undefined footnote stays literal")
+  t.assert(str.contains(html, "escaped[^a]"), "escaped footnote stays literal")
+  t.assert(str.contains(html, "code<code>[^a]</code>"), "code span footnote stays code")
+  t.assert(str.contains(html, "<a href=\"https://example.com\">^a</a>"), "[^a](url) stays inline link")
+  t.assert(!str.contains(html, "Never referenced"), "unreferenced footnote omitted from HTML")
+  t.assert(str.contains(html, "<section class=\"footnotes\">\n<ol>\n<li id=\"fn-1\">\n"), "footnotes section emitted")
+  t.assert(str.contains(html, "<p>First paragraph of B.</p>\n<p>Second paragraph of B.</p>\n<pre><code class=\"language-h\">y = 7\n</code></pre>\n<p><a href=\"#fnref-1\" class=\"footnote-backref\">↩</a></p>\n</li>\n"), "multi-block footnote with code block and backref")
+  t.assert(str.contains(html, "<li id=\"fn-2\">\n<p>Footnote A with <strong>bold</strong>. <a href=\"#fnref-2\" class=\"footnote-backref\">↩</a></p>\n</li>\n"), "inline backref inside final paragraph")
+  t.assert(str.contains(html, "<li id=\"fn-4\">\n<p>Defined on indented next line. <a href=\"#fnref-4\" class=\"footnote-backref\">↩</a></p>\n</li>\n"), "next-line indented footnote definition rendered")
+
+  # Case-insensitive matching, paragraph interruption without blank line, and plain text output
+  ci_src = "Note[^MyRef].\n[^myref]: Interrupted paragraph cleanly.\n"
+  ci_doc = md.parse(ci_src)
+  t.assert_eq_i64(ci_doc.footnotes.len.to_i64, 1, "case-insensitive footnote matched")
+  ci_html = md.to_html(ci_doc)
+  t.assert(str.contains(ci_html, "<p>Note<sup class=\"footnote-ref\"><a href=\"#fn-1\" id=\"fnref-1\">1</a></sup>.</p>\n"), "footnote def interrupted paragraph")
+  ci_plain = md.to_plain_text(ci_doc)
+  t.assert(str.contains(ci_plain, "Note[1]."), "plain text keeps footnote marker")
+  t.assert(str.contains(ci_plain, "[1] Interrupted paragraph cleanly."), "plain text includes footnote body")
+end
+
+def test_autolink_literals_and_smart_punctuation() -> Void
+  # GFM 6.9 extended autolink literals + trailing punctuation & paren balancing
+  src = "Visit https://example.com. Or http://example.org/q?a=1&b=2! " + \
+    "See (https://en.wikipedia.org/wiki/H_(lang)). " + \
+    "Wrap (https://example.com/path.), colon https://example.com/a: " + \
+    "semi https://example.com/b; query https://example.com/c? " + \
+    "Web www.example.org/docs, mail dev+h@sub.example.co.uk. " + \
+    "Bad: foohttps://nope.com www.nodot https://a.b_c user@nodot user@bad.\n\n" + \
+    "Skip `https://in-code.example.com` and [https://in-link.example.com](https://target.example.com) " + \
+    "and <https://angle.example.com>.\n\n" + \
+    "```\nhttps://in-fence.example.com\n```\n"
+
+  doc = md.parse(src)
+  html = md.to_html(doc)
+  t.assert(str.contains(html, "Visit <a href=\"https://example.com\">https://example.com</a>."), "https autolink trims trailing period")
+  t.assert(str.contains(html, "Or <a href=\"http://example.org/q?a=1&amp;b=2\">http://example.org/q?a=1&amp;b=2</a>!"), "http autolink escapes & and trims !")
+  t.assert(str.contains(html, "See (<a href=\"https://en.wikipedia.org/wiki/H_(lang)\">https://en.wikipedia.org/wiki/H_(lang)</a>)."), "balanced parens kept while unmatched ) and . trimmed")
+  t.assert(str.contains(html, "Wrap (<a href=\"https://example.com/path\">https://example.com/path</a>.),"), "chained ) and . trimmed")
+  t.assert(str.contains(html, "colon <a href=\"https://example.com/a\">https://example.com/a</a>:"), "trailing : trimmed")
+  t.assert(str.contains(html, "semi <a href=\"https://example.com/b\">https://example.com/b</a>;"), "trailing ; trimmed")
+  t.assert(str.contains(html, "query <a href=\"https://example.com/c\">https://example.com/c</a>?"), "trailing ? trimmed")
+  t.assert(str.contains(html, "Web <a href=\"http://www.example.org/docs\">www.example.org/docs</a>,"), "www. adds http:// and trims ,")
+  t.assert(str.contains(html, "mail <a href=\"mailto:dev+h@sub.example.co.uk\">dev+h@sub.example.co.uk</a>."), "email autolink adds mailto: and trims .")
+  t.assert(str.contains(html, "Bad: foohttps://nope.com www.nodot https://a.b_c user@nodot user@bad."), "invalid autolink candidates left plain")
+  t.assert(str.contains(html, "<code>https://in-code.example.com</code>"), "code span not autolinked")
+  t.assert(str.contains(html, "<a href=\"https://target.example.com\">https://in-link.example.com</a>"), "existing link not double-linked")
+  t.assert(str.contains(html, "<pre><code>https://in-fence.example.com\n</code></pre>"), "code block not autolinked")
+
+  # Raw HTML anchor tag protected when escape_raw_html = false
+  raw_a_doc = md.parse("<a href=\"https://a.example.com\">https://b.example.com</a>")
+  raw_a_opts = md.MdHtmlOptions.new(false, true, false, false).with_autolink_literals(true)
+  raw_a_html = md.to_html(raw_a_doc, raw_a_opts)
+  t.assert_eq_str(raw_a_html, "<p><a href=\"https://a.example.com\">https://b.example.com</a></p>\n", "raw HTML <a> content not double-linked")
+
+  # Opt-out autolink_literals
+  no_auto_opts = md.default_html_options().with_autolink_literals(false)
+  no_auto_html = md.to_html(md.parse("See https://example.com and a@b.co"), no_auto_opts)
+  t.assert_eq_str(no_auto_html, "<p>See https://example.com and a@b.co</p>\n", "with_autolink_literals(false) disables autolink literals")
+
+  # Smart punctuation (opt-in) skipping code spans, code blocks, and URL internals
+  smart_src = "\"Hello,\" she said---it's 'fine' -- wait... \"'nested'\" and \"*emph*\" and `\"--\" ... 'raw'`!\n\n" + \
+    "URL \"https://example.com/a--b\" stays intact.\n\n" + \
+    "```\n\"code\" --- -- ...\n```\n"
+  smart_doc = md.parse(smart_src)
+  plain_default = md.to_html(smart_doc)
+  t.assert(str.contains(plain_default, "&quot;Hello,&quot; she said---it's"), "default leaves punctuation straight")
+
+  smart_opts = md.default_html_options().with_smart_punctuation(true)
+  smart_html = md.to_html(smart_doc, smart_opts)
+  t.assert(str.contains(smart_html, "“Hello,” she said—it’s ‘fine’ – wait… “‘nested’” and “<em>emph</em>”"), "smart quotes, dashes, ellipsis, and cross-span quotes")
+  t.assert(str.contains(smart_html, "<code>&quot;--&quot; ... 'raw'</code>"), "code span untouched by smart punctuation")
+  t.assert(str.contains(smart_html, "URL “<a href=\"https://example.com/a--b\">https://example.com/a--b</a>” stays intact."), "URL -- preserved while surrounding quotes curl")
+  t.assert(str.contains(smart_html, "<pre><code>&quot;code&quot; --- -- ...\n</code></pre>"), "code block untouched by smart punctuation")
+end
+
+def test_toc_walk_roundtrip_and_code_hook() -> Void
+  # 1. TOC extraction matching to_html heading_ids slug deduplication 1-to-1
+  toc_src = "# Intro\n\n" + \
+    "## **Setup** `Guide`!\n\n" + \
+    "> ### Setup Guide!\n\n" + \
+    "- ## Setup Guide!\n\n" + \
+    "# !!!\n\n" + \
+    "## ???\n"
+
+  toc_doc = md.parse(toc_src)
+  toc = md.extract_toc(toc_doc)
+  t.assert_eq_i64(toc.len.to_i64, 6, "extracted 6 headings including nested")
+  t.assert_eq_i64(toc[0].level.to_i64, 1, "toc[0] level 1")
+  t.assert_eq_str(toc[0].text, "Intro", "toc[0] text")
+  t.assert_eq_str(toc[0].slug, "intro", "toc[0] slug")
+  t.assert_eq_str(toc[1].text, "Setup Guide!", "toc[1] plain text strips formatting")
+  t.assert_eq_str(toc[1].slug, "setup-guide", "toc[1] slug")
+  t.assert_eq_i64(toc[2].level.to_i64, 3, "toc[2] level 3 inside blockquote")
+  t.assert_eq_str(toc[2].slug, "setup-guide-1", "toc[2] deduped -1")
+  t.assert_eq_str(toc[3].slug, "setup-guide-2", "toc[3] deduped -2")
+  t.assert_eq_str(toc[4].slug, "section", "empty slug falls back to section")
+  t.assert_eq_str(toc[5].slug, "section-1", "second empty slug deduped to section-1")
+
+  toc_html = md.to_html(toc_doc, md.MdHtmlOptions.new(true, true, true, false))
+  ti: Usize = 0
+  while ti < toc.len
+    expected_attr = "id=\"#{toc[ti].slug}\""
+    t.assert(str.contains(toc_html, expected_attr), "to_html heading ID matches extract_toc slug")
+    ti += 1
+  end
+
+  # 2. Pre-order AST walker across blockquotes, list items, and footnotes
+  walk_src = "# Top\n\n" + \
+    "> Quoted para\n>\n> - item para\n\n" + \
+    "Body with note[^fn1].\n\n" + \
+    "[^fn1]: Footnote para.\n\n" + \
+    "    ```\n" + \
+    "    fn_code()\n" + \
+    "    ```\n"
+
+  walk_doc = md.parse(walk_src)
+  kinds = Array[String].new()
+  md.walk_blocks(walk_doc, fn(b: md.MdBlock) -> Void do
+      match b
+      when .heading(_)
+        kinds.push("H")
+      when .paragraph(_)
+        kinds.push("P")
+      when .blockquote(_)
+        kinds.push("BQ")
+      when .list(_)
+        kinds.push("L")
+      when .code_block(_)
+        kinds.push("C")
+      when .table(_)
+        kinds.push("T")
+      when .thematic_break
+        kinds.push("HR")
+      when .html_block(_)
+        kinds.push("HTML")
+      end
+    end)
+  t.assert_eq_str(str.join(kinds, ","), "H,BQ,P,L,P,P,P,C", "walk_blocks visits pre-order across quotes, lists, and footnotes")
+
+  # 3. Round-trip canonical to_markdown + idempotency + backtick fence length selection
+  rt_src = "# Document Title\n\n" + \
+    "Text with *em*, **strong**, ***both***, ~~strike~~, `code`, ``a ` b``, " + \
+    "\\*escaped\\*, foo_bar_baz, [Link](https://example.com/a \"Title\"), " + \
+    "![Alt](<https://example.com/my img.png> \"Img\"), and note[^n1].\n\n" + \
+    "---\n\n" + \
+    "````markdown\n" + \
+    "```h\n" + \
+    "x = 1\n" + \
+    "```\n" + \
+    "````\n\n" + \
+    "> Outer quote\n" + \
+    ">\n" + \
+    "> > Inner quote\n\n" + \
+    "- alpha\n" + \
+    "  * sub 1\n" + \
+    "  * sub 2\n" + \
+    "- beta\n\n" + \
+    "3) loose one\n\n" + \
+    "4) loose two\n\n" + \
+    "- [ ] todo\n" + \
+    "- [x] done\n" + \
+    "- \\[x] literal\n\n" + \
+    "| Left | Center | Right | Plain |\n" + \
+    "| :--- | :---: | ---: | --- |\n" + \
+    "| **a** | `x\\|y` | a\\|b | ok |\n\n" + \
+    "[^n1]: Footnote para 1.\n\n" + \
+    "    Footnote para 2.\n"
+
+  rt_doc1 = md.parse(rt_src)
+  rt_md1 = md.to_markdown(rt_doc1)
+  rt_doc2 = md.parse(rt_md1)
+  rt_md2 = md.to_markdown(rt_doc2)
+
+  t.assert(str.contains(rt_md1, "````markdown\n```h\nx = 1\n```\n````\n"), "to_markdown picks 4-backtick fence for inner 3-backtick code")
+  t.assert(str.contains(rt_md1, "| :--- | :---: | ---: | --- |\n"), "to_markdown preserves GFM table alignments")
+  t.assert(str.contains(rt_md1, "[^n1]: Footnote para 1.\n\n    Footnote para 2.\n"), "to_markdown serializes multi-paragraph footnotes")
+  t.assert_eq_str(rt_md2, rt_md1, "to_markdown is idempotent across parse/serialize")
+  t.assert_eq_str(md.to_html(rt_doc2), md.to_html(rt_doc1), "HTML identical after to_markdown round-trip")
+
+  # 4. Syntax-highlighter hook (to_html_with_code_hook)
+  hook_src = "```h extra-meta\n" + \
+    "x = 1 < 2\n" + \
+    "```\n\n" + \
+    "```txt\n" + \
+    "plain <fallback>\n" + \
+    "```\n\n" + \
+    "> ```h\n" + \
+    "> in_quote()\n" + \
+    "> ```\n\n" + \
+    "Ref[^c1].\n\n" + \
+    "[^c1]:\n" + \
+    "    ```h\n" + \
+    "    in_fn()\n" + \
+    "    ```\n"
+
+  hook_doc = md.parse(hook_src)
+  seen_langs = Array[String].new()
+  hook_html = md.to_html_with_code_hook(
+    hook_doc,
+    md.default_html_options(),
+    fn(lang: String, code: String) -> String? do
+      seen_langs.push(lang)
+      if lang == "h"
+        return "<div class=\"hl-h\">" + md.escape_html(code) + "</div>\n"
+      end
+      nil
+    end
+  )
+
+  t.assert_eq_str(str.join(seen_langs, ","), "h,txt,h,h", "code hook invoked on top-level, blockquote, and footnote code blocks")
+  t.assert(str.contains(hook_html, "<div class=\"hl-h\">x = 1 &lt; 2\n</div>\n"), "custom HTML embedded for hooked language")
+  t.assert(str.contains(hook_html, "<pre><code class=\"language-txt\">plain &lt;fallback&gt;\n</code></pre>\n"), "nil return falls back to standard escaped pre/code")
+  t.assert(str.contains(hook_html, "<blockquote>\n<div class=\"hl-h\">in_quote()\n</div>\n</blockquote>\n"), "hook applied inside blockquote")
+  t.assert(str.contains(hook_html, "<div class=\"hl-h\">in_fn()\n</div>\n"), "hook applied inside footnote")
+end
+
+def test_gfm_tables_edge_cases() -> Void
+  # Header-only table (no tbody), extra cells dropped, short rows padded, mismatched cols not a table
+  src = "| H1 | H2 |\n" + \
+    "| :--- | ---: |\n\n" + \
+    "| A | B |\n" + \
+    "| --- | --- |\n" + \
+    "| 1 | 2 | 3 | 4 |\n" + \
+    "| only |\n\n" + \
+    "| X | Y | Z |\n" + \
+    "| --- | --- |\n" + \
+    "| not | a | table |\n\n" + \
+    "> | Quoted | Table |\n" + \
+    "> | :---: | :--- |\n" + \
+    "> | `a\\|b` | [x](javascript:alert(1)) <script>1</script> https://example.com |\n\n" + \
+    "| Key | Ref |\n" + \
+    "| --- | --- |\n" + \
+    "| k1 | cell[^t1] |\n\n" + \
+    "[^t1]: Footnote from table cell.\n"
+
+  doc = md.parse(src)
+  html = md.to_html(doc)
+
+  t.assert(str.contains(html, "<table>\n<thead>\n<tr>\n<th align=\"left\">H1</th>\n<th align=\"right\">H2</th>\n</tr>\n</thead>\n</table>\n"), "header-only table omits tbody")
+  t.assert(str.contains(html, "<tr>\n<td>1</td>\n<td>2</td>\n</tr>\n<tr>\n<td>only</td>\n<td></td>\n</tr>\n"), "extra cells dropped and short rows padded")
+  t.assert(str.contains(html, "<p>| X | Y | Z |\n| --- | --- |\n| not | a | table |</p>\n"), "mismatched delimiter column count stays paragraph")
+  t.assert(str.contains(html, "<blockquote>\n<table>\n"), "table inside blockquote")
+  t.assert(str.contains(html, "<td align=\"center\"><code>a|b</code></td>"), "escaped pipe inside code span in table cell")
+  t.assert(str.contains(html, "<a href=\"\">x</a> &lt;script&gt;1&lt;/script&gt; <a href=\"https://example.com\">https://example.com</a>"), "XSS protection and autolink literals work inside table cells")
+  t.assert(str.contains(html, "<td>cell<sup class=\"footnote-ref\"><a href=\"#fn-1\" id=\"fnref-1\">1</a></sup></td>"), "footnote ref works inside table cell")
+  t.assert(str.contains(html, "Footnote from table cell."), "table cell footnote emitted in footnotes section")
+end
+
+def test_to_markdown_tricky_roundtrips_and_unicode() -> Void
+  # Literal paragraphs starting with escaped block syntax markers
+  guard_src = "\\# Not heading\n\n" + \
+    "\\> Not blockquote\n\n" + \
+    "\\- Not list\n\n" + \
+    "1\\. Not ordered list\n\n" + \
+    "\\===\n\n" + \
+    "`````text\n" + \
+    "````\n" + \
+    "four backticks inside\n" + \
+    "````\n" + \
+    "`````\n\n" + \
+    "~~~info`tick\n" + \
+    "tilde fallback for backtick info\n" + \
+    "~~~\n\n" + \
+    "    indented_block()\n\n" + \
+    "Code `` `tick` `` and `  padded  ` and [u](<https://example.com/a(b> \"Say \\\"hi\\\"\").\n\n" + \
+    "UTF-8 café 日本語 🚀 and mutual notes[^m1].\n\n" + \
+    "[^m1]: Sees[^m2].\n\n" + \
+    "[^m2]: Sees[^m1].\n"
+
+  doc1 = md.parse(guard_src)
+  md1 = md.to_markdown(doc1)
+  doc2 = md.parse(md1)
+  md2 = md.to_markdown(doc2)
+
+  t.assert(str.contains(md1, "`````text\n````\nfour backticks inside\n````\n`````\n"), "5-backtick fence chosen for inner 4-backtick code")
+  t.assert(str.contains(md1, "~~~info`tick\ntilde fallback for backtick info\n~~~\n"), "tilde fence chosen when info contains backtick")
+  t.assert_eq_str(md2, md1, "tricky round-trip markdown is idempotent")
+  t.assert_eq_str(md.to_html(doc2), md.to_html(doc1), "tricky round-trip preserves exact HTML")
+  t.assert_eq_i64(doc1.footnotes.len.to_i64, 2, "mutual footnote cycle terminates with 2 footnotes")
+
+  # Empty, whitespace-only, NUL replacement (U+FFFD), and manual number=0 footnote ignored
+  t.assert_eq_str(md.to_html(md.parse("")), "", "empty input produces empty HTML")
+  t.assert_eq_str(md.to_markdown(md.parse("")), "", "empty input produces empty Markdown")
+  t.assert_eq_str(md.to_html(md.parse("   \n\t\n")), "", "whitespace-only input produces empty HTML")
+
+  nul_bytes = Array[U8].new()
+  nul_bytes.push('a')
+  nul_bytes.push(0)
+  nul_bytes.push('b')
+  nul_html = md.to_html(md.parse(nul_bytes.as_slice.to_string))
+  fffd_bytes = Array[U8].new()
+  fffd_bytes.push(0xEF)
+  fffd_bytes.push(0xBF)
+  fffd_bytes.push(0xBD)
+  expected_nul_html = "<p>a" + fffd_bytes.as_slice.to_string + "b</p>\n"
+  t.assert_eq_str(nul_html, expected_nul_html, "NUL replaced with UTF-8 U+FFFD")
+
+  manual_fn = Array[md.MdFootnoteDef].new()
+  manual_fn.push(md.MdFootnoteDef.new("unused", 0, Array[md.MdBlock].new()))
+  manual_doc = md.MdDoc.new(Array[md.MdBlock].new(), manual_fn)
+  t.assert_eq_str(md.to_html(manual_doc), "", "manual footnote with number=0 omitted from HTML")
+end
+
+def test_integrated_pipeline_frontmatter_toc_hooks_and_roundtrip() -> Void
+  # Full document combining YAML frontmatter, headings, GFM footnotes, autolinks, smart quotes,
+  # hard breaks, fenced + indented code blocks, tables, and round-trip verification.
+  full_src = "---\n" + \
+    "title: Release Notes\n" + \
+    "version: 2\n" + \
+    "---\n" + \
+    "# Release Notes\n\n" + \
+    "## Overview\n\n" + \
+    "Read \"the guide\" at https://example.com/guide -- updated[^rev]!\n" + \
+    "Line one  \n" + \
+    "Line two with \"`inline -- code`\" and \"[docs](https://example.com/docs)\".\n\n" + \
+    "## Overview\n\n" + \
+    "    indented_snippet()\n\n" + \
+    "```h\n" + \
+    "main()\n" + \
+    "```\n\n" + \
+    "[^rev]: See www.example.org/changelog.\n"
+
+  parsed = md.parse_with_frontmatter(full_src)
+  t.assert(parsed.frontmatter.kind == md.FrontmatterKind.yaml, "integrated YAML frontmatter extracted")
+  t.assert_eq_str(parsed.frontmatter.raw, "title: Release Notes\nversion: 2", "integrated YAML raw preserved")
+  t.assert_eq_i64(parsed.frontmatter.body_start_line.to_i64, 4, "integrated body_start_line is 4")
+
+  toc = md.extract_toc(parsed.doc)
+  t.assert_eq_i64(toc.len.to_i64, 3, "integrated TOC has 3 headings")
+  t.assert_eq_str(toc[0].slug, "release-notes", "integrated TOC slug 0")
+  t.assert_eq_str(toc[1].slug, "overview", "integrated TOC slug 1")
+  t.assert_eq_str(toc[2].slug, "overview-1", "integrated TOC deduped slug 2")
+
+  opts = md.MdHtmlOptions.new(true, true, true, false)
+    .with_autolink_literals(true)
+    .with_smart_punctuation(true)
+
+  indented_seen = false
+  ind_ptr = &indented_seen
+  rendered = md.to_html_with_code_hook(
+    parsed.doc,
+    opts,
+    fn(lang: String, code: String) -> String? do
+      if lang == ""
+        ind_ptr.* = true
+        return "<pre class=\"plain\">" + md.escape_html(code) + "</pre>\n"
+      end
+      if lang == "h"
+        return "<pre class=\"h\">" + md.escape_html(code) + "</pre>\n"
+      end
+      nil
+    end
+  )
+
+  t.assert(indented_seen, "code hook invoked with empty lang for indented code block")
+  t.assert(str.contains(rendered, "<h1 id=\"release-notes\">Release Notes</h1>\n"), "heading id rendered")
+  t.assert(str.contains(rendered, "<h2 id=\"overview-1\">Overview</h2>\n"), "deduped heading id rendered")
+  t.assert(str.contains(rendered, "Read “the guide” at <a href=\"https://example.com/guide\">https://example.com/guide</a> – updated<sup class=\"footnote-ref\"><a href=\"#fn-1\" id=\"fnref-1\">1</a></sup>!"), "smart punctuation + autolink + footnote combined")
+  t.assert(str.contains(rendered, "Line one<br />\nLine two with “<code>inline -- code</code>” and “<a href=\"https://example.com/docs\">docs</a>”."), "hard break + smart quotes around code span and link")
+  t.assert(str.contains(rendered, "<pre class=\"plain\">indented_snippet()\n</pre>\n"), "indented code block hooked")
+  t.assert(str.contains(rendered, "<pre class=\"h\">main()\n</pre>\n"), "fenced code block hooked")
+  t.assert(str.contains(rendered, "See <a href=\"http://www.example.org/changelog\">www.example.org/changelog</a>. <a href=\"#fnref-1\" class=\"footnote-backref\">↩</a>"), "autolink literal inside footnote with backref")
+
+  # Round-trip through to_markdown preserves hard break, footnote, headings, and code blocks
+  md_out = md.to_markdown(parsed.doc)
+  md_reparsed = md.parse(md_out)
+  t.assert_eq_str(md.to_markdown(md_reparsed), md_out, "integrated document round-trip idempotent")
+  t.assert_eq_str(md.to_html(md_reparsed, opts), md.to_html(parsed.doc, opts), "integrated document round-trip preserves full HTML")
+end
+
+def test_xss_leading_zeros_and_to_markdown_escaping() -> Void
+  # 1. Numeric character references with >64 leading zeros must not bypass URL sanitization
+  zeros = ""
+  zi: Usize = 0
+  while zi < 70
+    zeros = zeros + "0"
+    zi += 1
+  end
+  dec_bypass = "javascript&#" + zeros + "58;alert(1)"
+  hex_bypass = "javascript&#x" + zeros + "3a;alert(1)"
+  t.assert(!md.is_safe_url(dec_bypass), "block decimal entity with >64 leading zeros before colon")
+  t.assert(!md.is_safe_url(hex_bypass), "block hex entity with >64 leading zeros before colon")
+
+  xss_md = "[dec](" + dec_bypass + ") and [hex](" + hex_bypass + ")"
+  xss_html = md.to_html(md.parse(xss_md))
+  t.assert(!str.contains(xss_html, "javascript"), "rendered HTML blocks >64 leading-zero javascript: links")
+
+  # 2. Self-referencing footnote terminates cleanly
+  self_fn = "Text[^loop].\n\n[^loop]: Refers to [^loop] again.\n"
+  self_doc = md.parse(self_fn)
+  t.assert_eq_i64(self_doc.footnotes.len.to_i64, 1, "self-referencing footnote resolves to 1 entry")
+  self_html = md.to_html(self_doc)
+  t.assert(str.contains(self_html, "id=\"fn-1\""), "self-referencing footnote renders cleanly")
+
+  # 3. to_markdown preserves literal ']' in link/image labels and '\' in link destinations
+  esc_src = "[a \\] b](https://example.com/a\\\\b\\*c) and ![img \\] alt](https://example.com/p\\\\q.png)\n"
+  esc_doc1 = md.parse(esc_src)
+  esc_md1 = md.to_markdown(esc_doc1)
+  esc_doc2 = md.parse(esc_md1)
+  t.assert_eq_str(md.to_html(esc_doc2), md.to_html(esc_doc1), "to_markdown preserves ']' in link/image label and '\\' in URL")
+  t.assert_eq_str(md.to_markdown(esc_doc2), esc_md1, "to_markdown escaping is idempotent")
+end

@@ -337,3 +337,872 @@ def test_duration_operators_and_iso8601() -> Void
   t.assert(result.is_err(dt.parse_iso_duration("PT")), "reject empty PT")
   t.assert(result.is_err(dt.parse_iso_duration("P")), "reject empty P")
 end
+
+@[nogc]
+def nogc_extended_helpers_check() -> Bool
+  ep = dt.from_unix_ns(0)
+  if dt.to_unix_ns(ep) != 0
+    return false
+  end
+  neg_ns = dt.from_unix_ns(-1)
+  if neg_ns.year != 1969 or neg_ns.ms != 999
+    return false
+  end
+  nth = dt.nth_weekday_of_month(2026, 3, Weekday.sunday, 2)
+  if nth == nil
+    return false
+  end
+  if nth.year != 2026 or nth.month != 3 or nth.day != 8
+    return false
+  end
+  last_w = dt.last_weekday_of_month(2026, 3, Weekday.sunday)
+  if last_w == nil
+    return false
+  end
+  if last_w.day != 29
+    return false
+  end
+  fri = Date.new(2026, 3, 13)
+  mon = dt.add_business_days(fri, 1)
+  if mon != Date.new(2026, 3, 16)
+    return false
+  end
+  if dt.business_days_between(fri, mon) != 1
+    return false
+  end
+  r1 = DateRange.new(Date.new(2026, 1, 1), Date.new(2026, 1, 10))
+  r2 = DateRange.new(Date.new(2026, 1, 5), Date.new(2026, 1, 15))
+  if !r1.overlaps(r2) or r1.days_count() != 10
+    return false
+  end
+  inter = r1.intersect(r2)
+  if inter == nil
+    return false
+  end
+  inter.days_count() == 6
+end
+
+def test_nanosecond_and_calendar_helpers() -> Void
+  t.assert(nogc_extended_helpers_check(), "@[nogc] extended calendar & range helpers")
+
+  # Nanosecond conversions
+  ns_val: I64 = 1700000000123000000
+  d_ns = dt.from_unix_ns(ns_val)
+  t.assert_eq_i64(dt.to_unix_ns(d_ns), ns_val, "unix ns roundtrip")
+  t.assert_eq_i64(d_ns.to_unix_ns(), ns_val, "DateTime.to_unix_ns method")
+  t.assert_eq_i64(d_ns.ms.to_i64, 123, "unix ns ms component")
+
+  neg_1ns = dt.from_unix_ns(-1)
+  t.assert_eq_str(dt.format_rfc3339(neg_1ns), "1969-12-31T23:59:59.999Z", "-1ns floor to -1ms")
+  neg_1ms = dt.from_unix_ns(-1000000)
+  t.assert_eq_i64(dt.to_unix_ns(neg_1ms), -1000000, "-1ms ns roundtrip")
+
+  # from_iso_week roundtrips and edge cases
+  match dt.from_iso_week(2020, 53, 4)
+  when .ok(d)
+    t.assert(d == Date.new(2020, 12, 31), "2020-W53-4 == 2020-12-31")
+    t.assert(dt.iso_week(d) == IsoWeek.new(2020, 53), "iso_week roundtrip 2020-W53")
+  when .err(e)
+    t.fail("2020-W53-4 failed: #{e}")
+  end
+
+  match dt.from_iso_week(2020, 53, 5)
+  when .ok(d)
+    t.assert(d == Date.new(2021, 1, 1), "2020-W53-5 == 2021-01-01")
+  when .err(e)
+    t.fail("2020-W53-5 failed: #{e}")
+  end
+
+  match dt.from_iso_week(2020, 1, 1)
+  when .ok(d)
+    t.assert(d == Date.new(2019, 12, 30), "2020-W01-1 == 2019-12-30")
+  when .err(e)
+    t.fail("2020-W01-1 failed: #{e}")
+  end
+
+  match dt.from_iso_week(2024, 1, 1)
+  when .ok(d)
+    t.assert(d == Date.new(2024, 1, 1), "2024-W01-1 == 2024-01-01")
+  when .err(e)
+    t.fail("2024-W01-1 failed: #{e}")
+  end
+
+  t.assert(result.is_err(dt.from_iso_week(2021, 53, 1)), "2021 has no ISO week 53")
+  t.assert(result.is_err(dt.from_iso_week(2024, 0, 1)), "reject ISO week 0")
+  t.assert(result.is_err(dt.from_iso_week(2024, 54, 1)), "reject ISO week 54")
+  t.assert(result.is_err(dt.from_iso_week(2024, 1, 0)), "reject ISO weekday 0")
+  t.assert(result.is_err(dt.from_iso_week(2024, 1, 8)), "reject ISO weekday 8")
+
+  # nth_weekday_of_month and last_weekday_of_month
+  nth_sun = dt.nth_weekday_of_month(2026, 3, Weekday.sunday, 2)
+  t.assert(nth_sun != nil and nth_sun == Date.new(2026, 3, 8), "2nd Sunday of Mar 2026")
+  nth_thu = dt.nth_weekday_of_month(2026, 11, Weekday.thursday, 4)
+  t.assert(nth_thu != nil and nth_thu == Date.new(2026, 11, 26), "4th Thursday of Nov 2026")
+  nth5_sun = dt.nth_weekday_of_month(2026, 3, Weekday.sunday, 5)
+  t.assert(nth5_sun != nil and nth5_sun == Date.new(2026, 3, 29), "5th Sunday of Mar 2026")
+  t.assert(dt.nth_weekday_of_month(2026, 3, Weekday.wednesday, 5) == nil, "no 5th Wed in Mar 2026")
+  t.assert(dt.nth_weekday_of_month(2026, 13, Weekday.monday, 1) == nil, "invalid month 13")
+  t.assert(dt.nth_weekday_of_month(2026, 3, Weekday.monday, 0) == nil, "invalid n=0")
+
+  last_leap = dt.last_weekday_of_month(2024, 2, Weekday.thursday)
+  t.assert(last_leap != nil and last_leap == Date.new(2024, 2, 29), "last Thu of Feb 2024 is leap day")
+  last_feb25 = dt.last_weekday_of_month(2025, 2, Weekday.friday)
+  t.assert(last_feb25 != nil and last_feb25 == Date.new(2025, 2, 28), "last Fri of Feb 2025")
+  t.assert(dt.last_weekday_of_month(2026, 0, Weekday.sunday) == nil, "last_weekday invalid month 0")
+
+  # Business days forward, backward, weekend starts, and between
+  fri = Date.new(2026, 3, 13)
+  sat = Date.new(2026, 3, 14)
+  sun = Date.new(2026, 3, 15)
+  mon = Date.new(2026, 3, 16)
+  t.assert(dt.add_business_days(fri, 0) == fri, "add 0 business days")
+  t.assert(dt.add_business_days(fri, 1) == mon, "Fri + 1 biz day == Mon")
+  t.assert(dt.add_business_days(sat, 1) == mon, "Sat + 1 biz day == Mon")
+  t.assert(dt.add_business_days(sun, 1) == mon, "Sun + 1 biz day == Mon")
+  t.assert(dt.add_business_days(mon, -1) == fri, "Mon - 1 biz day == Fri")
+  t.assert(dt.add_business_days(sat, -1) == fri, "Sat - 1 biz day == Fri")
+  t.assert(dt.add_business_days(sun, -1) == fri, "Sun - 1 biz day == Fri")
+  t.assert(dt.add_business_days(mon, 5) == Date.new(2026, 3, 23), "Mon + 5 biz days == next Mon")
+  t.assert(dt.add_business_days(mon, -5) == Date.new(2026, 3, 9), "Mon - 5 biz days == prev Mon")
+  t.assert_eq_i64(dt.business_days_between(mon, Date.new(2026, 3, 20)), 4, "Mon..Fri == 4 biz days")
+  t.assert_eq_i64(dt.business_days_between(Date.new(2026, 3, 20), mon), -4, "Fri..Mon == -4 biz days")
+  t.assert_eq_i64(dt.business_days_between(fri, mon), 1, "Fri..Mon == 1 biz day")
+  t.assert_eq_i64(dt.business_days_between(sat, sun), 0, "Sat..Sun == 0 biz days")
+  far = dt.add_business_days(mon, 25)
+  t.assert_eq_i64(dt.business_days_between(mon, far), 25, "roundtrip +25 business days")
+  back = dt.add_business_days(mon, -25)
+  t.assert_eq_i64(dt.business_days_between(mon, back), -25, "roundtrip -25 business days")
+
+  # Week & year boundaries
+  wed = Date.new(2026, 3, 18)
+  t.assert(dt.start_of_week(wed) == Date.new(2026, 3, 16), "start_of_week default Monday")
+  t.assert(dt.end_of_week(wed) == Date.new(2026, 3, 22), "end_of_week default Sunday")
+  t.assert(dt.start_of_week(wed, Weekday.sunday) == Date.new(2026, 3, 15), "start_of_week Sunday")
+  t.assert(dt.end_of_week(wed, Weekday.sunday) == Date.new(2026, 3, 21), "end_of_week Saturday")
+  t.assert(dt.start_of_year(wed) == Date.new(2026, 1, 1), "start_of_year")
+  t.assert(dt.end_of_year(wed) == Date.new(2026, 12, 31), "end_of_year")
+end
+
+def test_date_and_datetime_ranges() -> Void
+  r1 = DateRange.new(Date.new(2026, 1, 1), Date.new(2026, 1, 31))
+  r2 = DateRange.new(Date.new(2026, 1, 20), Date.new(2026, 2, 10))
+  r3 = DateRange.new(Date.new(2026, 2, 1), Date.new(2026, 2, 28))
+  r_bad = DateRange.new(Date.new(2026, 3, 10), Date.new(2026, 3, 1))
+
+  t.assert(r1.is_valid(), "r1 valid")
+  t.assert(!r_bad.is_valid(), "reversed DateRange invalid")
+  t.assert_eq_i64(r1.days_count(), 31, "Jan 2026 has 31 days")
+  t.assert_eq_i64(DateRange.new(Date.new(2024, 1, 1), Date.new(2024, 12, 31)).days_count(), 366, "2024 leap year 366 days")
+  t.assert_eq_i64(r_bad.days_count(), 0, "invalid DateRange days_count 0")
+  t.assert(r1.contains(Date.new(2026, 1, 1)) and r1.contains(Date.new(2026, 1, 31)), "DateRange boundary contains")
+  t.assert(!r1.contains(Date.new(2026, 2, 1)), "DateRange excludes outside")
+  t.assert(!r_bad.contains(Date.new(2026, 3, 5)), "invalid DateRange contains false")
+  t.assert(r1.overlaps(r2), "r1 overlaps r2")
+  t.assert(!r1.overlaps(r3), "r1 disjoint from r3")
+  t.assert(!r1.overlaps(r_bad), "invalid DateRange never overlaps")
+
+  inter = r1.intersect(r2)
+  t.assert(inter != nil and inter == DateRange.new(Date.new(2026, 1, 20), Date.new(2026, 1, 31)), "r1 intersect r2")
+  t.assert(r1.intersect(r3) == nil, "disjoint intersect is nil")
+
+  # DateTimeRange across different offsets
+  a_start = DateTime.new(2026, 5, 1, 10, 0, 0, 0, 0)
+  a_end = DateTime.new(2026, 5, 1, 14, 0, 0, 0, 0)
+  b_start = DateTime.new(2026, 5, 1, 14, 0, 0, 0, 7200) # 12:00Z
+  b_end = DateTime.new(2026, 5, 1, 18, 0, 0, 0, 7200)   # 16:00Z
+  dtr1 = DateTimeRange.new(a_start, a_end)
+  dtr2 = DateTimeRange.new(b_start, b_end)
+  dtr_bad = DateTimeRange.new(a_end, a_start)
+
+  t.assert(dtr1.is_valid() and dtr2.is_valid() and !dtr_bad.is_valid(), "DateTimeRange is_valid")
+  t.assert(dtr1.contains(b_start), "DateTimeRange contains compares instants across offsets")
+  t.assert(dtr1.overlaps(dtr2), "DateTimeRange overlaps across offsets")
+  t.assert_eq_i64(dtr1.duration().as_seconds(), 14400, "dtr1 duration 4h")
+  t.assert_eq_i64(dtr_bad.duration().as_ms(), 0, "invalid dtr duration 0")
+  dt_inter = dtr1.intersect(dtr2)
+  t.assert(dt_inter != nil and dt_inter.duration().as_seconds() == 7200, "dtr intersect 2h")
+end
+
+def test_custom_pattern_format_and_parse() -> Void
+  sample = DateTime.new(2026, 3, 6, 14, 5, 9, 42, 19800) # Fri 2026-03-06 14:05:09.042 +05:30
+  t.assert_eq_str(
+    dt.format_pattern(sample, "%Y-%m-%d %H:%M:%S.%f %z %:z %%"),
+    "2026-03-06 14:05:09.042 +0530 +05:30 %",
+    "format_pattern core tokens"
+  )
+  t.assert_eq_str(
+    dt.format_pattern(sample, "%a %A %b %B %e %y %j %u %w"),
+    "Fri Friday Mar March  6 26 065 5 5",
+    "format_pattern names, %e, %y, %j, %u, %w"
+  )
+  t.assert_eq_str(
+    sample.format_pattern("%s"),
+    "#{dt.to_unix_ms(sample) / 1000}",
+    "format_pattern %s Unix seconds"
+  )
+
+  # Roundtrip full pattern
+  formatted = dt.format_pattern(sample, "%A, %e %B %Y %H:%M:%S.%f %:z")
+  match dt.parse_pattern(formatted, "%A, %e %B %Y %H:%M:%S.%f %:z")
+  when .ok(parsed)
+    t.assert(parsed == sample, "parse_pattern full roundtrip")
+  when .err(e)
+    t.fail("parse_pattern full roundtrip failed: #{e}")
+  end
+
+  # %z with Z and numeric
+  match dt.parse_pattern("2026/03/06 08:35:09Z", "%Y/%m/%d %H:%M:%S%z")
+  when .ok(pz)
+    t.assert_eq_i64(pz.offset_sec.to_i64, 0, "%z accepts Z")
+    t.assert_eq_str(dt.format_rfc3339(pz), "2026-03-06T08:35:09Z", "%z Z rfc3339")
+  when .err(e)
+    t.fail("parse_pattern Z failed: #{e}")
+  end
+
+  # %y pivot & %b short month
+  match dt.parse_pattern("06-Nov-94 08:49:37 -0500", "%d-%b-%y %H:%M:%S %z")
+  when .ok(p94)
+    t.assert_eq_i64(p94.year.to_i64, 1994, "%y 94 -> 1994")
+    t.assert_eq_i64(p94.month.to_i64, 11, "%b Nov -> 11")
+    t.assert_eq_i64(p94.offset_sec.to_i64, -18000, "%z -0500")
+  when .err(e)
+    t.fail("parse_pattern %y/%b failed: #{e}")
+  end
+
+  # %Y-%j ordinal day of year
+  match dt.parse_pattern("2024-060", "%Y-%j")
+  when .ok(pj)
+    t.assert(pj.date() == Date.new(2024, 2, 29), "2024 day 60 is Feb 29")
+  when .err(e)
+    t.fail("parse_pattern %Y-%j leap failed: #{e}")
+  end
+  match dt.parse_pattern("2025-060", "%Y-%j")
+  when .ok(pj2)
+    t.assert(pj2.date() == Date.new(2025, 3, 1), "2025 day 60 is Mar 1")
+  when .err(e)
+    t.fail("parse_pattern %Y-%j non-leap failed: #{e}")
+  end
+  t.assert(result.is_err(dt.parse_pattern("2025-366", "%Y-%j")), "reject day 366 in non-leap year")
+
+  # %s Unix seconds (positive and negative)
+  match dt.parse_pattern("0", "%s")
+  when .ok(ps0)
+    t.assert_eq_i64(dt.to_unix_ms(ps0), 0, "%s 0 == epoch")
+  when .err(e)
+    t.fail("parse_pattern %s 0 failed: #{e}")
+  end
+  match dt.parse_pattern("-1", "%s")
+  when .ok(psn)
+    t.assert_eq_str(dt.format_rfc3339(psn), "1969-12-31T23:59:59Z", "%s -1")
+  when .err(e)
+    t.fail("parse_pattern %s -1 failed: #{e}")
+  end
+
+  # Reject mismatches & invalid patterns
+  t.assert(result.is_err(dt.parse_pattern("Mon 2026-03-06", "%a %Y-%m-%d")), "reject wrong weekday")
+  t.assert(result.is_err(dt.parse_pattern("2026-03-06 extra", "%Y-%m-%d")), "reject trailing input")
+  t.assert(result.is_err(dt.parse_pattern("2026", "%Y%")), "reject dangling %")
+  t.assert(result.is_err(dt.parse_pattern("2026", "%Q")), "reject unknown specifier")
+end
+
+def test_rfc2822_and_human_durations() -> Void
+  d1 = DateTime.new(2026, 3, 15, 14, 30, 45, 0, 19800)
+  s1 = dt.format_rfc2822(d1)
+  t.assert_eq_str(s1, "Sun, 15 Mar 2026 14:30:45 +0530", "format_rfc2822 +0530")
+  t.assert_eq_str(d1.to_rfc2822(), s1, "DateTime.to_rfc2822 method")
+
+  match dt.parse_rfc2822(s1)
+  when .ok(p1)
+    t.assert(p1 == d1, "parse_rfc2822 roundtrip")
+  when .err(e)
+    t.fail("parse_rfc2822 roundtrip failed: #{e}")
+  end
+
+  # Optional weekday, single-digit day, comments, omitted seconds
+  match dt.parse_rfc2822("(sent) 5 Jan 2026 08:05 EST (Eastern (US))")
+  when .ok(p2)
+    t.assert(p2 == DateTime.new(2026, 1, 5, 8, 5, 0, 0, -18000), "parse_rfc2822 no weekday + single digit + comments + EST")
+  when .err(e)
+    t.fail("parse_rfc2822 complex failed: #{e}")
+  end
+
+  # Legacy timezone names
+  match dt.parse_rfc2822("Fri, 21 Nov 1997 09:55:06 PDT")
+  when .ok(p3)
+    t.assert_eq_i64(p3.offset_sec.to_i64, -25200, "RFC 2822 PDT == -07:00")
+  when .err(e)
+    t.fail("RFC 2822 PDT failed: #{e}")
+  end
+
+  match dt.parse_rfc2822("Thu, 01 Jan 1970 00:00:00 UT")
+  when .ok(p4)
+    t.assert_eq_i64(dt.to_unix_ms(p4), 0, "RFC 2822 UT epoch")
+  when .err(e)
+    t.fail("RFC 2822 UT failed: #{e}")
+  end
+
+  match dt.parse_rfc2822("15 Mar 2026 10:00:00 CDT")
+  when .ok(p5)
+    t.assert_eq_i64(p5.offset_sec.to_i64, -18000, "RFC 2822 CDT == -05:00")
+  when .err(e)
+    t.fail("RFC 2822 CDT failed: #{e}")
+  end
+
+  match dt.parse_rfc2822("15 Mar 2026 10:00:00 MST")
+  when .ok(p6)
+    t.assert_eq_i64(p6.offset_sec.to_i64, -25200, "RFC 2822 MST == -07:00")
+  when .err(e)
+    t.fail("RFC 2822 MST failed: #{e}")
+  end
+
+  match dt.parse_rfc2822("15 Mar 2026 10:00:00 MDT")
+  when .ok(p7)
+    t.assert_eq_i64(p7.offset_sec.to_i64, -21600, "RFC 2822 MDT == -06:00")
+  when .err(e)
+    t.fail("RFC 2822 MDT failed: #{e}")
+  end
+
+  match dt.parse_rfc2822("15 Mar 2026 10:00:00 PST")
+  when .ok(p8)
+    t.assert_eq_i64(p8.offset_sec.to_i64, -28800, "RFC 2822 PST == -08:00")
+  when .err(e)
+    t.fail("RFC 2822 PST failed: #{e}")
+  end
+
+  match dt.parse_rfc2822("15 Mar 2026 10:00:00 EDT")
+  when .ok(p9)
+    t.assert_eq_i64(p9.offset_sec.to_i64, -14400, "RFC 2822 EDT == -04:00")
+  when .err(e)
+    t.fail("RFC 2822 EDT failed: #{e}")
+  end
+
+  match dt.parse_rfc2822("15 Mar 2026 10:00:00 CST")
+  when .ok(p10)
+    t.assert_eq_i64(p10.offset_sec.to_i64, -21600, "RFC 2822 CST == -06:00")
+  when .err(e)
+    t.fail("RFC 2822 CST failed: #{e}")
+  end
+
+  # Reject invalid RFC 2822 inputs
+  t.assert(result.is_err(dt.parse_rfc2822("Mon, 15 Mar 2026 14:30:45 +0000")), "reject wrong RFC2822 weekday")
+  t.assert(result.is_err(dt.parse_rfc2822("15 Mar 2026 14:30:45 BOGUS")), "reject unknown RFC2822 zone")
+  t.assert(result.is_err(dt.parse_rfc2822("15 Mar 2026 14:30:45 GMT (unclosed")), "reject unterminated comment")
+  t.assert(result.is_err(dt.parse_rfc2822("29 Feb 1900 00:00:00 GMT")), "reject 1900-02-29")
+
+  # Human durations
+  d_long = dt.duration_days(2) + dt.duration_hours(3) + dt.duration_minutes(15) + dt.duration_seconds(4)
+  t.assert_eq_str(dt.format_human_duration(d_long), "2d 3h 15m 4s", "human duration 2d 3h 15m 4s")
+  d_neg = -(dt.duration_hours(1) + dt.duration_minutes(30))
+  t.assert_eq_str(dt.format_human_duration(d_neg), "-1h 30m", "human duration -1h 30m")
+  t.assert_eq_str(dt.format_human_duration(dt.duration_ms(450)), "450ms", "human duration 450ms")
+  t.assert_eq_str(dt.duration_ms(0).format_human(), "0s", "human duration 0s")
+  t.assert_eq_str(dt.format_human_duration(dt.duration_ms(1500)), "1s 500ms", "human duration 1s 500ms")
+end
+
+def test_posix_tz_rules_and_hemispheres() -> Void
+  # Sign inversion: EST5EDT -> std -18000, dst -14400
+  match dt.parse_posix_tz("EST5EDT")
+  when .ok(r)
+    t.assert_eq_str(r.std_abbr, "EST", "EST5EDT std_abbr")
+    t.assert_eq_i64(r.std_off.to_i64, -18000, "EST5EDT std_off -18000")
+    t.assert(r.has_dst, "EST5EDT has_dst")
+    t.assert_eq_str(r.dst_abbr, "EDT", "EST5EDT dst_abbr")
+    t.assert_eq_i64(r.dst_off.to_i64, -14400, "EST5EDT dst_off -14400")
+  when .err(e)
+    t.fail("parse EST5EDT failed: #{e}")
+  end
+
+  # Angle-bracketed quoted abbreviation
+  match dt.parse_posix_tz("<+04>-4")
+  when .ok(r)
+    t.assert_eq_str(r.std_abbr, "+04", "<+04>-4 abbr")
+    t.assert_eq_i64(r.std_off.to_i64, 14400, "<+04>-4 std_off +14400")
+    t.assert(!r.has_dst, "<+04>-4 no DST")
+  when .err(e)
+    t.fail("parse <+04>-4 failed: #{e}")
+  end
+
+  # Jn (Julian no-leap) and n (zero-based Julian) rules
+  match dt.parse_posix_tz("FOO0BAR-1,J60/2,J305/2")
+  when .ok(r)
+    tz = TimeZone.new("Test/Julian", Array[TzTransition].new(), Array[TzType].new(), r)
+    # In leap year 2024, J60 is Mar 1 (skipping Feb 29): 2024-03-01T01:59:59Z -> std, 02:00:00Z -> dst
+    t_before = dt.to_unix_ms(DateTime.new(2024, 3, 1, 1, 59, 59, 0, 0)) / 1000
+    t_at = dt.to_unix_ms(DateTime.new(2024, 3, 1, 2, 0, 0, 0, 0)) / 1000
+    t.assert(!dt.is_dst_at(tz, t_before), "J60 leap year before 02:00 std")
+    t.assert(dt.is_dst_at(tz, t_at), "J60 leap year at 02:00 dst")
+  when .err(e)
+    t.fail("parse Jn failed: #{e}")
+  end
+
+  match dt.parse_posix_tz("FOO0BAR-1,59/0,300/0")
+  when .ok(r)
+    tz = TimeZone.new("Test/ZeroJulian", Array[TzTransition].new(), Array[TzType].new(), r)
+    # In leap year 2024, day 59 (0-based) is Feb 29!
+    t_feb28 = dt.to_unix_ms(DateTime.new(2024, 2, 28, 23, 59, 59, 0, 0)) / 1000
+    t_feb29 = dt.to_unix_ms(DateTime.new(2024, 2, 29, 0, 0, 0, 0, 0)) / 1000
+    t.assert(!dt.is_dst_at(tz, t_feb28), "0-based day 59 before Feb 29 std")
+    t.assert(dt.is_dst_at(tz, t_feb29), "0-based day 59 on Feb 29 dst")
+  when .err(e)
+    t.fail("parse n failed: #{e}")
+  end
+
+  # Northern hemisphere exact transition seconds (America/New_York 2026 + post-2038 2045)
+  ny = dt.builtin_timezone("America/New_York")
+  t.assert(ny != nil, "builtin America/New_York exists")
+  if ny != nil
+    # Spring forward: 2026-03-08 07:00:00Z
+    sf = dt.to_unix_ms(DateTime.new(2026, 3, 8, 7, 0, 0, 0, 0)) / 1000
+    t.assert_eq_i64(dt.offset_at(ny, sf - 1).to_i64, -18000, "NY before spring-forward EST")
+    t.assert(!dt.is_dst_at(ny, sf - 1), "NY before spring-forward !dst")
+    t.assert_eq_str(dt.abbr_at(ny, sf - 1), "EST", "NY abbr EST")
+    t.assert_eq_i64(dt.offset_at(ny, sf).to_i64, -14400, "NY at spring-forward EDT")
+    t.assert(dt.is_dst_at(ny, sf), "NY at spring-forward dst")
+    t.assert_eq_str(dt.abbr_at(ny, sf), "EDT", "NY abbr EDT")
+
+    # Fall back: 2026-11-01 06:00:00Z
+    fb = dt.to_unix_ms(DateTime.new(2026, 11, 1, 6, 0, 0, 0, 0)) / 1000
+    t.assert_eq_i64(dt.offset_at(ny, fb - 1).to_i64, -14400, "NY before fall-back EDT")
+    t.assert_eq_i64(dt.offset_at(ny, fb).to_i64, -18000, "NY at fall-back EST")
+
+    # Post-2038 (2045-07-04 is summer EDT; 2045-01-15 is winter EST)
+    y45_sum = dt.to_unix_ms(DateTime.new(2045, 7, 4, 12, 0, 0, 0, 0)) / 1000
+    y45_win = dt.to_unix_ms(DateTime.new(2045, 1, 15, 12, 0, 0, 0, 0)) / 1000
+    t.assert_eq_i64(dt.offset_at(ny, y45_sum).to_i64, -14400, "NY 2045 summer EDT")
+    t.assert_eq_i64(dt.offset_at(ny, y45_win).to_i64, -18000, "NY 2045 winter EST")
+  end
+
+  # Southern hemisphere inverted DST (Australia/Sydney & Pacific/Auckland)
+  syd = dt.builtin_timezone("Australia/Sydney")
+  t.assert(syd != nil, "builtin Australia/Sydney exists")
+  if syd != nil
+    # Fall back: 2026-04-04 16:00:00Z (Apr 5 03:00 AEDT -> 02:00 AEST)
+    sfb = dt.to_unix_ms(DateTime.new(2026, 4, 4, 16, 0, 0, 0, 0)) / 1000
+    t.assert_eq_i64(dt.offset_at(syd, sfb - 1).to_i64, 39600, "Sydney before Apr fall-back AEDT")
+    t.assert(dt.is_dst_at(syd, sfb - 1), "Sydney before Apr fall-back dst")
+    t.assert_eq_i64(dt.offset_at(syd, sfb).to_i64, 36000, "Sydney at Apr fall-back AEST")
+    t.assert(!dt.is_dst_at(syd, sfb), "Sydney at Apr fall-back !dst")
+
+    # Spring forward: 2026-10-03 16:00:00Z (Oct 4 02:00 AEST -> 03:00 AEDT)
+    ssf = dt.to_unix_ms(DateTime.new(2026, 10, 3, 16, 0, 0, 0, 0)) / 1000
+    t.assert_eq_i64(dt.offset_at(syd, ssf - 1).to_i64, 36000, "Sydney before Oct spring-forward AEST")
+    t.assert_eq_i64(dt.offset_at(syd, ssf).to_i64, 39600, "Sydney at Oct spring-forward AEDT")
+  end
+
+  akl = dt.builtin_timezone("Pacific/Auckland")
+  t.assert(akl != nil, "builtin Pacific/Auckland exists")
+  if akl != nil
+    t_jan = dt.to_unix_ms(DateTime.new(2026, 1, 15, 0, 0, 0, 0, 0)) / 1000
+    t_jul = dt.to_unix_ms(DateTime.new(2026, 7, 15, 0, 0, 0, 0, 0)) / 1000
+    t.assert_eq_i64(dt.offset_at(akl, t_jan).to_i64, 46800, "Auckland Jan NZDT +13:00")
+    t.assert_eq_str(dt.abbr_at(akl, t_jan), "NZDT", "Auckland Jan abbr NZDT")
+    t.assert_eq_i64(dt.offset_at(akl, t_jul).to_i64, 43200, "Auckland Jul NZST +12:00")
+    t.assert_eq_str(dt.abbr_at(akl, t_jul), "NZST", "Auckland Jul abbr NZST")
+  end
+
+  # RFC 8536 v3 extended /24 transition time (Africa/Cairo)
+  cai = dt.builtin_timezone("Africa/Cairo")
+  t.assert(cai != nil, "builtin Africa/Cairo exists")
+  if cai != nil
+    c_fb = dt.to_unix_ms(DateTime.new(2026, 10, 29, 21, 0, 0, 0, 0)) / 1000
+    t.assert_eq_i64(dt.offset_at(cai, c_fb - 1).to_i64, 10800, "Cairo before /24 fall-back EEST")
+    t.assert_eq_i64(dt.offset_at(cai, c_fb).to_i64, 7200, "Cairo at /24 fall-back EET")
+  end
+
+  # Reject invalid POSIX TZ strings
+  t.assert(result.is_err(dt.parse_posix_tz("")), "reject empty POSIX TZ")
+  t.assert(result.is_err(dt.parse_posix_tz("123")), "reject numeric-only POSIX TZ")
+  t.assert(result.is_err(dt.parse_posix_tz("<+04")), "reject unterminated quoted abbr")
+  t.assert(result.is_err(dt.parse_posix_tz("EST25")), "reject offset > 24h")
+  t.assert(result.is_err(dt.parse_posix_tz("EST5EDT,M13.1.0,M11.1.0")), "reject month 13")
+  t.assert(result.is_err(dt.parse_posix_tz("EST5EDT,M3.6.0,M11.1.0")), "reject week 6")
+  t.assert(result.is_err(dt.parse_posix_tz("EST5EDT,M3.2.7,M11.1.0")), "reject weekday 7")
+  t.assert(result.is_err(dt.parse_posix_tz("EST5EDT,J0,J300")), "reject J0")
+  t.assert(result.is_err(dt.parse_posix_tz("EST5EDT,M3.2.0")), "reject missing end rule")
+end
+
+def push_u32_be(out: Array[U8], v: U32) -> Void
+  out.push(((v >> 24) & 0xFF).to_u8)
+  out.push(((v >> 16) & 0xFF).to_u8)
+  out.push(((v >> 8) & 0xFF).to_u8)
+  out.push((v & 0xFF).to_u8)
+end
+
+def push_i64_be(out: Array[U8], v: I64) -> Void
+  u = bitcast[U64](v)
+  push_u32_be(out, ((u >> 32) & 0xFFFFFFFF).to_u32)
+  push_u32_be(out, (u & 0xFFFFFFFF).to_u32)
+end
+
+def push_str_bytes(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+def build_synthetic_tzif_v2(version_byte: U8, footer: String) -> Array[U8]
+  out = Array[U8].new()
+
+  # v1 header (minimal: 0 transitions, 1 type, 4 abbr chars "STD\0")
+  push_str_bytes(out, "TZif")
+  out.push(version_byte)
+  zi: Usize = 0
+  while zi < 15
+    out.push(0)
+    zi += 1
+  end
+  push_u32_be(out, 0) # isutcnt
+  push_u32_be(out, 0) # isstdcnt
+  push_u32_be(out, 0) # leapcnt
+  push_u32_be(out, 0) # timecnt
+  push_u32_be(out, 1) # typecnt
+  push_u32_be(out, 4) # charcnt
+  # v1 ttinfo: utoff = -18000, isdst = 0, desig = 0
+  push_u32_be(out, bitcast[U32](-18000.to_i32))
+  out.push(0)
+  out.push(0)
+  # v1 abbrevs: "STD\0"
+  push_str_bytes(out, "STD")
+  out.push(0)
+
+  # v2/v3 header: 2 transitions (1970-06-01T00:00:00Z -> DST, 2040-01-01T00:00:00Z -> STD)
+  push_str_bytes(out, "TZif")
+  out.push(version_byte)
+  zj: Usize = 0
+  while zj < 15
+    out.push(0)
+    zj += 1
+  end
+  push_u32_be(out, 2) # isutcnt
+  push_u32_be(out, 2) # isstdcnt
+  push_u32_be(out, 0) # leapcnt
+  push_u32_be(out, 2) # timecnt
+  push_u32_be(out, 2) # typecnt
+  push_u32_be(out, 8) # charcnt ("EST\0EDT\0")
+
+  # Two 64-bit transition timestamps (second one is post-2038!)
+  push_i64_be(out, 13046400)   # 1970-06-01T00:00:00Z
+  push_i64_be(out, 2208988800) # 2040-01-01T00:00:00Z
+  # Transition type indices
+  out.push(1) # EDT
+  out.push(0) # EST
+
+  # ttinfo[0]: EST (-18000, isdst=0, desig=0)
+  push_u32_be(out, bitcast[U32](-18000.to_i32))
+  out.push(0)
+  out.push(0)
+  # ttinfo[1]: EDT (-14400, isdst=1, desig=4)
+  push_u32_be(out, bitcast[U32](-14400.to_i32))
+  out.push(1)
+  out.push(4)
+
+  # abbrevs: "EST\0EDT\0"
+  push_str_bytes(out, "EST")
+  out.push(0)
+  push_str_bytes(out, "EDT")
+  out.push(0)
+
+  # std/wall and ut/local indicators
+  out.push(0)
+  out.push(0)
+  out.push(0)
+  out.push(0)
+
+  # Footer: \n<POSIX>\n
+  out.push(10)
+  push_str_bytes(out, footer)
+  out.push(10)
+  out
+end
+
+def test_synthetic_tzif_v1_v2_v3_and_malformed() -> Void
+  # Synthetic v2 with post-2038 transition and POSIX footer
+  v2_bytes = build_synthetic_tzif_v2(50, "EST5EDT,M3.2.0,M11.1.0")
+  match dt.parse_tzif(v2_bytes.as_slice, "Synthetic/V2")
+  when .ok(tz)
+    t.assert_eq_str(tz.name, "Synthetic/V2", "TZif v2 name")
+    t.assert_eq_i64(tz.transitions.len.to_i64, 2, "TZif v2 2 transitions")
+    t.assert_eq_i64(tz.types.len.to_i64, 2, "TZif v2 2 types")
+    # Before first transition -> first standard type (EST)
+    t.assert_eq_i64(dt.offset_at(tz, 0).to_i64, -18000, "before first transition uses EST")
+    t.assert(!dt.is_dst_at(tz, 0), "before first transition !dst")
+    # Between transitions -> EDT
+    t.assert_eq_i64(dt.offset_at(tz, 13046400).to_i64, -14400, "at transition 0 -> EDT")
+    t.assert(dt.is_dst_at(tz, 2000000000), "between transitions -> EDT")
+    # After final 2040 transition -> POSIX footer takes over!
+    y45_sum = dt.to_unix_ms(DateTime.new(2045, 7, 1, 12, 0, 0, 0, 0)) / 1000
+    y45_win = dt.to_unix_ms(DateTime.new(2045, 1, 1, 12, 0, 0, 0, 0)) / 1000
+    t.assert_eq_i64(dt.offset_at(tz, y45_sum).to_i64, -14400, "post-2040 summer footer EDT")
+    t.assert_eq_i64(dt.offset_at(tz, y45_win).to_i64, -18000, "post-2040 winter footer EST")
+  when .err(e)
+    t.fail("parse synthetic TZif v2 failed: #{e}")
+  end
+
+  # Synthetic v3 with extended /24 POSIX footer
+  v3_bytes = build_synthetic_tzif_v2(51, "EET-2EEST,M4.5.5/0,M10.5.4/24")
+  match dt.parse_tzif(v3_bytes.as_slice, "Synthetic/V3")
+  when .ok(tz3)
+    y45_sum = dt.to_unix_ms(DateTime.new(2045, 7, 1, 12, 0, 0, 0, 0)) / 1000
+    t.assert_eq_i64(dt.offset_at(tz3, y45_sum).to_i64, 10800, "TZif v3 footer EEST +03:00")
+    t.assert_eq_str(dt.abbr_at(tz3, y45_sum), "EEST", "TZif v3 footer abbr EEST")
+  when .err(e)
+    t.fail("parse synthetic TZif v3 failed: #{e}")
+  end
+
+  # Synthetic v1 (32-bit only)
+  v1 = Array[U8].new()
+  push_str_bytes(v1, "TZif")
+  v1.push(0)
+  vi: Usize = 0
+  while vi < 15
+    v1.push(0)
+    vi += 1
+  end
+  push_u32_be(v1, 0)
+  push_u32_be(v1, 0)
+  push_u32_be(v1, 0)
+  push_u32_be(v1, 1) # timecnt = 1
+  push_u32_be(v1, 1) # typecnt = 1
+  push_u32_be(v1, 4) # charcnt = 4
+  push_u32_be(v1, 1000) # transition at unix_sec = 1000
+  v1.push(0)
+  push_u32_be(v1, 32400) # +09:00 JST
+  v1.push(0)
+  v1.push(0)
+  push_str_bytes(v1, "JST")
+  v1.push(0)
+  match dt.parse_tzif(v1.as_slice, "Synthetic/V1")
+  when .ok(tz1)
+    t.assert_eq_i64(dt.offset_at(tz1, 5000).to_i64, 32400, "TZif v1 offset +32400")
+    t.assert_eq_str(dt.abbr_at(tz1, 5000), "JST", "TZif v1 abbr JST")
+  when .err(e)
+    t.fail("parse synthetic TZif v1 failed: #{e}")
+  end
+
+  # Malformed / truncated rejection tests
+  empty = Array[U8].new()
+  t.assert(result.is_err(dt.parse_tzif(empty.as_slice, "bad")), "reject empty TZif")
+
+  short_buf = v2_bytes.as_slice.slice(0, 20)
+  t.assert(result.is_err(dt.parse_tzif(short_buf, "bad")), "reject <44 byte TZif")
+
+  trunc_footer = v2_bytes.as_slice.slice(0, v2_bytes.len - 1)
+  t.assert(result.is_err(dt.parse_tzif(trunc_footer, "bad")), "reject missing trailing newline in footer")
+
+  trunc_block = v2_bytes.as_slice.slice(0, 70)
+  t.assert(result.is_err(dt.parse_tzif(trunc_block, "bad")), "reject truncated v2 block")
+
+  bad_magic = build_synthetic_tzif_v2(50, "UTC0")
+  bad_magic[0] = 88
+  t.assert(result.is_err(dt.parse_tzif(bad_magic.as_slice, "bad")), "reject bad magic")
+
+  bad_ver = build_synthetic_tzif_v2(57, "UTC0")
+  t.assert(result.is_err(dt.parse_tzif(bad_ver.as_slice, "bad")), "reject unsupported version '9'")
+
+  bad_trailing = build_synthetic_tzif_v2(50, "UTC0")
+  bad_trailing.push(65)
+  t.assert(result.is_err(dt.parse_tzif(bad_trailing.as_slice, "bad")), "reject trailing bytes after footer")
+
+  bad_footer_tz = build_synthetic_tzif_v2(50, "NOT_A_TZ")
+  t.assert(result.is_err(dt.parse_tzif(bad_footer_tz.as_slice, "bad")), "reject malformed POSIX footer")
+
+  # Malformed v1 checks: typecnt==0, non-ascending transitions, isdst>1, out-of-bounds type_idx, -2^31 utoff
+  bad_typecnt = Array[U8].new()
+  push_str_bytes(bad_typecnt, "TZif")
+  bad_typecnt.push(0)
+  bi: Usize = 0
+  while bi < 15
+    bad_typecnt.push(0)
+    bi += 1
+  end
+  push_u32_be(bad_typecnt, 0)
+  push_u32_be(bad_typecnt, 0)
+  push_u32_be(bad_typecnt, 0)
+  push_u32_be(bad_typecnt, 0)
+  push_u32_be(bad_typecnt, 0) # typecnt == 0
+  push_u32_be(bad_typecnt, 4)
+  push_str_bytes(bad_typecnt, "UTC")
+  bad_typecnt.push(0)
+  t.assert(result.is_err(dt.parse_tzif(bad_typecnt.as_slice, "bad")), "reject typecnt == 0")
+
+  # Corrupt transition type index out of range in v2 (v1 block = 44+10 = 54, v2 hdr = 44 -> data at 98, times=16 -> tidx at 114)
+  bad_tidx = build_synthetic_tzif_v2(50, "UTC0")
+  bad_tidx[114] = 99
+  t.assert(result.is_err(dt.parse_tzif(bad_tidx.as_slice, "bad")), "reject out-of-bounds transition type_idx")
+
+  # Corrupt isdst flag to 2 (ttinfo[0] starts at 116, isdst at 120)
+  bad_isdst = build_synthetic_tzif_v2(50, "UTC0")
+  bad_isdst[120] = 2
+  t.assert(result.is_err(dt.parse_tzif(bad_isdst.as_slice, "bad")), "reject isdst > 1")
+
+  # Corrupt utoff to -2^31 (0x80000000 at 116..119)
+  bad_utoff = build_synthetic_tzif_v2(50, "UTC0")
+  bad_utoff[116] = 0x80
+  bad_utoff[117] = 0
+  bad_utoff[118] = 0
+  bad_utoff[119] = 0
+  t.assert(result.is_err(dt.parse_tzif(bad_utoff.as_slice, "bad")), "reject -2^31 utoff")
+
+  # Non-ascending transitions (copy t0 over t1 at 106..113)
+  bad_order = build_synthetic_tzif_v2(50, "UTC0")
+  oi: Usize = 0
+  while oi < 8
+    bad_order[106 + oi] = bad_order[98 + oi]
+    oi += 1
+  end
+  t.assert(result.is_err(dt.parse_tzif(bad_order.as_slice, "bad")), "reject non-ascending transitions")
+end
+
+def test_builtin_iana_db_and_live_load_timezone() -> Void
+  names = dt.builtin_timezone_names()
+  t.assert(names.len >= 50, "bundled IANA database contains 50+ major zones")
+
+  t_y40_win = dt.to_unix_ms(DateTime.new(2040, 1, 15, 12, 0, 0, 0, 0)) / 1000
+  t_y40_sum = dt.to_unix_ms(DateTime.new(2040, 7, 15, 12, 0, 0, 0, 0)) / 1000
+  i: Usize = 0
+  while i < names.len
+    nm = names[i]
+    bt = dt.builtin_timezone(nm)
+    t.assert(bt != nil, "every builtin_timezone_names entry resolves")
+    match dt.load_timezone(nm)
+    when .ok(live_tz)
+      if bt != nil
+        t.assert_eq_i64(dt.offset_at(live_tz, t_y40_win).to_i64, dt.offset_at(bt, t_y40_win).to_i64, "load_timezone matches builtin winter 2040")
+        t.assert_eq_i64(dt.offset_at(live_tz, t_y40_sum).to_i64, dt.offset_at(bt, t_y40_sum).to_i64, "load_timezone matches builtin summer 2040")
+      end
+    when .err(e)
+      t.fail("load_timezone failed for #{nm}: #{e}")
+    end
+    i += 1
+  end
+  t.assert(dt.builtin_timezone("Mars/Olympus_Mons") == nil, "unknown builtin returns nil")
+
+  # Spot-check bundled IANA zones
+  t_win = dt.to_unix_ms(DateTime.new(2026, 1, 15, 12, 0, 0, 0, 0)) / 1000
+  t_sum = dt.to_unix_ms(DateTime.new(2026, 7, 15, 12, 0, 0, 0, 0)) / 1000
+
+  lon = dt.builtin_timezone("Europe/London")
+  t.assert(lon != nil, "builtin Europe/London")
+  if lon != nil
+    t.assert_eq_i64(dt.offset_at(lon, t_win).to_i64, 0, "London Jan GMT 0")
+    t.assert_eq_str(dt.abbr_at(lon, t_win), "GMT", "London Jan abbr GMT")
+    t.assert_eq_i64(dt.offset_at(lon, t_sum).to_i64, 3600, "London Jul BST +3600")
+    t.assert_eq_str(dt.abbr_at(lon, t_sum), "BST", "London Jul abbr BST")
+  end
+
+  tok = dt.builtin_timezone("Asia/Tokyo")
+  t.assert(tok != nil, "builtin Asia/Tokyo")
+  if tok != nil
+    t.assert_eq_i64(dt.offset_at(tok, t_win).to_i64, 32400, "Tokyo Jan +09:00")
+    t.assert_eq_i64(dt.offset_at(tok, t_sum).to_i64, 32400, "Tokyo Jul +09:00")
+    t.assert(!dt.is_dst_at(tok, t_sum), "Tokyo has no DST")
+  end
+
+  kol = dt.builtin_timezone("Asia/Kolkata")
+  t.assert(kol != nil, "builtin Asia/Kolkata")
+  if kol != nil
+    t.assert_eq_i64(dt.offset_at(kol, t_win).to_i64, 19800, "Kolkata +05:30")
+    t.assert_eq_str(dt.abbr_at(kol, t_sum), "IST", "Kolkata abbr IST")
+  end
+
+  dub = dt.builtin_timezone("Europe/Dublin")
+  t.assert(dub != nil, "builtin Europe/Dublin")
+  if dub != nil
+    t.assert_eq_i64(dt.offset_at(dub, t_win).to_i64, 0, "Dublin Jan GMT 0")
+    t.assert_eq_i64(dt.offset_at(dub, t_sum).to_i64, 3600, "Dublin Jul IST +3600")
+  end
+
+  # Live load_timezone (uses host zoneinfo when available, built-in fallback otherwise)
+  match dt.load_timezone("America/New_York")
+  when .ok(ny_live)
+    t.assert_eq_i64(dt.offset_at(ny_live, t_win).to_i64, -18000, "load_timezone NY winter")
+    t.assert_eq_i64(dt.offset_at(ny_live, t_sum).to_i64, -14400, "load_timezone NY summer")
+
+    # to_timezone and from_local_in_timezone roundtrip
+    utc_sum = DateTime.new(2026, 7, 15, 16, 30, 0, 250, 0)
+    ny_dt = dt.to_timezone(utc_sum, ny_live)
+    t.assert_eq_str(dt.format_rfc3339(ny_dt), "2026-07-15T12:30:00.250-04:00", "to_timezone NY summer")
+    t.assert_eq_i64(dt.to_unix_ms(ny_dt), dt.to_unix_ms(utc_sum), "to_timezone preserves instant")
+
+    from_loc = dt.from_local_in_timezone(Date.new(2026, 7, 15), TimeOfDay.new(12, 30, 0, 250), ny_live)
+    t.assert(from_loc == ny_dt, "from_local_in_timezone roundtrips summer NY")
+
+    # Spring-forward gap (2026-03-08 02:30 NY does not exist -> shifts to 03:30-04:00)
+    ny_gap = dt.from_local_in_timezone(Date.new(2026, 3, 8), TimeOfDay.new(2, 30, 0, 0), ny_live)
+    t.assert_eq_str(dt.format_rfc3339(ny_gap), "2026-03-08T03:30:00-04:00", "NY spring-forward gap shifts forward")
+
+    # Fall-back fold (2026-11-01 01:30 NY -> earliest occurrence 01:30-04:00)
+    ny_fold = dt.from_local_in_timezone(Date.new(2026, 11, 1), TimeOfDay.new(1, 30, 0, 0), ny_live)
+    t.assert_eq_str(dt.format_rfc3339(ny_fold), "2026-11-01T01:30:00-04:00", "NY fall-back fold picks earliest EDT")
+  when .err(e)
+    t.fail("load_timezone America/New_York failed: #{e}")
+  end
+
+  match dt.load_timezone("Australia/Sydney")
+  when .ok(syd_live)
+    # Southern hemisphere gap (2026-10-04 02:30 -> 03:30+11:00) and fold (2026-04-05 02:30 -> 02:30+11:00)
+    syd_gap = dt.from_local_in_timezone(Date.new(2026, 10, 4), TimeOfDay.new(2, 30, 0, 0), syd_live)
+    t.assert_eq_str(dt.format_rfc3339(syd_gap), "2026-10-04T03:30:00+11:00", "Sydney spring-forward gap shifts forward")
+
+    syd_fold = dt.from_local_in_timezone(Date.new(2026, 4, 5), TimeOfDay.new(2, 30, 0, 0), syd_live)
+    t.assert_eq_str(dt.format_rfc3339(syd_fold), "2026-04-05T02:30:00+11:00", "Sydney fall-back fold picks earliest AEDT")
+  when .err(e)
+    t.fail("load_timezone Australia/Sydney failed: #{e}")
+  end
+
+  match dt.load_timezone("Asia/Kolkata")
+  when .ok(ist_live)
+    u = DateTime.new(2026, 1, 1, 0, 0, 0, 0, 0)
+    t.assert_eq_str(u.to_timezone(ist_live).to_rfc3339(), "2026-01-01T05:30:00+05:30", "DateTime.to_timezone IST")
+  when .err(e)
+    t.fail("load_timezone Asia/Kolkata failed: #{e}")
+  end
+
+  # Reject invalid & path-traversal timezone names
+  t.assert(result.is_err(dt.load_timezone("")), "reject empty timezone name")
+  t.assert(result.is_err(dt.load_timezone("../etc/passwd")), "reject .. traversal")
+  t.assert(result.is_err(dt.load_timezone("America/../UTC")), "reject embedded .. traversal")
+  t.assert(result.is_err(dt.load_timezone("/etc/passwd")), "reject leading /")
+  t.assert(result.is_err(dt.load_timezone("America/New_York/")), "reject trailing /")
+  t.assert(result.is_err(dt.load_timezone("America//New_York")), "reject empty segment")
+  nul_bytes = Array[U8].new()
+  nul_bytes.push(85)
+  nul_bytes.push(84)
+  nul_bytes.push(67)
+  nul_bytes.push(0)
+  nul_bytes.push(120)
+  t.assert(result.is_err(dt.load_timezone(nul_bytes.as_slice.to_string)), "reject NUL byte in timezone name")
+  t.assert(result.is_err(dt.load_timezone("Invalid/NonExistent_Zone")), "reject unknown zone")
+end
+
+def test_overflow_bounds_duration_and_unix_sec() -> Void
+  # Fractional seconds pushing total_ms above I64::MAX must fail cleanly without U64 underflow
+  t.assert(result.is_err(dt.parse_iso_duration("PT9223372036854775.999S")), "reject PT9223372036854775.999S overflow")
+  t.assert(result.is_err(dt.parse_iso_duration("PT9223372036854775.808S")), "reject PT9223372036854775.808S overflow")
+  match dt.parse_iso_duration("PT9223372036854775.807S")
+  when .ok(dmax)
+    t.assert_eq_i64(dmax.total_ms, 9223372036854775807, "exact I64::MAX ISO duration succeeds")
+  when .err(e)
+    t.fail("expected I64::MAX duration ok, got: #{e}")
+  end
+
+  # %s Unix seconds exceeding representable DateTime / unix_ms range must error cleanly
+  t.assert(result.is_err(dt.parse_pattern("100000000000000000", "%s")), "reject %s > I32 year / unix_ms range")
+  t.assert(result.is_err(dt.parse_pattern("-100000000000000000", "%s")), "reject negative %s out of range")
+  t.assert(result.is_err(dt.parse_pattern("9223372036854775807+01:00", "%s%:z")), "reject %s near I64::MAX with offset")
+  t.assert(result.is_err(dt.parse_pattern("9223372036854775.808", "%s.%f")), "reject %s.%f exceeding I64::MAX ms")
+  match dt.parse_pattern("9223372036854775.807", "%s.%f")
+  when .ok(dt_max)
+    t.assert_eq_i64(dt.to_unix_ms(dt_max), 9223372036854775807, "max representable %s.%f round-trips to unix_ms")
+  when .err(e)
+    t.fail("max %s.%f err: #{e}")
+  end
+  match dt.parse_pattern("-1", "%s")
+  when .ok(dt_pre)
+    t.assert_eq_str(dt.format_rfc3339(dt_pre), "1969-12-31T23:59:59Z", "pre-1970 %s == -1 floor divides cleanly")
+  when .err(e)
+    t.fail("pre-1970 %s err: #{e}")
+  end
+end

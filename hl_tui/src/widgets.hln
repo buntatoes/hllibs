@@ -362,20 +362,29 @@ def draw_progress_bar(buf: cell.Buffer, rect: layout.Rect, ratio: F64, label: St
 
   if label.len > 0
     lrunes = uni.runes(label)
-    llen = lrunes.len.to_i32
+    lw = cell.str_display_width(label).to_i32
     start_x: I32 = 0
-    if llen < rect.w
-      start_x = (rect.w - llen) / 2
+    if lw < rect.w
+      start_x = (rect.w - lw) / 2
     end
-    i: I32 = 0
-    while i < llen and start_x + i < rect.w
-      col = start_x + i
+    col = start_x
+    i: Usize = 0
+    while i < lrunes.len and col < rect.w
+      sanitized = cell.sanitize_cell_cp(lrunes[i])
+      cw = cell.char_display_width(sanitized).to_i32
+      i += 1
+      if cw == 0
+        next
+      end
+      if cw == 2 and col + 2 > rect.w
+        break
+      end
       st = empty_style
       if col < filled_cols
         st = filled_style
       end
-      buf.put_char(rect.x + col, y, lrunes[i.to_usize], st)
-      i += 1
+      buf.put_char(rect.x + col, y, sanitized, st)
+      col += cw
     end
   end
 end
@@ -568,23 +577,535 @@ def draw_text_input(buf: cell.Buffer, rect: layout.Rect, state: TextInputState, 
     cur = cps.len
   end
   w = rect.w.to_usize
+  # Compute scroll offset so the cursor column always fits within width w.
   scroll: Usize = 0
-  if cur >= w
-    scroll = cur - w + 1
+  if w > 0
+    cur_col: Usize = 0
+    si: Usize = 0
+    while si < cur
+      cw = cell.char_display_width(cell.sanitize_cell_cp(cps[si])).to_usize
+      cur_col += cw
+      si += 1
+    end
+    cur_cw: Usize = 1
+    if cur < cps.len
+      ccw = cell.char_display_width(cell.sanitize_cell_cp(cps[cur])).to_usize
+      if ccw > 0
+        cur_cw = ccw
+      end
+    end
+    while scroll < cur and cur_col + cur_cw > w
+      scw = cell.char_display_width(cell.sanitize_cell_cp(cps[scroll])).to_usize
+      if cur_col >= scw
+        cur_col -= scw
+      else
+        cur_col = 0
+      end
+      scroll += 1
+    end
   end
 
   col: Usize = 0
-  while col < w
-    idx = scroll + col
-    ch: U32 = 32
-    if idx < cps.len
-      ch = cps[idx]
+  idx = scroll
+  while col < w and idx < cps.len
+    sanitized = cell.sanitize_cell_cp(cps[idx])
+    cw = cell.char_display_width(sanitized).to_usize
+    if cw == 0
+      idx += 1
+      next
+    end
+    if col + cw > w
+      break
     end
     st = style
     if focused and idx == cur
       st = cursor_style
     end
-    buf.put_char(rect.x + col.to_i32, rect.y, ch, st)
+    buf.put_char(rect.x + col.to_i32, rect.y, sanitized, st)
+    col += cw
+    idx += 1
+  end
+  while col < w
+    st = style
+    if focused and idx == cur and col < w
+      st = cursor_style
+      idx += 1
+    end
+    buf.put_char(rect.x + col.to_i32, rect.y, 32, st)
     col += 1
+  end
+end
+
+# Draw a horizontal tab bar across the top row of `area`.
+def draw_tabs(buf: cell.Buffer, area: layout.Rect, titles: Array[String], active_idx: Usize, style: cell.Style, active_style: cell.Style, sep: String = " │ ") -> Void
+  if area.is_empty()
+    return
+  end
+  buf.fill_rect(area.x, area.y, area.w, 1, cell.cell_blank(style))
+  cx = area.x
+  max_x = area.x + area.w
+  i: Usize = 0
+  while i < titles.len and cx < max_x
+    if i > 0 and sep.len > 0
+      w_sep = buf.put_str_clipped(cx, area.y, max_x - cx, sep, style)
+      cx += w_sep
+      if cx >= max_x
+        break
+      end
+    end
+    st = style
+    if i == active_idx
+      st = active_style
+    end
+    w_t = buf.put_str_clipped(cx, area.y, max_x - cx, titles[i], st)
+    cx += w_t
+    i += 1
+  end
+end
+
+# Draw a vertical scrollbar along the rightmost column of `area`.
+def draw_scrollbar(buf: cell.Buffer, area: layout.Rect, total_items: Usize, viewport_len: Usize, offset: Usize, track_style: cell.Style, thumb_style: cell.Style) -> Void
+  if area.is_empty()
+    return
+  end
+  sx = area.x + area.w - 1
+  track_h = area.h.to_usize
+  thumb_start: Usize = 0
+  thumb_len: Usize = track_h
+
+  if total_items > viewport_len and viewport_len > 0
+    thumb_len = (track_h * viewport_len) / total_items
+    if thumb_len < 1
+      thumb_len = 1
+    elsif thumb_len > track_h
+      thumb_len = track_h
+    end
+    max_offset = total_items - viewport_len
+    clamped_off = offset
+    if clamped_off > max_offset
+      clamped_off = max_offset
+    end
+    max_start = track_h - thumb_len
+    if max_offset > 0
+      thumb_start = (clamped_off * max_start) / max_offset
+    end
+    if thumb_start > max_start
+      thumb_start = max_start
+    end
+  end
+
+  r: Usize = 0
+  while r < track_h
+    y = area.y + r.to_i32
+    if r >= thumb_start and r < thumb_start + thumb_len
+      buf.put_char(sx, y, 0x2588, thumb_style)
+    else
+      buf.put_char(sx, y, 0x2502, track_style)
+    end
+    r += 1
+  end
+end
+
+# Clear a centered modal overlay within `screen`, draw its border/title, and return the inner Rect.
+def draw_modal(buf: cell.Buffer, screen: layout.Rect, width: U16, height: U16, title: String, border: BorderStyle, style: cell.Style = cell.style_default()) -> layout.Rect
+  modal_rect = screen.centered(width, height)
+  if modal_rect.is_empty()
+    return modal_rect
+  end
+  buf.fill_rect(modal_rect.x, modal_rect.y, modal_rect.w, modal_rect.h, cell.cell_blank(style))
+  draw_box(buf, modal_rect, title, border, style)
+end
+
+struct TreeItem
+  label: String
+  depth: U16
+  expanded: Bool
+  has_children: Bool
+end
+
+# Draw a scrollable hierarchical tree view inside `area`.
+def draw_tree(buf: cell.Buffer, area: layout.Rect, items: Array[TreeItem], selected_idx: I32, scroll_offset: I32, style: cell.Style, sel_style: cell.Style) -> Void
+  if area.is_empty()
+    return
+  end
+  off = scroll_offset
+  if off < 0
+    off = 0
+  end
+  row: I32 = 0
+  while row < area.h
+    idx = off + row
+    y = area.y + row
+    if idx >= 0 and idx.to_usize < items.len
+      st = style
+      if idx == selected_idx
+        st = sel_style
+      end
+      buf.fill_rect(area.x, y, area.w, 1, cell.cell_blank(st))
+      item = items[idx.to_usize]
+      line = io.ByteBuf.new()
+      indent = item.depth.to_u32 * 2
+      max_sp = area.w.to_u32
+      if indent > max_sp
+        indent = max_sp
+      end
+      sp: U32 = 0
+      while sp < indent
+        line.write_byte(' ')
+        sp += 1
+      end
+      if item.has_children
+        if item.expanded
+          line.write_str("▾ ")
+        else
+          line.write_str("▸ ")
+        end
+      else
+        line.write_str("  ")
+      end
+      line.write_str(item.label)
+      _ = buf.put_str_clipped(area.x, y, area.w, line.to_string(), st)
+    else
+      buf.fill_rect(area.x, y, area.w, 1, cell.cell_blank(style))
+    end
+    row += 1
+  end
+end
+
+# Display-width-aware line wrapper preserving leading indentation for ViewportState.
+priv def wrap_viewport_lines(text: String, max_w: I32, wrap: Bool) -> Array[String]
+  out = Array[String].new()
+  raw_lines = Array[String].new()
+  start: Usize = 0
+  i: Usize = 0
+  while i < text.len
+    if text[i] == '\n'
+      stop = i
+      if stop > start and text[stop - 1] == '\r'
+        stop -= 1
+      end
+      raw_lines.push(text.slice(start, stop).to_string)
+      start = i + 1
+    end
+    i += 1
+  end
+  stop_last = text.len
+  if stop_last > start and text[stop_last - 1] == '\r'
+    stop_last -= 1
+  end
+  raw_lines.push(text.slice(start, stop_last).to_string)
+
+  if !wrap or max_w <= 0
+    return raw_lines
+  end
+
+  li: Usize = 0
+  while li < raw_lines.len
+    line = raw_lines[li]
+    if line.len == 0
+      out.push("")
+      li += 1
+      next
+    end
+    src = line.slice(0, line.len)
+    seg_start: Usize = 0
+    while seg_start < src.len
+      pos = seg_start
+      cur_w: I32 = 0
+      seen_non_space = false
+      last_break: I64 = -1
+      broke = false
+      while pos < src.len
+        cp_start = pos
+        cp: U32 = 32
+        if src[pos] < 0x80
+          cp = src[pos].to_u32
+          pos += 1
+        else
+          step = uni.decode_utf8_bytes(src.ptr, src.len, pos)
+          cp = step.cp
+          if step.size == 0
+            pos += 1
+          else
+            pos += step.size
+          end
+        end
+        cw = cell.char_display_width(cell.sanitize_cell_cp(cp)).to_i32
+        if cur_w > 0 and cur_w + cw > max_w
+          if last_break >= 0
+            b_idx = last_break.to_usize
+            out.push(line.slice(seg_start, b_idx).to_string)
+            seg_start = b_idx + 1
+          else
+            out.push(line.slice(seg_start, cp_start).to_string)
+            seg_start = cp_start
+          end
+          broke = true
+          break
+        end
+        if cp == ' '.to_u32
+          if seen_non_space
+            last_break = cp_start.to_i64
+          end
+        else
+          seen_non_space = true
+        end
+        cur_w += cw
+        if cur_w >= max_w and pos < src.len and last_break < 0 and cw > max_w
+          out.push(line.slice(seg_start, pos).to_string)
+          seg_start = pos
+          broke = true
+          break
+        end
+      end
+      if !broke
+        out.push(line.slice(seg_start, src.len).to_string)
+        break
+      end
+    end
+    li += 1
+  end
+  out
+end
+
+priv def draw_highlighted_line(buf: cell.Buffer, x: I32, y: I32, max_w: I32, line: String, query: String, style: cell.Style, highlight_style: cell.Style) -> Void
+  if max_w <= 0 or line.len == 0
+    return
+  end
+  if query.len == 0 or query.len > line.len
+    _ = buf.put_str_clipped(x, y, max_w, line, style)
+    return
+  end
+  in_match = Array[Bool].new()
+  k: Usize = 0
+  while k < line.len
+    in_match.push(false)
+    k += 1
+  end
+  pos: Usize = 0
+  limit = line.len - query.len
+  while pos <= limit
+    j: Usize = 0
+    matched = true
+    while j < query.len
+      if line[pos + j] != query[j]
+        matched = false
+        break
+      end
+      j += 1
+    end
+    if matched
+      j = 0
+      while j < query.len
+        in_match[pos + j] = true
+        j += 1
+      end
+      pos += query.len
+    else
+      pos += 1
+    end
+  end
+
+  src = line.slice(0, line.len)
+  i: Usize = 0
+  col: I32 = 0
+  while i < src.len and col < max_w
+    cp_start = i
+    cp: U32 = 32
+    if src[i] < 0x80
+      cp = src[i].to_u32
+      i += 1
+    else
+      step = uni.decode_utf8_bytes(src.ptr, src.len, i)
+      cp = step.cp
+      if step.size == 0
+        i += 1
+      else
+        i += step.size
+      end
+    end
+    if cp == 10 or cp == 13
+      break
+    end
+    sanitized = cell.sanitize_cell_cp(cp)
+    cw = cell.char_display_width(sanitized)
+    if cw == 0
+      next
+    end
+    st = style
+    if in_match[cp_start]
+      st = highlight_style
+    end
+    cx = x + col
+    if cx >= buf.width
+      break
+    end
+    if cw == 2
+      if col + 2 > max_w or cx + 1 >= buf.width
+        if cx >= 0
+          buf.set_cell(cx, y, cell.cell_blank(st))
+        end
+        break
+      end
+      if cx >= 0
+        buf.set_cell(cx, y, cell.cell_from_char(sanitized, st))
+      end
+      col += 2
+    else
+      if cx >= 0
+        buf.set_cell(cx, y, cell.cell_from_char(sanitized, st))
+      end
+      col += 1
+    end
+  end
+end
+
+# Scrollable multi-line text/log viewer with line wrapping and substring search highlight.
+class ViewportState
+  content: String
+  scroll_y: Usize
+  wrap: Bool
+  highlight_query: String
+  wrapped_lines: Array[String]
+  last_wrap_width: I32
+  last_viewport_h: I32
+  dirty: Bool
+  stick_to_bottom: Bool
+
+  def initialize(content: String = "", wrap: Bool = true)
+    @content = content
+    @scroll_y = 0
+    @wrap = wrap
+    @highlight_query = ""
+    @wrapped_lines = Array[String].new()
+    @last_wrap_width = 0
+    @last_viewport_h = 1
+    @dirty = true
+    @stick_to_bottom = false
+  end
+
+  def set_content(text: String) -> Void
+    @content = text
+    @dirty = true
+  end
+
+  def set_wrap(wrap: Bool) -> Void
+    if @wrap != wrap
+      @wrap = wrap
+      @dirty = true
+    end
+  end
+
+  def set_highlight_query(query: String) -> Void
+    @highlight_query = query
+  end
+
+  def scroll_up(lines: Usize = 1) -> Void
+    @stick_to_bottom = false
+    if lines >= @scroll_y
+      @scroll_y = 0
+    else
+      @scroll_y -= lines
+    end
+  end
+
+  def scroll_down(lines: Usize = 1) -> Void
+    @stick_to_bottom = false
+    z: Usize = 0
+    umax = ~z
+    if lines > umax - @scroll_y
+      @scroll_y = umax
+    else
+      @scroll_y += lines
+    end
+    if !@dirty and @last_viewport_h > 0
+      vh = @last_viewport_h.to_usize
+      max_scroll: Usize = 0
+      if @wrapped_lines.len > vh
+        max_scroll = @wrapped_lines.len - vh
+      end
+      if @scroll_y > max_scroll
+        @scroll_y = max_scroll
+      end
+    end
+  end
+
+  def page_up(page_height: Usize = 0) -> Void
+    step = page_height
+    if step == 0
+      step = @last_viewport_h.to_usize
+    end
+    if step < 1
+      step = 1
+    end
+    self.scroll_up(step)
+  end
+
+  def page_down(page_height: Usize = 0) -> Void
+    step = page_height
+    if step == 0
+      step = @last_viewport_h.to_usize
+    end
+    if step < 1
+      step = 1
+    end
+    self.scroll_down(step)
+  end
+
+  def scroll_to_bottom(viewport_h: Usize = 0) -> Void
+    @stick_to_bottom = true
+    if viewport_h > 0
+      @last_viewport_h = viewport_h.to_i32
+    end
+    if !@dirty and @last_viewport_h > 0
+      vh = @last_viewport_h.to_usize
+      if @wrapped_lines.len > vh
+        @scroll_y = @wrapped_lines.len - vh
+      else
+        @scroll_y = 0
+      end
+    end
+  end
+
+  def line_count(width: I32 = 0) -> Usize
+    if width > 0 and (@dirty or @last_wrap_width != width)
+      @wrapped_lines = wrap_viewport_lines(@content, width, @wrap)
+      @last_wrap_width = width
+      @dirty = false
+    end
+    @wrapped_lines.len
+  end
+
+  def draw(buf: cell.Buffer, area: layout.Rect, style: cell.Style = cell.style_default(), highlight_style: cell.Style = cell.style_default().with_reverse(true)) -> Void
+    if area.is_empty()
+      return
+    end
+    if @dirty or @last_wrap_width != area.w
+      @wrapped_lines = wrap_viewport_lines(@content, area.w, @wrap)
+      @last_wrap_width = area.w
+      @dirty = false
+    end
+    @last_viewport_h = area.h
+    vh = area.h.to_usize
+    max_scroll: Usize = 0
+    if @wrapped_lines.len > vh
+      max_scroll = @wrapped_lines.len - vh
+    end
+    if @stick_to_bottom
+      @scroll_y = max_scroll
+    elsif @scroll_y > max_scroll
+      @scroll_y = max_scroll
+    end
+
+    r: I32 = 0
+    while r < area.h
+      y = area.y + r
+      buf.fill_rect(area.x, y, area.w, 1, cell.cell_blank(style))
+      li = @scroll_y + r.to_usize
+      if li < @wrapped_lines.len
+        draw_highlighted_line(buf, area.x, y, area.w, @wrapped_lines[li], @highlight_query, style, highlight_style)
+      end
+      r += 1
+    end
   end
 end

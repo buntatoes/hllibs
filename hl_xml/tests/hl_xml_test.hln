@@ -425,3 +425,672 @@ def test_depth_limits_cr_doctype_and_decl_validation() -> Void
     t.fail("namespaced xml failed: #{e}")
   end
 end
+
+def assert_parse_ns_err(src: String, needle: String, msg: String) -> Void
+  match xml.parse_ns(src)
+  when .ok(_)
+    t.fail("#{msg}: expected parse_ns error, got ok")
+  when .err(e)
+    t.assert(str.contains(e, needle), "#{msg}: error '#{e}' missing '#{needle}'")
+  end
+end
+
+def test_w3c_namespaces_scoping_and_queries() -> Void
+  src = "<root xmlns=\"urn:def\" xmlns:p=\"urn:p1\" id=\"r1\" p:role=\"main\" xml:lang=\"en\">\n" + \
+    "  <item code=\"1\" p:tag=\"alpha\"/>\n" + \
+    "  <p:box xmlns=\"urn:inner\" xmlns:p=\"urn:p2\" p:k=\"v2\">\n" + \
+    "    <item code=\"2\"/>\n" + \
+    "    <p:item code=\"3\"/>\n" + \
+    "    <plain xmlns=\"\" xmlns:p=\"\">\n" + \
+    "      <item code=\"4\"/>\n" + \
+    "    </plain>\n" + \
+    "    <p:after_unbind/>\n" + \
+    "  </p:box>\n" + \
+    "  <p:outer/>\n" + \
+    "  <tmp:leaf xmlns:tmp=\"urn:tmp\" tmp:v=\"9\"/>\n" + \
+    "  <sibling/>\n" + \
+    "</root>"
+
+  match xml.parse_ns(src)
+  when .ok(doc)
+    # Root namespace metadata & declarations
+    t.assert_eq_str(doc.root.prefix, "", "root prefix empty")
+    t.assert_eq_str(doc.root.local_name, "root", "root local_name")
+    t.assert_eq_str(doc.root.namespace_uri, "urn:def", "root default namespace_uri")
+    t.assert_eq_i64(doc.root.ns_decls.len.to_i64, 2, "root has 2 ns_decls")
+    t.assert_eq_str(doc.resolve_prefix("") ?? "", "urn:def", "doc resolve default prefix")
+    t.assert_eq_str(doc.resolve_prefix("p") ?? "", "urn:p1", "doc resolve p prefix")
+    t.assert_eq_str(doc.resolve_prefix("xml") ?? "", xml.xml_ns_uri, "doc resolve pre-bound xml prefix")
+    t.assert(doc.resolve_prefix("missing") == nil, "doc resolve missing prefix nil")
+
+    # W3C Namespaces §6.2: unprefixed attributes do NOT inherit default namespace
+    t.assert_eq_str(doc.attr_ns("", "id") ?? "", "r1", "unprefixed attr has empty namespace_uri")
+    t.assert(doc.attr_ns("urn:def", "id") == nil, "default xmlns does not apply to unprefixed attr")
+    t.assert_eq_str(doc.attr_ns("urn:p1", "role") ?? "", "main", "prefixed attr resolved to urn:p1")
+    t.assert_eq_str(doc.attr_ns(xml.xml_ns_uri, "lang") ?? "", "en", "xml:lang resolved to XML namespace")
+
+    # Direct child_ns / children_ns
+    def_item = doc.child_ns("urn:def", "item")
+    t.assert(def_item != nil, "child_ns finds urn:def item")
+    if def_item != nil
+      t.assert_eq_str(def_item.attr_ns("", "code") ?? "", "1", "def item unprefixed attr")
+      t.assert_eq_str(def_item.attr_ns("urn:p1", "tag") ?? "", "alpha", "def item prefixed attr")
+      t.assert_eq_str(def_item.resolve_prefix("p") ?? "", "urn:p1", "child inherits p scope")
+    end
+
+    # Shadowing inside <p:box>
+    box = doc.child_ns("urn:p2", "box")
+    t.assert(box != nil, "p:box itself uses its own shadowed xmlns:p=urn:p2")
+    if box != nil
+      t.assert_eq_str(box.prefix, "p", "box prefix")
+      t.assert_eq_str(box.local_name, "box", "box local_name")
+      t.assert_eq_str(box.attr_ns("urn:p2", "k") ?? "", "v2", "box attr uses shadowed p")
+      t.assert_eq_str(box.resolve_prefix("") ?? "", "urn:inner", "box shadowed default ns")
+      t.assert_eq_str(box.resolve_prefix("p") ?? "", "urn:p2", "box shadowed p ns")
+
+      inner_item = box.child_ns("urn:inner", "item")
+      t.assert(inner_item != nil, "inner item in urn:inner")
+      t.assert_eq_str(inner_item&.attr("code") ?? "", "2", "inner item code")
+
+      p2_item = box.child_ns("urn:p2", "item")
+      t.assert(p2_item != nil, "p:item in urn:p2")
+      t.assert_eq_str(p2_item&.attr("code") ?? "", "3", "p2 item code")
+
+      # Unbinding via xmlns="" and xmlns:p=""
+      plain = box.child_ns("", "plain")
+      t.assert(plain != nil, "plain unbound default ns")
+      if plain != nil
+        t.assert_eq_str(plain.namespace_uri, "", "plain namespace_uri empty")
+        t.assert(plain.resolve_prefix("") == nil, "plain default ns unbound")
+        t.assert(plain.resolve_prefix("p") == nil, "plain prefix p unbound")
+        plain_item = plain.child_ns("", "item")
+        t.assert(plain_item != nil, "plain child item has empty namespace_uri")
+        t.assert_eq_str(plain_item&.attr("code") ?? "", "4", "plain item code")
+      end
+
+      # Scope restored after </plain>
+      after_u = box.child_ns("urn:p2", "after_unbind")
+      t.assert(after_u != nil, "p:after_unbind restored to urn:p2")
+    end
+
+    # Outer scope restored after </p:box>
+    outer_p = doc.child_ns("urn:p1", "outer")
+    t.assert(outer_p != nil, "p:outer restored to urn:p1")
+
+    # Self-closing local namespace declaration does not leak to sibling
+    leaf = doc.child_ns("urn:tmp", "leaf")
+    t.assert(leaf != nil, "tmp:leaf in urn:tmp")
+    t.assert_eq_str(leaf&.attr_ns("urn:tmp", "v") ?? "", "9", "tmp:leaf attr in urn:tmp")
+    t.assert_eq_str(leaf&.resolve_prefix("tmp") ?? "", "urn:tmp", "tmp:leaf resolves tmp")
+    sib = doc.child_ns("urn:def", "sibling")
+    t.assert(sib != nil, "sibling in urn:def")
+    t.assert(sib != nil and sib.resolve_prefix("tmp") == nil, "self-closing xmlns:tmp did not leak")
+
+    # find_all_ns across tree and root
+    t.assert_eq_i64(doc.find_all_ns("urn:def", "item").len.to_i64, 1, "find_all_ns urn:def item")
+    t.assert_eq_i64(doc.find_all_ns("urn:inner", "item").len.to_i64, 1, "find_all_ns urn:inner item")
+    t.assert_eq_i64(doc.find_all_ns("urn:p2", "item").len.to_i64, 1, "find_all_ns urn:p2 item")
+    t.assert_eq_i64(doc.find_all_ns("", "item").len.to_i64, 1, "find_all_ns empty-ns item")
+    t.assert_eq_i64(doc.find_all_ns("urn:def", "root").len.to_i64, 1, "doc.find_all_ns matches root")
+    t.assert_eq_i64(doc.root.find_all_ns("urn:def", "root").len.to_i64, 0, "node.find_all_ns descendants only")
+    t.assert_eq_i64(doc.children_ns("urn:def", "item").len.to_i64, 1, "children_ns urn:def item")
+  when .err(e)
+    t.fail("parse_ns failed on valid namespace doc: #{e}")
+  end
+
+  # Lenient parse() populates valid namespaces AND accepts non-namespace XML
+  match xml.parse("<root xmlns:a=\"urn:a\"><a:x/><unbound:y/><a:b:c/></root>")
+  when .ok(ldoc)
+    t.assert_eq_str(ldoc.child_ns("urn:a", "x")&.tag ?? "", "a:x", "parse() populates valid ns metadata")
+    t.assert_eq_str(ldoc.child("unbound:y")&.namespace_uri ?? "x", "", "parse() tolerates unbound prefix")
+    t.assert_eq_str(ldoc.child("a:b:c")&.tag ?? "", "a:b:c", "parse() tolerates multi-colon tag")
+  when .err(e)
+    t.fail("lenient parse failed on non-namespace XML: #{e}")
+  end
+end
+
+def test_w3c_namespaces_strict_errors() -> Void
+  # Unbound prefixes
+  assert_parse_ns_err("<p:root/>", "unbound namespace prefix 'p'", "unbound element prefix")
+  assert_parse_ns_err("<root p:attr=\"1\"/>", "unbound namespace prefix 'p'", "unbound attribute prefix")
+  assert_parse_ns_err("<r xmlns:p=\"urn:1\"><c xmlns:p=\"\"><p:x/></c></r>", "unbound namespace prefix 'p'", "unbound element after unbind")
+  assert_parse_ns_err("<r xmlns:p=\"urn:1\"><c xmlns:p=\"\"><x p:a=\"1\"/></c></r>", "unbound namespace prefix 'p'", "unbound attr after unbind")
+
+  # Malformed QNames
+  assert_parse_ns_err("<a:b:c/>", "invalid QName", "multiple colons on element")
+  assert_parse_ns_err("<:a/>", "invalid QName", "leading colon on element")
+  assert_parse_ns_err("<a:/>", "invalid QName", "trailing colon on element")
+  assert_parse_ns_err("<p:1a xmlns:p=\"urn:1\"/>", "invalid QName", "digit start after colon")
+  assert_parse_ns_err("<r a:b:c=\"1\"/>", "invalid attribute QName", "multiple colons on attribute")
+
+  # Reserved xml / xmlns binding rules
+  assert_parse_ns_err("<r xmlns:xml=\"urn:wrong\"/>", "prefix 'xml'", "rebinding xml to wrong URI")
+  assert_parse_ns_err("<r xmlns:xml=\"\"/>", "prefix 'xml'", "unbinding xml prefix")
+  assert_parse_ns_err("<r xmlns:x=\"http://www.w3.org/XML/1998/namespace\"/>", "only prefix 'xml'", "binding other prefix to xml URI")
+  assert_parse_ns_err("<r xmlns=\"http://www.w3.org/XML/1998/namespace\"/>", "default namespace cannot", "default xmlns to xml URI")
+  assert_parse_ns_err("<r xmlns=\"http://www.w3.org/2000/xmlns/\"/>", "default namespace cannot", "default xmlns to xmlns URI")
+  assert_parse_ns_err("<r xmlns:xmlns=\"urn:x\"/>", "reserved prefix 'xmlns'", "declaring prefix xmlns")
+  assert_parse_ns_err("<r xmlns:xmlns=\"http://www.w3.org/2000/xmlns/\"/>", "reserved prefix 'xmlns'", "declaring prefix xmlns with xmlns URI")
+  assert_parse_ns_err("<r xmlns:a=\"http://www.w3.org/2000/xmlns/\"/>", "cannot be bound", "binding prefix to xmlns URI")
+  assert_parse_ns_err("<r xmlns:=\"urn:x\"/>", "invalid namespace declaration", "empty prefix in xmlns:")
+  assert_parse_ns_err("<xmlns:r/>", "reserved prefix 'xmlns'", "xmlns used as element prefix")
+
+  # Duplicate expanded {namespace_uri}local_name attributes
+  assert_parse_ns_err(
+    "<r xmlns:a=\"urn:same\" xmlns:b=\"urn:same\" a:k=\"1\" b:k=\"2\"/>",
+    "duplicate expanded attribute '{urn:same}k'",
+    "duplicate expanded attribute via two prefixes"
+  )
+
+  # Colon in PI target rejected in namespace mode
+  assert_parse_ns_err("<?a:pi data?><r/>", "processing instruction target", "colon in PI target")
+
+  # Valid edge cases accepted by parse_ns
+  t.assert(
+    result.is_ok(xml.parse_ns("<r xmlns:xml=\"http://www.w3.org/XML/1998/namespace\" xml:lang=\"en\"/>")),
+    "explicit standard xmlns:xml binding allowed"
+  )
+  t.assert(
+    result.is_ok(xml.parse_ns("<r xmlns=\"urn:x\" xmlns:a=\"urn:x\" k=\"1\" a:k=\"2\"/>")),
+    "unprefixed attr and prefixed attr with same local name allowed"
+  )
+end
+
+def test_dom_mutation_and_deep_clone() -> Void
+  src = "<root xmlns:p=\"urn:p\" a=\"1\" b=\"2\" c=\"3\"><one>1</one><two>2</two><three>3</three></root>"
+  match xml.parse_ns(src)
+  when .ok(doc)
+    orig = doc.root
+    cloned = orig.clone_node()
+
+    # Mutate clone without affecting original
+    t.assert_eq_bool(cloned.remove_attr("b"), true, "remove_attr existing")
+    t.assert_eq_bool(cloned.remove_attr("missing"), false, "remove_attr missing")
+    t.assert(cloned.attr("b") == nil, "clone attr b removed")
+    t.assert_eq_str(cloned.attr("a") ?? "", "1", "clone attr a preserved")
+    t.assert_eq_str(cloned.attr("c") ?? "", "3", "clone attr c preserved")
+    t.assert_eq_str(orig.attr("b") ?? "", "2", "original attr b untouched after clone mutation")
+
+    # insert_child at beginning, middle, end, and out-of-bounds
+    zero_el = xml.element("zero")
+    zero_el.set_text("0")
+    mid_el = xml.element("mid")
+    mid_el.set_text("M")
+    end_el = xml.element("four")
+    end_el.set_text("4")
+
+    t.assert_eq_bool(cloned.insert_child(0, zero_el), true, "insert_child at 0")
+    t.assert_eq_bool(cloned.insert_child(2, mid_el), true, "insert_child at middle")
+    t.assert_eq_bool(cloned.insert_child(cloned.children.len, end_el), true, "insert_child at end")
+    t.assert_eq_bool(cloned.insert_child(99, xml.element("bad")), false, "insert_child out of bounds")
+    t.assert_eq_i64(cloned.children.len.to_i64, 6, "clone children count after inserts")
+    t.assert_eq_str(cloned.children[0].tag, "zero", "child 0 is zero")
+    t.assert_eq_str(cloned.children[2].tag, "mid", "child 2 is mid")
+    t.assert_eq_str(cloned.children[5].tag, "four", "child 5 is four")
+
+    # replace_child
+    rep_el = xml.element("replaced")
+    rep_el.add_child(xml.element("sub"))
+    rep_el.add_child(xml.comment_node("gone"))
+    rep_el.set_text("clean text")
+    t.assert_eq_i64(rep_el.children.len.to_i64, 1, "set_text replaced children with single node")
+    t.assert_eq_bool(rep_el.children[0].is_text(), true, "set_text single child is text")
+    t.assert_eq_str(rep_el.text_content(), "clean text", "set_text content")
+
+    t.assert_eq_bool(cloned.replace_child(2, rep_el), true, "replace_child valid")
+    t.assert_eq_bool(cloned.replace_child(99, rep_el), false, "replace_child out of bounds")
+    t.assert_eq_str(cloned.children[2].tag, "replaced", "child 2 replaced")
+
+    # remove_child
+    t.assert_eq_bool(cloned.remove_child(0), true, "remove_child index 0")
+    t.assert_eq_bool(cloned.remove_child(99), false, "remove_child out of bounds")
+    t.assert_eq_i64(cloned.children.len.to_i64, 5, "clone children count after remove")
+    t.assert_eq_str(cloned.children[0].tag, "one", "child 0 is now one")
+    t.assert_eq_str(cloned.children[1].tag, "replaced", "child 1 is replaced")
+
+    # Original tree and namespace scope preserved across clone
+    t.assert_eq_i64(orig.children.len.to_i64, 3, "original children untouched")
+    t.assert_eq_str(cloned.resolve_prefix("p") ?? "", "urn:p", "clone preserved ns scope")
+    t.assert_eq_i64(cloned.ns_decls.len.to_i64, 1, "clone preserved ns_decls")
+    cloned.children[0].set_text("changed")
+    t.assert_eq_str(orig.children[0].text_content(), "1", "original child text untouched")
+  when .err(e)
+    t.fail("mutation test parse failed: #{e}")
+  end
+end
+
+def test_streaming_xml_writer_and_roundtrip() -> Void
+  # Compact streaming writer with decl, pi, comment, namespaces, CDATA split, empty_elem_attrs
+  w = xml.writer_compact()
+  t.assert(result.is_ok(w.write_decl("1.0", "UTF-8", "yes")), "writer write_decl")
+  t.assert(result.is_ok(w.pi("app", "mode=\"1\"")), "writer pi")
+  t.assert(result.is_ok(w.comment(" header ")), "writer comment")
+  t.assert(result.is_ok(w.start_elem_ns("svg", "svg", "http://www.w3.org/2000/svg")), "writer start_elem_ns root")
+  t.assert(result.is_ok(w.attr("width", "100")), "writer attr on root")
+  t.assert(result.is_ok(w.start_elem_ns("svg", "g", "http://www.w3.org/2000/svg")), "writer nested same ns avoids dup decl")
+  rect_attrs = Array[XmlAttr].new()
+  rect_attrs.push(xml.XmlAttr.new("x", "1"))
+  rect_attrs.push(xml.XmlAttr.new("y", "2 & \"3\""))
+  t.assert(result.is_ok(w.empty_elem_attrs("svg:rect", rect_attrs)), "writer empty_elem_attrs")
+  t.assert(result.is_ok(w.empty_elem("svg:line")), "writer empty_elem")
+  t.assert(result.is_ok(w.start_elem_ns("", "desc", "urn:desc")), "writer default ns elem")
+  t.assert(result.is_ok(w.text("A & <B>")), "writer text")
+  t.assert(result.is_ok(w.end_elem()), "writer end desc")
+  t.assert(result.is_ok(w.start_elem_ns("", "scoped", "urn:outer")), "writer default ns scope")
+  t.assert(result.is_ok(w.start_elem_ns("", "same", "urn:outer")), "writer child inherits default ns")
+  t.assert(result.is_ok(w.end_elem()), "writer end same")
+  t.assert(result.is_ok(w.start_elem_ns("", "unbound", "")), "writer unbinds default ns")
+  t.assert(result.is_ok(w.end_elem()), "writer end unbound")
+  t.assert(result.is_ok(w.start_elem_ns("svg", "shadow", "urn:shadow")), "writer shadows svg prefix")
+  t.assert(result.is_ok(w.end_elem()), "writer end shadow")
+  t.assert(result.is_ok(w.end_elem()), "writer end scoped")
+  t.assert(result.is_ok(w.start_elem("raw")), "writer start raw")
+  t.assert(result.is_ok(w.cdata("left]]>right")), "writer cdata splits ]]>")
+  t.assert(result.is_ok(w.end_elem()), "writer end raw")
+  w.end_all()
+
+  match w.finish()
+  when .ok(out_compact)
+    t.assert(str.contains(out_compact, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"), "compact has decl")
+    t.assert(str.contains(out_compact, "<svg:g>"), "nested svg:g omitted redundant xmlns:svg")
+    t.assert(str.contains(out_compact, "<same/>"), "child in same default ns omitted redundant xmlns")
+    t.assert(str.contains(out_compact, "<unbound xmlns=\"\"/>"), "unbound emitted xmlns=\"\"")
+    t.assert(str.contains(out_compact, "]]]]><![CDATA[>"), "compact split CDATA ]]>")
+    match xml.parse_ns(out_compact)
+    when .ok(rt)
+      t.assert_eq_str(rt.root.namespace_uri, "http://www.w3.org/2000/svg", "writer roundtrip root ns")
+      g = rt.child_ns("http://www.w3.org/2000/svg", "g")
+      t.assert(g != nil, "writer roundtrip svg:g")
+      if g != nil
+        t.assert_eq_str(g.child_ns("http://www.w3.org/2000/svg", "rect")&.attr("y") ?? "", "2 & \"3\"", "writer roundtrip rect attr")
+        t.assert_eq_str(g.child_ns("urn:desc", "desc")&.text_content() ?? "", "A & <B>", "writer roundtrip default ns desc")
+        sc = g.child_ns("urn:outer", "scoped")
+        t.assert(sc != nil, "writer roundtrip scoped default ns")
+        if sc != nil
+          t.assert(sc.child_ns("urn:outer", "same") != nil, "writer roundtrip inherited default ns")
+          t.assert(sc.child_ns("", "unbound") != nil, "writer roundtrip unbound default ns")
+          t.assert(sc.child_ns("urn:shadow", "shadow") != nil, "writer roundtrip shadowed prefix")
+        end
+        t.assert_eq_str(g.child("raw")&.text_content() ?? "", "left]]>right", "writer roundtrip split CDATA")
+      end
+    when .err(e)
+      t.fail("writer compact output failed parse_ns: #{e}")
+    end
+  when .err(e)
+    t.fail("writer compact finish failed: #{e}")
+  end
+
+  # Pretty streaming writer including mixed content inline handling
+  wp = xml.writer_pretty(2)
+  _ = wp.write_decl()
+  _ = wp.start_elem("doc")
+  _ = wp.start_elem("p")
+  _ = wp.text("hello ")
+  _ = wp.start_elem("b")
+  _ = wp.text("world")
+  _ = wp.end_elem()
+  _ = wp.text("!")
+  _ = wp.end_elem()
+  _ = wp.empty_elem("hr")
+  _ = wp.end_elem()
+  match wp.finish()
+  when .ok(out_pretty)
+    t.assert(str.contains(out_pretty, "  <p>hello <b>world</b>!</p>\n"), "pretty writer keeps mixed content inline")
+    t.assert(str.contains(out_pretty, "  <hr/>\n"), "pretty writer indents empty element")
+    t.assert(result.is_ok(xml.parse(out_pretty)), "pretty writer output parses cleanly")
+  when .err(e)
+    t.fail("writer pretty finish failed: #{e}")
+  end
+
+  # Writer validation errors
+  we = xml.writer_compact()
+  t.assert(result.is_err(we.attr("k", "v")), "attr before start_elem rejected")
+  t.assert(result.is_err(we.end_elem()), "end_elem on empty stack rejected")
+  t.assert(result.is_err(we.text("loose")), "text outside root rejected")
+  t.assert(result.is_err(we.cdata("loose")), "cdata outside root rejected")
+  t.assert(result.is_err(we.comment("bad -- comment")), "comment with -- rejected")
+  t.assert(result.is_err(we.comment("trailing-")), "comment with trailing - rejected")
+  t.assert(result.is_err(we.pi("XML", "bad")), "reserved PI target XML rejected")
+  t.assert(result.is_err(we.pi("app", "bad?>data")), "PI data with ?> rejected")
+  t.assert(result.is_err(we.write_decl("2.0", "UTF-8", "")), "invalid decl version rejected")
+  t.assert(result.is_err(we.write_decl("1.0", "9bad", "")), "invalid decl encoding rejected")
+  t.assert(result.is_err(we.write_decl("1.0", "UTF-8", "maybe")), "invalid decl standalone rejected")
+  t.assert(result.is_err(we.start_elem_ns("xmlns", "a", "urn:x")), "start_elem_ns reserved xmlns rejected")
+  t.assert(result.is_err(we.start_elem_ns("xml", "a", "urn:bad")), "start_elem_ns bad xml uri rejected")
+  t.assert(result.is_err(we.start_elem_ns("p", "a", "")), "start_elem_ns empty uri with prefix rejected")
+
+  _ = we.start_elem("root")
+  t.assert(result.is_err(we.write_decl()), "write_decl after start_elem rejected")
+  t.assert(result.is_ok(we.attr("id", "1")), "first attr ok")
+  t.assert(result.is_err(we.attr("id", "2")), "duplicate attr on open tag rejected")
+  dup_attrs = Array[XmlAttr].new()
+  dup_attrs.push(xml.XmlAttr.new("a", "1"))
+  dup_attrs.push(xml.XmlAttr.new("a", "2"))
+  t.assert(result.is_err(we.empty_elem_attrs("child", dup_attrs)), "duplicate attrs in empty_elem_attrs rejected")
+  t.assert(result.is_ok(we.text("hi")), "text closes start tag")
+  t.assert(result.is_err(we.attr("late", "1")), "attr after text rejected")
+  t.assert(result.is_err(we.finish()), "finish with unclosed element rejected")
+  t.assert(result.is_ok(we.end_elem()), "close root ok")
+  t.assert(result.is_err(we.start_elem("second")), "second root element rejected")
+  t.assert(result.is_ok(we.finish()), "finish after closing root ok")
+end
+
+def assert_query_err(root: XmlNode, expr: String, needle: String, msg: String) -> Void
+  match xml.select(root, expr)
+  when .ok(_)
+    t.fail("#{msg}: expected query error, got ok")
+  when .err(e)
+    t.assert(str.contains(e, needle), "#{msg}: error '#{e}' missing '#{needle}'")
+  end
+end
+
+def test_xpath_lite_queries_and_errors() -> Void
+  src = "<catalog version=\"2\">\n" + \
+    "  <section name=\"tech\">\n" + \
+    "    <item id=\"i1\" type=\"book\" lang=\"en\"><title>H Systems</title><tags><tag>sys</tag><tag>h</tag></tags></item>\n" + \
+    "    <item id=\"i2\" type=\"mag\"><title>Weekly</title></item>\n" + \
+    "    <item id=\"i3\" type=\"book\" empty=\"\"><title>XML Spec</title><text>literal text elem</text></item>\n" + \
+    "  </section>\n" + \
+    "  <section name=\"art\">\n" + \
+    "    <item id=\"i4\" type=\"book\" lang=\"fr\"><title>Café</title></item>\n" + \
+    "  </section>\n" + \
+    "  <nest><nest><leaf id=\"L1\"/></nest></nest>\n" + \
+    "</catalog>"
+
+  match xml.parse(src)
+  when .ok(doc)
+    root = doc.root
+
+    # Absolute & relative paths
+    match doc.select("/catalog/section/item")
+    when .ok(items)
+      t.assert_eq_i64(items.len.to_i64, 4, "absolute /catalog/section/item")
+    when .err(e)
+      t.fail("absolute select failed: #{e}")
+    end
+
+    match xml.select(root, "section/item")
+    when .ok(items)
+      t.assert_eq_i64(items.len.to_i64, 4, "relative section/item")
+    when .err(e)
+      t.fail("relative select failed: #{e}")
+    end
+
+    match doc.select("/wrong/section")
+    when .ok(none)
+      t.assert_eq_i64(none.len.to_i64, 0, "mismatched absolute root returns empty")
+    when .err(e)
+      t.fail("mismatched root query failed: #{e}")
+    end
+
+    # Recursive descendant //item, a//b, .//tag, wildcard *, current .
+    match doc.select("//item")
+    when .ok(items)
+      t.assert_eq_i64(items.len.to_i64, 4, "//item finds all 4 items")
+    when .err(e)
+      t.fail("//item failed: #{e}")
+    end
+
+    match doc.select("//catalog")
+    when .ok(roots)
+      t.assert_eq_i64(roots.len.to_i64, 1, "//catalog includes root itself")
+    when .err(e)
+      t.fail("//catalog failed: #{e}")
+    end
+
+    match doc.select("section//tag")
+    when .ok(tags)
+      t.assert_eq_i64(tags.len.to_i64, 2, "section//tag finds nested tags")
+    when .err(e)
+      t.fail("section//tag failed: #{e}")
+    end
+
+    match doc.select(".//title")
+    when .ok(titles)
+      t.assert_eq_i64(titles.len.to_i64, 4, ".//title finds all titles")
+    when .err(e)
+      t.fail(".//title failed: #{e}")
+    end
+
+    match doc.select("/*/*")
+    when .ok(lvl2)
+      t.assert_eq_i64(lvl2.len.to_i64, 3, "/*/* matches 2 sections + nest")
+    when .err(e)
+      t.fail("/*/* failed: #{e}")
+    end
+
+    match xml.select(root, ".")
+    when .ok(cur)
+      t.assert_eq_i64(cur.len.to_i64, 1, "'.' selects current node")
+      t.assert_eq_str(cur[0].tag, "catalog", "'.' tag is catalog")
+    when .err(e)
+      t.fail("'.' failed: #{e}")
+    end
+
+    # Deduplication on nested self-similar ancestors //nest//leaf
+    match doc.select("//nest//leaf")
+    when .ok(leaves)
+      t.assert_eq_i64(leaves.len.to_i64, 1, "//nest//leaf deduplicated to 1 leaf")
+    when .err(e)
+      t.fail("//nest//leaf failed: #{e}")
+    end
+
+    # Predicates: [@attr], [@attr="v"], [@attr='v'], [N] (1-based), chained predicates
+    match doc.select("//item[@lang]")
+    when .ok(with_lang)
+      t.assert_eq_i64(with_lang.len.to_i64, 2, "//item[@lang] presence count")
+    when .err(e)
+      t.fail("attr presence pred failed: #{e}")
+    end
+
+    match doc.select("//item[@type=\"book\"][1]")
+    when .ok(b1)
+      t.assert_eq_i64(b1.len.to_i64, 1, "chained //item[@type=\"book\"][1]")
+      t.assert_eq_str(b1[0].attr("id") ?? "", "i1", "first book is i1")
+    when .err(e)
+      t.fail("chained pred 1 failed: #{e}")
+    end
+
+    match doc.select("//item[@type='book'][2]")
+    when .ok(b2)
+      t.assert_eq_i64(b2.len.to_i64, 1, "chained //item[@type='book'][2]")
+      t.assert_eq_str(b2[0].attr("id") ?? "", "i3", "second book is i3")
+    when .err(e)
+      t.fail("chained pred 2 failed: #{e}")
+    end
+
+    match doc.select("section[@name='tech']/item[@empty=\"\"]")
+    when .ok(emp)
+      t.assert_eq_i64(emp.len.to_i64, 1, "empty string attr predicate matches i3")
+      t.assert_eq_str(emp[0].attr("id") ?? "", "i3", "empty attr node id")
+    when .err(e)
+      t.fail("empty attr pred failed: #{e}")
+    end
+
+    match doc.select_first("section[2]/item[1]/title")
+    when .ok(first_t)
+      t.assert(first_t != nil, "select_first found art title")
+      t.assert_eq_str(first_t&.text_content() ?? "", "Café", "select_first art title text")
+    when .err(e)
+      t.fail("select_first failed: #{e}")
+    end
+
+    match doc.select_first("//nonexistent")
+    when .ok(miss)
+      t.assert(miss == nil, "select_first returns nil when no match")
+    when .err(e)
+      t.fail("select_first miss failed: #{e}")
+    end
+
+    # Terminal projections: /@attr and /text()
+    match xml.select_attr(root, "//item[@type=\"book\"]/@id")
+    when .ok(ids)
+      t.assert_eq_i64(ids.len.to_i64, 3, "select_attr book ids count")
+      t.assert_eq_str(ids[0], "i1", "book id 0")
+      t.assert_eq_str(ids[1], "i3", "book id 1")
+      t.assert_eq_str(ids[2], "i4", "book id 2")
+    when .err(e)
+      t.fail("select_attr failed: #{e}")
+    end
+
+    match xml.select_text(root, "/catalog/section[@name=\"tech\"]/item[@type=\"book\"]/title/text()")
+    when .ok(texts)
+      t.assert_eq_i64(texts.len.to_i64, 2, "select_text tech book titles")
+      t.assert_eq_str(texts[0], "H Systems", "tech book title 0")
+      t.assert_eq_str(texts[1], "XML Spec", "tech book title 1")
+    when .err(e)
+      t.fail("select_text failed: #{e}")
+    end
+
+    match xml.select_text(root, "//text/text()")
+    when .ok(t_el)
+      t.assert_eq_i64(t_el.len.to_i64, 1, "element literally named <text> with /text()")
+      t.assert_eq_str(t_el[0], "literal text elem", "literal <text> content")
+    when .err(e)
+      t.fail("//text/text() failed: #{e}")
+    end
+
+    # XmlQueryResult via query_eval
+    match xml.query_eval(root, "//item[@lang='en']/@id")
+    when .ok(qr)
+      t.assert(qr.kind == XmlQueryResultKind.attrs, "query_eval attrs kind")
+      t.assert_eq_i64(qr.values.len.to_i64, 1, "query_eval attrs len")
+      t.assert_eq_str(qr.values[0], "i1", "query_eval attr value")
+    when .err(e)
+      t.fail("query_eval failed: #{e}")
+    end
+
+    # Chained index before attr predicate, doc/node helpers, and direct @attr / text() / //@id
+    match doc.select("section[@name='tech']/item[2][@type='mag']")
+    when .ok(m2)
+      t.assert_eq_i64(m2.len.to_i64, 1, "item[2][@type='mag'] matches i2")
+      t.assert_eq_str(m2[0].attr("id") ?? "", "i2", "item[2][@type='mag'] id")
+    when .err(e)
+      t.fail("index-then-attr pred failed: #{e}")
+    end
+
+    match doc.select_attr("//@id")
+    when .ok(all_ids)
+      t.assert_eq_i64(all_ids.len.to_i64, 5, "//@id finds all 5 id attributes")
+    when .err(e)
+      t.fail("//@id failed: #{e}")
+    end
+
+    match doc.select_first("section/item[1]")
+    when .ok(it1)
+      t.assert(it1 != nil, "first item found for node query helpers")
+      if it1 != nil
+        match it1.select_attr("@id")
+        when .ok(id1)
+          t.assert_eq_i64(id1.len.to_i64, 1, "node.select_attr('@id')")
+          t.assert_eq_str(id1[0], "i1", "node @id value")
+        when .err(e)
+          t.fail("node.select_attr failed: #{e}")
+        end
+        match it1.select_text("title/text()")
+        when .ok(t1)
+          t.assert_eq_i64(t1.len.to_i64, 1, "node.select_text('title/text()')")
+          t.assert_eq_str(t1[0], "H Systems", "node title text")
+        when .err(e)
+          t.fail("node.select_text failed: #{e}")
+        end
+      end
+    when .err(e)
+      t.fail("section/item[1] failed: #{e}")
+    end
+
+    # Namespaced & Unicode queries
+    match xml.parse("<café thème=\"été\"><svg:rect xmlns:svg=\"http://www.w3.org/2000/svg\" svg:w=\"42\">ok</svg:rect></café>")
+    when .ok(udoc)
+      match udoc.select_attr("/café[@thème='été']/svg:rect/@svg:w")
+      when .ok(ws)
+        t.assert_eq_i64(ws.len.to_i64, 1, "unicode + namespaced query count")
+        t.assert_eq_str(ws[0], "42", "unicode + namespaced attr value")
+      when .err(e)
+        t.fail("unicode + namespaced query failed: #{e}")
+      end
+      match udoc.select_text("//svg:rect/text()")
+      when .ok(rt_txt)
+        t.assert_eq_i64(rt_txt.len.to_i64, 1, "namespaced text() count")
+        t.assert_eq_str(rt_txt[0], "ok", "namespaced text() value")
+      when .err(e)
+        t.fail("namespaced text() failed: #{e}")
+      end
+    when .err(e)
+      t.fail("unicode/ns query doc parse failed: #{e}")
+    end
+
+    # Malformed query diagnostics
+    assert_query_err(root, "", "empty query", "empty query")
+    assert_query_err(root, "   ", "empty query", "whitespace query")
+    assert_query_err(root, "/", "expected path step", "bare slash")
+    assert_query_err(root, "//", "expected path step", "bare double slash")
+    assert_query_err(root, "///a", "unexpected '///'", "triple slash")
+    assert_query_err(root, "section/", "trailing '/'", "trailing slash")
+    assert_query_err(root, "section//", "trailing '//'", "trailing double slash")
+    assert_query_err(root, "section[]", "empty predicate", "empty predicate")
+    assert_query_err(root, "section[0]", "1-based", "zero index predicate")
+    assert_query_err(root, "section[-1]", "invalid predicate", "negative index predicate")
+    assert_query_err(root, "section[@]", "attribute name", "empty attr name in predicate")
+    assert_query_err(root, "section[@name=bare]", "quoted attribute value", "unquoted attr value")
+    assert_query_err(root, "section[@name=\"unterm]", "unterminated string", "unterminated quote")
+    assert_query_err(root, "section[@name=\"tech\"", "expected ']'", "missing closing bracket")
+    assert_query_err(root, "section/..", "parent axis '..'", "parent axis rejected")
+    assert_query_err(root, "section/text(bad)", "malformed 'text()'", "malformed text()")
+    assert_query_err(root, "section/text()/x", "unexpected token", "trailing after text()")
+    assert_query_err(root, "section/@name/x", "unexpected token", "trailing after @attr")
+    assert_query_err(root, "section/foo()", "unsupported function", "unknown function call")
+    assert_query_err(root, "//item/@id", "select_attr()", "/@attr rejected by select()")
+    assert_query_err(root, "//title/text()", "select_text()", "/text() rejected by select()")
+    t.assert(result.is_err(xml.select_text(root, "//item/@id")), "/@attr rejected by select_text()")
+    t.assert(result.is_err(xml.select_attr(root, "//item")), "missing /@attr rejected by select_attr()")
+
+    # Mid-path //@attr and //text() must include attributes/text on the context element itself
+    match xml.parse("<root version=\"1\"><section name=\"tech\"><item name=\"leaf\">v</item></section><title>Hello</title></root>")
+    when .ok(mdesc)
+      match mdesc.select_attr(".//@version")
+      when .ok(vs)
+        t.assert_eq_i64(vs.len.to_i64, 1, ".//@version finds attribute on root itself")
+        t.assert_eq_str(vs[0], "1", ".//@version value == 1")
+      when .err(e)
+        t.fail(".//@version failed: #{e}")
+      end
+
+      match mdesc.select_attr("section//@name")
+      when .ok(ns)
+        t.assert_eq_i64(ns.len.to_i64, 2, "section//@name finds attr on section and child item")
+        t.assert_eq_str(ns[0], "tech", "section//@name[0] == tech")
+        t.assert_eq_str(ns[1], "leaf", "section//@name[1] == leaf")
+      when .err(e)
+        t.fail("section//@name failed: #{e}")
+      end
+
+      match mdesc.select_text("title//text()")
+      when .ok(ts)
+        t.assert_eq_i64(ts.len.to_i64, 1, "title//text() includes text on title itself")
+        t.assert_eq_str(ts[0], "Hello", "title//text()[0] == Hello")
+      when .err(e)
+        t.fail("title//text() failed: #{e}")
+      end
+    when .err(e)
+      t.fail("mid-path descendant doc parse failed: #{e}")
+    end
+
+    # Queries against non-element nodes return empty arrays without error
+    tnode = xml.text_node("plain")
+    match xml.select_attr(tnode, "@id")
+    when .ok(ta)
+      t.assert_eq_i64(ta.len.to_i64, 0, "@id on text node returns empty")
+    when .err(e)
+      t.fail("@id on text node err: #{e}")
+    end
+    match xml.select_text(tnode, "text()")
+    when .ok(tt)
+      t.assert_eq_i64(tt.len.to_i64, 0, "text() on text node returns empty")
+    when .err(e)
+      t.fail("text() on text node err: #{e}")
+    end
+  when .err(e)
+    t.fail("query test parse failed: #{e}")
+  end
+end

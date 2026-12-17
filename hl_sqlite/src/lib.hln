@@ -6,6 +6,7 @@
 import "std/result"
 import "std/ffi" as ffi
 import "std/sync" as sync
+import "std/thread" as thread
 
 # SQLite3 result codes
 const sqlite_ok: I32 = 0
@@ -85,6 +86,13 @@ struct SqliteApi
   fn_result_text: Ptr[Void]?
   fn_result_null: Ptr[Void]?
   fn_result_error: Ptr[Void]?
+  fn_blob_open: Ptr[Void]?
+  fn_blob_bytes: Ptr[Void]?
+  fn_blob_read: Ptr[Void]?
+  fn_blob_write: Ptr[Void]?
+  fn_blob_reopen: Ptr[Void]?
+  fn_blob_close: Ptr[Void]?
+  fn_aggregate_context: Ptr[Void]?
 end
 
 g_sqlite_lock: SpinLock = SpinLock.zero()
@@ -129,6 +137,15 @@ def load_sqlite_sym(lib: DynLib, name: String) -> Result[Ptr[Void], String]
     return Result[Ptr[Void], String].err("missing SQLite3 symbol '#{name}'")
   end
   Result[Ptr[Void], String].ok(p)
+end
+
+priv def try_load_sqlite_sym(lib: DynLib, name: String) -> Ptr[Void]?
+  match load_sqlite_sym(lib, name)
+  when .ok(p)
+    p
+  when .err(_)
+    nil
+  end
 end
 
 def ensure_sqlite_api() -> Result[Bool, String]
@@ -197,6 +214,13 @@ def ensure_sqlite_api() -> Result[Bool, String]
   api.fn_result_text = load_sqlite_sym(lib, "sqlite3_result_text")?
   api.fn_result_null = load_sqlite_sym(lib, "sqlite3_result_null")?
   api.fn_result_error = load_sqlite_sym(lib, "sqlite3_result_error")?
+  api.fn_blob_open = try_load_sqlite_sym(lib, "sqlite3_blob_open")
+  api.fn_blob_bytes = try_load_sqlite_sym(lib, "sqlite3_blob_bytes")
+  api.fn_blob_read = try_load_sqlite_sym(lib, "sqlite3_blob_read")
+  api.fn_blob_write = try_load_sqlite_sym(lib, "sqlite3_blob_write")
+  api.fn_blob_reopen = try_load_sqlite_sym(lib, "sqlite3_blob_reopen")
+  api.fn_blob_close = try_load_sqlite_sym(lib, "sqlite3_blob_close")
+  api.fn_aggregate_context = try_load_sqlite_sym(lib, "sqlite3_aggregate_context")
   api.loaded = true
 
   g_sqlite_api = api
@@ -234,6 +258,12 @@ struct Migration
   version: I64
   name: String
   sql: String
+end
+
+struct QueryPlanRow
+  id: I64
+  parent: I64
+  detail: String
 end
 
 enum SqlVal
@@ -331,6 +361,11 @@ struct SqlContext
   end
 
   @[nogc]
+  def aggregate_context(n_bytes: I32) -> Ptr[Void]?
+    aggregate_context(@ptr, n_bytes)
+  end
+
+  @[nogc]
   def result_i64(val: I64) -> Void
     f = bitcast[@[nogc] Fn(Ptr[Void], I64) -> Void](g_sqlite_api.fn_result_int64)
     f(@ptr, val)
@@ -387,6 +422,15 @@ struct SqlContext
     end
     self.result_error_bytes(ptr, msg.len.to_i32)
   end
+end
+
+@[nogc]
+def aggregate_context(ctx: Ptr[Void], n_bytes: I32) -> Ptr[Void]?
+  if g_sqlite_api.fn_aggregate_context == nil
+    return nil
+  end
+  f = bitcast[@[nogc] Fn(Ptr[Void], I32) -> Ptr[Void]?](g_sqlite_api.fn_aggregate_context)
+  f(ctx, n_bytes)
 end
 
 @[nogc]
@@ -734,10 +778,149 @@ class SqliteStmt
   end
 end
 
+priv def check_blob_range(total: I64, offset: I64, len: Usize, op: String) -> Result[Bool, String]
+  if total < 0
+    return Result[Bool, String].err("invalid SQLite blob size")
+  end
+  if offset < 0 or offset > 2147483647
+    return Result[Bool, String].err("SQLite blob #{op} offset out of range: #{offset}")
+  end
+  if len > 2147483647
+    return Result[Bool, String].err("SQLite blob #{op} length exceeds 32-bit limit: #{len}")
+  end
+  len_i64 = len.to_i64
+  if offset > total or len_i64 > total - offset
+    return Result[Bool, String].err("SQLite blob #{op} out of bounds (offset=#{offset}, len=#{len}, size=#{total})")
+  end
+  Result[Bool, String].ok(true)
+end
+
+class SqliteBlob
+  handle: Ptr[Void]?
+  db_handle: Ptr[Void]?
+  read_write: Bool
+
+  def initialize(@handle: Ptr[Void]?, @db_handle: Ptr[Void]?, @read_write: Bool = false)
+  end
+
+  def is_open() -> Bool
+    @handle != nil
+  end
+
+  def bytes() -> I64
+    h = @handle
+    if h == nil or g_sqlite_api.fn_blob_bytes == nil
+      return 0
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_blob_bytes)
+    n = f(h)
+    if n < 0
+      return 0
+    end
+    n.to_i64
+  end
+
+  def read_into(offset: I64, dst: Slice[U8]) -> Result[Bool, String]
+    h = @handle
+    if h == nil
+      return Result[Bool, String].err("SQLite blob is closed")
+    end
+    if g_sqlite_api.fn_blob_read == nil
+      return Result[Bool, String].err("missing SQLite3 symbol 'sqlite3_blob_read'")
+    end
+    _ = check_blob_range(self.bytes(), offset, dst.len, "read")?
+    f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32, I32) -> I32](g_sqlite_api.fn_blob_read)
+    dummy: U8 = 0
+    ptr = &dummy
+    if dst.len > 0
+      ptr = dst.ptr
+    end
+    rc = f(h, ptr, dst.len.to_i32, offset.to_i32)
+    if rc != sqlite_ok
+      return Result[Bool, String].err(raw_db_errmsg(@db_handle))
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def read_at(offset: I64, len: Usize) -> Result[Array[U8], String]
+    if @handle == nil
+      return Result[Array[U8], String].err("SQLite blob is closed")
+    end
+    if g_sqlite_api.fn_blob_read == nil
+      return Result[Array[U8], String].err("missing SQLite3 symbol 'sqlite3_blob_read'")
+    end
+    _ = check_blob_range(self.bytes(), offset, len, "read")?
+    out = Array[U8].new()
+    i: Usize = 0
+    while i < len
+      out.push(0)
+      i += 1
+    end
+    _ = self.read_into(offset, out.as_slice)?
+    Result[Array[U8], String].ok(out)
+  end
+
+  def write_at(offset: I64, data: Slice[U8]) -> Result[Bool, String]
+    h = @handle
+    if h == nil
+      return Result[Bool, String].err("SQLite blob is closed")
+    end
+    if !@read_write
+      return Result[Bool, String].err("SQLite blob handle is read-only")
+    end
+    if g_sqlite_api.fn_blob_write == nil
+      return Result[Bool, String].err("missing SQLite3 symbol 'sqlite3_blob_write'")
+    end
+    _ = check_blob_range(self.bytes(), offset, data.len, "write")?
+    f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32, I32) -> I32](g_sqlite_api.fn_blob_write)
+    dummy: U8 = 0
+    ptr = &dummy
+    if data.len > 0
+      ptr = data.ptr
+    end
+    rc = f(h, ptr, data.len.to_i32, offset.to_i32)
+    if rc != sqlite_ok
+      return Result[Bool, String].err(raw_db_errmsg(@db_handle))
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def reopen(new_rowid: I64) -> Result[Bool, String]
+    h = @handle
+    if h == nil
+      return Result[Bool, String].err("SQLite blob is closed")
+    end
+    if g_sqlite_api.fn_blob_reopen == nil
+      return Result[Bool, String].err("missing SQLite3 symbol 'sqlite3_blob_reopen'")
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], I64) -> I32](g_sqlite_api.fn_blob_reopen)
+    rc = f(h, new_rowid)
+    if rc != sqlite_ok
+      return Result[Bool, String].err(raw_db_errmsg(@db_handle))
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def close() -> Void
+    h = @handle
+    if h != nil
+      @handle = nil
+      if g_sqlite_api.fn_blob_close != nil
+        f = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_blob_close)
+        _ = f(h)
+      end
+    end
+  end
+end
+
 class SqliteDb
   handle: Ptr[Void]?
+  pool_owned: Bool
+  pool_owner_id: I64
 
   def initialize(@handle: Ptr[Void]?)
+    @pool_owned = false
+    @pool_owner_id = 0
   end
 
   def is_open() -> Bool
@@ -1092,28 +1275,308 @@ class SqliteDb
     defer st.finalize()
     _ = bind_sql_params(st, params)?
     rows = Array[Array[SqlVal]].new()
-    ncols = st.col_count()
     while st.step()?
-      row = Array[SqlVal].new()
-      c: I32 = 0
-      while c < ncols
-        ct = st.col_type(c)
-        if ct == sqlite_integer
-          row.push(SqlVal.int_val(st.col_i64(c)))
-        elsif ct == sqlite_float
-          row.push(SqlVal.float_val(st.col_f64(c)))
-        elsif ct == sqlite_text
-          row.push(SqlVal.text_val(st.col_text(c)))
-        elsif ct == sqlite_blob
-          row.push(SqlVal.blob_val(st.col_blob(c)))
-        else
-          row.push(SqlVal.null_val)
-        end
-        c += 1
-      end
-      rows.push(row)
+      rows.push(read_stmt_row(st))
     end
     Result[Array[Array[SqlVal]], String].ok(rows)
+  end
+
+  def query_one_row(sql: String, params: Array[SqlVal]) -> Result[Array[SqlVal]?, String]
+    st = self.prepare(sql)?
+    defer st.finalize()
+    _ = bind_sql_params(st, params)?
+    has_row = st.step()?
+    if !has_row
+      return Result[Array[SqlVal]?, String].ok(nil)
+    end
+    row: Array[SqlVal]? = read_stmt_row(st)
+    Result[Array[SqlVal]?, String].ok(row)
+  end
+
+  def batch_insert(sql: String, rows: Array[Array[SqlVal]]) -> Result[I64, String]
+    if @handle == nil
+      return Result[I64, String].err("SQLite database is closed")
+    end
+    st = self.prepare(sql)?
+    if rows.len == 0
+      st.finalize()
+      return Result[I64, String].ok(0)
+    end
+
+    sp_name = "__hl_sqlite_batch_insert"
+    match self.savepoint(sp_name)
+    when .err(e)
+      st.finalize()
+      return Result[I64, String].err(e)
+    when .ok(_)
+    end
+
+    total: I64 = 0
+    i: Usize = 0
+    while i < rows.len
+      if i > 0
+        match st.reset()
+        when .err(e)
+          st.finalize()
+          _ = self.rollback_to(sp_name)
+          _ = self.release_savepoint(sp_name)
+          return Result[I64, String].err(e)
+        when .ok(_)
+        end
+        match st.clear_bindings()
+        when .err(e)
+          st.finalize()
+          _ = self.rollback_to(sp_name)
+          _ = self.release_savepoint(sp_name)
+          return Result[I64, String].err(e)
+        when .ok(_)
+        end
+      end
+
+      match bind_sql_params(st, rows[i])
+      when .err(e)
+        st.finalize()
+        _ = self.rollback_to(sp_name)
+        _ = self.release_savepoint(sp_name)
+        return Result[I64, String].err(e)
+      when .ok(_)
+      end
+
+      step_res = st.step()
+      while true
+        match step_res
+        when .ok(has_row)
+          if !has_row
+            break
+          end
+          step_res = st.step()
+        when .err(e)
+          st.finalize()
+          _ = self.rollback_to(sp_name)
+          _ = self.release_savepoint(sp_name)
+          return Result[I64, String].err(e)
+        end
+      end
+
+      total += self.changes().to_i64
+      i += 1
+    end
+
+    st.finalize()
+    match self.release_savepoint(sp_name)
+    when .err(e)
+      _ = self.rollback_to(sp_name)
+      _ = self.release_savepoint(sp_name)
+      return Result[I64, String].err(e)
+    when .ok(_)
+    end
+    Result[I64, String].ok(total)
+  end
+
+  def pragma_i64(pragma_name: String) -> Result[I64, String]
+    if @handle == nil
+      return Result[I64, String].err("SQLite database is closed")
+    end
+    valid = validate_pragma_name(pragma_name)?
+    st = self.prepare("PRAGMA #{valid};")?
+    defer st.finalize()
+    has_row = st.step()?
+    if !has_row or st.col_count() == 0 or st.col_is_null(0)
+      return Result[I64, String].err("PRAGMA #{valid} returned no integer value")
+    end
+    Result[I64, String].ok(st.col_i64(0))
+  end
+
+  def pragma_str(pragma_name: String) -> Result[String, String]
+    if @handle == nil
+      return Result[String, String].err("SQLite database is closed")
+    end
+    valid = validate_pragma_name(pragma_name)?
+    st = self.prepare("PRAGMA #{valid};")?
+    defer st.finalize()
+    has_row = st.step()?
+    if !has_row or st.col_count() == 0 or st.col_is_null(0)
+      return Result[String, String].err("PRAGMA #{valid} returned no text value")
+    end
+    Result[String, String].ok(st.col_text(0))
+  end
+
+  def fts5_available() -> Bool
+    if @handle == nil
+      return false
+    end
+    match self.prepare("PRAGMA compile_options;")
+    when .ok(st)
+      defer st.finalize()
+      while true
+        match st.step()
+        when .ok(has_row)
+          if !has_row
+            break
+          end
+          opt = st.col_text(0)
+          if eq_ascii_ci(opt, "ENABLE_FTS5") or eq_ascii_ci(opt, "SQLITE_ENABLE_FTS5")
+            return true
+          end
+        when .err(_)
+          break
+        end
+      end
+    when .err(_)
+    end
+
+    match self.prepare("PRAGMA module_list;")
+    when .ok(st2)
+      defer st2.finalize()
+      while true
+        match st2.step()
+        when .ok(has_row)
+          if !has_row
+            break
+          end
+          mod_name = st2.col_text(0)
+          if eq_ascii_ci(mod_name, "fts5")
+            return true
+          end
+        when .err(_)
+          break
+        end
+      end
+    when .err(_)
+    end
+    false
+  end
+
+  def integrity_check() -> Result[Bool, String]
+    if @handle == nil
+      return Result[Bool, String].err("SQLite database is closed")
+    end
+    st = self.prepare("PRAGMA integrity_check;")?
+    defer st.finalize()
+    has_row = st.step()?
+    if !has_row or st.col_count() == 0
+      return Result[Bool, String].ok(false)
+    end
+    first = st.col_text(0)
+    more = st.step()?
+    if more
+      return Result[Bool, String].ok(false)
+    end
+    Result[Bool, String].ok(eq_ascii_ci(first, "ok"))
+  end
+
+  def vacuum() -> Result[Bool, String]
+    if @handle == nil
+      return Result[Bool, String].err("SQLite database is closed")
+    end
+    self.exec("VACUUM;")
+  end
+
+  def explain_query_plan(sql: String) -> Result[Array[QueryPlanRow], String]
+    if @handle == nil
+      return Result[Array[QueryPlanRow], String].err("SQLite database is closed")
+    end
+    if sql.len == 0
+      return Result[Array[QueryPlanRow], String].err("empty SQL query")
+    end
+    st = self.prepare("EXPLAIN QUERY PLAN #{sql}")?
+    defer st.finalize()
+    out = Array[QueryPlanRow].new()
+    ncols = st.col_count()
+    while st.step()?
+      id: I64 = 0
+      parent: I64 = 0
+      detail = ""
+      if ncols >= 4
+        id = st.col_i64(0)
+        parent = st.col_i64(1)
+        detail = st.col_text(3)
+      elsif ncols == 3
+        id = st.col_i64(0)
+        parent = st.col_i64(1)
+        detail = st.col_text(2)
+      elsif ncols > 0
+        detail = st.col_text(0)
+      end
+      out.push(QueryPlanRow { id: id, parent: parent, detail: detail })
+    end
+    Result[Array[QueryPlanRow], String].ok(out)
+  end
+
+  def open_blob(db_name: String, table: String, column: String, rowid: I64, read_write: Bool = false) -> Result[SqliteBlob, String]
+    h = @handle
+    if h == nil
+      return Result[SqliteBlob, String].err("SQLite database is closed")
+    end
+    if table.len == 0
+      return Result[SqliteBlob, String].err("empty SQLite table name")
+    end
+    if column.len == 0
+      return Result[SqliteBlob, String].err("empty SQLite column name")
+    end
+    if g_sqlite_api.fn_blob_open == nil
+      return Result[SqliteBlob, String].err("missing SQLite3 symbol 'sqlite3_blob_open'")
+    end
+    if g_sqlite_api.fn_blob_bytes == nil
+      return Result[SqliteBlob, String].err("missing SQLite3 symbol 'sqlite3_blob_bytes'")
+    end
+    if g_sqlite_api.fn_blob_read == nil
+      return Result[SqliteBlob, String].err("missing SQLite3 symbol 'sqlite3_blob_read'")
+    end
+    if g_sqlite_api.fn_blob_write == nil
+      return Result[SqliteBlob, String].err("missing SQLite3 symbol 'sqlite3_blob_write'")
+    end
+    if g_sqlite_api.fn_blob_reopen == nil
+      return Result[SqliteBlob, String].err("missing SQLite3 symbol 'sqlite3_blob_reopen'")
+    end
+    if g_sqlite_api.fn_blob_close == nil
+      return Result[SqliteBlob, String].err("missing SQLite3 symbol 'sqlite3_blob_close'")
+    end
+    flags: I32 = 0
+    if read_write
+      flags = 1
+    end
+    fopen = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Ptr[U8], Ptr[U8], I64, I32, Ptr[Ptr[Void]?]) -> I32](g_sqlite_api.fn_blob_open)
+    blob_ptr: Ptr[Void]? = nil
+    rc = fopen(h, db_name.cstr, table.cstr, column.cstr, rowid, flags, &blob_ptr)
+    if rc != sqlite_ok or blob_ptr == nil
+      if blob_ptr != nil
+        fclose = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](g_sqlite_api.fn_blob_close)
+        _ = fclose(blob_ptr)
+      end
+      return Result[SqliteBlob, String].err(raw_db_errmsg(h))
+    end
+    Result[SqliteBlob, String].ok(SqliteBlob.new(blob_ptr, h, read_write))
+  end
+
+  def register_aggregate_fn(
+    name: String,
+    nargs: I32,
+    user_data: Ptr[Void]?,
+    step_cb: @[nogc] Fn(Ptr[Void], I32, Ptr[Ptr[Void]?]?) -> Void,
+    final_cb: @[nogc] Fn(Ptr[Void]) -> Void,
+    deterministic: Bool = false
+  ) -> Result[Bool, String]
+    h = @handle
+    if h == nil
+      return Result[Bool, String].err("SQLite database is closed")
+    end
+    if name.len == 0
+      return Result[Bool, String].err("empty SQL function name")
+    end
+    if g_sqlite_api.fn_aggregate_context == nil
+      return Result[Bool, String].err("missing SQLite3 symbol 'sqlite3_aggregate_context'")
+    end
+    flags = sqlite_utf8
+    if deterministic
+      flags = flags | sqlite_deterministic
+    end
+    f = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32, I32, Ptr[Void]?, Ptr[Void]?, Ptr[Void]?, Ptr[Void]?, Ptr[Void]?) -> I32](g_sqlite_api.fn_create_function_v2)
+    rc = f(h, name.cstr, nargs, flags, user_data, nil, bitcast[Ptr[Void]?](step_cb), bitcast[Ptr[Void]?](final_cb), nil)
+    if rc != sqlite_ok
+      return Result[Bool, String].err(raw_db_errmsg(h))
+    end
+    Result[Bool, String].ok(true)
   end
 
   def register_scalar_fn_raw(name: String, n_args: I32, func: @[nogc] Fn(Ptr[Void], I32, Ptr[Ptr[Void]?]?) -> Void, user_data: Ptr[Void]? = nil, deterministic: Bool = false) -> Result[Bool, String]
@@ -1167,6 +1630,28 @@ class SqliteDb
       _ = raw_db_close(h)
     end
   end
+end
+
+priv def read_stmt_row(st: SqliteStmt) -> Array[SqlVal]
+  row = Array[SqlVal].new()
+  ncols = st.col_count()
+  c: I32 = 0
+  while c < ncols
+    ct = st.col_type(c)
+    if ct == sqlite_integer
+      row.push(SqlVal.int_val(st.col_i64(c)))
+    elsif ct == sqlite_float
+      row.push(SqlVal.float_val(st.col_f64(c)))
+    elsif ct == sqlite_text
+      row.push(SqlVal.text_val(st.col_text(c)))
+    elsif ct == sqlite_blob
+      row.push(SqlVal.blob_val(st.col_blob(c)))
+    else
+      row.push(SqlVal.null_val)
+    end
+    c += 1
+  end
+  row
 end
 
 priv def bind_sql_params(st: SqliteStmt, params: Array[SqlVal]) -> Result[Bool, String]
@@ -1381,6 +1866,60 @@ priv def validate_journal_mode(mode: String) -> Result[String, String]
   Result[String, String].err("invalid SQLite journal_mode: #{mode}")
 end
 
+priv def is_ascii_ident_start(b: U8) -> Bool
+  (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+end
+
+priv def is_ascii_ident_cont(b: U8) -> Bool
+  is_ascii_ident_start(b) or (b >= 48 and b <= 57)
+end
+
+priv def validate_pragma_name(name: String) -> Result[String, String]
+  if name.len == 0
+    return Result[String, String].err("empty SQLite PRAGMA name")
+  end
+  dot_count: Usize = 0
+  seg_len: Usize = 0
+  i: Usize = 0
+  while i < name.len
+    b = name[i]
+    if b == 46
+      if seg_len == 0 or dot_count > 0
+        return Result[String, String].err("invalid SQLite PRAGMA name: #{name}")
+      end
+      dot_count += 1
+      seg_len = 0
+    else
+      if seg_len == 0
+        if !is_ascii_ident_start(b)
+          return Result[String, String].err("invalid SQLite PRAGMA name: #{name}")
+        end
+      else
+        if !is_ascii_ident_cont(b)
+          return Result[String, String].err("invalid SQLite PRAGMA name: #{name}")
+        end
+      end
+      seg_len += 1
+    end
+    i += 1
+  end
+  if seg_len == 0
+    return Result[String, String].err("invalid SQLite PRAGMA name: #{name}")
+  end
+  Result[String, String].ok(name)
+end
+
+def query_map[T](db: SqliteDb, sql: String, params: Array[SqlVal], mapper: Fn(SqliteStmt) -> T) -> Result[Array[T], String]
+  st = db.prepare(sql)?
+  defer st.finalize()
+  _ = bind_sql_params(st, params)?
+  out = Array[T].new()
+  while st.step()?
+    out.push(mapper(st))
+  end
+  Result[Array[T], String].ok(out)
+end
+
 def with_transaction[T](db: SqliteDb, work: Fn(SqliteDb) -> Result[T, String]) -> Result[T, String]
   _ = db.begin()?
   res = work(db)
@@ -1425,4 +1964,288 @@ end
 
 def open_readonly(path: String) -> Result[SqliteDb, String]
   open_flags(path, sqlite_open_readonly)
+end
+
+struct SqlitePoolConfig
+  path: String
+  max_readers: Usize
+  busy_timeout_ms: I32
+  enable_foreign_keys: Bool
+end
+
+def pool_config_default(path: String) -> SqlitePoolConfig
+  SqlitePoolConfig {
+    path: path,
+    max_readers: 4,
+    busy_timeout_ms: 5000,
+    enable_foreign_keys: true
+  }
+end
+
+g_pool_id_seq: sync.AtomicI64 = sync.AtomicI64.zero()
+
+class SqlitePool
+  pool_id: I64
+  cfg: SqlitePoolConfig
+  writer: SqliteDb
+  write_mtx: thread.Mutex
+  read_mtx: thread.Mutex
+  read_cv: thread.CondVar
+  idle_list: Array[SqliteDb]
+  open_reader_cnt: Usize
+  closed: Bool
+
+  def initialize(@cfg: SqlitePoolConfig, @writer: SqliteDb)
+    @pool_id = g_pool_id_seq.fetch_add(1) + 1
+    @write_mtx = thread.Mutex.new()
+    @read_mtx = thread.Mutex.new()
+    @read_cv = thread.CondVar.new()
+    @idle_list = Array[SqliteDb].new()
+    @open_reader_cnt = 0
+    @closed = false
+  end
+
+  priv def open_reader_conn() -> Result[SqliteDb, String]
+    db = open_readonly(@cfg.path)?
+    if @cfg.busy_timeout_ms > 0
+      match db.busy_timeout(@cfg.busy_timeout_ms)
+      when .err(e)
+        db.close()
+        return Result[SqliteDb, String].err(e)
+      when .ok(_)
+      end
+    end
+    if @cfg.enable_foreign_keys
+      match db.enable_foreign_keys(true)
+      when .err(e)
+        db.close()
+        return Result[SqliteDb, String].err(e)
+      when .ok(_)
+      end
+    end
+    Result[SqliteDb, String].ok(db)
+  end
+
+  def acquire_reader() -> Result[SqliteDb, String]
+    @read_mtx.lock()
+    while true
+      if @closed
+        @read_mtx.unlock()
+        return Result[SqliteDb, String].err("SQLite pool is closed")
+      end
+
+      if @idle_list.len > 0
+        db_opt = @idle_list.pop()
+        if db_opt != nil
+          conn = db_opt
+          if conn.is_open()
+            conn.pool_owned = true
+            conn.pool_owner_id = @pool_id
+            @read_mtx.unlock()
+            return Result[SqliteDb, String].ok(conn)
+          else
+            if @open_reader_cnt > 0
+              @open_reader_cnt -= 1
+            end
+            next
+          end
+        end
+      end
+
+      if @open_reader_cnt < @cfg.max_readers
+        @open_reader_cnt += 1
+        @read_mtx.unlock()
+        res = self.open_reader_conn()
+        match res
+        when .ok(conn)
+          @read_mtx.lock()
+          if @closed
+            if @open_reader_cnt > 0
+              @open_reader_cnt -= 1
+            end
+            @read_cv.broadcast()
+            @read_mtx.unlock()
+            conn.close()
+            return Result[SqliteDb, String].err("SQLite pool is closed")
+          end
+          conn.pool_owned = true
+          conn.pool_owner_id = @pool_id
+          @read_mtx.unlock()
+          return Result[SqliteDb, String].ok(conn)
+        when .err(e)
+          @read_mtx.lock()
+          if @open_reader_cnt > 0
+            @open_reader_cnt -= 1
+          end
+          @read_cv.signal()
+          @read_mtx.unlock()
+          return Result[SqliteDb, String].err(e)
+        end
+      end
+
+      @read_cv.wait(@read_mtx)
+    end
+    Result[SqliteDb, String].err("unreachable")
+  end
+
+  def release_reader(db: SqliteDb) -> Void
+    @read_mtx.lock()
+    if !db.pool_owned or db.pool_owner_id != @pool_id
+      @read_mtx.unlock()
+      return
+    end
+    db.pool_owned = false
+    db.pool_owner_id = 0
+    @read_mtx.unlock()
+
+    if db.is_open() and !db.autocommit()
+      _ = db.rollback()
+    end
+
+    should_close = false
+    @read_mtx.lock()
+    if @closed or !db.is_open() or @idle_list.len >= @cfg.max_readers
+      if @open_reader_cnt > 0
+        @open_reader_cnt -= 1
+      end
+      should_close = true
+    else
+      @idle_list.push(db)
+    end
+    @read_cv.signal()
+    @read_mtx.unlock()
+    if should_close
+      db.close()
+    end
+  end
+
+  def idle_readers() -> Usize
+    @read_mtx.lock()
+    n = @idle_list.len
+    @read_mtx.unlock()
+    n
+  end
+
+  def open_readers() -> Usize
+    @read_mtx.lock()
+    n = @open_reader_cnt
+    @read_mtx.unlock()
+    n
+  end
+
+  def max_readers() -> Usize
+    @cfg.max_readers
+  end
+
+  def is_closed() -> Bool
+    @read_mtx.lock()
+    c = @closed
+    @read_mtx.unlock()
+    c
+  end
+
+  def close() -> Void
+    to_close = Array[SqliteDb].new()
+    @read_mtx.lock()
+    @closed = true
+    while @idle_list.len > 0
+      db_opt = @idle_list.pop()
+      if db_opt != nil
+        db_opt.pool_owned = false
+        db_opt.pool_owner_id = 0
+        if @open_reader_cnt > 0
+          @open_reader_cnt -= 1
+        end
+        to_close.push(db_opt)
+      end
+    end
+    @read_cv.broadcast()
+    @read_mtx.unlock()
+
+    i: Usize = 0
+    while i < to_close.len
+      to_close[i].close()
+      i += 1
+    end
+
+    @write_mtx.lock()
+    @writer.close()
+    @write_mtx.unlock()
+  end
+end
+
+def open_pool(cfg: SqlitePoolConfig) -> Result[SqlitePool, String]
+  if cfg.path.len == 0
+    return Result[SqlitePool, String].err("SQLite pool path cannot be empty")
+  end
+  if cfg.path == ":memory:"
+    return Result[SqlitePool, String].err("SQLite WAL pool requires a file-backed database path, not ':memory:'")
+  end
+  if cfg.max_readers == 0
+    return Result[SqlitePool, String].err("SQLite pool max_readers must be >= 1")
+  end
+  if cfg.busy_timeout_ms < 0
+    return Result[SqlitePool, String].err("SQLite pool busy_timeout_ms must be >= 0")
+  end
+
+  writer = open(cfg.path)?
+  if cfg.busy_timeout_ms > 0
+    match writer.busy_timeout(cfg.busy_timeout_ms)
+    when .err(e)
+      writer.close()
+      return Result[SqlitePool, String].err(e)
+    when .ok(_)
+    end
+  end
+
+  match writer.enable_wal()
+  when .ok(mode)
+    if !eq_ascii_ci(mode, "wal")
+      writer.close()
+      return Result[SqlitePool, String].err("SQLite pool failed to enable WAL mode (got '#{mode}')")
+    end
+  when .err(e)
+    writer.close()
+    return Result[SqlitePool, String].err(e)
+  end
+
+  if cfg.enable_foreign_keys
+    match writer.enable_foreign_keys(true)
+    when .err(e)
+      writer.close()
+      return Result[SqlitePool, String].err(e)
+    when .ok(_)
+    end
+  end
+
+  Result[SqlitePool, String].ok(SqlitePool.new(cfg, writer))
+end
+
+def pool_with_read[T](pool: SqlitePool, work: Fn(SqliteDb) -> Result[T, String]) -> Result[T, String]
+  conn = pool.acquire_reader()?
+  res = work(conn)
+  pool.release_reader(conn)
+  res
+end
+
+def pool_with_write[T](pool: SqlitePool, work: Fn(SqliteDb) -> Result[T, String]) -> Result[T, String]
+  pool.write_mtx.lock()
+  defer pool.write_mtx.unlock()
+  if pool.is_closed() or !pool.writer.is_open()
+    return Result[T, String].err("SQLite pool is closed")
+  end
+  res = work(pool.writer)
+  if pool.writer.is_open() and !pool.writer.autocommit()
+    _ = pool.writer.rollback()
+  end
+  res
+end
+
+def pool_with_write_tx[T](pool: SqlitePool, work: Fn(SqliteDb) -> Result[T, String]) -> Result[T, String]
+  pool.write_mtx.lock()
+  defer pool.write_mtx.unlock()
+  if pool.is_closed() or !pool.writer.is_open()
+    return Result[T, String].err("SQLite pool is closed")
+  end
+  with_transaction[T](pool.writer, work)
 end

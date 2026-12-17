@@ -8,6 +8,8 @@ import "std/result" as result
 import "std/str" as str
 import "std/net" as net
 import "std/thread" as thread
+import "std/time" as time
+import "std/sync" as sync
 import "lib" as redis
 import "resp" as resp
 
@@ -1315,5 +1317,3019 @@ def test_del_empty_expect_ok_fragmented_reads_and_read_buf_cap() -> Void
       t.fail("connect2 err: #{e}")
     end
     _ = srv2.join()
+  end
+end
+
+
+# --- Extended Unit & Integration Tests ---
+
+def str_gt(a: String, b: String) -> Bool
+  n = a.len
+  if b.len < n
+    n = b.len
+  end
+  i: Usize = 0
+  while i < n
+    if a[i] != b[i]
+      return a[i] > b[i]
+    end
+    i += 1
+  end
+  a.len > b.len
+end
+
+def expect_url_err(raw: String, msg: String) -> Void
+  r = redis.parse_redis_url(raw)
+  t.assert(result.is_err(r), "#{msg}: expected URL parse error for '#{raw}'")
+end
+
+def test_parse_redis_url_valid_and_invalid() -> Void
+  # Basic redis:// with default port
+  match redis.parse_redis_url("redis://localhost")
+  when .ok(u)
+    t.assert_eq_str(u.host, "localhost", "basic host")
+    t.assert_eq(u.port.to_i64, 6379, "basic default port")
+    t.assert_eq_str(u.username, "", "basic empty user")
+    t.assert_eq_str(u.password, "", "basic empty pass")
+    t.assert_eq(u.db, 0, "basic default db 0")
+    t.assert(!u.has_db, "basic has_db false")
+    t.assert(!u.use_tls, "basic use_tls false")
+  when .err(e)
+    t.fail("basic url err: #{e}")
+  end
+
+  # TLS rediss:// with explicit port and db
+  match redis.parse_redis_url("rediss://cache.example.org:6380/3")
+  when .ok(u)
+    t.assert_eq_str(u.host, "cache.example.org", "rediss host")
+    t.assert_eq(u.port.to_i64, 6380, "rediss port")
+    t.assert(u.use_tls, "rediss use_tls true")
+    t.assert(u.has_db, "rediss has_db true")
+    t.assert_eq(u.db, 3, "rediss db == 3")
+  when .err(e)
+    t.fail("rediss url err: #{e}")
+  end
+
+  # Trailing slash -> has_db false; explicit /0 -> has_db true
+  match redis.parse_redis_url("redis://127.0.0.1/")
+  when .ok(u)
+    t.assert(!u.has_db, "trailing slash has_db false")
+    t.assert_eq(u.db, 0, "trailing slash db 0")
+  when .err(e)
+    t.fail("trailing slash err: #{e}")
+  end
+
+  match redis.parse_redis_url("redis://127.0.0.1/0")
+  when .ok(u)
+    t.assert(u.has_db, "explicit /0 has_db true")
+    t.assert_eq(u.db, 0, "explicit /0 db 0")
+  when .err(e)
+    t.fail("explicit /0 err: #{e}")
+  end
+
+  # Percent-decoded credentials (user & pass with space, @, :, /, %)
+  match redis.parse_redis_url("redis://user%201:p%40ss%3Aw%2Ford%2525@127.0.0.1:6381/5")
+  when .ok(u)
+    t.assert_eq_str(u.username, "user 1", "decoded username")
+    t.assert_eq_str(u.password, "p@ss:w/ord%25", "decoded password")
+    t.assert_eq_str(u.host, "127.0.0.1", "cred host")
+    t.assert_eq(u.port.to_i64, 6381, "cred port")
+    t.assert(u.has_db, "cred has_db")
+    t.assert_eq(u.db, 5, "cred db 5")
+  when .err(e)
+    t.fail("percent cred err: #{e}")
+  end
+
+  # Password-only (:pass@) and user-only (alice@) and unencoded '@' in password
+  match redis.parse_redis_url("redis://:s3cr3t@127.0.0.1:6379")
+  when .ok(u)
+    t.assert_eq_str(u.username, "", "pass-only empty user")
+    t.assert_eq_str(u.password, "s3cr3t", "pass-only password")
+  when .err(e)
+    t.fail("pass-only err: #{e}")
+  end
+
+  match redis.parse_redis_url("redis://alice@127.0.0.1")
+  when .ok(u)
+    t.assert_eq_str(u.username, "alice", "user-only username")
+    t.assert_eq_str(u.password, "", "user-only empty password")
+  when .err(e)
+    t.fail("user-only err: #{e}")
+  end
+
+  match redis.parse_redis_url("redis://bob:a@b:c@127.0.0.1:6382/1")
+  when .ok(u)
+    t.assert_eq_str(u.username, "bob", "at-in-pass user")
+    t.assert_eq_str(u.password, "a@b:c", "at-in-pass password")
+    t.assert_eq_str(u.host, "127.0.0.1", "at-in-pass host")
+    t.assert_eq(u.port.to_i64, 6382, "at-in-pass port")
+  when .err(e)
+    t.fail("at-in-pass err: #{e}")
+  end
+
+  # IPv6 bracketed hosts + case-insensitive scheme
+  match redis.parse_redis_url("REDIS://[::1]:6390/2")
+  when .ok(u)
+    t.assert_eq_str(u.host, "::1", "ipv6 host")
+    t.assert_eq(u.port.to_i64, 6390, "ipv6 port")
+    t.assert_eq(u.db, 2, "ipv6 db")
+    t.assert(!u.use_tls, "REDIS scheme non-tls")
+  when .err(e)
+    t.fail("ipv6 url err: #{e}")
+  end
+
+  match redis.parse_redis_url("ReDiSs://[::1]")
+  when .ok(u)
+    t.assert_eq_str(u.host, "::1", "rediss ipv6 host")
+    t.assert_eq(u.port.to_i64, 6379, "rediss ipv6 default port")
+    t.assert(u.use_tls, "ReDiSs scheme tls")
+  when .err(e)
+    t.fail("rediss ipv6 err: #{e}")
+  end
+
+  # pool_config_from_url propagation
+  match redis.pool_config_from_url("rediss://ops:p%40ss@127.0.0.1:6388/7", 3, 10, 2500, false)
+  when .ok(cfg)
+    t.assert_eq_str(cfg.host, "127.0.0.1", "pool_cfg host")
+    t.assert_eq(cfg.port.to_i64, 6388, "pool_cfg port")
+    t.assert(cfg.use_tls, "pool_cfg use_tls")
+    t.assert_eq_str(cfg.username, "ops", "pool_cfg user")
+    t.assert_eq_str(cfg.password, "p@ss", "pool_cfg pass")
+    t.assert(cfg.has_db, "pool_cfg has_db")
+    t.assert_eq(cfg.db, 7, "pool_cfg db")
+    t.assert_eq(cfg.max_idle.to_i64, 3, "pool_cfg max_idle")
+    t.assert_eq(cfg.max_open.to_i64, 10, "pool_cfg max_open")
+    t.assert_eq(cfg.timeout_ms, 2500, "pool_cfg timeout_ms")
+    t.assert(!cfg.health_check_ping, "pool_cfg health_check_ping")
+  when .err(e)
+    t.fail("pool_config_from_url err: #{e}")
+  end
+
+  # Invalid URLs strictly rejected
+  expect_url_err("", "empty")
+  expect_url_err("http://127.0.0.1:6379", "wrong scheme")
+  expect_url_err("redis://", "missing host")
+  expect_url_err("redis://:6379", "empty host with port")
+  expect_url_err("redis://127.0.0.1:0", "port 0")
+  expect_url_err("redis://127.0.0.1:65536", "port overflow")
+  expect_url_err("redis://127.0.0.1:abc", "non-numeric port")
+  expect_url_err("redis://127.0.0.1:", "empty port")
+  expect_url_err("redis://127.0.0.1/-1", "negative db")
+  expect_url_err("redis://127.0.0.1/abc", "non-numeric db")
+  expect_url_err("redis://127.0.0.1/1/2", "nested path db")
+  expect_url_err("redis://127.0.0.1:6379/0\r\nPING", "raw CRLF")
+  expect_url_err("redis://127.0.0.1\n", "raw LF")
+  expect_url_err("redis://127.0.0.1\r", "raw CR")
+  expect_url_err("redis://127.0.0.1 /0", "raw space")
+  expect_url_err("redis://u:bad%0d%0a@127.0.0.1", "encoded CRLF in pass")
+  expect_url_err("redis://u:bad%00@127.0.0.1", "encoded NUL in pass")
+  expect_url_err("redis://u:bad%ZZ@127.0.0.1", "invalid hex escape")
+  expect_url_err("redis://u:bad%2@127.0.0.1", "truncated percent escape")
+  expect_url_err("redis://::1:6379", "unbracketed ipv6")
+  expect_url_err("redis://[::1", "unclosed ipv6 bracket")
+  expect_url_err("redis://[]", "empty ipv6")
+  expect_url_err("redis://127.0.0.1?db=1", "unexpected query")
+  expect_url_err("redis://127.0.0.1#frag", "unexpected fragment")
+end
+
+def run_url_auth_mock_conn(stream: net.TcpStream) -> Void
+  srv = redis.from_tcp(stream)
+  authed_user = ""
+  selected_db: I64 = 0
+  while true
+    req_r = srv.read_value()
+    match req_r
+    when .err(_)
+      break
+    when .ok(req)
+      args = Array[String].new()
+      match req
+      when .array(items)
+        i: Usize = 0
+        while i < items.len
+          s = redis.as_string(items[i])
+          if s != nil
+            args.push(s)
+          end
+          i += 1
+        end
+      else
+        break
+      end
+      if args.len == 0
+        break
+      end
+      cmd = str.to_upper(args[0])
+      if cmd == "QUIT"
+        _ = srv.write_all(redis.encode_value(resp.RespValue.simple_str("OK")).as_slice)
+        break
+      elsif cmd == "AUTH"
+        if args.len == 3 and args[1] == "alice" and args[2] == "s@cr:t"
+          authed_user = "alice"
+          _ = srv.write_all(redis.encode_value(resp.RespValue.simple_str("OK")).as_slice)
+        elsif args.len == 2 and args[1] == "s@cr:t"
+          authed_user = "default"
+          _ = srv.write_all(redis.encode_value(resp.RespValue.simple_str("OK")).as_slice)
+        else
+          _ = srv.write_all(redis.encode_value(resp.RespValue.simple_err("WRONGPASS bad credentials")).as_slice)
+        end
+      elsif cmd == "SELECT" and args.len == 2
+        dbn = str.parse_i64(args[1]) ?? -1
+        if dbn >= 0 and dbn <= 15
+          selected_db = dbn
+          _ = srv.write_all(redis.encode_value(resp.RespValue.simple_str("OK")).as_slice)
+        else
+          _ = srv.write_all(redis.encode_value(resp.RespValue.simple_err("ERR DB index is out of range")).as_slice)
+        end
+      elsif cmd == "GET" and args.len == 2 and args[1] == "__whoami__"
+        info = "#{authed_user}:#{selected_db}"
+        _ = srv.write_all(redis.encode_value(resp.RespValue.bulk_str(redis.string_to_bytes(info))).as_slice)
+      else
+        _ = srv.write_all(redis.encode_value(resp.RespValue.simple_str("PONG")).as_slice)
+      end
+    end
+  end
+  srv.close()
+end
+
+def test_connect_url_auth_and_select_db() -> Void
+  lr = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(lr), "tcp_listen for connect_url test")
+  match lr
+  when .err(e)
+    t.fail("tcp_listen err: #{e}")
+    return
+  when .ok(ln)
+    port = ln.local_port()
+    srv_th = thread.spawn(fn() -> Void do
+      handled: I64 = 0
+      while handled < 4
+        ar = ln.accept()
+        match ar
+        when .ok(conn)
+          run_url_auth_mock_conn(conn)
+        when .err(_)
+          break
+        end
+        handled += 1
+      end
+      ln.close()
+    end)
+
+    # 1. ACL username + percent-decoded password + DB selection
+    match redis.connect_url("redis://alice:s%40cr%3At@127.0.0.1:#{port}/4", 5000)
+    when .ok(c)
+      match c.get("__whoami__")
+      when .ok(opt)
+        t.assert_eq_str(opt ?? "", "alice:4", "connect_url ran AUTH user pass + SELECT 4")
+      when .err(e)
+        t.fail("whoami1 err: #{e}")
+      end
+      _ = c.command(["QUIT"])
+      c.close()
+    when .err(e)
+      t.fail("connect_url ACL err: #{e}")
+    end
+
+    # 2. Password-only + DB 2
+    match redis.connect_url("redis://:s%40cr%3At@127.0.0.1:#{port}/2", 5000)
+    when .ok(c)
+      match c.get("__whoami__")
+      when .ok(opt)
+        t.assert_eq_str(opt ?? "", "default:2", "connect_url ran password AUTH + SELECT 2")
+      when .err(e)
+        t.fail("whoami2 err: #{e}")
+      end
+      _ = c.command(["QUIT"])
+      c.close()
+    when .err(e)
+      t.fail("connect_url pass-only err: #{e}")
+    end
+
+    # 3. Wrong password returns Err cleanly
+    t.assert(result.is_err(redis.connect_url("redis://alice:wrong@127.0.0.1:#{port}/0", 5000)), "connect_url bad password rejected")
+
+    # 4. Out-of-range DB returns Err cleanly
+    t.assert(result.is_err(redis.connect_url("redis://alice:s%40cr%3At@127.0.0.1:#{port}/99", 5000)), "connect_url invalid db rejected")
+
+    _ = srv_th.join()
+  end
+end
+
+# --- Rich Mock Server for Full Command Surface (RESP2 & RESP3) ---
+
+def run_rich_commands_mock(stream: net.TcpStream) -> Void
+  srv = redis.from_tcp(stream)
+  store = MockStore.new()
+  resp3_mode = false
+  key_types_k = Array[String].new()
+  key_types_v = Array[String].new()
+  kv_pttls = Array[I64].new()
+
+  # Set storage (single-level key -> members)
+  set_keys = Array[String].new()
+  set_members = Array[Array[String]].new()
+
+  # ZSet storage (key -> parallel arrays of member & score)
+  z_keys = Array[String].new()
+  z_members = Array[Array[String]].new()
+  z_scores = Array[Array[F64]].new()
+
+  # Stream storage (key -> entries)
+  st_keys = Array[String].new()
+  st_entries = Array[Array[redis.StreamEntry]].new()
+  st_seq: I64 = 1
+
+  # Script storage
+  scripts_sha = Array[String].new()
+  scripts_src = Array[String].new()
+
+  while true
+    req_r = srv.read_value()
+    match req_r
+    when .err(_)
+      break
+    when .ok(req)
+      args = Array[String].new()
+      match req
+      when .array(items)
+        i: Usize = 0
+        while i < items.len
+          s = redis.as_string(items[i])
+          if s != nil
+            args.push(s)
+          end
+          i += 1
+        end
+      else
+        break
+      end
+      if args.len == 0
+        break
+      end
+      cmd = str.to_upper(args[0])
+      reply = resp.RespValue.simple_err("ERR unhandled mock cmd '#{cmd}'")
+
+      if cmd == "QUIT"
+        _ = srv.write_all(redis.encode_value(resp.RespValue.simple_str("OK")).as_slice)
+        break
+      elsif cmd == "HELLO" and args.len >= 2
+        if args[1] == "3"
+          resp3_mode = true
+        else
+          resp3_mode = false
+        end
+        reply = resp.RespValue.simple_str("OK")
+      elsif cmd == "SET" and args.len >= 3
+        k = args[1]
+        v = args[2]
+        is_nx = false
+        is_xx = false
+        is_get = false
+        keep_ttl = false
+        new_pttl: I64 = -1
+        ai: Usize = 3
+        while ai < args.len
+          opt = str.to_upper(args[ai])
+          if opt == "NX"
+            is_nx = true
+          elsif opt == "XX"
+            is_xx = true
+          elsif opt == "GET"
+            is_get = true
+          elsif opt == "KEEPTTL"
+            keep_ttl = true
+          elsif opt == "EX" and ai + 1 < args.len
+            ai += 1
+            new_pttl = (str.parse_i64(args[ai]) ?? 0) * 1000
+          elsif opt == "PX" and ai + 1 < args.len
+            ai += 1
+            new_pttl = str.parse_i64(args[ai]) ?? 0
+          end
+          ai += 1
+        end
+        idx = store.kv_find(k)
+        old_val: String? = nil
+        if idx >= 0
+          old_val = redis.bytes_to_string(store.kv_vals[idx.to_usize])
+        end
+        if (is_nx and idx >= 0) or (is_xx and idx < 0)
+          if is_get and old_val != nil
+            reply = resp.RespValue.bulk_str(redis.string_to_bytes(old_val))
+          else
+            reply = resp.RespValue.null_val
+          end
+        else
+          saved_pttl = new_pttl
+          if keep_ttl and idx >= 0 and idx.to_usize < kv_pttls.len
+            saved_pttl = kv_pttls[idx.to_usize]
+          end
+          prev_len = store.kv_keys.len
+          store.kv_set(k, redis.string_to_bytes(v), saved_pttl / 1000)
+          if store.kv_keys.len > prev_len
+            kv_pttls.push(saved_pttl)
+          else
+            nidx = store.kv_find(k)
+            if nidx >= 0 and nidx.to_usize < kv_pttls.len
+              kv_pttls[nidx.to_usize] = saved_pttl
+            end
+          end
+          # track type
+          found_t = false
+          ti: Usize = 0
+          while ti < key_types_k.len
+            if key_types_k[ti] == k
+              key_types_v[ti] = "string"
+              found_t = true
+              break
+            end
+            ti += 1
+          end
+          if !found_t
+            key_types_k.push(k)
+            key_types_v.push("string")
+          end
+          if is_get
+            if old_val != nil
+              reply = resp.RespValue.bulk_str(redis.string_to_bytes(old_val))
+            else
+              reply = resp.RespValue.null_val
+            end
+          else
+            reply = resp.RespValue.simple_str("OK")
+          end
+        end
+      elsif cmd == "GET" and args.len >= 2
+        idx = store.kv_find(args[1])
+        if idx < 0
+          reply = resp.RespValue.null_val
+        else
+          reply = resp.RespValue.bulk_str(store.kv_vals[idx.to_usize])
+        end
+      elsif cmd == "MSET"
+        mi: Usize = 1
+        while mi + 1 < args.len
+          k = args[mi]
+          v = args[mi + 1]
+          prev_len = store.kv_keys.len
+          store.kv_set(k, redis.string_to_bytes(v), -1)
+          if store.kv_keys.len > prev_len
+            kv_pttls.push(-1)
+          end
+          key_types_k.push(k)
+          key_types_v.push("string")
+          mi += 2
+        end
+        reply = resp.RespValue.simple_str("OK")
+      elsif cmd == "MGET"
+        out = Array[resp.RespValue].new()
+        mi: Usize = 1
+        while mi < args.len
+          idx = store.kv_find(args[mi])
+          if idx < 0
+            out.push(resp.RespValue.null_val)
+          else
+            out.push(resp.RespValue.bulk_str(store.kv_vals[idx.to_usize]))
+          end
+          mi += 1
+        end
+        reply = resp.RespValue.array(out)
+      elsif (cmd == "INCRBY" or cmd == "DECRBY") and args.len >= 3
+        k = args[1]
+        delta = str.parse_i64(args[2]) ?? 0
+        cur: I64 = 0
+        idx = store.kv_find(k)
+        if idx >= 0
+          cur = str.parse_i64(redis.bytes_to_string(store.kv_vals[idx.to_usize])) ?? 0
+        end
+        if cmd == "INCRBY"
+          cur += delta
+        else
+          cur -= delta
+        end
+        prev_len = store.kv_keys.len
+        store.kv_set(k, redis.string_to_bytes("#{cur}"), -1)
+        if store.kv_keys.len > prev_len
+          kv_pttls.push(-1)
+        end
+        reply = resp.RespValue.integer(cur)
+      elsif cmd == "PEXPIRE" and args.len >= 3
+        idx = store.kv_find(args[1])
+        if idx < 0
+          reply = resp.RespValue.integer(0)
+        else
+          ms = str.parse_i64(args[2]) ?? -1
+          if idx.to_usize < kv_pttls.len
+            kv_pttls[idx.to_usize] = ms
+          end
+          store.kv_ttls[idx.to_usize] = ms / 1000
+          reply = resp.RespValue.integer(1)
+        end
+      elsif cmd == "PTTL" and args.len >= 2
+        idx = store.kv_find(args[1])
+        if idx < 0
+          reply = resp.RespValue.integer(-2)
+        elsif idx.to_usize < kv_pttls.len
+          reply = resp.RespValue.integer(kv_pttls[idx.to_usize])
+        else
+          reply = resp.RespValue.integer(-1)
+        end
+      elsif cmd == "PERSIST" and args.len >= 2
+        idx = store.kv_find(args[1])
+        if idx < 0
+          reply = resp.RespValue.integer(0)
+        elsif idx.to_usize < kv_pttls.len and kv_pttls[idx.to_usize] >= 0
+          kv_pttls[idx.to_usize] = -1
+          store.kv_ttls[idx.to_usize] = -1
+          reply = resp.RespValue.integer(1)
+        else
+          reply = resp.RespValue.integer(0)
+        end
+      elsif cmd == "RENAME" and args.len >= 3
+        idx = store.kv_find(args[1])
+        if idx < 0
+          reply = resp.RespValue.simple_err("ERR no such key")
+        else
+          val_b = store.kv_vals[idx.to_usize]
+          ttl_v = store.kv_ttls[idx.to_usize]
+          pttl_v: I64 = -1
+          if idx.to_usize < kv_pttls.len
+            pttl_v = kv_pttls[idx.to_usize]
+          end
+          _ = store.kv_del(args[1])
+          prev_len = store.kv_keys.len
+          store.kv_set(args[2], val_b, ttl_v)
+          if store.kv_keys.len > prev_len
+            kv_pttls.push(pttl_v)
+          end
+          key_types_k.push(args[2])
+          key_types_v.push("string")
+          reply = resp.RespValue.simple_str("OK")
+        end
+      elsif cmd == "UNLINK" or cmd == "DEL"
+        removed: I64 = 0
+        ui: Usize = 1
+        while ui < args.len
+          if store.kv_del(args[ui])
+            removed += 1
+          end
+          ui += 1
+        end
+        reply = resp.RespValue.integer(removed)
+      elsif cmd == "TYPE" and args.len >= 2
+        k = args[1]
+        tname = "none"
+        if store.kv_find(k) >= 0
+          tname = "string"
+        else
+          ti: Usize = 0
+          while ti < key_types_k.len
+            if key_types_k[ti] == k
+              tname = key_types_v[ti]
+            end
+            ti += 1
+          end
+        end
+        reply = resp.RespValue.simple_str(tname)
+      elsif cmd == "DBSIZE"
+        reply = resp.RespValue.integer(store.kv_keys.len.to_i64)
+      elsif cmd == "HSET" and args.len >= 4
+        n = store.hash_set(args[1], args[2], args[3])
+        key_types_k.push(args[1])
+        key_types_v.push("hash")
+        reply = resp.RespValue.integer(n)
+      elsif cmd == "HGET" and args.len >= 3
+        hv = store.hash_get(args[1], args[2])
+        if hv == nil
+          reply = resp.RespValue.null_val
+        else
+          reply = resp.RespValue.bulk_str(redis.string_to_bytes(hv))
+        end
+      elsif cmd == "HGETALL" and args.len >= 2
+        prefix = "#{args[1]}\0"
+        if resp3_mode
+          pairs = Array[resp.RespPair].new()
+          hi: Usize = 0
+          while hi < store.hash_keys.len
+            if str.starts_with(store.hash_keys[hi], prefix)
+              fld = store.hash_keys[hi].slice(prefix.len, store.hash_keys[hi].len).to_string
+              pairs.push(resp.RespPair {
+                key: resp.RespValue.bulk_str(redis.string_to_bytes(fld)),
+                val: resp.RespValue.bulk_str(redis.string_to_bytes(store.hash_vals[hi]))
+              })
+            end
+            hi += 1
+          end
+          reply = resp.RespValue.map_val(pairs)
+        else
+          arr = Array[resp.RespValue].new()
+          hi: Usize = 0
+          while hi < store.hash_keys.len
+            if str.starts_with(store.hash_keys[hi], prefix)
+              fld = store.hash_keys[hi].slice(prefix.len, store.hash_keys[hi].len).to_string
+              arr.push(resp.RespValue.bulk_str(redis.string_to_bytes(fld)))
+              arr.push(resp.RespValue.bulk_str(redis.string_to_bytes(store.hash_vals[hi])))
+            end
+            hi += 1
+          end
+          reply = resp.RespValue.array(arr)
+        end
+      elsif cmd == "HMGET" and args.len >= 3
+        arr = Array[resp.RespValue].new()
+        hi: Usize = 2
+        while hi < args.len
+          hv = store.hash_get(args[1], args[hi])
+          if hv == nil
+            arr.push(resp.RespValue.null_val)
+          else
+            arr.push(resp.RespValue.bulk_str(redis.string_to_bytes(hv)))
+          end
+          hi += 1
+        end
+        reply = resp.RespValue.array(arr)
+      elsif cmd == "HINCRBY" and args.len >= 4
+        cur = str.parse_i64(store.hash_get(args[1], args[2]) ?? "0") ?? 0
+        delta = str.parse_i64(args[3]) ?? 0
+        nxt = cur + delta
+        _ = store.hash_set(args[1], args[2], "#{nxt}")
+        reply = resp.RespValue.integer(nxt)
+      elsif cmd == "HLEN" and args.len >= 2
+        prefix = "#{args[1]}\0"
+        cnt: I64 = 0
+        hi: Usize = 0
+        while hi < store.hash_keys.len
+          if str.starts_with(store.hash_keys[hi], prefix)
+            cnt += 1
+          end
+          hi += 1
+        end
+        reply = resp.RespValue.integer(cnt)
+      elsif cmd == "HEXISTS" and args.len >= 3
+        if store.hash_get(args[1], args[2]) != nil
+          reply = resp.RespValue.integer(1)
+        else
+          reply = resp.RespValue.integer(0)
+        end
+      elsif cmd == "HKEYS" and args.len >= 2
+        prefix = "#{args[1]}\0"
+        arr = Array[resp.RespValue].new()
+        hi: Usize = 0
+        while hi < store.hash_keys.len
+          if str.starts_with(store.hash_keys[hi], prefix)
+            fld = store.hash_keys[hi].slice(prefix.len, store.hash_keys[hi].len).to_string
+            arr.push(resp.RespValue.bulk_str(redis.string_to_bytes(fld)))
+          end
+          hi += 1
+        end
+        reply = resp.RespValue.array(arr)
+      elsif cmd == "LPUSH" and args.len >= 3
+        arr = store.list_get_or_create(args[1])
+        next_arr = Array[String].new()
+        next_arr.push(args[2])
+        li: Usize = 0
+        while li < arr.len
+          next_arr.push(arr[li])
+          li += 1
+        end
+        lidx = store.list_find(args[1])
+        store.list_items[lidx.to_usize] = next_arr
+        reply = resp.RespValue.integer(next_arr.len.to_i64)
+      elsif cmd == "RPUSH" and args.len >= 3
+        arr = store.list_get_or_create(args[1])
+        arr.push(args[2])
+        reply = resp.RespValue.integer(arr.len.to_i64)
+      elsif cmd == "LLEN" and args.len >= 2
+        lidx = store.list_find(args[1])
+        if lidx < 0
+          reply = resp.RespValue.integer(0)
+        else
+          reply = resp.RespValue.integer(store.list_items[lidx.to_usize].len.to_i64)
+        end
+      elsif (cmd == "BLPOP" or cmd == "BRPOP") and args.len >= 3
+        found_pop = false
+        ki: Usize = 1
+        while ki + 1 < args.len
+          k = args[ki]
+          lidx = store.list_find(k)
+          if lidx >= 0 and store.list_items[lidx.to_usize].len > 0
+            arr = store.list_items[lidx.to_usize]
+            popped = ""
+            if cmd == "BLPOP"
+              popped = arr[0]
+              rem = Array[String].new()
+              ri: Usize = 1
+              while ri < arr.len
+                rem.push(arr[ri])
+                ri += 1
+              end
+              store.list_items[lidx.to_usize] = rem
+            else
+              popped = arr.pop() ?? ""
+            end
+            pair = Array[resp.RespValue].new()
+            pair.push(resp.RespValue.bulk_str(redis.string_to_bytes(k)))
+            pair.push(resp.RespValue.bulk_str(redis.string_to_bytes(popped)))
+            reply = resp.RespValue.array(pair)
+            found_pop = true
+            break
+          end
+          ki += 1
+        end
+        if !found_pop
+          reply = resp.RespValue.null_val
+        end
+      elsif cmd == "SADD" and args.len >= 3
+        k = args[1]
+        sidx: I64 = -1
+        si: Usize = 0
+        while si < set_keys.len
+          if set_keys[si] == k
+            sidx = si.to_i64
+            break
+          end
+          si += 1
+        end
+        if sidx < 0
+          set_keys.push(k)
+          set_members.push(Array[String].new())
+          sidx = (set_keys.len - 1).to_i64
+        end
+        mems = set_members[sidx.to_usize]
+        added: I64 = 0
+        ai: Usize = 2
+        while ai < args.len
+          exists = false
+          mi: Usize = 0
+          while mi < mems.len
+            if mems[mi] == args[ai]
+              exists = true
+              break
+            end
+            mi += 1
+          end
+          if !exists
+            mems.push(args[ai])
+            added += 1
+          end
+          ai += 1
+        end
+        reply = resp.RespValue.integer(added)
+      elsif cmd == "SREM" and args.len >= 3
+        k = args[1]
+        removed: I64 = 0
+        si: Usize = 0
+        while si < set_keys.len
+          if set_keys[si] == k
+            mems = set_members[si]
+            ai: Usize = 2
+            while ai < args.len
+              nxt = Array[String].new()
+              mi: Usize = 0
+              while mi < mems.len
+                if mems[mi] == args[ai]
+                  removed += 1
+                else
+                  nxt.push(mems[mi])
+                end
+                mi += 1
+              end
+              mems = nxt
+              ai += 1
+            end
+            set_members[si] = mems
+            break
+          end
+          si += 1
+        end
+        reply = resp.RespValue.integer(removed)
+      elsif cmd == "SMEMBERS" and args.len >= 2
+        items = Array[resp.RespValue].new()
+        si: Usize = 0
+        while si < set_keys.len
+          if set_keys[si] == args[1]
+            mems = set_members[si]
+            mi: Usize = 0
+            while mi < mems.len
+              items.push(resp.RespValue.bulk_str(redis.string_to_bytes(mems[mi])))
+              mi += 1
+            end
+            break
+          end
+          si += 1
+        end
+        if resp3_mode
+          reply = resp.RespValue.set_val(items)
+        else
+          reply = resp.RespValue.array(items)
+        end
+      elsif cmd == "SISMEMBER" and args.len >= 3
+        found = false
+        si: Usize = 0
+        while si < set_keys.len
+          if set_keys[si] == args[1]
+            mems = set_members[si]
+            mi: Usize = 0
+            while mi < mems.len
+              if mems[mi] == args[2]
+                found = true
+                break
+              end
+              mi += 1
+            end
+            break
+          end
+          si += 1
+        end
+        if resp3_mode
+          reply = resp.RespValue.boolean(found)
+        elsif found
+          reply = resp.RespValue.integer(1)
+        else
+          reply = resp.RespValue.integer(0)
+        end
+      elsif cmd == "SCARD" and args.len >= 2
+        cnt: I64 = 0
+        si: Usize = 0
+        while si < set_keys.len
+          if set_keys[si] == args[1]
+            cnt = set_members[si].len.to_i64
+            break
+          end
+          si += 1
+        end
+        reply = resp.RespValue.integer(cnt)
+      elsif (cmd == "SINTER" or cmd == "SUNION" or cmd == "SDIFF") and args.len >= 2
+        # Build result set from first key and remaining keys
+        res_mems = Array[String].new()
+        first_mems = Array[String].new()
+        si: Usize = 0
+        while si < set_keys.len
+          if set_keys[si] == args[1]
+            first_mems = set_members[si]
+            break
+          end
+          si += 1
+        end
+        if cmd == "SINTER"
+          fi: Usize = 0
+          while fi < first_mems.len
+            cand = first_mems[fi]
+            in_all = true
+            ki: Usize = 2
+            while ki < args.len
+              found_k = false
+              sj: Usize = 0
+              while sj < set_keys.len
+                if set_keys[sj] == args[ki]
+                  m2 = set_members[sj]
+                  mj: Usize = 0
+                  while mj < m2.len
+                    if m2[mj] == cand
+                      found_k = true
+                      break
+                    end
+                    mj += 1
+                  end
+                  break
+                end
+                sj += 1
+              end
+              if !found_k
+                in_all = false
+                break
+              end
+              ki += 1
+            end
+            if in_all
+              res_mems.push(cand)
+            end
+            fi += 1
+          end
+        elsif cmd == "SUNION"
+          ki: Usize = 1
+          while ki < args.len
+            sj: Usize = 0
+            while sj < set_keys.len
+              if set_keys[sj] == args[ki]
+                m2 = set_members[sj]
+                mj: Usize = 0
+                while mj < m2.len
+                  dup = false
+                  ri: Usize = 0
+                  while ri < res_mems.len
+                    if res_mems[ri] == m2[mj]
+                      dup = true
+                      break
+                    end
+                    ri += 1
+                  end
+                  if !dup
+                    res_mems.push(m2[mj])
+                  end
+                  mj += 1
+                end
+                break
+              end
+              sj += 1
+            end
+            ki += 1
+          end
+        else
+          # SDIFF
+          fi: Usize = 0
+          while fi < first_mems.len
+            cand = first_mems[fi]
+            in_other = false
+            ki: Usize = 2
+            while ki < args.len
+              sj: Usize = 0
+              while sj < set_keys.len
+                if set_keys[sj] == args[ki]
+                  m2 = set_members[sj]
+                  mj: Usize = 0
+                  while mj < m2.len
+                    if m2[mj] == cand
+                      in_other = true
+                      break
+                    end
+                    mj += 1
+                  end
+                  break
+                end
+                sj += 1
+              end
+              if in_other
+                break
+              end
+              ki += 1
+            end
+            if !in_other
+              res_mems.push(cand)
+            end
+            fi += 1
+          end
+        end
+        items = Array[resp.RespValue].new()
+        ri: Usize = 0
+        while ri < res_mems.len
+          items.push(resp.RespValue.bulk_str(redis.string_to_bytes(res_mems[ri])))
+          ri += 1
+        end
+        if resp3_mode
+          reply = resp.RespValue.set_val(items)
+        else
+          reply = resp.RespValue.array(items)
+        end
+      elsif cmd == "ZADD" and args.len >= 4
+        k = args[1]
+        zidx: I64 = -1
+        zi: Usize = 0
+        while zi < z_keys.len
+          if z_keys[zi] == k
+            zidx = zi.to_i64
+            break
+          end
+          zi += 1
+        end
+        if zidx < 0
+          z_keys.push(k)
+          z_members.push(Array[String].new())
+          z_scores.push(Array[F64].new())
+          zidx = (z_keys.len - 1).to_i64
+        end
+        mems = z_members[zidx.to_usize]
+        scs = z_scores[zidx.to_usize]
+        added: I64 = 0
+        ai: Usize = 2
+        while ai + 1 < args.len
+          sc = result.unwrap_or(redis.parse_double(args[ai]), 0.0)
+          mem = args[ai + 1]
+          found_m = false
+          mi: Usize = 0
+          while mi < mems.len
+            if mems[mi] == mem
+              scs[mi] = sc
+              found_m = true
+              break
+            end
+            mi += 1
+          end
+          if !found_m
+            mems.push(mem)
+            scs.push(sc)
+            added += 1
+          end
+          ai += 2
+        end
+        # Insertion sort by (score, member)
+        si: Usize = 1
+        while si < mems.len
+          km = mems[si]
+          ks = scs[si]
+          j = si
+          while j > 0 and (scs[j - 1] > ks or (scs[j - 1] == ks and str_gt(mems[j - 1], km)))
+            mems[j] = mems[j - 1]
+            scs[j] = scs[j - 1]
+            j -= 1
+          end
+          mems[j] = km
+          scs[j] = ks
+          si += 1
+        end
+        reply = resp.RespValue.integer(added)
+      elsif cmd == "ZREM" and args.len >= 3
+        k = args[1]
+        removed: I64 = 0
+        zi: Usize = 0
+        while zi < z_keys.len
+          if z_keys[zi] == k
+            mems = z_members[zi]
+            scs = z_scores[zi]
+            ai: Usize = 2
+            while ai < args.len
+              nm = Array[String].new()
+              ns = Array[F64].new()
+              mi: Usize = 0
+              while mi < mems.len
+                if mems[mi] == args[ai]
+                  removed += 1
+                else
+                  nm.push(mems[mi])
+                  ns.push(scs[mi])
+                end
+                mi += 1
+              end
+              mems = nm
+              scs = ns
+              ai += 1
+            end
+            z_members[zi] = mems
+            z_scores[zi] = scs
+            break
+          end
+          zi += 1
+        end
+        reply = resp.RespValue.integer(removed)
+      elsif cmd == "ZSCORE" and args.len >= 3
+        found = false
+        found_sc: F64 = 0.0
+        zi: Usize = 0
+        while zi < z_keys.len
+          if z_keys[zi] == args[1]
+            mems = z_members[zi]
+            scs = z_scores[zi]
+            mi: Usize = 0
+            while mi < mems.len
+              if mems[mi] == args[2]
+                found = true
+                found_sc = scs[mi]
+                break
+              end
+              mi += 1
+            end
+            break
+          end
+          zi += 1
+        end
+        if !found
+          reply = resp.RespValue.null_val
+        elsif resp3_mode
+          reply = resp.RespValue.double_val(found_sc)
+        else
+          reply = resp.RespValue.bulk_str(redis.string_to_bytes(redis.format_double(found_sc)))
+        end
+      elsif cmd == "ZCARD" and args.len >= 2
+        cnt: I64 = 0
+        zi: Usize = 0
+        while zi < z_keys.len
+          if z_keys[zi] == args[1]
+            cnt = z_members[zi].len.to_i64
+            break
+          end
+          zi += 1
+        end
+        reply = resp.RespValue.integer(cnt)
+      elsif cmd == "ZRANK" and args.len >= 3
+        rank: I64 = -1
+        zi: Usize = 0
+        while zi < z_keys.len
+          if z_keys[zi] == args[1]
+            mems = z_members[zi]
+            mi: Usize = 0
+            while mi < mems.len
+              if mems[mi] == args[2]
+                rank = mi.to_i64
+                break
+              end
+              mi += 1
+            end
+            break
+          end
+          zi += 1
+        end
+        if rank < 0
+          reply = resp.RespValue.null_val
+        else
+          reply = resp.RespValue.integer(rank)
+        end
+      elsif cmd == "ZRANGE" and args.len >= 4
+        with_scores = args.len >= 5 and str.to_upper(args[4]) == "WITHSCORES"
+        out = Array[resp.RespValue].new()
+        zi: Usize = 0
+        while zi < z_keys.len
+          if z_keys[zi] == args[1]
+            mems = z_members[zi]
+            scs = z_scores[zi]
+            n = mems.len.to_i64
+            s = str.parse_i64(args[2]) ?? 0
+            e = str.parse_i64(args[3]) ?? -1
+            if s < 0
+              s = n + s
+            end
+            if e < 0
+              e = n + e
+            end
+            if s < 0
+              s = 0
+            end
+            if e >= n
+              e = n - 1
+            end
+            idx = s
+            while idx <= e and idx < n
+              if with_scores
+                if resp3_mode
+                  pair = Array[resp.RespValue].new()
+                  pair.push(resp.RespValue.bulk_str(redis.string_to_bytes(mems[idx.to_usize])))
+                  pair.push(resp.RespValue.double_val(scs[idx.to_usize]))
+                  out.push(resp.RespValue.array(pair))
+                else
+                  out.push(resp.RespValue.bulk_str(redis.string_to_bytes(mems[idx.to_usize])))
+                  out.push(resp.RespValue.bulk_str(redis.string_to_bytes(redis.format_double(scs[idx.to_usize]))))
+                end
+              else
+                out.push(resp.RespValue.bulk_str(redis.string_to_bytes(mems[idx.to_usize])))
+              end
+              idx += 1
+            end
+            break
+          end
+          zi += 1
+        end
+        reply = resp.RespValue.array(out)
+      elsif cmd == "ZRANGEBYSCORE" and args.len >= 4
+        min_v = result.unwrap_or(redis.parse_double(args[2]), -1000000000.0)
+        max_v = result.unwrap_or(redis.parse_double(args[3]), 1000000000.0)
+        out = Array[resp.RespValue].new()
+        zi: Usize = 0
+        while zi < z_keys.len
+          if z_keys[zi] == args[1]
+            mems = z_members[zi]
+            scs = z_scores[zi]
+            mi: Usize = 0
+            while mi < mems.len
+              if scs[mi] >= min_v and scs[mi] <= max_v
+                out.push(resp.RespValue.bulk_str(redis.string_to_bytes(mems[mi])))
+              end
+              mi += 1
+            end
+            break
+          end
+          zi += 1
+        end
+        reply = resp.RespValue.array(out)
+      elsif cmd == "ZINCRBY" and args.len >= 4
+        k = args[1]
+        delta = result.unwrap_or(redis.parse_double(args[2]), 0.0)
+        mem = args[3]
+        new_sc = delta
+        zi: Usize = 0
+        while zi < z_keys.len
+          if z_keys[zi] == k
+            mems = z_members[zi]
+            scs = z_scores[zi]
+            mi: Usize = 0
+            while mi < mems.len
+              if mems[mi] == mem
+                scs[mi] = scs[mi] + delta
+                new_sc = scs[mi]
+                break
+              end
+              mi += 1
+            end
+            # Re-sort
+            si: Usize = 1
+            while si < mems.len
+              km = mems[si]
+              ks = scs[si]
+              j = si
+              while j > 0 and (scs[j - 1] > ks or (scs[j - 1] == ks and str_gt(mems[j - 1], km)))
+                mems[j] = mems[j - 1]
+                scs[j] = scs[j - 1]
+                j -= 1
+              end
+              mems[j] = km
+              scs[j] = ks
+              si += 1
+            end
+            break
+          end
+          zi += 1
+        end
+        if resp3_mode
+          reply = resp.RespValue.double_val(new_sc)
+        else
+          reply = resp.RespValue.bulk_str(redis.string_to_bytes(redis.format_double(new_sc)))
+        end
+      elsif cmd == "XADD" and args.len >= 5
+        sname = args[1]
+        eid = args[2]
+        if eid == "*"
+          eid = "1700000000000-#{st_seq}"
+          st_seq += 1
+        end
+        flds = Array[redis.RedisKv].new()
+        fi: Usize = 3
+        while fi + 1 < args.len
+          flds.push(redis.RedisKv { key: args[fi], val: args[fi + 1] })
+          fi += 2
+        end
+        sidx: I64 = -1
+        si: Usize = 0
+        while si < st_keys.len
+          if st_keys[si] == sname
+            sidx = si.to_i64
+            break
+          end
+          si += 1
+        end
+        if sidx < 0
+          st_keys.push(sname)
+          st_entries.push(Array[redis.StreamEntry].new())
+          sidx = (st_keys.len - 1).to_i64
+        end
+        st_entries[sidx.to_usize].push(redis.StreamEntry { id: eid, fields: flds })
+        reply = resp.RespValue.bulk_str(redis.string_to_bytes(eid))
+      elsif cmd == "XLEN" and args.len >= 2
+        cnt: I64 = 0
+        si: Usize = 0
+        while si < st_keys.len
+          if st_keys[si] == args[1]
+            cnt = st_entries[si].len.to_i64
+            break
+          end
+          si += 1
+        end
+        reply = resp.RespValue.integer(cnt)
+      elsif cmd == "XRANGE" and args.len >= 4
+        limit: I64 = 0
+        if args.len >= 6 and str.to_upper(args[4]) == "COUNT"
+          limit = str.parse_i64(args[5]) ?? 0
+        end
+        out = Array[resp.RespValue].new()
+        si: Usize = 0
+        while si < st_keys.len
+          if st_keys[si] == args[1]
+            ents = st_entries[si]
+            ei: Usize = 0
+            while ei < ents.len
+              if limit > 0 and out.len.to_i64 >= limit
+                break
+              end
+              farr = Array[resp.RespValue].new()
+              fi: Usize = 0
+              while fi < ents[ei].fields.len
+                farr.push(resp.RespValue.bulk_str(redis.string_to_bytes(ents[ei].fields[fi].key)))
+                farr.push(resp.RespValue.bulk_str(redis.string_to_bytes(ents[ei].fields[fi].val)))
+                fi += 1
+              end
+              e_pair = Array[resp.RespValue].new()
+              e_pair.push(resp.RespValue.bulk_str(redis.string_to_bytes(ents[ei].id)))
+              e_pair.push(resp.RespValue.array(farr))
+              out.push(resp.RespValue.array(e_pair))
+              ei += 1
+            end
+            break
+          end
+          si += 1
+        end
+        reply = resp.RespValue.array(out)
+      elsif cmd == "XREAD"
+        # Find STREAMS token
+        s_tok: I64 = -1
+        limit: I64 = 0
+        ai: Usize = 1
+        while ai < args.len
+          u = str.to_upper(args[ai])
+          if u == "COUNT" and ai + 1 < args.len
+            ai += 1
+            limit = str.parse_i64(args[ai]) ?? 0
+          elsif u == "BLOCK" and ai + 1 < args.len
+            ai += 1
+          elsif u == "STREAMS"
+            s_tok = ai.to_i64
+            break
+          end
+          ai += 1
+        end
+        if s_tok < 0
+          reply = resp.RespValue.simple_err("ERR syntax error")
+        else
+          rem_n = args.len - (s_tok.to_usize + 1)
+          n_st = rem_n / 2
+          batches_arr = Array[resp.RespValue].new()
+          batches_map = Array[resp.RespPair].new()
+          bi: Usize = 0
+          while bi < n_st
+            sname = args[s_tok.to_usize + 1 + bi]
+            after_id = args[s_tok.to_usize + 1 + n_st + bi]
+            e_list = Array[resp.RespValue].new()
+            si: Usize = 0
+            while si < st_keys.len
+              if st_keys[si] == sname
+                ents = st_entries[si]
+                ei: Usize = 0
+                while ei < ents.len
+                  if after_id == "0" or after_id == "0-0" or str_gt(ents[ei].id, after_id)
+                    if limit > 0 and e_list.len.to_i64 >= limit
+                      break
+                    end
+                    farr = Array[resp.RespValue].new()
+                    fi: Usize = 0
+                    while fi < ents[ei].fields.len
+                      farr.push(resp.RespValue.bulk_str(redis.string_to_bytes(ents[ei].fields[fi].key)))
+                      farr.push(resp.RespValue.bulk_str(redis.string_to_bytes(ents[ei].fields[fi].val)))
+                      fi += 1
+                    end
+                    ep = Array[resp.RespValue].new()
+                    ep.push(resp.RespValue.bulk_str(redis.string_to_bytes(ents[ei].id)))
+                    ep.push(resp.RespValue.array(farr))
+                    e_list.push(resp.RespValue.array(ep))
+                  end
+                  ei += 1
+                end
+                break
+              end
+              si += 1
+            end
+            if e_list.len > 0
+              if resp3_mode
+                batches_map.push(resp.RespPair {
+                  key: resp.RespValue.bulk_str(redis.string_to_bytes(sname)),
+                  val: resp.RespValue.array(e_list)
+                })
+              else
+                bp = Array[resp.RespValue].new()
+                bp.push(resp.RespValue.bulk_str(redis.string_to_bytes(sname)))
+                bp.push(resp.RespValue.array(e_list))
+                batches_arr.push(resp.RespValue.array(bp))
+              end
+            end
+            bi += 1
+          end
+          if resp3_mode
+            if batches_map.len == 0
+              reply = resp.RespValue.null_val
+            else
+              reply = resp.RespValue.map_val(batches_map)
+            end
+          else
+            if batches_arr.len == 0
+              reply = resp.RespValue.null_val
+            else
+              reply = resp.RespValue.array(batches_arr)
+            end
+          end
+        end
+      elsif cmd == "XGROUP" and args.len >= 5 and str.to_upper(args[1]) == "CREATE"
+        reply = resp.RespValue.simple_str("OK")
+      elsif cmd == "XACK" and args.len >= 4
+        reply = resp.RespValue.integer((args.len - 3).to_i64)
+      elsif cmd == "SCAN" and args.len >= 2
+        cur = args[1]
+        page = Array[resp.RespValue].new()
+        items = Array[resp.RespValue].new()
+        if cur == "0"
+          page.push(resp.RespValue.bulk_str(redis.string_to_bytes("1")))
+          items.push(resp.RespValue.bulk_str(redis.string_to_bytes("app:k1")))
+          items.push(resp.RespValue.bulk_str(redis.string_to_bytes("app:k2")))
+        else
+          page.push(resp.RespValue.bulk_str(redis.string_to_bytes("0")))
+          items.push(resp.RespValue.bulk_str(redis.string_to_bytes("app:k3")))
+        end
+        page.push(resp.RespValue.array(items))
+        reply = resp.RespValue.array(page)
+      elsif (cmd == "HSCAN" or cmd == "SSCAN" or cmd == "ZSCAN") and args.len >= 3
+        page = Array[resp.RespValue].new()
+        items = Array[resp.RespValue].new()
+        page.push(resp.RespValue.bulk_str(redis.string_to_bytes("0")))
+        if cmd == "HSCAN"
+          items.push(resp.RespValue.bulk_str(redis.string_to_bytes("f1")))
+          items.push(resp.RespValue.bulk_str(redis.string_to_bytes("v1")))
+        elsif cmd == "SSCAN"
+          items.push(resp.RespValue.bulk_str(redis.string_to_bytes("m1")))
+          items.push(resp.RespValue.bulk_str(redis.string_to_bytes("m2")))
+        else
+          items.push(resp.RespValue.bulk_str(redis.string_to_bytes("zm1")))
+          items.push(resp.RespValue.bulk_str(redis.string_to_bytes("10.5")))
+        end
+        page.push(resp.RespValue.array(items))
+        reply = resp.RespValue.array(page)
+      elsif cmd == "SCRIPT" and args.len >= 3 and str.to_upper(args[1]) == "LOAD"
+        sha = "deadbeef0000000000000000000000000000000#{scripts_sha.len}"
+        scripts_sha.push(sha)
+        scripts_src.push(args[2])
+        reply = resp.RespValue.bulk_str(redis.string_to_bytes(sha))
+      elsif cmd == "EVAL" and args.len >= 3
+        nkeys = str.parse_i64(args[2]) ?? 0
+        if args.len >= 3 + nkeys.to_usize
+          out = Array[resp.RespValue].new()
+          out.push(resp.RespValue.integer(nkeys))
+          if args.len > 3
+            out.push(resp.RespValue.bulk_str(redis.string_to_bytes(args[3])))
+          end
+          if args.len > 3 + nkeys.to_usize
+            out.push(resp.RespValue.bulk_str(redis.string_to_bytes(args[3 + nkeys.to_usize])))
+          end
+          reply = resp.RespValue.array(out)
+        end
+      elsif cmd == "EVALSHA" and args.len >= 3
+        found_sha = false
+        si: Usize = 0
+        while si < scripts_sha.len
+          if scripts_sha[si] == args[1]
+            found_sha = true
+            break
+          end
+          si += 1
+        end
+        if !found_sha
+          reply = resp.RespValue.simple_err("NOSCRIPT No matching script. Please use EVAL.")
+        else
+          reply = resp.RespValue.integer(42)
+        end
+      end
+
+      wr = srv.write_all(redis.encode_value(reply).as_slice)
+      if result.is_err(wr)
+        break
+      end
+    end
+  end
+  srv.close()
+end
+
+def test_strings_keys_hashes_and_lists_commands() -> Void
+  lr = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(lr), "tcp_listen strings/hashes/lists")
+  match lr
+  when .err(e)
+    t.fail("tcp_listen err: #{e}")
+    return
+  when .ok(ln)
+    port = ln.local_port()
+    srv_th = thread.spawn(fn() -> Void do
+      ar = ln.accept()
+      match ar
+      when .ok(conn)
+        run_rich_commands_mock(conn)
+      when .err(_)
+      end
+      ln.close()
+    end)
+
+    cr = redis.connect_timeout("127.0.0.1", port, 5000)
+    match cr
+    when .err(e)
+      t.fail("connect err: #{e}")
+    when .ok(c)
+      defer c.close()
+
+      # SetOpts validation
+      bad_nx_xx = redis.set_opts_default()
+      bad_nx_xx.nx = true
+      bad_nx_xx.xx = true
+      t.assert(result.is_err(c.set_opts("k", "v", bad_nx_xx)), "NX+XX rejected")
+
+      bad_ttl = redis.set_opts_default()
+      bad_ttl.ex_sec = 10
+      bad_ttl.px_ms = 5000
+      t.assert(result.is_err(c.set_opts("k", "v", bad_ttl)), "EX+PX rejected")
+
+      # set_nx & set_opts (NX, XX, PX, KEEPTTL, GET)
+      match c.set_nx("lock:1", "owner1")
+      when .ok(ok)
+        t.assert(ok, "set_nx first time true")
+      when .err(e)
+        t.fail("set_nx 1 err: #{e}")
+      end
+      match c.set_nx("lock:1", "owner2")
+      when .ok(ok)
+        t.assert(!ok, "set_nx second time false")
+      when .err(e)
+        t.fail("set_nx 2 err: #{e}")
+      end
+
+      opts_xx = redis.set_opts_default()
+      opts_xx.xx = true
+      opts_xx.px_ms = 2500
+      match c.set_opts("lock:1", "owner2", opts_xx)
+      when .ok(ok)
+        t.assert(ok, "set_opts XX existing key true")
+      when .err(e)
+        t.fail("set_opts XX err: #{e}")
+      end
+      match c.pttl("lock:1")
+      when .ok(ms)
+        t.assert_eq(ms, 2500, "pttl after PX 2500")
+      when .err(e)
+        t.fail("pttl err: #{e}")
+      end
+
+      opts_keep = redis.set_opts_default()
+      opts_keep.keep_ttl = true
+      match c.set_opts_get("lock:1", "owner3", opts_keep)
+      when .ok(prev)
+        t.assert_eq_str(prev ?? "", "owner2", "set_opts_get returned old value")
+      when .err(e)
+        t.fail("set_opts_get err: #{e}")
+      end
+      match c.pttl("lock:1")
+      when .ok(ms)
+        t.assert_eq(ms, 2500, "KEEPTTL preserved pttl")
+      when .err(e)
+        t.fail("pttl keep err: #{e}")
+      end
+
+      # pexpire & persist
+      match c.pexpire("lock:1", 9000)
+      when .ok(ok)
+        t.assert(ok, "pexpire true")
+      when .err(e)
+        t.fail("pexpire err: #{e}")
+      end
+      match c.pttl("lock:1")
+      when .ok(ms)
+        t.assert_eq(ms, 9000, "pttl == 9000")
+      when .err(e)
+        t.fail("pttl2 err: #{e}")
+      end
+      match c.persist("lock:1")
+      when .ok(ok)
+        t.assert(ok, "persist true")
+      when .err(e)
+        t.fail("persist err: #{e}")
+      end
+      match c.pttl("lock:1")
+      when .ok(ms)
+        t.assert_eq(ms, -1, "pttl after persist == -1")
+      when .err(e)
+        t.fail("pttl3 err: #{e}")
+      end
+
+      # mset / mget
+      pairs = Array[redis.RedisKv].new()
+      pairs.push(redis.RedisKv { key: "mk1", val: "mv1" })
+      pairs.push(redis.RedisKv { key: "mk2", val: "mv2" })
+      t.assert(result.is_ok(c.mset(pairs)), "mset ok")
+      mkeys: Array[String] = ["mk1", "missing_k", "mk2"]
+      match c.mget(mkeys)
+      when .ok(vals)
+        t.assert_eq(vals.len.to_i64, 3, "mget len 3")
+        t.assert_eq_str(vals[0] ?? "", "mv1", "mget[0]")
+        t.assert(vals[1] == nil, "mget[1] nil")
+        t.assert_eq_str(vals[2] ?? "", "mv2", "mget[2]")
+      when .err(e)
+        t.fail("mget err: #{e}")
+      end
+
+      # incrby / decrby / rename_key / key_type / dbsize / unlink
+      match c.incrby("score", 15)
+      when .ok(n)
+        t.assert_eq(n, 15, "incrby 15")
+      when .err(e)
+        t.fail("incrby err: #{e}")
+      end
+      match c.decrby("score", 4)
+      when .ok(n)
+        t.assert_eq(n, 11, "decrby 4 == 11")
+      when .err(e)
+        t.fail("decrby err: #{e}")
+      end
+      t.assert(result.is_ok(c.rename_key("score", "total_score")), "rename_key ok")
+      match c.key_type("total_score")
+      when .ok(kt)
+        t.assert_eq_str(kt, "string", "key_type string")
+      when .err(e)
+        t.fail("key_type err: #{e}")
+      end
+      match c.key_type("does_not_exist")
+      when .ok(kt)
+        t.assert_eq_str(kt, "none", "key_type none")
+      when .err(e)
+        t.fail("key_type none err: #{e}")
+      end
+      match c.dbsize()
+      when .ok(sz)
+        t.assert(sz >= 4, "dbsize >= 4")
+      when .err(e)
+        t.fail("dbsize err: #{e}")
+      end
+      uk: Array[String] = ["mk1", "mk2"]
+      match c.unlink(uk)
+      when .ok(n)
+        t.assert_eq(n, 2, "unlink removed 2")
+      when .err(e)
+        t.fail("unlink err: #{e}")
+      end
+
+      # Hashes (RESP2 array + RESP3 map_val for hgetall)
+      _ = c.hset("prof:1", "name", "ada")
+      _ = c.hset("prof:1", "visits", "10")
+      match c.hincrby("prof:1", "visits", 5)
+      when .ok(n)
+        t.assert_eq(n, 15, "hincrby == 15")
+      when .err(e)
+        t.fail("hincrby err: #{e}")
+      end
+      match c.hlen("prof:1")
+      when .ok(n)
+        t.assert_eq(n, 2, "hlen == 2")
+      when .err(e)
+        t.fail("hlen err: #{e}")
+      end
+      match c.hexists("prof:1", "name")
+      when .ok(ex)
+        t.assert(ex, "hexists name true")
+      when .err(e)
+        t.fail("hexists err: #{e}")
+      end
+      match c.hexists("prof:1", "nope")
+      when .ok(ex)
+        t.assert(!ex, "hexists nope false")
+      when .err(e)
+        t.fail("hexists2 err: #{e}")
+      end
+      match c.hkeys("prof:1")
+      when .ok(ks)
+        t.assert_eq(ks.len.to_i64, 2, "hkeys len 2")
+      when .err(e)
+        t.fail("hkeys err: #{e}")
+      end
+      hm_fields: Array[String] = ["name", "ghost", "visits"]
+      match c.hmget("prof:1", hm_fields)
+      when .ok(vs)
+        t.assert_eq(vs.len.to_i64, 3, "hmget len 3")
+        t.assert_eq_str(vs[0] ?? "", "ada", "hmget[0]")
+        t.assert(vs[1] == nil, "hmget[1] nil")
+        t.assert_eq_str(vs[2] ?? "", "15", "hmget[2]")
+      when .err(e)
+        t.fail("hmget err: #{e}")
+      end
+
+      # hgetall over RESP2 flat array
+      match c.hgetall("prof:1")
+      when .ok(kvs)
+        t.assert_eq(kvs.len.to_i64, 2, "hgetall RESP2 len 2")
+        t.assert_eq_str(kvs[0].key, "name", "hgetall RESP2 k0")
+        t.assert_eq_str(kvs[0].val, "ada", "hgetall RESP2 v0")
+        t.assert_eq_str(kvs[1].key, "visits", "hgetall RESP2 k1")
+        t.assert_eq_str(kvs[1].val, "15", "hgetall RESP2 v1")
+      when .err(e)
+        t.fail("hgetall RESP2 err: #{e}")
+      end
+
+      # Switch mock to RESP3 -> hgetall returns map_val
+      t.assert(result.is_ok(c.hello(3)), "switch mock to RESP3")
+      match c.hgetall("prof:1")
+      when .ok(kvs)
+        t.assert_eq(kvs.len.to_i64, 2, "hgetall RESP3 len 2")
+        t.assert_eq_str(kvs[0].key, "name", "hgetall RESP3 k0")
+        t.assert_eq_str(kvs[1].val, "15", "hgetall RESP3 v1")
+      when .err(e)
+        t.fail("hgetall RESP3 err: #{e}")
+      end
+
+      # Lists: llen, blpop, brpop
+      _ = c.rpush("q:jobs", "j1")
+      _ = c.rpush("q:jobs", "j2")
+      match c.llen("q:jobs")
+      when .ok(n)
+        t.assert_eq(n, 2, "llen == 2")
+      when .err(e)
+        t.fail("llen err: #{e}")
+      end
+      bkeys: Array[String] = ["q:empty", "q:jobs"]
+      match c.blpop(bkeys, 1)
+      when .ok(opt)
+        t.assert(opt != nil, "blpop hit non-nil")
+        if opt != nil
+          t.assert_eq_str(opt.key, "q:jobs", "blpop key")
+          t.assert_eq_str(opt.val, "j1", "blpop val")
+        end
+      when .err(e)
+        t.fail("blpop err: #{e}")
+      end
+      match c.brpop(bkeys, 1)
+      when .ok(opt)
+        t.assert(opt != nil, "brpop hit non-nil")
+        if opt != nil
+          t.assert_eq_str(opt.key, "q:jobs", "brpop key")
+          t.assert_eq_str(opt.val, "j2", "brpop val")
+        end
+      when .err(e)
+        t.fail("brpop err: #{e}")
+      end
+      match c.blpop(bkeys, 1)
+      when .ok(opt)
+        t.assert(opt == nil, "blpop empty returns nil")
+      when .err(e)
+        t.fail("blpop empty err: #{e}")
+      end
+      empty_arr = Array[String].new()
+      t.assert(result.is_err(c.blpop(empty_arr, 1)), "blpop empty keys rejected")
+      t.assert(result.is_err(c.brpop(bkeys, -1)), "brpop negative timeout rejected")
+
+      _ = c.command(["QUIT"])
+    end
+    _ = srv_th.join()
+  end
+end
+
+def test_sets_and_sorted_sets_resp2_and_resp3() -> Void
+  lr = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(lr), "tcp_listen sets/zsets")
+  match lr
+  when .err(e)
+    t.fail("tcp_listen err: #{e}")
+    return
+  when .ok(ln)
+    port = ln.local_port()
+    srv_th = thread.spawn(fn() -> Void do
+      ar = ln.accept()
+      match ar
+      when .ok(conn)
+        run_rich_commands_mock(conn)
+      when .err(_)
+      end
+      ln.close()
+    end)
+
+    cr = redis.connect_timeout("127.0.0.1", port, 5000)
+    match cr
+    when .err(e)
+      t.fail("connect err: #{e}")
+    when .ok(c)
+      defer c.close()
+
+      # Sets (RESP2 array first)
+      s1_m: Array[String] = ["a", "b", "c", "a"]
+      s2_m: Array[String] = ["b", "c", "d"]
+      match c.sadd("s1", s1_m)
+      when .ok(n)
+        t.assert_eq(n, 3, "sadd added 3 unique")
+      when .err(e)
+        t.fail("sadd err: #{e}")
+      end
+      _ = c.sadd("s2", s2_m)
+      match c.scard("s1")
+      when .ok(n)
+        t.assert_eq(n, 3, "scard == 3")
+      when .err(e)
+        t.fail("scard err: #{e}")
+      end
+      match c.sismember("s1", "b")
+      when .ok(ok)
+        t.assert(ok, "sismember RESP2 true")
+      when .err(e)
+        t.fail("sismember err: #{e}")
+      end
+      match c.smembers("s1")
+      when .ok(ms)
+        t.assert_eq(ms.len.to_i64, 3, "smembers RESP2 len 3")
+      when .err(e)
+        t.fail("smembers RESP2 err: #{e}")
+      end
+      sk: Array[String] = ["s1", "s2"]
+      match c.sinter(sk)
+      when .ok(ms)
+        t.assert_eq(ms.len.to_i64, 2, "sinter len 2")
+      when .err(e)
+        t.fail("sinter err: #{e}")
+      end
+      match c.sunion(sk)
+      when .ok(ms)
+        t.assert_eq(ms.len.to_i64, 4, "sunion len 4")
+      when .err(e)
+        t.fail("sunion err: #{e}")
+      end
+      match c.sdiff(sk)
+      when .ok(ms)
+        t.assert_eq(ms.len.to_i64, 1, "sdiff len 1")
+        t.assert_eq_str(ms[0], "a", "sdiff[0] == a")
+      when .err(e)
+        t.fail("sdiff err: #{e}")
+      end
+
+      # Sorted Sets (RESP2 bulk string scores + flat WITHSCORES)
+      match c.zadd("lb", 10.5, "alice")
+      when .ok(n)
+        t.assert_eq(n, 1, "zadd alice == 1")
+      when .err(e)
+        t.fail("zadd err: #{e}")
+      end
+      more_z = Array[redis.ZScoreEntry].new()
+      more_z.push(redis.ZScoreEntry { member: "bob", score: 25.0 })
+      more_z.push(redis.ZScoreEntry { member: "carol", score: 15.25 })
+      match c.zadd_many("lb", more_z)
+      when .ok(n)
+        t.assert_eq(n, 2, "zadd_many == 2")
+      when .err(e)
+        t.fail("zadd_many err: #{e}")
+      end
+      match c.zcard("lb")
+      when .ok(n)
+        t.assert_eq(n, 3, "zcard == 3")
+      when .err(e)
+        t.fail("zcard err: #{e}")
+      end
+      match c.zrank("lb", "carol")
+      when .ok(rk)
+        t.assert_eq(rk ?? -1, 1, "zrank carol == 1")
+      when .err(e)
+        t.fail("zrank err: #{e}")
+      end
+      match c.zrank("lb", "missing")
+      when .ok(rk)
+        t.assert(rk == nil, "zrank missing nil")
+      when .err(e)
+        t.fail("zrank missing err: #{e}")
+      end
+      match c.zscore("lb", "carol")
+      when .ok(sc)
+        t.assert(sc != nil, "zscore RESP2 non-nil")
+        if sc != nil
+          t.assert((sc - 15.25).fabs() < 0.0001, "zscore RESP2 == 15.25")
+        end
+      when .err(e)
+        t.fail("zscore RESP2 err: #{e}")
+      end
+      match c.zrange("lb", 0, -1)
+      when .ok(ms)
+        t.assert_eq(ms.len.to_i64, 3, "zrange len 3")
+        t.assert_eq_str(ms[0], "alice", "zrange[0]")
+        t.assert_eq_str(ms[1], "carol", "zrange[1]")
+        t.assert_eq_str(ms[2], "bob", "zrange[2]")
+      when .err(e)
+        t.fail("zrange err: #{e}")
+      end
+      match c.zrange_with_scores("lb", 0, -1)
+      when .ok(es)
+        t.assert_eq(es.len.to_i64, 3, "zrange_with_scores RESP2 len 3")
+        t.assert_eq_str(es[0].member, "alice", "zws RESP2 m0")
+        t.assert((es[0].score - 10.5).fabs() < 0.0001, "zws RESP2 s0")
+        t.assert_eq_str(es[2].member, "bob", "zws RESP2 m2")
+        t.assert((es[2].score - 25.0).fabs() < 0.0001, "zws RESP2 s2")
+      when .err(e)
+        t.fail("zrange_with_scores RESP2 err: #{e}")
+      end
+      match c.zrangebyscore("lb", "11", "20")
+      when .ok(ms)
+        t.assert_eq(ms.len.to_i64, 1, "zrangebyscore len 1")
+        t.assert_eq_str(ms[0], "carol", "zrangebyscore[0] == carol")
+      when .err(e)
+        t.fail("zrangebyscore err: #{e}")
+      end
+      match c.zincrby("lb", 4.5, "alice")
+      when .ok(ns)
+        t.assert((ns - 15.0).fabs() < 0.0001, "zincrby RESP2 == 15.0")
+      when .err(e)
+        t.fail("zincrby RESP2 err: #{e}")
+      end
+
+      # Switch mock to RESP3 -> set_val, boolean, double_val, nested ZRANGE WITHSCORES
+      t.assert(result.is_ok(c.hello(3)), "switch sets/zsets mock to RESP3")
+      match c.smembers("s1")
+      when .ok(ms)
+        t.assert_eq(ms.len.to_i64, 3, "smembers RESP3 set_val len 3")
+      when .err(e)
+        t.fail("smembers RESP3 err: #{e}")
+      end
+      match c.sismember("s1", "a")
+      when .ok(ok)
+        t.assert(ok, "sismember RESP3 boolean true")
+      when .err(e)
+        t.fail("sismember RESP3 err: #{e}")
+      end
+      match c.srem("s1", ["a"])
+      when .ok(n)
+        t.assert_eq(n, 1, "srem removed 1")
+      when .err(e)
+        t.fail("srem err: #{e}")
+      end
+      match c.zscore("lb", "alice")
+      when .ok(sc)
+        t.assert(sc != nil, "zscore RESP3 double_val non-nil")
+        if sc != nil
+          t.assert((sc - 15.0).fabs() < 0.0001, "zscore RESP3 == 15.0")
+        end
+      when .err(e)
+        t.fail("zscore RESP3 err: #{e}")
+      end
+      match c.zrange_with_scores("lb", 0, -1)
+      when .ok(es)
+        t.assert_eq(es.len.to_i64, 3, "zrange_with_scores RESP3 nested len 3")
+        t.assert_eq_str(es[0].member, "alice", "zws RESP3 m0")
+        t.assert((es[0].score - 15.0).fabs() < 0.0001, "zws RESP3 s0")
+      when .err(e)
+        t.fail("zrange_with_scores RESP3 err: #{e}")
+      end
+      match c.zincrby("lb", 2.0, "alice")
+      when .ok(ns)
+        t.assert((ns - 17.0).fabs() < 0.0001, "zincrby RESP3 double_val == 17.0")
+      when .err(e)
+        t.fail("zincrby RESP3 err: #{e}")
+      end
+      match c.zrem("lb", ["bob"])
+      when .ok(n)
+        t.assert_eq(n, 1, "zrem removed 1")
+      when .err(e)
+        t.fail("zrem err: #{e}")
+      end
+
+      # NaN score rejected client-side
+      nan_bits: U64 = 0x7FF8000000000000
+      nan_v = bitcast[F64](nan_bits)
+      t.assert(result.is_err(c.zadd("lb", nan_v, "bad")), "zadd NaN rejected")
+      t.assert(result.is_err(c.zincrby("lb", nan_v, "bad")), "zincrby NaN rejected")
+
+      _ = c.command(["QUIT"])
+    end
+    _ = srv_th.join()
+  end
+end
+
+def test_streams_scan_and_lua_scripting() -> Void
+  lr = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(lr), "tcp_listen streams/scan/lua")
+  match lr
+  when .err(e)
+    t.fail("tcp_listen err: #{e}")
+    return
+  when .ok(ln)
+    port = ln.local_port()
+    srv_th = thread.spawn(fn() -> Void do
+      ar = ln.accept()
+      match ar
+      when .ok(conn)
+        run_rich_commands_mock(conn)
+      when .err(_)
+      end
+      ln.close()
+    end)
+
+    cr = redis.connect_timeout("127.0.0.1", port, 5000)
+    match cr
+    when .err(e)
+      t.fail("connect err: #{e}")
+    when .ok(c)
+      defer c.close()
+
+      # Streams: XADD, XLEN, XRANGE, XREAD (RESP2 + RESP3 + null), XGROUP CREATE, XACK
+      empty_f = Array[redis.RedisKv].new()
+      t.assert(result.is_err(c.xadd("events", "*", empty_f)), "xadd empty fields rejected")
+
+      f1 = Array[redis.RedisKv].new()
+      f1.push(redis.RedisKv { key: "ev", val: "signup" })
+      f1.push(redis.RedisKv { key: "uid", val: "42" })
+      id1 = ""
+      match c.xadd("events", "*", f1)
+      when .ok(eid)
+        id1 = eid
+        t.assert_eq_str(eid, "1700000000000-1", "xadd auto id1")
+      when .err(e)
+        t.fail("xadd 1 err: #{e}")
+      end
+
+      f2 = Array[redis.RedisKv].new()
+      f2.push(redis.RedisKv { key: "ev", val: "purchase" })
+      match c.xadd("events", "1700000000000-2", f2)
+      when .ok(eid)
+        t.assert_eq_str(eid, "1700000000000-2", "xadd explicit id2")
+      when .err(e)
+        t.fail("xadd 2 err: #{e}")
+      end
+
+      match c.xlen("events")
+      when .ok(n)
+        t.assert_eq(n, 2, "xlen == 2")
+      when .err(e)
+        t.fail("xlen err: #{e}")
+      end
+
+      match c.xrange("events", "-", "+", 1)
+      when .ok(ents)
+        t.assert_eq(ents.len.to_i64, 1, "xrange count 1")
+        t.assert_eq_str(ents[0].id, id1, "xrange[0] id")
+        t.assert_eq(ents[0].fields.len.to_i64, 2, "xrange[0] fields len 2")
+        t.assert_eq_str(ents[0].fields[0].key, "ev", "xrange field 0 key")
+        t.assert_eq_str(ents[0].fields[0].val, "signup", "xrange field 0 val")
+      when .err(e)
+        t.fail("xrange err: #{e}")
+      end
+
+      # XREAD over RESP2
+      s_names: Array[String] = ["events"]
+      s_ids: Array[String] = ["0-0"]
+      match c.xread(s_names, s_ids, 10, 0)
+      when .ok(batches)
+        t.assert_eq(batches.len.to_i64, 1, "xread RESP2 1 stream batch")
+        t.assert_eq_str(batches[0].stream, "events", "xread RESP2 stream name")
+        t.assert_eq(batches[0].entries.len.to_i64, 2, "xread RESP2 2 entries")
+        t.assert_eq_str(batches[0].entries[1].fields[0].val, "purchase", "xread RESP2 entry 1 val")
+      when .err(e)
+        t.fail("xread RESP2 err: #{e}")
+      end
+
+      # XREAD over RESP3 map_val
+      t.assert(result.is_ok(c.hello(3)), "switch streams mock to RESP3")
+      match c.xread(s_names, s_ids, 10, -1)
+      when .ok(batches)
+        t.assert_eq(batches.len.to_i64, 1, "xread RESP3 1 stream batch")
+        t.assert_eq_str(batches[0].stream, "events", "xread RESP3 stream name")
+        t.assert_eq(batches[0].entries.len.to_i64, 2, "xread RESP3 2 entries")
+      when .err(e)
+        t.fail("xread RESP3 err: #{e}")
+      end
+
+      # XREAD with no newer entries -> null_val -> empty array
+      match c.xread(s_names, ["9999999999999-9"])
+      when .ok(batches)
+        t.assert_eq(batches.len.to_i64, 0, "xread no new entries -> empty")
+      when .err(e)
+        t.fail("xread empty err: #{e}")
+      end
+      t.assert(result.is_err(c.xread(s_names, ["0-0", "0-0"])), "xread mismatched lengths rejected")
+
+      t.assert(result.is_ok(c.xgroup_create("events", "workers", "0", true)), "xgroup_create ok")
+      match c.xack("events", "workers", [id1, "1700000000000-2"])
+      when .ok(n)
+        t.assert_eq(n, 2, "xack == 2")
+      when .err(e)
+        t.fail("xack err: #{e}")
+      end
+
+      # Cursor scanning: SCAN multi-page, HSCAN, SSCAN, ZSCAN
+      match c.scan("0", "app:*", 2)
+      when .ok(p1)
+        t.assert_eq_str(p1.cursor, "1", "scan page 1 cursor")
+        t.assert_eq(p1.items.len.to_i64, 2, "scan page 1 items")
+        t.assert_eq_str(p1.items[0], "app:k1", "scan page 1 item 0")
+      when .err(e)
+        t.fail("scan 1 err: #{e}")
+      end
+      match c.scan("1", "app:*", 2)
+      when .ok(p2)
+        t.assert_eq_str(p2.cursor, "0", "scan page 2 done cursor")
+        t.assert_eq(p2.items.len.to_i64, 1, "scan page 2 items")
+        t.assert_eq_str(p2.items[0], "app:k3", "scan page 2 item 0")
+      when .err(e)
+        t.fail("scan 2 err: #{e}")
+      end
+      match c.hscan("h", "0", "f*", 10)
+      when .ok(hp)
+        t.assert_eq_str(hp.cursor, "0", "hscan cursor")
+        t.assert_eq(hp.items.len.to_i64, 2, "hscan items")
+      when .err(e)
+        t.fail("hscan err: #{e}")
+      end
+      match c.sscan("s", "0")
+      when .ok(sp)
+        t.assert_eq(sp.items.len.to_i64, 2, "sscan items")
+      when .err(e)
+        t.fail("sscan err: #{e}")
+      end
+      match c.zscan("z", "0")
+      when .ok(zp)
+        t.assert_eq(zp.items.len.to_i64, 2, "zscan items")
+        t.assert_eq_str(zp.items[1], "10.5", "zscan score string")
+      when .err(e)
+        t.fail("zscan err: #{e}")
+      end
+      t.assert(result.is_err(c.scan("0", "", -1)), "scan negative count rejected")
+
+      # Lua scripting: SCRIPT LOAD, EVAL, EVALSHA
+      sha = ""
+      match c.script_load("return 42")
+      when .ok(s)
+        sha = s
+        t.assert(str.starts_with(s, "deadbeef"), "script_load returned sha")
+      when .err(e)
+        t.fail("script_load err: #{e}")
+      end
+
+      ek: Array[String] = ["k1"]
+      ea: Array[String] = ["arg1"]
+      match c.eval_script("return {KEYS[1], ARGV[1]}", ek, ea)
+      when .ok(rv)
+        match rv
+        when .array(items)
+          t.assert_eq(items.len.to_i64, 3, "eval returned 3-elem array")
+          t.assert_eq(redis.as_i64(items[0]) ?? 0, 1, "eval numkeys == 1")
+          t.assert_eq_str(redis.as_string(items[1]) ?? "", "k1", "eval key[0]")
+          t.assert_eq_str(redis.as_string(items[2]) ?? "", "arg1", "eval arg[0]")
+        else
+          t.fail("expected array from eval_script")
+        end
+      when .err(e)
+        t.fail("eval_script err: #{e}")
+      end
+
+      match c.evalsha(sha, ek, ea)
+      when .ok(rv)
+        t.assert_eq(redis.as_i64(rv) ?? 0, 42, "evalsha cached returned 42")
+      when .err(e)
+        t.fail("evalsha err: #{e}")
+      end
+      t.assert(result.is_err(c.evalsha("00000000", ek, ea)), "evalsha unknown sha returns NOSCRIPT Err")
+
+      _ = c.command(["QUIT"])
+    end
+    _ = srv_th.join()
+  end
+end
+
+def run_pubsub_and_pipe_mock(stream: net.TcpStream) -> Void
+  srv = redis.from_tcp(stream)
+  store = MockStore.new()
+  while true
+    req_r = srv.read_value()
+    match req_r
+    when .err(_)
+      break
+    when .ok(req)
+      args = Array[String].new()
+      match req
+      when .array(items)
+        i: Usize = 0
+        while i < items.len
+          s = redis.as_string(items[i])
+          if s != nil
+            args.push(s)
+          end
+          i += 1
+        end
+      else
+        break
+      end
+      if args.len == 0
+        break
+      end
+      cmd = str.to_upper(args[0])
+      if cmd == "QUIT"
+        _ = srv.write_all(redis.encode_value(resp.RespValue.simple_str("OK")).as_slice)
+        break
+      elsif cmd == "PSUBSCRIBE" and args.len >= 2
+        # Reply with RESP3 push_val psubscribe ack + RESP2 pmessage + RESP3 push message
+        ack: Array[resp.RespValue] = [
+          resp.RespValue.bulk_str(redis.string_to_bytes("psubscribe")),
+          resp.RespValue.bulk_str(redis.string_to_bytes(args[1])),
+          resp.RespValue.integer(1)
+        ]
+        _ = srv.write_all(redis.encode_value(resp.RespValue.push_val(ack)).as_slice)
+
+        pm: Array[resp.RespValue] = [
+          resp.RespValue.bulk_str(redis.string_to_bytes("pmessage")),
+          resp.RespValue.bulk_str(redis.string_to_bytes(args[1])),
+          resp.RespValue.bulk_str(redis.string_to_bytes("news.tech")),
+          resp.RespValue.bulk_str(redis.string_to_bytes("release-ready"))
+        ]
+        _ = srv.write_all(redis.encode_value(resp.RespValue.array(pm)).as_slice)
+
+        push_msg: Array[resp.RespValue] = [
+          resp.RespValue.bulk_str(redis.string_to_bytes("message")),
+          resp.RespValue.bulk_str(redis.string_to_bytes("alerts")),
+          resp.RespValue.bulk_str(redis.string_to_bytes("resp3-push-payload"))
+        ]
+        _ = srv.write_all(redis.encode_value(resp.RespValue.push_val(push_msg)).as_slice)
+      elsif cmd == "PUNSUBSCRIBE"
+        pat_v = resp.RespValue.null_val
+        if args.len >= 2
+          pat_v = resp.RespValue.bulk_str(redis.string_to_bytes(args[1]))
+        end
+        un: Array[resp.RespValue] = [
+          resp.RespValue.bulk_str(redis.string_to_bytes("punsubscribe")),
+          pat_v,
+          resp.RespValue.integer(0)
+        ]
+        _ = srv.write_all(redis.encode_value(resp.RespValue.push_val(un)).as_slice)
+      elsif cmd == "UNSUBSCRIBE"
+        ch_v = resp.RespValue.null_val
+        if args.len >= 2
+          ch_v = resp.RespValue.bulk_str(redis.string_to_bytes(args[1]))
+        end
+        un: Array[resp.RespValue] = [
+          resp.RespValue.bulk_str(redis.string_to_bytes("unsubscribe")),
+          ch_v,
+          resp.RespValue.integer(0)
+        ]
+        _ = srv.write_all(redis.encode_value(resp.RespValue.array(un)).as_slice)
+      elsif cmd == "HSET" and args.len >= 4
+        n = store.hash_set(args[1], args[2], args[3])
+        _ = srv.write_all(redis.encode_value(resp.RespValue.integer(n)).as_slice)
+      elsif cmd == "HGET" and args.len >= 3
+        hv = store.hash_get(args[1], args[2])
+        if hv == nil
+          _ = srv.write_all(redis.encode_value(resp.RespValue.null_val).as_slice)
+        else
+          _ = srv.write_all(redis.encode_value(resp.RespValue.bulk_str(redis.string_to_bytes(hv))).as_slice)
+        end
+      elsif cmd == "SADD" and args.len >= 3
+        _ = srv.write_all(redis.encode_value(resp.RespValue.integer((args.len - 2).to_i64)).as_slice)
+      elsif cmd == "ZADD" and args.len >= 4
+        _ = srv.write_all(redis.encode_value(resp.RespValue.integer(1)).as_slice)
+      elsif cmd == "SET" and args.len >= 3
+        store.kv_set(args[1], redis.string_to_bytes(args[2]), -1)
+        _ = srv.write_all(redis.encode_value(resp.RespValue.simple_str("OK")).as_slice)
+      elsif cmd == "MGET"
+        arr = Array[resp.RespValue].new()
+        mi: Usize = 1
+        while mi < args.len
+          idx = store.kv_find(args[mi])
+          if idx < 0
+            arr.push(resp.RespValue.null_val)
+          else
+            arr.push(resp.RespValue.bulk_str(store.kv_vals[idx.to_usize]))
+          end
+          mi += 1
+        end
+        _ = srv.write_all(redis.encode_value(resp.RespValue.array(arr)).as_slice)
+      elsif cmd == "LPUSH" or cmd == "RPUSH"
+        arr = store.list_get_or_create(args[1])
+        arr.push(args[2])
+        _ = srv.write_all(redis.encode_value(resp.RespValue.integer(arr.len.to_i64)).as_slice)
+      else
+        _ = srv.write_all(redis.encode_value(resp.RespValue.simple_err("ERR unknown")).as_slice)
+      end
+    end
+  end
+  srv.close()
+end
+
+def test_pubsub_events_resp2_resp3_and_extended_pipeline() -> Void
+  lr = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(lr), "tcp_listen pubsub/pipeline")
+  match lr
+  when .err(e)
+    t.fail("tcp_listen err: #{e}")
+    return
+  when .ok(ln)
+    port = ln.local_port()
+    srv_th = thread.spawn(fn() -> Void do
+      ar = ln.accept()
+      match ar
+      when .ok(conn)
+        run_pubsub_and_pipe_mock(conn)
+      when .err(_)
+      end
+      ln.close()
+    end)
+
+    cr = redis.connect_timeout("127.0.0.1", port, 5000)
+    match cr
+    when .err(e)
+      t.fail("connect err: #{e}")
+    when .ok(c)
+      defer c.close()
+
+      # Extended pipeline builders: set, hset, hget, sadd, zadd, mget, lpush, rpush
+      pipe = redis.RedisPipeline.new()
+      pipe.set("pk1", "pv1")
+      pipe.hset("ph", "f", "hv")
+      pipe.hget("ph", "f")
+      pipe.sadd("ps", ["x", "y"])
+      pipe.zadd("pz", 3.5, "m1")
+      pipe.mget(["pk1", "pk_missing"])
+      pipe.lpush("pl", "left")
+      pipe.rpush("pl", "right")
+      t.assert_eq(pipe.len().to_i64, 8, "extended pipeline queued 8 commands")
+
+      match pipe.exec(c)
+      when .ok(replies)
+        t.assert_eq(replies.len.to_i64, 8, "extended pipeline 8 replies")
+        t.assert_eq_str(redis.as_string(replies[0]) ?? "", "OK", "pipe set")
+        t.assert_eq(redis.as_i64(replies[1]) ?? 0, 1, "pipe hset")
+        t.assert_eq_str(redis.as_string(replies[2]) ?? "", "hv", "pipe hget")
+        t.assert_eq(redis.as_i64(replies[3]) ?? 0, 2, "pipe sadd")
+        t.assert_eq(redis.as_i64(replies[4]) ?? 0, 1, "pipe zadd")
+        match replies[5]
+        when .array(mg)
+          t.assert_eq(mg.len.to_i64, 2, "pipe mget len 2")
+          t.assert_eq_str(redis.as_string(mg[0]) ?? "", "pv1", "pipe mget[0]")
+          t.assert(redis.is_null(mg[1]), "pipe mget[1] null")
+        else
+          t.fail("expected array for pipe mget")
+        end
+        t.assert_eq(redis.as_i64(replies[6]) ?? 0, 1, "pipe lpush")
+        t.assert_eq(redis.as_i64(replies[7]) ?? 0, 2, "pipe rpush")
+      when .err(e)
+        t.fail("extended pipeline exec err: #{e}")
+      end
+
+      # Pub/Sub: psubscribe (RESP3 push), read_pubsub_event (RESP2 pmessage + RESP3 push message), punsubscribe, unsubscribe
+      t.assert(result.is_err(c.psubscribe(Array[String].new())), "psubscribe empty rejected")
+      match c.psubscribe(["news.*"])
+      when .ok(ack_v)
+        match redis.parse_pubsub_event(ack_v)
+        when .ok(ev)
+          match ev.kind
+          when .psubscribe
+            t.assert_eq_str(ev.pattern, "news.*", "psubscribe pattern")
+            t.assert_eq(ev.count, 1, "psubscribe count")
+          else
+            t.fail("expected psubscribe event kind")
+          end
+        when .err(e)
+          t.fail("parse_pubsub_event ack err: #{e}")
+        end
+      when .err(e)
+        t.fail("psubscribe err: #{e}")
+      end
+
+      # Next event: RESP2 array pmessage
+      match c.read_pubsub_event()
+      when .ok(ev)
+        match ev.kind
+        when .pmessage
+          t.assert_eq_str(ev.pattern, "news.*", "pmessage pattern")
+          t.assert_eq_str(ev.channel, "news.tech", "pmessage channel")
+          t.assert_eq_str(ev.payload, "release-ready", "pmessage payload")
+        else
+          t.fail("expected pmessage event kind")
+        end
+      when .err(e)
+        t.fail("read_pubsub_event pmessage err: #{e}")
+      end
+
+      # Next event: RESP3 push_val message
+      match c.read_pubsub_event()
+      when .ok(ev)
+        match ev.kind
+        when .message
+          t.assert_eq_str(ev.channel, "alerts", "push message channel")
+          t.assert_eq_str(ev.payload, "resp3-push-payload", "push message payload")
+        else
+          t.fail("expected message event kind")
+        end
+      when .err(e)
+        t.fail("read_pubsub_event push message err: #{e}")
+      end
+
+      match c.punsubscribe(["news.*"])
+      when .ok(uv)
+        match redis.parse_pubsub_event(uv)
+        when .ok(ev)
+          match ev.kind
+          when .punsubscribe
+            t.assert_eq_str(ev.pattern, "news.*", "punsubscribe pattern")
+            t.assert_eq(ev.count, 0, "punsubscribe count")
+          else
+            t.fail("expected punsubscribe kind")
+          end
+        when .err(e)
+          t.fail("parse punsubscribe err: #{e}")
+        end
+      when .err(e)
+        t.fail("punsubscribe err: #{e}")
+      end
+
+      match c.unsubscribe(Array[String].new())
+      when .ok(uv)
+        match redis.parse_pubsub_event(uv)
+        when .ok(ev)
+          match ev.kind
+          when .unsubscribe
+            t.assert_eq_str(ev.channel, "", "unsubscribe nil channel -> empty")
+            t.assert_eq(ev.count, 0, "unsubscribe count")
+          else
+            t.fail("expected unsubscribe kind")
+          end
+        when .err(e)
+          t.fail("parse unsubscribe err: #{e}")
+        end
+      when .err(e)
+        t.fail("unsubscribe err: #{e}")
+      end
+
+      # Direct parse_pubsub_event error handling
+      t.assert(result.is_err(redis.parse_pubsub_event(resp.RespValue.simple_str("OK"))), "non-array pubsub rejected")
+
+      _ = c.command(["QUIT"])
+    end
+    _ = srv_th.join()
+  end
+end
+
+# --- Multi-Threaded Connection Pool Tests ---
+
+class PoolMockState
+  stop_flag: sync.AtomicI32
+  accepted_count: sync.AtomicI32
+  drop_next_ping: sync.AtomicI32
+  ops_succeeded: sync.AtomicI32
+  max_open_seen: sync.AtomicI32
+  waiter_got_closed_err: sync.AtomicI32
+  mtx: thread.Mutex
+
+  def initialize()
+    @stop_flag = sync.AtomicI32.new(0)
+    @accepted_count = sync.AtomicI32.new(0)
+    @drop_next_ping = sync.AtomicI32.new(0)
+    @ops_succeeded = sync.AtomicI32.new(0)
+    @max_open_seen = sync.AtomicI32.new(0)
+    @waiter_got_closed_err = sync.AtomicI32.new(0)
+    @mtx = thread.Mutex.new()
+  end
+
+  def record_open(cur: Usize) -> Void
+    @mtx.lock()
+    ci = cur.to_i32
+    if ci > @max_open_seen.load()
+      @max_open_seen.store(ci)
+    end
+    @mtx.unlock()
+  end
+end
+
+def run_pool_mock_conn(stream: net.TcpStream, st: PoolMockState) -> Void
+  srv = redis.from_tcp(stream)
+  conn_id = st.accepted_count.fetch_add(1) + 1
+  while true
+    req_r = srv.read_value()
+    match req_r
+    when .err(_)
+      break
+    when .ok(req)
+      args = Array[String].new()
+      match req
+      when .array(items)
+        i: Usize = 0
+        while i < items.len
+          s = redis.as_string(items[i])
+          if s != nil
+            args.push(s)
+          end
+          i += 1
+        end
+      else
+        break
+      end
+      if args.len == 0
+        break
+      end
+      cmd = str.to_upper(args[0])
+      if cmd == "PING"
+        if st.drop_next_ping.cas(1, 0)
+          # Simulate server closing an idle connection right before health check
+          break
+        end
+        _ = srv.write_all(redis.encode_value(resp.RespValue.simple_str("PONG")).as_slice)
+      elsif cmd == "AUTH"
+        _ = srv.write_all(redis.encode_value(resp.RespValue.simple_str("OK")).as_slice)
+      elsif cmd == "SELECT"
+        _ = srv.write_all(redis.encode_value(resp.RespValue.simple_str("OK")).as_slice)
+      elsif cmd == "GET" and args.len >= 2 and args[1] == "conn_id"
+        _ = srv.write_all(redis.encode_value(resp.RespValue.bulk_str(redis.string_to_bytes("#{conn_id}"))).as_slice)
+      elsif cmd == "GET" and args.len >= 2 and args[1] == "err_app"
+        _ = srv.write_all(redis.encode_value(resp.RespValue.simple_err("ERR simulated app error")).as_slice)
+      elsif cmd == "GET" and args.len >= 2 and args[1] == "drop_now"
+        break
+      elsif cmd == "INCR"
+        _ = srv.write_all(redis.encode_value(resp.RespValue.integer(1)).as_slice)
+      elsif cmd == "QUIT"
+        _ = srv.write_all(redis.encode_value(resp.RespValue.simple_str("OK")).as_slice)
+        break
+      else
+        _ = srv.write_all(redis.encode_value(resp.RespValue.simple_str("OK")).as_slice)
+      end
+    end
+  end
+  srv.close()
+end
+
+def test_connection_pool_lifecycle_health_and_backpressure() -> Void
+  lr = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(lr), "tcp_listen pool test")
+  match lr
+  when .err(e)
+    t.fail("tcp_listen pool err: #{e}")
+    return
+  when .ok(ln)
+    port = ln.local_port()
+    st = PoolMockState.new()
+
+    accept_th = thread.spawn(fn() -> Void do
+      handlers = Array[thread.Thread].new()
+      while st.stop_flag.load_acquire() == 0
+        ar = ln.accept()
+        match ar
+        when .err(_)
+          break
+        when .ok(conn)
+          if st.stop_flag.load_acquire() != 0
+            conn.close()
+            break
+          end
+          h = thread.spawn(fn() -> Void do
+            run_pool_mock_conn(conn, st)
+          end)
+          handlers.push(h)
+        end
+      end
+      ln.close()
+      hi: Usize = 0
+      while hi < handlers.len
+        _ = handlers[hi].join()
+        hi += 1
+      end
+    end)
+
+    # 1. Basic acquire / reuse / max_idle / discard / closed-release / health-check eviction
+    cfg = redis.pool_config_default("127.0.0.1", port)
+    cfg.max_idle = 2
+    cfg.max_open = 4
+    cfg.timeout_ms = 3000
+    cfg.health_check_ping = true
+    pool = redis.RedisPool.new(cfg)
+
+    t.assert(!pool.is_closed(), "pool starts open")
+    t.assert_eq(pool.idle_count().to_i64, 0, "initial idle 0")
+    t.assert_eq(pool.open_count().to_i64, 0, "initial open 0")
+
+    # Checkout 1 -> get conn_id -> release -> re-acquire reuses same conn_id
+    id_first = ""
+    match pool.acquire()
+    when .ok(c1)
+      t.assert_eq(pool.open_count().to_i64, 1, "open_count == 1 after first acquire")
+      match c1.get("conn_id")
+      when .ok(v)
+        id_first = v ?? ""
+      when .err(e)
+        t.fail("c1 conn_id err: #{e}")
+      end
+      pool.release(c1)
+      t.assert_eq(pool.idle_count().to_i64, 1, "idle_count == 1 after release")
+      t.assert_eq(pool.open_count().to_i64, 1, "open_count == 1 after release")
+    when .err(e)
+      t.fail("acquire 1 err: #{e}")
+    end
+
+    match pool.acquire()
+    when .ok(c2)
+      t.assert_eq(pool.idle_count().to_i64, 0, "idle_count == 0 when checked out")
+      match c2.get("conn_id")
+      when .ok(v)
+        t.assert_eq_str(v ?? "", id_first, "re-acquired same pooled TCP connection")
+      when .err(e)
+        t.fail("c2 conn_id err: #{e}")
+      end
+      pool.release(c2)
+    when .err(e)
+      t.fail("acquire 2 err: #{e}")
+    end
+
+    # Health-check PING eviction: make next PING drop on server -> acquire transparently dials fresh conn!
+    st.drop_next_ping.store_release(1)
+    match pool.acquire()
+    when .ok(c_fresh)
+      match c_fresh.get("conn_id")
+      when .ok(v)
+        t.assert((v ?? "") != id_first, "unhealthy idle conn evicted and replaced by fresh conn")
+      when .err(e)
+        t.fail("c_fresh conn_id err: #{e}")
+      end
+      t.assert_eq(pool.open_count().to_i64, 1, "open_count stayed 1 after eviction + redial")
+      pool.release(c_fresh)
+    when .err(e)
+      t.fail("acquire after eviction err: #{e}")
+    end
+
+    # max_idle cap: acquire 3 concurrently, release all 3 -> only 2 kept idle, 3rd closed
+    a1 = pool.acquire()
+    a2 = pool.acquire()
+    a3 = pool.acquire()
+    t.assert(result.is_ok(a1) and result.is_ok(a2) and result.is_ok(a3), "acquired 3 conns")
+    t.assert_eq(pool.open_count().to_i64, 3, "open_count == 3")
+    match a1
+    when .ok(x)
+      pool.release(x)
+    when .err(_)
+    end
+    match a2
+    when .ok(x)
+      pool.release(x)
+    when .err(_)
+    end
+    match a3
+    when .ok(x)
+      pool.release(x)
+    when .err(_)
+    end
+    t.assert_eq(pool.idle_count().to_i64, 2, "max_idle capped at 2")
+    t.assert_eq(pool.open_count().to_i64, 2, "3rd conn closed when idle full")
+
+    # Closed connection passed to release() is discarded automatically
+    match pool.acquire()
+    when .ok(c_bad)
+      c_bad.close()
+      pool.release(c_bad)
+      t.assert_eq(pool.open_count().to_i64, 1, "closed conn discarded by release()")
+    when .err(e)
+      t.fail("acquire for closed-release err: #{e}")
+    end
+
+    # Explicit discard() removes conn from pool
+    match pool.acquire()
+    when .ok(c_disc)
+      pool.discard(c_disc)
+      t.assert_eq(pool.open_count().to_i64, 0, "discard decremented open_count to 0")
+      t.assert_eq(pool.idle_count().to_i64, 0, "discard kept idle_count at 0")
+    when .err(e)
+      t.fail("acquire for discard err: #{e}")
+    end
+
+    # with_client[T] helper: success, app error (keeps conn), transport drop (discards conn)
+    wr_ok = redis.with_client[String](pool, fn(c: redis.RedisClient) -> Result[String, String] do
+      c.ping()
+    end)
+    match wr_ok
+    when .ok(s)
+      t.assert_eq_str(s, "PONG", "with_client ok PONG")
+    when .err(e)
+      t.fail("with_client ok err: #{e}")
+    end
+    t.assert_eq(pool.idle_count().to_i64, 1, "with_client returned healthy conn")
+
+    wr_app_err = redis.with_client[String?](pool, fn(c: redis.RedisClient) -> Result[String?, String] do
+      c.get("err_app")
+    end)
+    t.assert(result.is_err(wr_app_err), "with_client propagates Redis app error")
+    t.assert_eq(pool.idle_count().to_i64, 1, "with_client preserves healthy conn on Redis app error")
+
+    wr_drop = redis.with_client[String?](pool, fn(c: redis.RedisClient) -> Result[String?, String] do
+      c.get("drop_now")
+    end)
+    t.assert(result.is_err(wr_drop), "with_client propagates transport drop error")
+    t.assert_eq(pool.idle_count().to_i64, 0, "with_client discarded dropped conn")
+    t.assert_eq(pool.open_count().to_i64, 0, "with_client decremented open_count on dropped conn")
+
+    pool.close_all()
+    t.assert(pool.is_closed(), "pool1 is_closed true")
+    t.assert(result.is_err(pool.acquire()), "acquire on closed pool fails")
+
+    # 2. Multi-threaded max_open backpressure test (6 workers x 8 ops over max_open = 2)
+    bp_cfg = redis.pool_config_default("127.0.0.1", port)
+    bp_cfg.max_idle = 2
+    bp_cfg.max_open = 2
+    bp_cfg.timeout_ms = 5000
+    bp_cfg.health_check_ping = true
+    bp_pool = redis.RedisPool.new(bp_cfg)
+
+    workers = Array[thread.Thread].new()
+    wi: I64 = 0
+    while wi < 6
+      th = thread.spawn(fn() -> Void do
+        iter: I64 = 0
+        while iter < 8
+          r = redis.with_client[I64](bp_pool, fn(c: redis.RedisClient) -> Result[I64, String] do
+            st.record_open(bp_pool.open_count())
+            time.sleep_ms(2)
+            c.incr("k")
+          end)
+          if result.is_ok(r)
+            _ = st.ops_succeeded.fetch_add(1)
+          end
+          iter += 1
+        end
+      end)
+      workers.push(th)
+      wi += 1
+    end
+
+    ji: Usize = 0
+    while ji < workers.len
+      _ = workers[ji].join()
+      ji += 1
+    end
+
+    t.assert_eq(st.ops_succeeded.load().to_i64, 48, "all 48 concurrent pooled ops succeeded")
+    t.assert(st.max_open_seen.load().to_i64 <= 2, "open_count never exceeded max_open == 2")
+    t.assert(bp_pool.idle_count() <= 2, "idle_count <= max_idle == 2")
+    bp_pool.close_all()
+    t.assert_eq(bp_pool.idle_count().to_i64, 0, "close_all drained idle connections")
+    t.assert_eq(bp_pool.open_count().to_i64, 0, "close_all closed all open connections")
+
+    # 3. close_all() wakes a thread blocked waiting at max_open == 1
+    cl_cfg = redis.pool_config_default("127.0.0.1", port)
+    cl_cfg.max_idle = 1
+    cl_cfg.max_open = 1
+    cl_cfg.timeout_ms = 3000
+    cl_cfg.health_check_ping = false
+    cl_pool = redis.RedisPool.new(cl_cfg)
+
+    match cl_pool.acquire()
+    when .ok(held)
+      waiter = thread.spawn(fn() -> Void do
+        wr = cl_pool.acquire()
+        if result.is_err(wr)
+          st.waiter_got_closed_err.store_release(1)
+        end
+      end)
+      time.sleep_ms(30)
+      cl_pool.close_all()
+      _ = waiter.join()
+      t.assert_eq(st.waiter_got_closed_err.load_acquire().to_i64, 1, "close_all woke blocked acquire waiter with Err")
+      cl_pool.release(held)
+      t.assert_eq(cl_pool.open_count().to_i64, 0, "releasing last held conn after close_all drops open_count to 0")
+    when .err(e)
+      t.fail("cl_pool acquire err: #{e}")
+    end
+
+    # Stop mock accept loop cleanly
+    st.stop_flag.store_release(1)
+    match net.tcp_connect_timeout("127.0.0.1", port, 1000)
+    when .ok(wake)
+      wake.close()
+    when .err(_)
+    end
+    _ = accept_th.join()
+  end
+end
+
+def test_edge_cases_resp_helpers_empty_fastpaths_and_pool_auth() -> Void
+  # 1. RESP inspection helpers: as_f64 & as_bool
+  t.assert((redis.as_f64(resp.RespValue.double_val(2.5)) ?? 0.0) == 2.5, "as_f64 double_val")
+  t.assert((redis.as_f64(resp.RespValue.integer(7)) ?? 0.0) == 7.0, "as_f64 integer")
+  t.assert((redis.as_f64(resp.RespValue.bulk_str(redis.string_to_bytes("1.25"))) ?? 0.0) == 1.25, "as_f64 bulk_str")
+  t.assert((redis.as_f64(resp.RespValue.simple_str("-3.5")) ?? 0.0) == -3.5, "as_f64 simple_str")
+  t.assert(redis.as_f64(resp.RespValue.null_val) == nil, "as_f64 null -> nil")
+  t.assert(redis.as_f64(resp.RespValue.simple_str("not-a-float")) == nil, "as_f64 invalid -> nil")
+
+  t.assert((redis.as_bool(resp.RespValue.boolean(true)) ?? false), "as_bool true")
+  t.assert(!(redis.as_bool(resp.RespValue.boolean(false)) ?? true), "as_bool false")
+  t.assert(redis.as_bool(resp.RespValue.integer(1)) == nil, "as_bool non-bool -> nil")
+
+  # 2. Empty-collection fast-paths do not require an open socket
+  dummy = redis.RedisClient.new(nil, nil, false)
+  t.assert(!dummy.is_open(), "nil socket is_open false")
+  empty_s = Array[String].new()
+  empty_kv = Array[redis.RedisKv].new()
+  empty_z = Array[redis.ZScoreEntry].new()
+
+  match dummy.mget(empty_s)
+  when .ok(arr)
+    t.assert_eq(arr.len.to_i64, 0, "mget([]) -> []")
+  when .err(e)
+    t.fail("mget([]) err: #{e}")
+  end
+  t.assert(result.is_ok(dummy.mset(empty_kv)), "mset([]) -> ok")
+  match dummy.unlink(empty_s)
+  when .ok(n)
+    t.assert_eq(n, 0, "unlink([]) -> 0")
+  when .err(e)
+    t.fail("unlink([]) err: #{e}")
+  end
+  match dummy.hmget("h", empty_s)
+  when .ok(arr)
+    t.assert_eq(arr.len.to_i64, 0, "hmget([]) -> []")
+  when .err(e)
+    t.fail("hmget([]) err: #{e}")
+  end
+  match dummy.sadd("s", empty_s)
+  when .ok(n)
+    t.assert_eq(n, 0, "sadd([]) -> 0")
+  when .err(e)
+    t.fail("sadd([]) err: #{e}")
+  end
+  match dummy.srem("s", empty_s)
+  when .ok(n)
+    t.assert_eq(n, 0, "srem([]) -> 0")
+  when .err(e)
+    t.fail("srem([]) err: #{e}")
+  end
+  match dummy.sinter(empty_s)
+  when .ok(arr)
+    t.assert_eq(arr.len.to_i64, 0, "sinter([]) -> []")
+  when .err(e)
+    t.fail("sinter([]) err: #{e}")
+  end
+  match dummy.sunion(empty_s)
+  when .ok(arr)
+    t.assert_eq(arr.len.to_i64, 0, "sunion([]) -> []")
+  when .err(e)
+    t.fail("sunion([]) err: #{e}")
+  end
+  match dummy.sdiff(empty_s)
+  when .ok(arr)
+    t.assert_eq(arr.len.to_i64, 0, "sdiff([]) -> []")
+  when .err(e)
+    t.fail("sdiff([]) err: #{e}")
+  end
+  match dummy.zadd_many("z", empty_z)
+  when .ok(n)
+    t.assert_eq(n, 0, "zadd_many([]) -> 0")
+  when .err(e)
+    t.fail("zadd_many([]) err: #{e}")
+  end
+  match dummy.zrem("z", empty_s)
+  when .ok(n)
+    t.assert_eq(n, 0, "zrem([]) -> 0")
+  when .err(e)
+    t.fail("zrem([]) err: #{e}")
+  end
+  match dummy.xack("st", "grp", empty_s)
+  when .ok(n)
+    t.assert_eq(n, 0, "xack([]) -> 0")
+  when .err(e)
+    t.fail("xack([]) err: #{e}")
+  end
+
+  # 3. RedisPool auto AUTH + SELECT DB + double-release idempotency
+  lr = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(lr), "tcp_listen pool auth test")
+  match lr
+  when .err(e)
+    t.fail("tcp_listen pool auth err: #{e}")
+    return
+  when .ok(ln)
+    port = ln.local_port()
+    srv_th = thread.spawn(fn() -> Void do
+      ar = ln.accept()
+      match ar
+      when .ok(conn)
+        run_url_auth_mock_conn(conn)
+      when .err(_)
+      end
+      ln.close()
+    end)
+
+    match redis.pool_config_from_url("redis://alice:s%40cr%3At@127.0.0.1:#{port}/6", 2, 2, 3000, true)
+    when .ok(cfg)
+      pool = redis.RedisPool.new(cfg)
+      match pool.acquire()
+      when .ok(c)
+        match c.get("__whoami__")
+        when .ok(opt)
+          t.assert_eq_str(opt ?? "", "alice:6", "RedisPool dial_new ran AUTH + SELECT 6")
+        when .err(e)
+          t.fail("pool auth whoami err: #{e}")
+        end
+        pool.release(c)
+        # Second release on same connection must be an idempotent no-op
+        pool.release(c)
+        t.assert_eq(pool.idle_count().to_i64, 1, "double release keeps idle_count == 1")
+        t.assert_eq(pool.open_count().to_i64, 1, "double release keeps open_count == 1")
+      when .err(e)
+        t.fail("pool auth acquire err: #{e}")
+      end
+      pool.close_all()
+      # Double close_all is idempotent
+      pool.close_all()
+    when .err(e)
+      t.fail("pool_config_from_url err: #{e}")
+    end
+    _ = srv_th.join()
+  end
+end
+
+def test_url_ipv6_brackets_doubles_setopts_nx_get_pipeline_del_pubsub_and_pool_poison() -> Void
+  # 1. Nested bracket inside IPv6 host rejected
+  expect_url_err("redis://[[::1]:6379", "nested open bracket in IPv6 host")
+  expect_url_err("redis://[::1[bad]:6379", "extra open bracket in IPv6 host")
+
+  # 2. Subnormal and scaled finite scientific doubles preserve finite non-zero values
+  match redis.parse_double("1e-320")
+  when .ok(d)
+    bits = bitcast[U64](d)
+    t.assert(d > 0.0 and ((bits >> 52) & 0x7FF) == 0, "1e-320 parses as positive subnormal F64")
+  when .err(e)
+    t.fail("parse_double 1e-320 err: #{e}")
+  end
+  match redis.parse_double("1000e-310")
+  when .ok(d)
+    exp = (bitcast[U64](d) >> 52) & 0x7FF
+    t.assert(d > 0.0 and exp > 0 and exp < 10, "1000e-310 parses as finite 1e-307")
+  when .err(e)
+    t.fail("parse_double 1000e-310 err: #{e}")
+  end
+  match redis.parse_double("0.001e310")
+  when .ok(d)
+    exp = (bitcast[U64](d) >> 52) & 0x7FF
+    t.assert(d > 0.0 and exp > 2000 and exp < 2047, "0.001e310 parses as finite 1e307")
+  when .err(e)
+    t.fail("parse_double 0.001e310 err: #{e}")
+  end
+
+  # 3. RedisPipeline.del([]) skips empty DEL
+  pipe = redis.RedisPipeline.new()
+  pipe.del(Array[String].new())
+  t.assert_eq(pipe.len().to_i64, 0, "pipeline.del([]) queues 0 commands")
+
+  # 4. parse_pubsub_event enforces exact frame arity
+  bad_msg: Array[resp.RespValue] = [
+    resp.RespValue.bulk_str(redis.string_to_bytes("message")),
+    resp.RespValue.bulk_str(redis.string_to_bytes("ch")),
+    resp.RespValue.bulk_str(redis.string_to_bytes("pl")),
+    resp.RespValue.bulk_str(redis.string_to_bytes("extra"))
+  ]
+  t.assert(result.is_err(redis.parse_pubsub_event(resp.RespValue.array(bad_msg))), "4-element message frame rejected")
+
+  bad_pmsg: Array[resp.RespValue] = [
+    resp.RespValue.bulk_str(redis.string_to_bytes("pmessage")),
+    resp.RespValue.bulk_str(redis.string_to_bytes("p*")),
+    resp.RespValue.bulk_str(redis.string_to_bytes("ch")),
+    resp.RespValue.bulk_str(redis.string_to_bytes("pl")),
+    resp.RespValue.bulk_str(redis.string_to_bytes("extra"))
+  ]
+  t.assert(result.is_err(redis.parse_pubsub_event(resp.RespValue.array(bad_pmsg))), "5-element pmessage frame rejected")
+
+  # 5. SET ... NX GET semantics and RedisPool non-PONG health-check eviction
+  lr = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(lr), "tcp_listen for regression server")
+  match lr
+  when .err(e)
+    t.fail("tcp_listen err: #{e}")
+    return
+  when .ok(ln)
+    port = ln.local_port()
+    srv_th = thread.spawn(fn() -> Void do
+      # Connection 1: SET NX GET replies + poisoned QUEUED PING reply
+      match ln.accept()
+      when .ok(c1)
+        s1 = redis.from_tcp(c1)
+        _ = s1.read_value()
+        _ = s1.write_all(redis.encode_value(resp.RespValue.null_val).as_slice)
+        _ = s1.read_value()
+        _ = s1.write_all(redis.encode_value(resp.RespValue.bulk_str(redis.string_to_bytes("old"))).as_slice)
+        _ = s1.read_value()
+        _ = s1.write_all(redis.encode_value(resp.RespValue.simple_str("QUEUED")).as_slice)
+        s1.close()
+      when .err(_)
+      end
+      # Connection 2: fresh pool dial returns PONG
+      match ln.accept()
+      when .ok(c2)
+        s2 = redis.from_tcp(c2)
+        _ = s2.read_value()
+        _ = s2.write_all(redis.encode_value(resp.RespValue.simple_str("PONG")).as_slice)
+        s2.close()
+      when .err(_)
+      end
+      ln.close()
+    end)
+
+    cfg = redis.pool_config_default("127.0.0.1", port)
+    cfg.max_idle = 1
+    cfg.max_open = 1
+    cfg.health_check_ping = true
+    p = redis.RedisPool.new(cfg)
+    match p.acquire()
+    when .ok(cli)
+      opts = redis.set_opts_default()
+      opts.nx = true
+      opts.get_old = true
+      match cli.set_opts("k1", "v1", opts)
+      when .ok(did_set)
+        t.assert(did_set, "SET NX GET returning null_val means key was set (true)")
+      when .err(e)
+        t.fail("set_opts nx+get miss err: #{e}")
+      end
+      match cli.set_opts("k1", "v2", opts)
+      when .ok(did_set)
+        t.assert(!did_set, "SET NX GET returning existing bulk_str means key was NOT set (false)")
+      when .err(e)
+        t.fail("set_opts nx+get hit err: #{e}")
+      end
+      p.release(cli)
+    when .err(e)
+      t.fail("acquire 1 err: #{e}")
+    end
+
+    # Next acquire sees PING -> QUEUED on idle conn 1, evicts it, dials conn 2 cleanly
+    match p.acquire()
+    when .ok(cli2)
+      match cli2.ping()
+      when .ok(pong)
+        t.assert_eq_str(pong, "PONG", "fresh replacement conn replies PONG")
+      when .err(e)
+        t.fail("replacement ping err: #{e}")
+      end
+      p.release(cli2)
+    when .err(e)
+      t.fail("acquire 2 err: #{e}")
+    end
+    p.close_all()
+    p.close_all()
+    _ = srv_th.join()
   end
 end

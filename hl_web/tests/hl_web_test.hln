@@ -11,6 +11,11 @@ import "std/path" as path
 import "std/net" as net
 import "std/http" as http
 import "std/thread" as thread
+import "std/sync" as sync
+import "std/time" as time
+import "std/json" as json
+import "std/base64" as base64
+import "std/compress/gzip" as gzip
 import "lib" as web
 
 def test_routing_params_wildcards_groups_and_405() -> Void
@@ -590,4 +595,884 @@ def test_pipelined_keepalive_and_head_over_tcp() -> Void
 
     _ = srv.join()
   end
+end
+
+priv class AtomicCounter
+  val: sync.AtomicI64
+
+  def initialize()
+    @val = sync.AtomicI64 { val: 0 }
+  end
+
+  def inc() -> I64
+    @val.fetch_add(1)
+  end
+
+  def get() -> I64
+    @val.load()
+  end
+end
+
+priv def read_all_from_stream(c: net.TcpStream) -> String
+  all = Array[U8].new()
+  with_arena(16384) do |a|
+    buf = a.alloc_slice[U8](4096)
+    while true
+      nr = c.read_bytes(buf)
+      match nr
+      when .ok(n)
+        if n == 0
+          break
+        end
+        i: Usize = 0
+        while i < n
+          all.push(buf[i])
+          i += 1
+        end
+      when .err(_)
+        break
+      end
+    end
+  end
+  all.as_slice.to_string
+end
+
+def test_cookies_parse_format_and_context_helpers() -> Void
+  # Parse Cookie header including quoted value, '=' in value, whitespace, and malformed segments
+  pairs = web.parse_cookies("sid=abc123; token=a=b==; theme=\"dark\"; ; badseg; empty=")
+  t.assert_eq(pairs.len.to_i64, 4, "parsed 4 valid cookie pairs")
+  t.assert_eq_str(pairs[0].name, "sid", "pair 0 name")
+  t.assert_eq_str(pairs[0].value, "abc123", "pair 0 value")
+  t.assert_eq_str(pairs[1].name, "token", "pair 1 name")
+  t.assert_eq_str(pairs[1].value, "a=b==", "pair 1 preserves '=' in value")
+  t.assert_eq_str(pairs[2].name, "theme", "pair 2 name")
+  t.assert_eq_str(pairs[2].value, "dark", "pair 2 unquoted")
+  t.assert_eq_str(pairs[3].name, "empty", "pair 3 name")
+  t.assert_eq_str(pairs[3].value, "", "pair 3 empty value")
+
+  # Format Cookie structs across SameSite variants and attributes
+  c1 = web.Cookie {
+    name: "session",
+    value: "tok99",
+    path: "/app",
+    domain: "example.com",
+    max_age: 7200,
+    has_max_age: true,
+    http_only: true,
+    secure: true,
+    same_site: web.SameSite.strict,
+  }
+  s1 = web.format_set_cookie(c1)
+  t.assert_eq_str(s1, "session=tok99; Path=/app; Domain=example.com; Max-Age=7200; HttpOnly; Secure; SameSite=Strict", "strict cookie format")
+
+  c2 = web.Cookie {
+    name: "prefs",
+    value: "v1\r\nX-Evil: 1; Path=/bad",
+    path: "/\r\n",
+    domain: "sub.example.com\n",
+    max_age: 0,
+    has_max_age: false,
+    http_only: false,
+    secure: false,
+    same_site: web.SameSite.none_s,
+  }
+  s2 = web.format_set_cookie(c2)
+  t.assert(!str.contains(s2, "\r") and !str.contains(s2, "\n"), "CR/LF stripped from cookie fields")
+  t.assert(str.contains(s2, "SameSite=None"), "SameSite=None formatted")
+  t.assert(!str.contains(s2, "Max-Age"), "has_max_age=false omits Max-Age")
+
+  c_bad = web.Cookie {
+    name: "bad\r\nname",
+    value: "x",
+    path: "/",
+    domain: "",
+    max_age: 0,
+    has_max_age: false,
+    http_only: true,
+    secure: false,
+    same_site: web.SameSite.lax,
+  }
+  t.assert_eq_str(web.format_set_cookie(c_bad), "", "CR/LF in cookie name rejected")
+
+  # WebRequest / Context / WebResponse helpers
+  app = web.App.new()
+  app.get("/whoami", fn(ctx: web.Context) -> web.WebResponse do
+    sid = ctx.cookie("sid") ?? "none"
+    all = ctx.req.cookies()
+    resp = web.text("#{sid}:#{all.len}")
+    _ = resp.set_cookie_obj(c1)
+    _ = resp.set_cookie_obj(c_bad)
+    resp
+  end)
+
+  req = web.make_request("GET", "/whoami")
+  req.set_header("Cookie", "sid=u42; lang=en")
+  t.assert_eq_str(req.cookie("lang") ?? "", "en", "req.cookie lookup")
+  t.assert(req.cookie("missing") == nil, "req.cookie missing is nil")
+
+  resp = app.handle_request(req)
+  t.assert_eq_str(resp.body, "u42:2", "ctx.cookie and req.cookies work")
+  set_cks = resp.headers_all("Set-Cookie")
+  t.assert_eq(set_cks.len.to_i64, 1, "invalid Cookie rejected by set_cookie_obj")
+  t.assert_eq_str(set_cks[0], s1, "set_cookie_obj emits formatted Set-Cookie")
+end
+
+def test_gzip_middleware_roundtrip_and_skips() -> Void
+  payload = str.repeat("The quick brown fox jumps over the lazy dog. ", 40)
+  t.assert(payload.len > 1000, "test payload large enough for gzip")
+
+  app = web.App.new()
+  app.use(web.gzip_middleware(web.GzipConfig { min_bytes: 512 }))
+  app.get("/big", fn(ctx: web.Context) -> web.WebResponse do
+    r = web.text(payload)
+    r.set_header("Vary", "Origin")
+  end)
+  app.head("/big", fn(ctx: web.Context) -> web.WebResponse do
+    web.text(payload)
+  end)
+  app.get("/small", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("tiny")
+  end)
+  app.get("/img", fn(ctx: web.Context) -> web.WebResponse do
+    web.response(200, "image/png", payload)
+  end)
+  app.get("/zip", fn(ctx: web.Context) -> web.WebResponse do
+    web.response(200, "application/zip", payload)
+  end)
+  app.get("/preencoded", fn(ctx: web.Context) -> web.WebResponse do
+    r = web.text(payload)
+    r.set_header("Content-Encoding", "br")
+  end)
+  app.get("/empty", fn(ctx: web.Context) -> web.WebResponse do
+    web.status_only(204)
+  end)
+
+  # Compressible response with Accept-Encoding: gzip -> round-trip decompress matches exact bytes
+  req_gz = web.make_request("GET", "/big")
+  req_gz.set_header("Accept-Encoding", "deflate, gzip;q=0.9")
+  r_gz = app.handle_request(req_gz)
+  t.assert_eq(r_gz.status.to_i64, 200, "gzip status 200")
+  t.assert_eq_str(r_gz.header("Content-Encoding") ?? "", "gzip", "Content-Encoding set to gzip")
+  t.assert_eq_str(r_gz.header("Vary") ?? "", "Origin, Accept-Encoding", "Vary appends Accept-Encoding")
+  t.assert(r_gz.body.len < payload.len, "compressed body smaller than original")
+
+  dec_r = gzip.decompress(r_gz.body.slice(0, r_gz.body.len))
+  t.assert(result.is_ok(dec_r), "gzip output decompresses cleanly")
+  match dec_r
+  when .ok(raw_out)
+    t.assert_eq_str(raw_out.as_slice.to_string, payload, "gzip round-trip matches original bytes")
+  when .err(e)
+    t.fail("gzip decompress failed: #{e}")
+  end
+
+  # q=0 rejection (even with wildcard *)
+  req_q0 = web.make_request("GET", "/big")
+  req_q0.set_header("Accept-Encoding", "gzip;q=0, *;q=1")
+  r_q0 = app.handle_request(req_q0)
+  t.assert(r_q0.header("Content-Encoding") == nil, "gzip;q=0 skips compression")
+  t.assert_eq_str(r_q0.body, payload, "gzip;q=0 body untouched")
+
+  # Below min_bytes skipped
+  req_small = web.make_request("GET", "/small")
+  req_small.set_header("Accept-Encoding", "gzip")
+  r_small = app.handle_request(req_small)
+  t.assert(r_small.header("Content-Encoding") == nil, "small body below min_bytes skipped")
+
+  # image/png and application/zip skipped
+  req_img = web.make_request("GET", "/img")
+  req_img.set_header("Accept-Encoding", "gzip")
+  r_img = app.handle_request(req_img)
+  t.assert(r_img.header("Content-Encoding") == nil, "image/png skipped by gzip")
+
+  req_zip = web.make_request("GET", "/zip")
+  req_zip.set_header("Accept-Encoding", "gzip")
+  r_zip = app.handle_request(req_zip)
+  t.assert(r_zip.header("Content-Encoding") == nil, "application/zip skipped by gzip")
+
+  # Already encoded skipped
+  req_pre = web.make_request("GET", "/preencoded")
+  req_pre.set_header("Accept-Encoding", "gzip")
+  r_pre = app.handle_request(req_pre)
+  t.assert_eq_str(r_pre.header("Content-Encoding") ?? "", "br", "existing Content-Encoding preserved")
+
+  # HEAD and 204 skipped
+  req_head = web.make_request("HEAD", "/big")
+  req_head.set_header("Accept-Encoding", "gzip")
+  r_head = app.handle_request(req_head)
+  t.assert(r_head.header("Content-Encoding") == nil, "HEAD skipped by gzip")
+
+  req_204 = web.make_request("GET", "/empty")
+  req_204.set_header("Accept-Encoding", "gzip")
+  r_204 = app.handle_request(req_204)
+  t.assert(r_204.header("Content-Encoding") == nil, "204 skipped by gzip")
+end
+
+def test_auth_body_limit_and_rate_limit_middlewares() -> Void
+  # Basic auth
+  app_basic = web.App.new()
+  app_basic.use(web.basic_auth_middleware("Admin Area", fn(u: String, p: String) -> Bool do
+    u == "alice" and p == "s3cr:et"
+  end))
+  app_basic.get("/dash", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("hi:" + (ctx.get_local("auth_user") ?? ""))
+  end)
+
+  r_noauth = app_basic.handle_request(web.make_request("GET", "/dash"))
+  t.assert_eq(r_noauth.status.to_i64, 401, "missing Basic auth returns 401")
+  t.assert_eq_str(r_noauth.header("WWW-Authenticate") ?? "", "Basic realm=\"Admin Area\"", "Basic WWW-Authenticate header")
+
+  req_bad_b = web.make_request("GET", "/dash")
+  req_bad_b.set_header("Authorization", "Basic " + base64.encode_str("alice:wrong"))
+  r_bad_b = app_basic.handle_request(req_bad_b)
+  t.assert_eq(r_bad_b.status.to_i64, 401, "wrong Basic password returns 401")
+
+  req_ok_b = web.make_request("GET", "/dash")
+  req_ok_b.set_header("Authorization", "Basic " + base64.encode_str("alice:s3cr:et"))
+  r_ok_b = app_basic.handle_request(req_ok_b)
+  t.assert_eq(r_ok_b.status.to_i64, 200, "valid Basic auth with colon in password succeeds")
+  t.assert_eq_str(r_ok_b.body, "hi:alice", "Basic auth sets auth_user local")
+
+  # Bearer auth + body limit
+  app_api = web.App.new()
+  app_api.use(web.bearer_auth_middleware(fn(tok: String) -> Bool do
+    tok == "tok_live_99"
+  end))
+  app_api.use(web.body_limit_middleware(10))
+  app_api.post("/data", fn(ctx: web.Context) -> web.WebResponse do
+    web.text((ctx.get_local("auth_token") ?? "") + ":" + ctx.body())
+  end)
+
+  r_nobearer = app_api.handle_request(web.make_request("POST", "/data", "12345"))
+  t.assert_eq(r_nobearer.status.to_i64, 401, "missing Bearer returns 401")
+
+  req_ok_tok = web.make_request("POST", "/data", "0123456789")
+  req_ok_tok.set_header("Authorization", "Bearer tok_live_99")
+  r_ok_tok = app_api.handle_request(req_ok_tok)
+  t.assert_eq(r_ok_tok.status.to_i64, 200, "valid Bearer + exact body limit succeeds")
+  t.assert_eq_str(r_ok_tok.body, "tok_live_99:0123456789", "Bearer auth sets auth_token local")
+
+  req_over = web.make_request("POST", "/data", "0123456789X")
+  req_over.set_header("Authorization", "Bearer tok_live_99")
+  r_over = app_api.handle_request(req_over)
+  t.assert_eq(r_over.status.to_i64, 413, "body exceeding limit returns 413")
+
+  # Token-bucket rate limit
+  app_rl = web.App.new()
+  rl_cfg = web.RateLimitConfig { capacity: 2, refill_per_sec: 20.0 }
+  app_rl.use(web.rate_limit_middleware(rl_cfg, fn(ctx: web.Context) -> String do
+    ctx.header("X-Client-Key") ?? "anon"
+  end))
+  app_rl.get("/r", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("ok")
+  end)
+
+  mk_client = fn(k: String) -> web.WebRequest do
+    rq = web.make_request("GET", "/r")
+    rq.set_header("X-Client-Key", k)
+    rq
+  end
+
+  t.assert_eq(app_rl.handle_request(mk_client("a")).status.to_i64, 200, "rate limit token 1 allowed")
+  t.assert_eq(app_rl.handle_request(mk_client("a")).status.to_i64, 200, "rate limit token 2 allowed")
+  r_429 = app_rl.handle_request(mk_client("a"))
+  t.assert_eq(r_429.status.to_i64, 429, "rate limit token 3 returns 429")
+  ra_hdr = r_429.header("Retry-After") ?? ""
+  t.assert(ra_hdr.len > 0, "429 includes Retry-After header")
+
+  # Independent key still allowed
+  t.assert_eq(app_rl.handle_request(mk_client("b")).status.to_i64, 200, "separate rate limit key allowed")
+
+  # Refill after sleeping 70ms at 20 tokens/sec (~1.4 tokens refilled)
+  time.sleep_ms(70)
+  t.assert_eq(app_rl.handle_request(mk_client("a")).status.to_i64, 200, "rate limit refills over time")
+end
+
+def test_content_negotiation_accepts() -> Void
+  r_none = web.make_request("GET", "/")
+  t.assert(web.accepts(r_none, "application/json"), "missing Accept accepts any media type")
+
+  r_exact = web.make_request("GET", "/")
+  r_exact.set_header("Accept", "text/html, application/json;q=0.9")
+  t.assert(web.accepts(r_exact, "application/json"), "exact match accepted")
+  t.assert(web.accepts(r_exact, "text/html"), "exact html accepted")
+  t.assert(!web.accepts(r_exact, "application/xml"), "unlisted type rejected")
+
+  r_wild = web.make_request("GET", "/")
+  r_wild.set_header("Accept", "text/*;q=0.8")
+  t.assert(web.accepts(r_wild, "text/plain"), "type/* wildcard accepted")
+  t.assert(!web.accepts(r_wild, "application/json"), "type/* does not match other type")
+
+  r_star = web.make_request("GET", "/")
+  r_star.set_header("Accept", "application/json;q=0, */*;q=1")
+  t.assert(!web.accepts(r_star, "application/json"), "explicit q=0 rejects despite */*")
+  t.assert(web.accepts(r_star, "text/plain"), "*/* accepts non-excluded type")
+
+  r_spec = web.make_request("GET", "/")
+  r_spec.set_header("Accept", "text/html;q=0.5, text/*;q=0")
+  t.assert(web.accepts(r_spec, "text/html"), "exact match overrides type/*;q=0")
+  t.assert(!web.accepts(r_spec, "text/plain"), "type/*;q=0 rejects sibling subtype")
+end
+
+def test_json_body_and_custom_error_handlers() -> Void
+  app = web.App.new()
+  app.on_not_found(fn(ctx: web.Context) -> web.WebResponse do
+    web.json("{\"error\":\"missing\",\"path\":\"#{ctx.path()}\"}", 404)
+  end)
+  app.on_method_not_allowed(fn(ctx: web.Context) -> web.WebResponse do
+    web.json("{\"error\":\"bad_method\"}", 405)
+  end)
+  app.on_error(fn(ctx: web.Context, err: String) -> web.WebResponse do
+    web.json("{\"error\":\"#{err}\"}", 500)
+  end)
+
+  app.post("/users", fn(ctx: web.Context) -> web.WebResponse do
+    jr = ctx.json_body()
+    match jr
+    when .ok(val)
+      name = json.obj_get_str(val, "name") ?? ""
+      age = json.obj_get_i64(val, "age") ?? 0
+      web.json("{\"name\":\"#{name}\",\"age\":#{age}}", 201)
+    when .err(e)
+      web.json("{\"parse_error\":\"#{e}\"}", 400)
+    end
+  end)
+
+  app.get("/boom", fn(ctx: web.Context) -> web.WebResponse do
+    ctx.set_error("storage offline")
+    web.text("ignored")
+  end)
+
+  r_ok = app.handle_request(web.make_request("POST", "/users", "{\"name\":\"ada\",\"age\":36}", "application/json"))
+  t.assert_eq(r_ok.status.to_i64, 201, "json_body valid status")
+  t.assert_eq_str(r_ok.body, "{\"name\":\"ada\",\"age\":36}", "json_body parsed fields")
+
+  r_bad = app.handle_request(web.make_request("POST", "/users", "{bad json", "application/json"))
+  t.assert_eq(r_bad.status.to_i64, 400, "json_body invalid returns 400 from handler")
+
+  r_404 = app.handle_request(web.make_request("GET", "/nope"))
+  t.assert_eq(r_404.status.to_i64, 404, "custom 404 status")
+  t.assert_eq_str(r_404.body, "{\"error\":\"missing\",\"path\":\"/nope\"}", "custom 404 body")
+
+  r_405 = app.handle_request(web.make_request("DELETE", "/users"))
+  t.assert_eq(r_405.status.to_i64, 405, "custom 405 status")
+  t.assert_eq_str(r_405.body, "{\"error\":\"bad_method\"}", "custom 405 body")
+  t.assert_eq_str(r_405.header("Allow") ?? "", "POST", "custom 405 preserves Allow header")
+
+  r_err = app.handle_request(web.make_request("GET", "/boom"))
+  t.assert_eq(r_err.status.to_i64, 500, "custom on_error status")
+  t.assert_eq_str(r_err.body, "{\"error\":\"storage offline\"}", "custom on_error body")
+end
+
+def test_static_etag_304_ranges_index_and_cache_control() -> Void
+  t.assert_eq_str(web.status_reason(206), "Partial Content", "206 status reason")
+  t.assert_eq_str(web.status_reason(416), "Range Not Satisfiable", "416 status reason")
+
+  base = path.join(fs.temp_dir(), "hl_web_static_range_test")
+  _ = fs.remove_all(base)
+  t.assert(fs.mkdir_all(path.join(base, "docs")), "create static range dir")
+  defer fs.remove_all(base)
+
+  t.assert(fs.write_file(path.join(base, "index.html"), "<h1>Root</h1>"), "write root index.html")
+  t.assert(fs.write_file(path.join(base, "docs/index.html"), "<h1>Docs</h1>"), "write docs/index.html")
+  t.assert(fs.write_file(path.join(base, "alpha.txt"), "0123456789ABCDEF"), "write alpha.txt (16 bytes)")
+
+  cfg = web.StaticConfig {
+    index_file: "index.html",
+    cache_control: "public, max-age=3600",
+    enable_etag: true,
+    enable_ranges: true,
+  }
+  app = web.App.new()
+  app.mount_static("/assets", base, cfg)
+
+  # Subdir index.html + Cache-Control + weak ETag + Accept-Ranges
+  r_docs = app.handle_request(web.make_request("GET", "/assets/docs"))
+  t.assert_eq(r_docs.status.to_i64, 200, "subdir index status")
+  t.assert_eq_str(r_docs.body, "<h1>Docs</h1>", "subdir serves index.html")
+  t.assert_eq_str(r_docs.header("Cache-Control") ?? "", "public, max-age=3600", "Cache-Control applied")
+  t.assert_eq_str(r_docs.header("Accept-Ranges") ?? "", "bytes", "Accept-Ranges advertised")
+
+  # Deterministic ETag and 304 Not Modified on If-None-Match
+  r_full = app.handle_request(web.make_request("GET", "/assets/alpha.txt"))
+  t.assert_eq(r_full.status.to_i64, 200, "alpha.txt full 200")
+  etag1 = r_full.header("ETag") ?? ""
+  t.assert(str.starts_with(etag1, "W/\"16-"), "weak ETag includes byte length prefix")
+  r_full2 = app.handle_request(web.make_request("GET", "/assets/alpha.txt"))
+  t.assert_eq_str(r_full2.header("ETag") ?? "", etag1, "ETag deterministic across requests")
+
+  req_inm = web.make_request("GET", "/assets/alpha.txt")
+  req_inm.set_header("If-None-Match", etag1)
+  r_304 = app.handle_request(req_inm)
+  t.assert_eq(r_304.status.to_i64, 304, "matching If-None-Match returns 304")
+  t.assert_eq_str(r_304.body, "", "304 body empty")
+  t.assert_eq_str(r_304.header("ETag") ?? "", etag1, "304 keeps ETag")
+
+  req_inm_miss = web.make_request("GET", "/assets/alpha.txt")
+  req_inm_miss.set_header("If-None-Match", "W/\"99-0000000000000000\"")
+  t.assert_eq(app.handle_request(req_inm_miss).status.to_i64, 200, "non-matching If-None-Match returns 200")
+
+  # Range: bytes=start-end
+  req_r1 = web.make_request("GET", "/assets/alpha.txt")
+  req_r1.set_header("Range", "bytes=2-5")
+  r_206_a = app.handle_request(req_r1)
+  t.assert_eq(r_206_a.status.to_i64, 206, "explicit range returns 206")
+  t.assert_eq_str(r_206_a.body, "2345", "explicit range body slice")
+  t.assert_eq_str(r_206_a.header("Content-Range") ?? "", "bytes 2-5/16", "explicit Content-Range")
+  t.assert_eq_str(r_206_a.header("Accept-Ranges") ?? "", "bytes", "206 Accept-Ranges")
+
+  # Range: bytes=start-
+  req_r2 = web.make_request("GET", "/assets/alpha.txt")
+  req_r2.set_header("Range", "bytes=10-")
+  r_206_b = app.handle_request(req_r2)
+  t.assert_eq(r_206_b.status.to_i64, 206, "open-ended range returns 206")
+  t.assert_eq_str(r_206_b.body, "ABCDEF", "open-ended range body")
+  t.assert_eq_str(r_206_b.header("Content-Range") ?? "", "bytes 10-15/16", "open-ended Content-Range")
+
+  # Range: bytes=-suffix
+  req_r3 = web.make_request("GET", "/assets/alpha.txt")
+  req_r3.set_header("Range", "bytes=-4")
+  r_206_c = app.handle_request(req_r3)
+  t.assert_eq(r_206_c.status.to_i64, 206, "suffix range returns 206")
+  t.assert_eq_str(r_206_c.body, "CDEF", "suffix range body")
+  t.assert_eq_str(r_206_c.header("Content-Range") ?? "", "bytes 12-15/16", "suffix Content-Range")
+
+  # Invalid ranges -> 416 Range Not Satisfiable + Content-Range: bytes */16
+  req_bad1 = web.make_request("GET", "/assets/alpha.txt")
+  req_bad1.set_header("Range", "bytes=100-200")
+  r_416_a = app.handle_request(req_bad1)
+  t.assert_eq(r_416_a.status.to_i64, 416, "out-of-bounds range returns 416")
+  t.assert_eq_str(r_416_a.header("Content-Range") ?? "", "bytes */16", "416 Content-Range */total")
+
+  req_bad2 = web.make_request("GET", "/assets/alpha.txt")
+  req_bad2.set_header("Range", "bytes=9-4")
+  t.assert_eq(app.handle_request(req_bad2).status.to_i64, 416, "reversed range returns 416")
+
+  req_bad3 = web.make_request("GET", "/assets/alpha.txt")
+  req_bad3.set_header("Range", "bytes=-0")
+  t.assert_eq(app.handle_request(req_bad3).status.to_i64, 416, "zero suffix range returns 416")
+end
+
+def test_chunked_requests_smuggling_limits_and_http10_keepalive() -> Void
+  app = web.App.new()
+  app.post("/upload", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("got:" + ctx.body())
+  end)
+  app.get("/ping", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("pong")
+  end)
+
+  cfg = web.ServerConfig {
+    max_workers: 2,
+    read_timeout_ms: 2000,
+    write_timeout_ms: 2000,
+    keep_alive_max: 2,
+    max_header_bytes: 256,
+    max_body_bytes: 16,
+  }
+
+  ln_r = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(ln_r), "tcp_listen for chunked/limits test")
+  match ln_r
+  when .err(e)
+    t.fail("tcp_listen failed: #{e}")
+  when .ok(ln)
+    defer ln.close()
+    port = ln.local_port()
+
+    # Serve 8 connections via serve_conn_with_config + 1 direct read_request_with_config check
+    srv = thread.spawn(fn() -> Void do
+      k: Usize = 0
+      while k < 8
+        ar = ln.accept()
+        match ar
+        when .ok(conn)
+          _ = web.serve_conn_with_config(app, conn, cfg, nil)
+          conn.close()
+        when .err(_)
+          break
+        end
+        k += 1
+      end
+      ar9 = ln.accept()
+      match ar9
+      when .ok(conn9)
+        rr9 = web.read_request_with_config(conn9, cfg)
+        match rr9
+        when .ok(req9)
+          _ = conn9.write_str("OK:" + req9.body)
+        when .err(e9)
+          _ = conn9.write_str("ERR:" + e9)
+        end
+        conn9.close()
+      when .err(_)
+      end
+    end)
+
+    # 1) Chunked request with multiple chunks + extension + trailer (11 bytes <= 16)
+    c1_r = net.tcp_connect("127.0.0.1", port)
+    match c1_r
+    when .ok(c1)
+      defer c1.close()
+      wire = "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+      wire = wire + "5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n"
+      _ = c1.write_str(wire)
+      raw = read_all_from_stream(c1)
+      t.assert(str.contains(raw, "HTTP/1.1 200 OK"), "chunked POST status 200")
+      t.assert(str.contains(raw, "\r\n\r\ngot:hello world"), "chunked POST decoded body")
+    when .err(e)
+      t.fail("c1 connect failed: #{e}")
+    end
+
+    # 2) TE + CL smuggling conflict -> 400 Bad Request
+    c2_r = net.tcp_connect("127.0.0.1", port)
+    match c2_r
+    when .ok(c2)
+      defer c2.close()
+      wire = "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"
+      _ = c2.write_str(wire)
+      raw = read_all_from_stream(c2)
+      t.assert(str.contains(raw, "HTTP/1.1 400 Bad Request"), "TE+CL smuggling rejected with 400")
+    when .err(e)
+      t.fail("c2 connect failed: #{e}")
+    end
+
+    # 3) Chunked body exceeding max_body_bytes (16) -> 413 Payload Too Large
+    c3_r = net.tcp_connect("127.0.0.1", port)
+    match c3_r
+    when .ok(c3)
+      defer c3.close()
+      wire = "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+      wire = wire + "11\r\n0123456789abcdefg\r\n0\r\n\r\n"
+      _ = c3.write_str(wire)
+      raw = read_all_from_stream(c3)
+      t.assert(str.contains(raw, "HTTP/1.1 413 Payload Too Large"), "oversized chunked body rejected with 413")
+    when .err(e)
+      t.fail("c3 connect failed: #{e}")
+    end
+
+    # 4) Headers exceeding max_header_bytes (256) -> 413
+    c4_r = net.tcp_connect("127.0.0.1", port)
+    match c4_r
+    when .ok(c4)
+      defer c4.close()
+      big_hdr = str.repeat("x", 300)
+      wire = "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Big: #{big_hdr}\r\n\r\n"
+      _ = c4.write_str(wire)
+      raw = read_all_from_stream(c4)
+      t.assert(str.contains(raw, "HTTP/1.1 413 Payload Too Large"), "oversized headers rejected with 413")
+    when .err(e)
+      t.fail("c4 connect failed: #{e}")
+    end
+
+    # 5) HTTP/1.0 without keep-alive closes after 1 request
+    c5_r = net.tcp_connect("127.0.0.1", port)
+    match c5_r
+    when .ok(c5)
+      defer c5.close()
+      _ = c5.write_str("GET /ping HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+      raw = read_all_from_stream(c5)
+      t.assert(str.contains(raw, "HTTP/1.1 200 OK"), "HTTP/1.0 request served")
+      t.assert(str.contains(raw, "Connection: close\r\n"), "HTTP/1.0 defaults to Connection: close")
+    when .err(e)
+      t.fail("c5 connect failed: #{e}")
+    end
+
+    # 6) HTTP/1.1 keep-alive stops cleanly at keep_alive_max = 2
+    c6_r = net.tcp_connect("127.0.0.1", port)
+    match c6_r
+    when .ok(c6)
+      defer c6.close()
+      _ = c6.write_str("GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+      raw = read_all_from_stream(c6)
+      t.assert(str.contains(raw, "Connection: keep-alive\r\n\r\npong"), "1st keep-alive response keeps alive")
+      t.assert(str.contains(raw, "Connection: close\r\n\r\npong"), "2nd response hits keep_alive_max and closes")
+    when .err(e)
+      t.fail("c6 connect failed: #{e}")
+    end
+
+    # 7) Content-Length body exceeding max_body_bytes (16) -> 413 Payload Too Large
+    c7_cl_r = net.tcp_connect("127.0.0.1", port)
+    match c7_cl_r
+    when .ok(c7_cl)
+      defer c7_cl.close()
+      _ = c7_cl.write_str("POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 20\r\n\r\n01234567890123456789")
+      raw = read_all_from_stream(c7_cl)
+      t.assert(str.contains(raw, "HTTP/1.1 413 Payload Too Large"), "oversized Content-Length body rejected with 413")
+    when .err(e)
+      t.fail("c7_cl connect failed: #{e}")
+    end
+
+    # 8) HTTP/1.0 WITH Connection: keep-alive keeps alive for 2 requests
+    c8_ka_r = net.tcp_connect("127.0.0.1", port)
+    match c8_ka_r
+    when .ok(c8_ka)
+      defer c8_ka.close()
+      _ = c8_ka.write_str("GET /ping HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\nGET /ping HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+      raw = read_all_from_stream(c8_ka)
+      t.assert(str.contains(raw, "Connection: keep-alive\r\n\r\npong"), "HTTP/1.0 with Connection: keep-alive stays open")
+      t.assert(str.contains(raw, "Connection: close\r\n\r\npong"), "HTTP/1.0 2nd request without keep-alive closes")
+    when .err(e)
+      t.fail("c8_ka connect failed: #{e}")
+    end
+
+    # 9) Direct read_request_with_config decodes chunked body
+    c9_r = net.tcp_connect("127.0.0.1", port)
+    match c9_r
+    when .ok(c9)
+      defer c9.close()
+      _ = c9.write_str("POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n")
+      raw = read_all_from_stream(c9)
+      t.assert_eq_str(raw, "OK:abcd", "read_request_with_config decoded chunked request")
+    when .err(e)
+      t.fail("c9 connect failed: #{e}")
+    end
+
+    _ = srv.join()
+  end
+end
+
+def test_threaded_worker_pool_concurrent_clients_and_shutdown() -> Void
+  app = web.App.new()
+  app.use(web.gzip_middleware(web.GzipConfig { min_bytes: 64 }))
+  app.get("/worker/:id", fn(ctx: web.Context) -> web.WebResponse do
+    wid = ctx.param("id") ?? "0"
+    web.text("worker=" + wid)
+  end)
+  app.post("/echo", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("echo:" + ctx.body())
+  end)
+
+  cfg = web.ServerConfig {
+    max_workers: 4,
+    read_timeout_ms: 2000,
+    write_timeout_ms: 2000,
+    keep_alive_max: 4,
+    max_header_bytes: 8192,
+    max_body_bytes: 65536,
+  }
+  handle = web.ServerHandle.new()
+  t.assert(handle.is_running(), "ServerHandle starts running")
+  t.assert_eq(handle.active_connections().to_i64, 0, "initial active_connections == 0")
+  t.assert_eq(handle.requests_served().to_i64, 0, "initial requests_served == 0")
+
+  ln_r = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(ln_r), "tcp_listen for threaded pool test")
+  match ln_r
+  when .err(e)
+    t.fail("tcp_listen failed: #{e}")
+  when .ok(ln)
+    defer ln.close()
+    port = ln.local_port()
+
+    srv = thread.spawn(fn() -> Void do
+      _ = web.serve_listener_threaded(app, ln, cfg, handle)
+    end)
+
+    # Launch 6 concurrent client threads, each sending 2 keep-alive requests (12 total)
+    ok_counter = AtomicCounter.new()
+    clients = Array[thread.Thread].new()
+    ci: I64 = 0
+    while ci < 6
+      cid = ci
+      cl = thread.spawn(fn() -> Void do
+        cr = net.tcp_connect("127.0.0.1", port)
+        match cr
+        when .ok(s)
+          defer s.close()
+          p1 = "GET /worker/#{cid} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+          p2 = "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nc#{cid}!\r\n0\r\n\r\n"
+          _ = s.write_str(p1 + p2)
+          raw = read_all_from_stream(s)
+          if str.contains(raw, "worker=#{cid}") and str.contains(raw, "echo:c#{cid}!")
+            _ = ok_counter.inc()
+          end
+        when .err(_)
+        end
+      end)
+      clients.push(cl)
+      ci += 1
+    end
+
+    ji: Usize = 0
+    while ji < clients.len
+      _ = clients[ji].join()
+      ji += 1
+    end
+
+    t.assert_eq(ok_counter.get(), 6, "all 6 concurrent clients received valid responses")
+    t.assert_eq(handle.requests_served().to_i64, 12, "ServerHandle counted all 12 served requests")
+    t.assert(handle.is_running(), "ServerHandle still running before shutdown")
+
+    # Shutdown cleanly and verify server thread joins promptly
+    t0 = time.monotonic_ms()
+    handle.shutdown()
+    handle.shutdown()
+    t.assert(!handle.is_running(), "ServerHandle reports not running after shutdown")
+    _ = srv.join()
+    elapsed = time.monotonic_ms() - t0
+    t.assert(elapsed < 2000, "threaded server shut down promptly")
+    t.assert_eq(handle.active_connections().to_i64, 0, "active_connections returns to 0 after join")
+  end
+end
+
+def test_chunked_smuggling_limits_trailers_rate_limiter_bounds() -> Void
+  app = web.App.new()
+  app.post("/upload", fn(ctx: web.Context) -> web.WebResponse do
+    web.text("len=#{ctx.body().len}:#{ctx.body()}")
+  end)
+
+  cfg = web.ServerConfig {
+    max_workers: 2,
+    read_timeout_ms: 2000,
+    write_timeout_ms: 2000,
+    keep_alive_max: 2,
+    max_header_bytes: 256,
+    max_body_bytes: 64,
+  }
+
+  ln_r = net.tcp_listen("127.0.0.1", 0)
+  t.assert(result.is_ok(ln_r), "tcp_listen for chunked hardening test")
+  match ln_r
+  when .err(e)
+    t.fail("tcp_listen failed: #{e}")
+  when .ok(ln)
+    defer ln.close()
+    port = ln.local_port()
+    srv = thread.spawn(fn() -> Void do
+      si: I64 = 0
+      while si < 7
+        ar = ln.accept()
+        match ar
+        when .ok(conn)
+          _ = web.serve_conn_with_config(app, conn, cfg, nil)
+          conn.close()
+        when .err(_)
+        end
+        si += 1
+      end
+    end)
+
+    # 1) Single-packet oversized chunk header line (> max_header_bytes = 256) -> 400
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(s1)
+      defer s1.close()
+      ext = str.repeat("a", 300)
+      wire = "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n1;#{ext}\r\nx\r\n0\r\n\r\n"
+      _ = s1.write_str(wire)
+      raw = read_all_from_stream(s1)
+      t.assert(str.contains(raw, "HTTP/1.1 400 Bad Request"), "oversized single-packet chunk header line rejected")
+    when .err(e)
+      t.fail("s1 connect: #{e}")
+    end
+
+    # 2) Chunk extension containing NUL byte after whitespace -> 400
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(s2)
+      defer s2.close()
+      part1 = "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5 ;x="
+      part2 = "y\r\nhello\r\n0\r\n\r\n"
+      buf = Array[U8].new()
+      i1: Usize = 0
+      while i1 < part1.len
+        buf.push(part1[i1])
+        i1 += 1
+      end
+      buf.push(0)
+      i2: Usize = 0
+      while i2 < part2.len
+        buf.push(part2[i2])
+        i2 += 1
+      end
+      _ = s2.write_bytes(buf.as_slice)
+      raw = read_all_from_stream(s2)
+      t.assert(str.contains(raw, "HTTP/1.1 400 Bad Request"), "NUL byte in chunk extension rejected")
+    when .err(e)
+      t.fail("s2 connect: #{e}")
+    end
+
+    # 3) Smuggled request line masquerading as chunked trailer -> 400
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(s3)
+      defer s3.close()
+      wire = "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nGET /admin HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+      _ = s3.write_str(wire)
+      raw = read_all_from_stream(s3)
+      t.assert(str.contains(raw, "HTTP/1.1 400 Bad Request"), "malformed/smuggled chunked trailer rejected with 400")
+    when .err(e)
+      t.fail("s3 connect: #{e}")
+    end
+
+    # 4) Oversized single-packet chunked trailers (> max_header_bytes = 256) -> 413
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(s4)
+      defer s4.close()
+      big_tr = str.repeat("z", 300)
+      wire = "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Tr: #{big_tr}\r\n\r\n"
+      _ = s4.write_str(wire)
+      raw = read_all_from_stream(s4)
+      t.assert(str.contains(raw, "HTTP/1.1 413 Payload Too Large"), "oversized single-packet chunked trailer rejected with 413")
+    when .err(e)
+      t.fail("s4 connect: #{e}")
+    end
+
+    # 5) Valid chunked trailer accepted -> 200
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(s5)
+      defer s5.close()
+      wire = "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nX-Check: 123\r\n\r\n"
+      _ = s5.write_str(wire)
+      raw = read_all_from_stream(s5)
+      t.assert(str.contains(raw, "HTTP/1.1 200 OK") and str.contains(raw, "len=2:ok"), "valid chunked trailer accepted")
+    when .err(e)
+      t.fail("s5 connect: #{e}")
+    end
+
+    # 6) Unsupported compound Transfer-Encoding: gzip, chunked -> 400
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(s6)
+      defer s6.close()
+      wire = "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
+      _ = s6.write_str(wire)
+      raw = read_all_from_stream(s6)
+      t.assert(str.contains(raw, "HTTP/1.1 400 Bad Request"), "compound Transfer-Encoding rejected with 400")
+    when .err(e)
+      t.fail("s6 connect: #{e}")
+    end
+
+    # 7) Conflicting duplicate Content-Length headers -> 400
+    match net.tcp_connect("127.0.0.1", port)
+    when .ok(s7)
+      defer s7.close()
+      wire = "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 3\r\nContent-Length: 5\r\n\r\n12345"
+      _ = s7.write_str(wire)
+      raw = read_all_from_stream(s7)
+      t.assert(str.contains(raw, "HTTP/1.1 400 Bad Request"), "conflicting Content-Length headers rejected with 400")
+    when .err(e)
+      t.fail("s7 connect: #{e}")
+    end
+
+    _ = srv.join()
+  end
+
+  # RateLimiter bounded bucket table & non-finite refill_per_sec safety
+  nan_f64 = 0.0 / 0.0
+  inf_f64 = 1.0 / 0.0
+  rl_nan = web.RateLimiter.new(web.RateLimitConfig { capacity: 1, refill_per_sec: nan_f64 })
+  t.assert_eq(rl_nan.check_retry_after("u1"), 0, "NaN refill allows initial capacity token")
+  t.assert_eq(rl_nan.check_retry_after("u1"), 60, "NaN refill treats rate as 0 and returns bounded retry")
+  rl_nan.destroy()
+
+  rl_inf = web.RateLimiter.new(web.RateLimitConfig { capacity: 1, refill_per_sec: inf_f64 })
+  t.assert_eq(rl_inf.check_retry_after("u1"), 0, "Inf refill allows initial capacity token")
+  t.assert_eq(rl_inf.check_retry_after("u1"), 60, "Inf refill treats non-finite rate safely")
+  rl_inf.destroy()
+
+  rl_bound = web.RateLimiter.new(web.RateLimitConfig { capacity: 2, refill_per_sec: 1000000.0 })
+  ki: I64 = 0
+  while ki < 4200
+    _ = rl_bound.allow("k_#{ki}")
+    ki += 1
+  end
+  t.assert(rl_bound.buckets.len() <= 4096, "RateLimiter bounds bucket map size under unique-key flood")
+  rl_bound.destroy()
 end

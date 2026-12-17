@@ -7,9 +7,21 @@ import "std/cpu" as cpu
 import "std/result" as result
 import "std/sync" as sync
 import "std/thread" as thread
+import "std/time" as time
 
 const default_max_auto_workers: Usize = 64
 const i64_max_val: I64 = 9223372036854775807
+
+@[nogc]
+priv def sat_add_i64(a: I64, b: I64) -> I64
+  if b <= 0
+    return a
+  end
+  if a > i64_max_val - b
+    return i64_max_val
+  end
+  a + b
+end
 
 g_next_pool_id: AtomicU64 = AtomicU64.zero()
 
@@ -17,6 +29,95 @@ g_next_pool_id: AtomicU64 = AtomicU64.zero()
 g_active_pool_id: U64 = 0
 
 def pool_noop_task() -> Void
+end
+
+@[nogc]
+priv def deadline_from_timeout_ms(timeout_ms: I64) -> I64
+  if timeout_ms <= 0
+    return 0
+  end
+  now = time.monotonic_ns()
+  max_ms = (i64_max_val - now) / 1000000
+  if timeout_ms >= max_ms
+    return i64_max_val
+  end
+  now + timeout_ms * 1000000
+end
+
+@[nogc]
+priv def timed_wait_pause(deadline_ns: I64, spin_iter: Usize) -> Bool
+  if spin_iter < 8
+    sync.cpu_pause()
+    return time.monotonic_ns() < deadline_ns
+  end
+  rem_ns = deadline_ns - time.monotonic_ns()
+  if rem_ns <= 0
+    return false
+  end
+  rem_ms = rem_ns / 1000000
+  step_ms: I64 = 1
+  if spin_iter >= 24
+    step_ms = 4
+  elsif spin_iter >= 16
+    step_ms = 2
+  end
+  if rem_ms <= 0
+    if rem_ns <= 100000
+      sync.cpu_pause()
+    else
+      time.sleep_ms(1)
+    end
+  else
+    if step_ms > rem_ms
+      step_ms = rem_ms
+    end
+    time.sleep_ms(step_ms)
+  end
+  time.monotonic_ns() < deadline_ns
+end
+
+@[nogc]
+priv def indefinite_wait_pause(spin_iter: Usize) -> Void
+  if spin_iter < 8
+    sync.cpu_pause()
+  elsif spin_iter < 16
+    time.sleep_ms(1)
+  elsif spin_iter < 24
+    time.sleep_ms(2)
+  else
+    time.sleep_ms(4)
+  end
+end
+
+# Lock-free atomic boolean flag usable inside @[nogc] worker callbacks.
+@[repr(C)]
+struct AtomicFlag
+  state: I32
+
+  @[nogc]
+  mut def is_set() -> Bool
+    (&self.state).atomic_load(sync.ord_acquire) != 0
+  end
+
+  @[nogc]
+  mut def set() -> Void
+    (&self.state).atomic_store(1, sync.ord_release)
+  end
+
+  @[nogc]
+  mut def clear() -> Void
+    (&self.state).atomic_store(0, sync.ord_release)
+  end
+
+  @[nogc]
+  mut def test_and_set() -> Bool
+    (&self.state).atomic_xchg(1, sync.ord_seq_cst) != 0
+  end
+end
+
+@[nogc]
+def atomic_flag_new() -> AtomicFlag
+  AtomicFlag.new(0)
 end
 
 def resolve_worker_count(num_threads: Usize) -> Usize
@@ -115,6 +216,44 @@ class WaitGroup
       @cv.broadcast()
     end
     @mtx.unlock()
+  end
+
+  def wait_timeout_ms(timeout_ms: I64) -> Bool
+    if @destroyed_flag.load_acquire() != 0
+      return false
+    end
+    @mtx.lock()
+    if @destroyed
+      @mtx.unlock()
+      return false
+    end
+    if @count == 0
+      @mtx.unlock()
+      return true
+    end
+    if timeout_ms <= 0
+      @mtx.unlock()
+      return false
+    end
+    deadline = deadline_from_timeout_ms(timeout_ms)
+    @waiters += 1
+    spin: Usize = 0
+    while @count > 0 and !@destroyed
+      @mtx.unlock()
+      keep_going = timed_wait_pause(deadline, spin)
+      spin += 1
+      @mtx.lock()
+      if !keep_going
+        break
+      end
+    end
+    @waiters -= 1
+    done = !@destroyed and @count == 0
+    if @destroyed and @waiters == 0
+      @cv.broadcast()
+    end
+    @mtx.unlock()
+    done
   end
 
   def destroy() -> Void
@@ -233,10 +372,12 @@ class Once
     @mtx.unlock()
   end
 
+  @[nogc]
   def is_done() -> Bool
     @state.load_acquire() == 2
   end
 
+  @[nogc]
   def state_value() -> I32
     @state.load_acquire()
   end
@@ -394,22 +535,131 @@ end
 
 class CancelToken
   cancelled: AtomicI32
+  deadline_ns: AtomicI64
+  parent: CancelToken?
 
-  def initialize()
+  def initialize(deadline_ns: I64 = 0, parent: CancelToken? = nil)
     @cancelled = AtomicI32.new(0)
+    @deadline_ns = AtomicI64.new(deadline_ns)
+    @parent = parent
   end
 
+  @[nogc]
   def cancel() -> Void
     @cancelled.store_release(1)
   end
 
-  def is_cancelled() -> Bool
-    @cancelled.load_acquire() != 0
+  @[nogc]
+  def cancel_after_ms(timeout_ms: I64) -> Void
+    if timeout_ms <= 0
+      @cancelled.store_release(1)
+      return
+    end
+    dl = deadline_from_timeout_ms(timeout_ms)
+    cur = @deadline_ns.load_acquire()
+    while cur == 0 or dl < cur
+      if @deadline_ns.cas(cur, dl)
+        break
+      end
+      cur = @deadline_ns.load_acquire()
+    end
   end
 
+  @[nogc]
+  def has_deadline() -> Bool
+    @deadline_ns.load_acquire() > 0
+  end
+
+  @[nogc]
+  def remaining_ms() -> I64
+    if @cancelled.load_acquire() != 0
+      return 0
+    end
+    now = time.monotonic_ns()
+    best: I64 = -1
+    dl = @deadline_ns.load_acquire()
+    if dl > 0
+      rem = dl - now
+      if rem <= 0
+        @cancelled.store_release(1)
+        return 0
+      end
+      best = rem / 1000000
+    end
+    cur = @parent
+    while cur != nil
+      if cur.cancelled.load_acquire() != 0
+        @cancelled.store_release(1)
+        return 0
+      end
+      cdl = cur.deadline_ns.load_acquire()
+      if cdl > 0
+        crem = cdl - now
+        if crem <= 0
+          cur.cancelled.store_release(1)
+          @cancelled.store_release(1)
+          return 0
+        end
+        crem_ms = crem / 1000000
+        if best < 0 or crem_ms < best
+          best = crem_ms
+        end
+      end
+      cur = cur.parent
+    end
+    best
+  end
+
+  @[nogc]
+  def is_cancelled() -> Bool
+    if @cancelled.load_acquire() != 0
+      return true
+    end
+    dl = @deadline_ns.load_acquire()
+    if dl > 0 and time.monotonic_ns() >= dl
+      @cancelled.store_release(1)
+      return true
+    end
+    cur = @parent
+    while cur != nil
+      if cur.cancelled.load_acquire() != 0
+        @cancelled.store_release(1)
+        return true
+      end
+      cdl = cur.deadline_ns.load_acquire()
+      if cdl > 0 and time.monotonic_ns() >= cdl
+        cur.cancelled.store_release(1)
+        @cancelled.store_release(1)
+        return true
+      end
+      cur = cur.parent
+    end
+    false
+  end
+
+  @[nogc]
   def reset() -> Void
+    @deadline_ns.store_release(0)
     @cancelled.store_release(0)
   end
+
+  def with_timeout_ms(timeout_ms: I64) -> CancelToken
+    if self.is_cancelled() or timeout_ms <= 0
+      tok = CancelToken.new(0, self)
+      tok.cancel()
+      return tok
+    end
+    CancelToken.new(deadline_from_timeout_ms(timeout_ms), self)
+  end
+end
+
+def cancel_token_with_timeout_ms(timeout_ms: I64) -> CancelToken
+  if timeout_ms <= 0
+    tok = CancelToken.new()
+    tok.cancel()
+    return tok
+  end
+  CancelToken.new(deadline_from_timeout_ms(timeout_ms), nil)
 end
 
 class TaskScope
@@ -543,6 +793,9 @@ def pool_worker_loop(pool: ThreadPool) -> Void
       pool.queue = compacted
       pool.head = 0
     end
+    if pool.max_queue > 0 and pool.submit_waiters > 0
+      pool.space_cv.signal()
+    end
     pool.mtx.unlock()
 
     task()
@@ -558,29 +811,55 @@ def pool_worker_loop(pool: ThreadPool) -> Void
   end
 end
 
+struct ThreadPoolConfig
+  workers: Usize
+  max_queue: Usize
+
+  def build() -> ThreadPool
+    ThreadPool.new(@workers, @max_queue)
+  end
+end
+
+@[nogc]
+def default_pool_config() -> ThreadPoolConfig
+  ThreadPoolConfig.new(0, 0)
+end
+
+def pool_with_config(cfg: ThreadPoolConfig) -> ThreadPool
+  ThreadPool.new(cfg.workers, cfg.max_queue)
+end
+
 class ThreadPool
   pool_id: U64
   mtx: Mutex
   work_cv: CondVar
+  space_cv: CondVar
   idle_cv: CondVar
   queue: Array[Fn() -> Void]
   head: Usize
+  max_queue: Usize
   active_tasks: Usize
+  submit_waiters: I64
+  idle_waiters: I64
   stopping: Bool
   shut_down: Bool
   shutdown_flag: AtomicI32
   workers: Array[Thread]
   n_workers: Usize
 
-  def initialize(num_threads: Usize = 0)
+  def initialize(num_threads: Usize = 0, max_queue: Usize = 0)
     nw = resolve_worker_count(num_threads)
     @pool_id = g_next_pool_id.fetch_add(1) + 1
     @mtx = Mutex.new()
     @work_cv = CondVar.new()
+    @space_cv = CondVar.new()
     @idle_cv = CondVar.new()
     @queue = Array[Fn() -> Void].new()
     @head = 0
+    @max_queue = max_queue
     @active_tasks = 0
+    @submit_waiters = 0
+    @idle_waiters = 0
     @stopping = false
     @shut_down = false
     @shutdown_flag = AtomicI32.new(0)
@@ -601,12 +880,107 @@ class ThreadPool
     @n_workers = @workers.len
   end
 
+  @[nogc]
   def worker_count() -> Usize
     @n_workers
   end
 
+  @[nogc]
+  def max_queue_size() -> Usize
+    @max_queue
+  end
+
+  @[nogc]
   def is_shutdown() -> Bool
     @shutdown_flag.load_acquire() != 0
+  end
+
+  def queued_count() -> Usize
+    if @shutdown_flag.load_acquire() != 0
+      return 0
+    end
+    @mtx.lock()
+    if @shut_down
+      @mtx.unlock()
+      return 0
+    end
+    q = @queue.len - @head
+    @mtx.unlock()
+    q
+  end
+
+  def try_submit(task: Fn() -> Void) -> Bool
+    if @shutdown_flag.load_acquire() != 0
+      return false
+    end
+    @mtx.lock()
+    if @stopping or @shut_down
+      @mtx.unlock()
+      return false
+    end
+    if @workers.len == 0
+      @mtx.unlock()
+      task()
+      return true
+    end
+    if @max_queue > 0 and (@queue.len - @head) >= @max_queue
+      @mtx.unlock()
+      return false
+    end
+    @queue.push(task)
+    @work_cv.signal()
+    @mtx.unlock()
+    true
+  end
+
+  def try_submit_timeout_ms(task: Fn() -> Void, timeout_ms: I64) -> Bool
+    if @shutdown_flag.load_acquire() != 0
+      return false
+    end
+    @mtx.lock()
+    if @stopping or @shut_down
+      @mtx.unlock()
+      return false
+    end
+    if @workers.len == 0
+      @mtx.unlock()
+      task()
+      return true
+    end
+    if @max_queue == 0 or (@queue.len - @head) < @max_queue
+      @queue.push(task)
+      @work_cv.signal()
+      @mtx.unlock()
+      return true
+    end
+    if timeout_ms <= 0
+      @mtx.unlock()
+      return false
+    end
+    deadline = deadline_from_timeout_ms(timeout_ms)
+    @submit_waiters += 1
+    spin: Usize = 0
+    while (@queue.len - @head) >= @max_queue and !@stopping and !@shut_down
+      @mtx.unlock()
+      keep_going = timed_wait_pause(deadline, spin)
+      spin += 1
+      @mtx.lock()
+      if !keep_going
+        break
+      end
+    end
+    @submit_waiters -= 1
+    ok = false
+    if !@stopping and !@shut_down and (@queue.len - @head) < @max_queue
+      @queue.push(task)
+      @work_cv.signal()
+      ok = true
+    end
+    if (@stopping or @shut_down) and @submit_waiters == 0
+      @space_cv.broadcast()
+    end
+    @mtx.unlock()
+    ok
   end
 
   def submit(task: Fn() -> Void) -> Bool
@@ -622,6 +996,25 @@ class ThreadPool
       @mtx.unlock()
       task()
       return true
+    end
+    if @max_queue > 0
+      if (@queue.len - @head) >= @max_queue and g_active_pool_id == @pool_id
+        @mtx.unlock()
+        task()
+        return true
+      end
+      @submit_waiters += 1
+      while (@queue.len - @head) >= @max_queue and !@stopping and !@shut_down
+        @space_cv.wait(@mtx)
+      end
+      @submit_waiters -= 1
+      if @stopping or @shut_down
+        if @submit_waiters == 0
+          @space_cv.broadcast()
+        end
+        @mtx.unlock()
+        return false
+      end
     end
     @queue.push(task)
     @work_cv.signal()
@@ -639,12 +1032,12 @@ class ThreadPool
       if target_chunks < 1
         target_chunks = 1
       end
-      cs = (total + target_chunks - 1) / target_chunks
+      cs = (total - 1) / target_chunks + 1
       if cs < 1
         cs = 1
       end
     end
-    num_chunks = (total + cs - 1) / cs
+    num_chunks = (total - 1) / cs + 1
     if num_chunks <= 1 or @n_workers <= 1 or @shutdown_flag.load_acquire() != 0 or g_active_pool_id == @pool_id
       body(0, total)
       return
@@ -669,9 +1062,9 @@ class ThreadPool
                 break
               end
               s = ci * cs
-              e = s + cs
-              if e > total
-                e = total
+              e = total
+              if total - s > cs
+                e = s + cs
               end
               body(s, e)
             end
@@ -691,9 +1084,9 @@ class ThreadPool
         break
       end
       s = ci * cs
-      e = s + cs
-      if e > total
-        e = total
+      e = total
+      if total - s > cs
+        e = s + cs
       end
       body(s, e)
     end
@@ -721,8 +1114,13 @@ class ThreadPool
       return
     end
     @mtx.lock()
+    @idle_waiters += 1
     while (@head < @queue.len or @active_tasks > 0) and !@shut_down
       @idle_cv.wait(@mtx)
+    end
+    @idle_waiters -= 1
+    if @shut_down and @idle_waiters == 0
+      @idle_cv.broadcast()
     end
     @mtx.unlock()
   end
@@ -737,6 +1135,7 @@ class ThreadPool
     @mtx.lock()
     @stopping = true
     @work_cv.broadcast()
+    @space_cv.broadcast()
     @mtx.unlock()
 
     wi: Usize = 0
@@ -749,10 +1148,18 @@ class ThreadPool
     @shut_down = true
     @queue = Array[Fn() -> Void].new()
     @head = 0
+    @space_cv.broadcast()
     @idle_cv.broadcast()
+    while @submit_waiters > 0
+      @space_cv.wait(@mtx)
+    end
+    while @idle_waiters > 0
+      @idle_cv.wait(@mtx)
+    end
     @mtx.unlock()
 
     @work_cv.destroy()
+    @space_cv.destroy()
     @idle_cv.destroy()
     @mtx.destroy()
     @shutdown_flag.store_release(2)
@@ -858,13 +1265,70 @@ class Semaphore
     self.acquire_many(1)
   end
 
+  def try_acquire_many_timeout_ms(n: Usize, timeout_ms: I64) -> Bool
+    if self.is_destroyed()
+      return false
+    end
+    @mtx.lock()
+    if @closed or self.is_destroyed()
+      @mtx.unlock()
+      return false
+    end
+    if n == 0
+      @mtx.unlock()
+      return true
+    end
+    if @permits >= n
+      @permits -= n
+      @mtx.unlock()
+      return true
+    end
+    if timeout_ms <= 0
+      @mtx.unlock()
+      return false
+    end
+    deadline = deadline_from_timeout_ms(timeout_ms)
+    @waiters += 1
+    spin: Usize = 0
+    while @permits < n and !@closed and !self.is_destroyed()
+      @mtx.unlock()
+      keep_going = timed_wait_pause(deadline, spin)
+      spin += 1
+      @mtx.lock()
+      if !keep_going
+        break
+      end
+    end
+    @waiters -= 1
+    ok = false
+    if !@closed and !self.is_destroyed() and @permits >= n
+      @permits -= n
+      ok = true
+    end
+    if self.is_destroyed() and @waiters == 0
+      @cv.broadcast()
+    end
+    @mtx.unlock()
+    ok
+  end
+
+  def try_acquire_timeout_ms(timeout_ms: I64) -> Bool
+    self.try_acquire_many_timeout_ms(1, timeout_ms)
+  end
+
   def release_many(n: Usize) -> Void
     if n == 0 or self.is_destroyed()
       return
     end
     @mtx.lock()
     if !self.is_destroyed() and !@closed
-      @permits += n
+      z: Usize = 0
+      umax = ~z
+      if n > umax - @permits
+        @permits = umax
+      else
+        @permits += n
+      end
       if n == 1
         @cv.signal()
       else
@@ -972,6 +1436,44 @@ class Latch
       @cv.broadcast()
     end
     @mtx.unlock()
+  end
+
+  def wait_timeout_ms(timeout_ms: I64) -> Bool
+    if self.is_destroyed()
+      return false
+    end
+    @mtx.lock()
+    if self.is_destroyed()
+      @mtx.unlock()
+      return false
+    end
+    if @rem == 0
+      @mtx.unlock()
+      return true
+    end
+    if timeout_ms <= 0
+      @mtx.unlock()
+      return false
+    end
+    deadline = deadline_from_timeout_ms(timeout_ms)
+    @waiters += 1
+    spin: Usize = 0
+    while @rem > 0 and !self.is_destroyed()
+      @mtx.unlock()
+      keep_going = timed_wait_pause(deadline, spin)
+      spin += 1
+      @mtx.lock()
+      if !keep_going
+        break
+      end
+    end
+    @waiters -= 1
+    done = !self.is_destroyed() and @rem == 0
+    if self.is_destroyed() and @waiters == 0
+      @cv.broadcast()
+    end
+    @mtx.unlock()
+    done
   end
 
   def arrive_and_wait() -> Void
@@ -1122,6 +1624,56 @@ class Channel[T]
     ok
   end
 
+  def try_send_timeout_ms(val: T, timeout_ms: I64) -> Bool
+    if self.is_destroyed()
+      return false
+    end
+    @mtx.lock()
+    if @closed or self.is_destroyed()
+      @mtx.unlock()
+      return false
+    end
+    if @count < @cap
+      @slots[@tail] = val
+      @tail = (@tail + 1) % @cap
+      @count += 1
+      @not_empty.signal()
+      @mtx.unlock()
+      return true
+    end
+    if timeout_ms <= 0
+      @mtx.unlock()
+      return false
+    end
+    deadline = deadline_from_timeout_ms(timeout_ms)
+    @waiters += 1
+    spin: Usize = 0
+    while @count >= @cap and !@closed and !self.is_destroyed()
+      @mtx.unlock()
+      keep_going = timed_wait_pause(deadline, spin)
+      spin += 1
+      @mtx.lock()
+      if !keep_going
+        break
+      end
+    end
+    @waiters -= 1
+    ok = false
+    if !@closed and !self.is_destroyed() and @count < @cap
+      @slots[@tail] = val
+      @tail = (@tail + 1) % @cap
+      @count += 1
+      @not_empty.signal()
+      ok = true
+    end
+    if self.is_destroyed() and @waiters == 0
+      @not_empty.broadcast()
+      @not_full.broadcast()
+    end
+    @mtx.unlock()
+    ok
+  end
+
   def try_recv() -> T?
     if self.is_destroyed()
       return nil
@@ -1160,6 +1712,57 @@ class Channel[T]
     end
     if self.is_destroyed() and @waiters == 0
       @not_empty.broadcast()
+    end
+    @mtx.unlock()
+    var_out
+  end
+
+  def try_recv_timeout_ms(timeout_ms: I64) -> T?
+    if self.is_destroyed()
+      return nil
+    end
+    @mtx.lock()
+    if self.is_destroyed()
+      @mtx.unlock()
+      return nil
+    end
+    if @count > 0
+      v = @slots[@head]
+      @slots[@head] = nil
+      @head = (@head + 1) % @cap
+      @count -= 1
+      @not_full.signal()
+      @mtx.unlock()
+      return v
+    end
+    if @closed or timeout_ms <= 0
+      @mtx.unlock()
+      return nil
+    end
+    deadline = deadline_from_timeout_ms(timeout_ms)
+    @waiters += 1
+    spin: Usize = 0
+    while @count == 0 and !@closed and !self.is_destroyed()
+      @mtx.unlock()
+      keep_going = timed_wait_pause(deadline, spin)
+      spin += 1
+      @mtx.lock()
+      if !keep_going
+        break
+      end
+    end
+    @waiters -= 1
+    var_out: T? = nil
+    if !self.is_destroyed() and @count > 0
+      var_out = @slots[@head]
+      @slots[@head] = nil
+      @head = (@head + 1) % @cap
+      @count -= 1
+      @not_full.signal()
+    end
+    if self.is_destroyed() and @waiters == 0
+      @not_empty.broadcast()
+      @not_full.broadcast()
     end
     @mtx.unlock()
     var_out
@@ -1294,6 +1897,51 @@ class Future[T]
     self.await_opt() ?? fallback
   end
 
+  def await_timeout_ms(timeout_ms: I64) -> T?
+    if self.is_destroyed()
+      return nil
+    end
+    @mtx.lock()
+    if self.is_destroyed()
+      @mtx.unlock()
+      return nil
+    end
+    if @ready
+      out0: T? = nil
+      if @has_val
+        out0 = @val
+      end
+      @mtx.unlock()
+      return out0
+    end
+    if timeout_ms <= 0
+      @mtx.unlock()
+      return nil
+    end
+    deadline = deadline_from_timeout_ms(timeout_ms)
+    @waiters += 1
+    spin: Usize = 0
+    while !@ready and !self.is_destroyed()
+      @mtx.unlock()
+      keep_going = timed_wait_pause(deadline, spin)
+      spin += 1
+      @mtx.lock()
+      if !keep_going
+        break
+      end
+    end
+    @waiters -= 1
+    out: T? = nil
+    if !self.is_destroyed() and @ready and @has_val
+      out = @val
+    end
+    if self.is_destroyed() and @waiters == 0
+      @cv.broadcast()
+    end
+    @mtx.unlock()
+    out
+  end
+
   def destroy() -> Void
     if !@destroyed_flag.cas(0, 1)
       return
@@ -1319,6 +1967,10 @@ def submit_future[T](pool: ThreadPool, task: Fn() -> T) -> Future[T]
     fut.cancel()
   end
   fut
+end
+
+def submit_result[T](tp: ThreadPool, work: Fn() -> T) -> Future[T]
+  submit_future[T](tp, work)
 end
 
 def parallel_map[T, U](pool: ThreadPool, items: Slice[T], mapper: Fn(T) -> U, chunk_size: Usize = 0) -> Array[U]
@@ -1351,6 +2003,10 @@ def parallel_map[T, U](pool: ThreadPool, items: Slice[T], mapper: Fn(T) -> U, ch
   out
 end
 
+def parallel_map_array[T, U](tp: ThreadPool, items: Array[T], f: Fn(T) -> U, chunk_size: Usize = 0) -> Array[U]
+  parallel_map[T, U](tp, items.as_slice, f, chunk_size)
+end
+
 def parallel_reduce[T](
   pool: ThreadPool,
   total: Usize,
@@ -1368,12 +2024,12 @@ def parallel_reduce[T](
     if target < 1
       target = 1
     end
-    cs = (total + target - 1) / target
+    cs = (total - 1) / target + 1
     if cs < 1
       cs = 1
     end
   end
-  num_chunks = (total + cs - 1) / cs
+  num_chunks = (total - 1) / cs + 1
   partials = Array[T].new()
   ci: Usize = 0
   while ci < num_chunks
@@ -1384,12 +2040,12 @@ def parallel_reduce[T](
       c = cs_idx
       while c < ce_idx
         start_i = c * cs
-        end_i = start_i + cs
-        if end_i > total
-          end_i = total
+        end_i = total
+        if total - start_i > cs
+          end_i = start_i + cs
         end
-        acc = identity
-        k = start_i
+        acc = mapper(start_i)
+        k = start_i + 1
         while k < end_i
           acc = combine(acc, mapper(k))
           k += 1
@@ -1405,4 +2061,472 @@ def parallel_reduce[T](
     pi += 1
   end
   final_acc
+end
+
+def parallel_reduce_slice[T](
+  tp: ThreadPool,
+  items: Slice[T],
+  init: T,
+  combine: Fn(T, T) -> T,
+  chunk_size: Usize = 0
+) -> T
+  parallel_reduce[T](tp, items.len, init, fn(idx: Usize) -> T do
+      items[idx]
+    end, combine, chunk_size)
+end
+
+def parallel_reduce_array[T](
+  tp: ThreadPool,
+  items: Array[T],
+  init: T,
+  combine: Fn(T, T) -> T,
+  chunk_size: Usize = 0
+) -> T
+  parallel_reduce_slice[T](tp, items.as_slice, init, combine, chunk_size)
+end
+
+def parallel_filter[T](tp: ThreadPool, items: Slice[T], pred: Fn(T) -> Bool, chunk_size: Usize = 0) -> Array[T]
+  out = Array[T].new()
+  n = items.len
+  if n == 0
+    return out
+  end
+  keep = Array[Bool].new()
+  i: Usize = 0
+  while i < n
+    keep.push(false)
+    i += 1
+  end
+  tp.parallel_for(n, chunk_size, fn(s: Usize, e: Usize) -> Void do
+      k = s
+      while k < e
+        keep[k] = pred(items[k])
+        k += 1
+      end
+    end)
+  j: Usize = 0
+  while j < n
+    if keep[j]
+      out.push(items[j])
+    end
+    j += 1
+  end
+  out
+end
+
+def parallel_filter_array[T](tp: ThreadPool, items: Array[T], pred: Fn(T) -> Bool, chunk_size: Usize = 0) -> Array[T]
+  parallel_filter[T](tp, items.as_slice, pred, chunk_size)
+end
+
+def future_all[T](futures: Array[Future[T]]) -> Array[T?]
+  out = Array[T?].new()
+  i: Usize = 0
+  while i < futures.len
+    out.push(futures[i].await_opt())
+    i += 1
+  end
+  out
+end
+
+def future_all_timeout_ms[T](futures: Array[Future[T]], timeout_ms: I64) -> Array[T?]
+  out = Array[T?].new()
+  deadline = deadline_from_timeout_ms(timeout_ms)
+  i: Usize = 0
+  while i < futures.len
+    rem_ms: I64 = 0
+    if timeout_ms > 0
+      rem_ns = deadline - time.monotonic_ns()
+      if rem_ns > 0
+        if rem_ns > i64_max_val - 999999
+          rem_ms = i64_max_val / 1000000
+        else
+          rem_ms = (rem_ns + 999999) / 1000000
+        end
+      end
+    end
+    out.push(futures[i].await_timeout_ms(rem_ms))
+    i += 1
+  end
+  out
+end
+
+def future_any[T](futures: Array[Future[T]], timeout_ms: I64 = -1) -> T?
+  n = futures.len
+  if n == 0
+    return nil
+  end
+  has_timeout = timeout_ms >= 0
+  deadline: I64 = 0
+  if timeout_ms > 0
+    deadline = deadline_from_timeout_ms(timeout_ms)
+  end
+  spin: Usize = 0
+  while true
+    all_done = true
+    i: Usize = 0
+    while i < n
+      f = futures[i]
+      if f.is_done()
+        v = f.try_get()
+        if v != nil
+          return v
+        end
+      else
+        all_done = false
+      end
+      i += 1
+    end
+    if all_done
+      return nil
+    end
+    if has_timeout
+      if timeout_ms == 0
+        return nil
+      end
+      if !timed_wait_pause(deadline, spin)
+        # Final pass after deadline in case a future completed right on the boundary
+        j: Usize = 0
+        while j < n
+          fj = futures[j]
+          if fj.is_done()
+            vj = fj.try_get()
+            if vj != nil
+              return vj
+            end
+          end
+          j += 1
+        end
+        return nil
+      end
+    else
+      indefinite_wait_pause(spin)
+    end
+    spin += 1
+  end
+  nil
+end
+
+priv class ScheduledEntry
+  id: U64
+  due_ns: I64
+  interval_ns: I64
+  remaining_runs: I64
+  periodic: Bool
+  cancelled: Bool
+  task: Fn() -> Void
+
+  def initialize(
+    @id: U64,
+    @due_ns: I64,
+    @interval_ns: I64,
+    @remaining_runs: I64,
+    @periodic: Bool,
+    @task: Fn() -> Void
+  )
+    @cancelled = false
+  end
+end
+
+priv def sched_entry_before(a: ScheduledEntry, b: ScheduledEntry) -> Bool
+  if a.due_ns != b.due_ns
+    return a.due_ns < b.due_ns
+  end
+  a.id < b.id
+end
+
+priv def scheduled_executor_loop(exec: ScheduledExecutor) -> Void
+  while true
+    exec.mtx.lock()
+    while exec.heap.len == 0 and !exec.stopping
+      exec.cv.wait(exec.mtx)
+    end
+    if exec.stopping
+      exec.mtx.unlock()
+      return
+    end
+    top = exec.heap[0]
+    if top.cancelled
+      _ = exec.heap_pop_locked()
+      exec.mtx.unlock()
+      next
+    end
+    now = time.monotonic_ns()
+    if top.due_ns > now
+      rem_ns = top.due_ns - now
+      exec.mtx.unlock()
+      rem_ms = rem_ns / 1000000
+      if rem_ms <= 0
+        if rem_ns <= 100000
+          sync.cpu_pause()
+        else
+          time.sleep_ms(1)
+        end
+      elsif rem_ms > 5
+        time.sleep_ms(5)
+      else
+        time.sleep_ms(rem_ms)
+      end
+      next
+    end
+    entry = exec.heap_pop_locked()
+    if entry.cancelled
+      exec.mtx.unlock()
+      next
+    end
+    exec.running_entry = entry
+    exec.mtx.unlock()
+
+    entry.task()
+
+    exec.mtx.lock()
+    exec.running_entry = nil
+    if entry.periodic and !entry.cancelled and !exec.stopping and !exec.shut_down
+      should_resched = false
+      if entry.remaining_runs <= 0
+        should_resched = true
+      elsif entry.remaining_runs > 1
+        entry.remaining_runs -= 1
+        should_resched = true
+      end
+      if should_resched
+        next_due = sat_add_i64(entry.due_ns, entry.interval_ns)
+        now_after = time.monotonic_ns()
+        if next_due < now_after
+          next_due = sat_add_i64(now_after, entry.interval_ns)
+        end
+        entry.due_ns = next_due
+        exec.heap_push_locked(entry)
+      end
+    end
+    exec.mtx.unlock()
+  end
+end
+
+# Delayed and periodic task scheduler backed by a binary min-heap and dedicated worker thread.
+class ScheduledExecutor
+  mtx: Mutex
+  cv: CondVar
+  heap: Array[ScheduledEntry]
+  running_entry: ScheduledEntry?
+  next_id: U64
+  stopping: Bool
+  shut_down: Bool
+  shutdown_flag: AtomicI32
+  worker: Thread
+
+  def initialize()
+    @mtx = Mutex.new()
+    @cv = CondVar.new()
+    @heap = Array[ScheduledEntry].new()
+    @running_entry = nil
+    @next_id = 1
+    @stopping = false
+    @shut_down = false
+    @shutdown_flag = AtomicI32.new(0)
+    @worker = Thread.new(0, nil)
+
+    exec_ref = self
+    @worker = thread.spawn(fn() -> Void do
+        scheduled_executor_loop(exec_ref)
+      end)
+  end
+
+  priv def heap_sift_up_locked(start_idx: Usize) -> Void
+    idx = start_idx
+    while idx > 0
+      parent = (idx - 1) / 2
+      if !sched_entry_before(@heap[idx], @heap[parent])
+        break
+      end
+      tmp = @heap[parent]
+      @heap[parent] = @heap[idx]
+      @heap[idx] = tmp
+      idx = parent
+    end
+  end
+
+  priv def heap_sift_down_locked(start_idx: Usize) -> Void
+    idx = start_idx
+    n = @heap.len
+    while true
+      left = idx * 2 + 1
+      if left >= n
+        break
+      end
+      best = left
+      right = left + 1
+      if right < n and sched_entry_before(@heap[right], @heap[left])
+        best = right
+      end
+      if !sched_entry_before(@heap[best], @heap[idx])
+        break
+      end
+      tmp = @heap[idx]
+      @heap[idx] = @heap[best]
+      @heap[best] = tmp
+      idx = best
+    end
+  end
+
+  priv def heap_push_locked(entry: ScheduledEntry) -> Void
+    @heap.push(entry)
+    self.heap_sift_up_locked(@heap.len - 1)
+  end
+
+  priv def heap_pop_locked() -> ScheduledEntry
+    top = @heap[0]
+    last_idx = @heap.len - 1
+    if last_idx == 0
+      _ = @heap.pop()
+      return top
+    end
+    @heap[0] = @heap[last_idx]
+    _ = @heap.pop()
+    self.heap_sift_down_locked(0)
+    top
+  end
+
+  priv def heap_remove_at_locked(idx: Usize) -> Void
+    last_idx = @heap.len - 1
+    if idx == last_idx
+      _ = @heap.pop()
+      return
+    end
+    @heap[idx] = @heap[last_idx]
+    _ = @heap.pop()
+    if idx > 0 and sched_entry_before(@heap[idx], @heap[(idx - 1) / 2])
+      self.heap_sift_up_locked(idx)
+    else
+      self.heap_sift_down_locked(idx)
+    end
+  end
+
+  @[nogc]
+  def is_shutdown() -> Bool
+    @shutdown_flag.load_acquire() != 0
+  end
+
+  def schedule_after_ms(delay_ms: I64, task: Fn() -> Void) -> U64
+    if @shutdown_flag.load_acquire() != 0
+      return 0
+    end
+    due_ns = time.monotonic_ns()
+    if delay_ms > 0
+      due_ns = deadline_from_timeout_ms(delay_ms)
+    end
+    @mtx.lock()
+    if @stopping or @shut_down
+      @mtx.unlock()
+      return 0
+    end
+    id = @next_id
+    @next_id += 1
+    entry = ScheduledEntry.new(id, due_ns, 0, 1, false, task)
+    self.heap_push_locked(entry)
+    @cv.signal()
+    @mtx.unlock()
+    id
+  end
+
+  # Schedules a task repeating every interval_ms (clamped >= 1ms).
+  # max_runs > 0 executes up to max_runs times; max_runs <= 0 repeats until cancelled or shutdown.
+  def schedule_periodic_ms(interval_ms: I64, max_runs: I64, task: Fn() -> Void) -> U64
+    if @shutdown_flag.load_acquire() != 0
+      return 0
+    end
+    iv = interval_ms
+    if iv < 1
+      iv = 1
+    end
+    max_iv_ms = i64_max_val / 1000000
+    if iv > max_iv_ms
+      iv = max_iv_ms
+    end
+    due_ns = deadline_from_timeout_ms(iv)
+    interval_ns = iv * 1000000
+    @mtx.lock()
+    if @stopping or @shut_down
+      @mtx.unlock()
+      return 0
+    end
+    id = @next_id
+    @next_id += 1
+    entry = ScheduledEntry.new(id, due_ns, interval_ns, max_runs, true, task)
+    self.heap_push_locked(entry)
+    @cv.signal()
+    @mtx.unlock()
+    id
+  end
+
+  def cancel_task(id: U64) -> Bool
+    if id == 0 or @shutdown_flag.load_acquire() != 0
+      return false
+    end
+    @mtx.lock()
+    if @stopping or @shut_down
+      @mtx.unlock()
+      return false
+    end
+    i: Usize = 0
+    while i < @heap.len
+      if @heap[i].id == id and !@heap[i].cancelled
+        @heap[i].cancelled = true
+        @heap[i].task = &pool_noop_task
+        self.heap_remove_at_locked(i)
+        @cv.signal()
+        @mtx.unlock()
+        return true
+      end
+      i += 1
+    end
+    r = @running_entry
+    if r != nil and r.id == id and !r.cancelled
+      r.cancelled = true
+      @mtx.unlock()
+      return true
+    end
+    @mtx.unlock()
+    false
+  end
+
+  def pending_count() -> Usize
+    if @shutdown_flag.load_acquire() != 0
+      return 0
+    end
+    @mtx.lock()
+    if @stopping or @shut_down
+      @mtx.unlock()
+      return 0
+    end
+    c = @heap.len
+    @mtx.unlock()
+    c
+  end
+
+  def shutdown() -> Void
+    if !@shutdown_flag.cas(0, 1)
+      while @shutdown_flag.load_acquire() == 1
+        sync.cpu_pause()
+      end
+      return
+    end
+    @mtx.lock()
+    @stopping = true
+    @cv.broadcast()
+    @mtx.unlock()
+
+    if @worker.handle != 0
+      _ = @worker.join()
+    end
+
+    @mtx.lock()
+    @shut_down = true
+    @heap = Array[ScheduledEntry].new()
+    @running_entry = nil
+    @mtx.unlock()
+
+    @cv.destroy()
+    @mtx.destroy()
+    @shutdown_flag.store_release(2)
+  end
 end

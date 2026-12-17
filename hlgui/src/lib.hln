@@ -3,4 +3,38 @@
 #
 # hlgui package root.
 
-import "ui"
+import "hlgraphics/color" as color
+import "theme" as th
+import "widgets_ext" as wx
+import "ui" as ui
+
+type InputState = ui.InputState
+type Ui = ui.Ui
+type UiCtx = ui.Ui
+type TableColumn = wx.TableColumn
+type TableResult = wx.TableResult
+type ToastKind = wx.ToastKind
+
+@[nogc]
+def theme_dark() -> color.Theme
+  th.theme_dark()
+end
+
+@[nogc]
+def theme_light() -> color.Theme
+  th.theme_light()
+end
+
+@[nogc]
+def theme_high_contrast() -> color.Theme
+  th.theme_high_contrast()
+end
+
+@[nogc]
+def theme_with_accent(t: color.Theme, accent: color.Color) -> color.Theme
+  th.theme_with_accent(t, accent)
+end
+
+def color_to_hex_string(c: color.Color) -> String
+  wx.color_to_hex_string(c)
+end

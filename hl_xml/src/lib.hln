@@ -1,11 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 buntatoes
 #
-# Streaming XML 1.0 tokenizer, DOM tree, entity codec, and serializer for H.
+# Streaming XML 1.0 tokenizer, W3C Namespaces, DOM tree, mutation helpers,
+# entity codec, serializer, streaming XmlWriter, and XPath-lite selector for H.
 
 import "std/result" as result
+import "writer" as writer
+import "query" as query
 
 const xml_max_depth: Usize = 512
+const xml_ns_uri: String = "http://www.w3.org/XML/1998/namespace"
+const xmlns_ns_uri: String = "http://www.w3.org/2000/xmlns/"
+
+type XmlAttr = writer.XmlAttr
+type XmlWriter = writer.XmlWriter
+type XmlQueryAxis = query.XmlQueryAxis
+type XmlQueryPredKind = query.XmlQueryPredKind
+type XmlQueryPred = query.XmlQueryPred
+type XmlQueryStep = query.XmlQueryStep
+type XmlQueryProjKind = query.XmlQueryProjKind
+type XmlQueryExpr = query.XmlQueryExpr
+type XmlQueryResultKind = query.XmlQueryResultKind
+type XmlQueryResult = query.XmlQueryResult[XmlNode]
+
+struct XmlNsDecl
+  prefix: String
+  uri: String
+end
 
 # --- UTF-8 & XML 1.0 Character Helpers ---
 
@@ -420,14 +441,6 @@ enum XmlTokenKind
   comment
   doctype
   eof
-end
-
-class XmlAttr
-  name: String
-  value: String
-
-  def initialize(@name: String, @value: String)
-  end
 end
 
 class XmlToken
@@ -1134,14 +1147,31 @@ class XmlNode
   attrs: Array[XmlAttr]
   children: Array[XmlNode]
   text: String
+  prefix: String
+  local_name: String
+  namespace_uri: String
+  ns_decls: Array[XmlNsDecl]
+  priv ns_scope: Array[XmlNsDecl]
 
   def initialize(
       @kind: XmlNodeKind = XmlNodeKind.element,
       @tag: String = "",
       @attrs: Array[XmlAttr] = Array[XmlAttr].new(),
       @children: Array[XmlNode] = Array[XmlNode].new(),
-      @text: String = ""
+      @text: String = "",
+      @prefix: String = "",
+      @local_name: String = "",
+      @namespace_uri: String = "",
+      @ns_decls: Array[XmlNsDecl] = Array[XmlNsDecl].new()
     )
+    if @kind == XmlNodeKind.element and @local_name.len == 0 and @prefix.len == 0 and @tag.len > 0
+      @local_name = @tag
+    end
+    @ns_scope = Array[XmlNsDecl].new()
+  end
+
+  priv def set_ns_scope(scope: Array[XmlNsDecl]) -> Void
+    @ns_scope = scope
   end
 
   def is_element() -> Bool
@@ -1175,6 +1205,18 @@ class XmlNode
     nil
   end
 
+  def attr_ns(uri: String, local: String) -> String?
+    i: Usize = 0
+    while i < @attrs.len
+      a = @attrs[i]
+      if a.namespace_uri == uri and a.local_name == local
+        return a.value
+      end
+      i += 1
+    end
+    nil
+  end
+
   def has_attr(name: String) -> Bool
     self.attr(name) != nil
   end
@@ -1191,12 +1233,157 @@ class XmlNode
     @attrs.push(XmlAttr.new(name, value))
   end
 
+  def remove_attr(name: String) -> Bool
+    found = false
+    next_attrs = Array[XmlAttr].new()
+    i: Usize = 0
+    while i < @attrs.len
+      if !found and @attrs[i].name == name
+        found = true
+      else
+        next_attrs.push(@attrs[i])
+      end
+      i += 1
+    end
+    if found
+      @attrs = next_attrs
+    end
+    found
+  end
+
   def add_child(node: XmlNode) -> Void
     @children.push(node)
   end
 
   def add_text(s: String) -> Void
     @children.push(XmlNode.new(XmlNodeKind.text, "", Array[XmlAttr].new(), Array[XmlNode].new(), s))
+  end
+
+  def remove_child(idx: Usize) -> Bool
+    if idx >= @children.len
+      return false
+    end
+    next_children = Array[XmlNode].new()
+    i: Usize = 0
+    while i < @children.len
+      if i != idx
+        next_children.push(@children[i])
+      end
+      i += 1
+    end
+    @children = next_children
+    true
+  end
+
+  def insert_child(idx: Usize, child: XmlNode) -> Bool
+    if idx > @children.len
+      return false
+    end
+    next_children = Array[XmlNode].new()
+    i: Usize = 0
+    while i < @children.len
+      if i == idx
+        next_children.push(child)
+      end
+      next_children.push(@children[i])
+      i += 1
+    end
+    if idx == @children.len
+      next_children.push(child)
+    end
+    @children = next_children
+    true
+  end
+
+  def replace_child(idx: Usize, child: XmlNode) -> Bool
+    if idx >= @children.len
+      return false
+    end
+    @children[idx] = child
+    true
+  end
+
+  def set_text(s: String) -> Void
+    if @kind == XmlNodeKind.element
+      @text = ""
+      @children = Array[XmlNode].new()
+      @children.push(XmlNode.new(XmlNodeKind.text, "", Array[XmlAttr].new(), Array[XmlNode].new(), s))
+    else
+      @text = s
+    end
+  end
+
+  def clone_node() -> XmlNode
+    attrs_copy = Array[XmlAttr].new()
+    i: Usize = 0
+    while i < @attrs.len
+      a = @attrs[i]
+      attrs_copy.push(XmlAttr.new(a.name, a.value, a.prefix, a.local_name, a.namespace_uri))
+      i += 1
+    end
+    decls_copy = Array[XmlNsDecl].new()
+    i = 0
+    while i < @ns_decls.len
+      d = @ns_decls[i]
+      decls_copy.push(XmlNsDecl.new(d.prefix, d.uri))
+      i += 1
+    end
+    scope_copy = Array[XmlNsDecl].new()
+    i = 0
+    while i < @ns_scope.len
+      sd = @ns_scope[i]
+      scope_copy.push(XmlNsDecl.new(sd.prefix, sd.uri))
+      i += 1
+    end
+    children_copy = Array[XmlNode].new()
+    i = 0
+    while i < @children.len
+      children_copy.push(@children[i].clone_node())
+      i += 1
+    end
+    cloned = XmlNode.new(
+      @kind,
+      @tag,
+      attrs_copy,
+      children_copy,
+      @text,
+      @prefix,
+      @local_name,
+      @namespace_uri,
+      decls_copy
+    )
+    cloned.set_ns_scope(scope_copy)
+    cloned
+  end
+
+  def resolve_prefix(prefix: String) -> String?
+    i = @ns_decls.len
+    while i > 0
+      i -= 1
+      if @ns_decls[i].prefix == prefix
+        if @ns_decls[i].uri.len == 0
+          return nil
+        end
+        return @ns_decls[i].uri
+      end
+    end
+    i = @ns_scope.len
+    while i > 0
+      i -= 1
+      if @ns_scope[i].prefix == prefix
+        if @ns_scope[i].uri.len == 0
+          return nil
+        end
+        return @ns_scope[i].uri
+      end
+    end
+    if prefix == "xml"
+      return xml_ns_uri
+    end
+    if prefix == "xmlns"
+      return xmlns_ns_uri
+    end
+    nil
   end
 
   def child(tag: String) -> XmlNode?
@@ -1211,12 +1398,37 @@ class XmlNode
     nil
   end
 
+  def child_ns(uri: String, local: String) -> XmlNode?
+    i: Usize = 0
+    while i < @children.len
+      ch = @children[i]
+      if ch.kind == XmlNodeKind.element and ch.namespace_uri == uri and ch.local_name == local
+        return ch
+      end
+      i += 1
+    end
+    nil
+  end
+
   def children_named(tag: String) -> Array[XmlNode]
     out = Array[XmlNode].new()
     i: Usize = 0
     while i < @children.len
       ch = @children[i]
       if ch.kind == XmlNodeKind.element and ch.tag == tag
+        out.push(ch)
+      end
+      i += 1
+    end
+    out
+  end
+
+  def children_ns(uri: String, local: String) -> Array[XmlNode]
+    out = Array[XmlNode].new()
+    i: Usize = 0
+    while i < @children.len
+      ch = @children[i]
+      if ch.kind == XmlNodeKind.element and ch.namespace_uri == uri and ch.local_name == local
         out.push(ch)
       end
       i += 1
@@ -1244,6 +1456,26 @@ class XmlNode
     out
   end
 
+  def find_all_ns_into(uri: String, local: String, out: Array[XmlNode]) -> Void
+    i: Usize = 0
+    while i < @children.len
+      ch = @children[i]
+      if ch.kind == XmlNodeKind.element
+        if ch.namespace_uri == uri and ch.local_name == local
+          out.push(ch)
+        end
+        ch.find_all_ns_into(uri, local, out)
+      end
+      i += 1
+    end
+  end
+
+  def find_all_ns(uri: String, local: String) -> Array[XmlNode]
+    out = Array[XmlNode].new()
+    self.find_all_ns_into(uri, local, out)
+    out
+  end
+
   def collect_text_into(out: Array[U8]) -> Void
     if @kind == XmlNodeKind.text or @kind == XmlNodeKind.cdata
       push_str(out, @text)
@@ -1267,6 +1499,26 @@ class XmlNode
     out = Array[U8].new()
     self.collect_text_into(out)
     out.as_slice.to_string
+  end
+
+  def select(expr: String) -> Result[Array[XmlNode], String]
+    select(self, expr)
+  end
+
+  def select_first(expr: String) -> Result[XmlNode?, String]
+    select_first(self, expr)
+  end
+
+  def select_text(expr: String) -> Result[Array[String], String]
+    select_text(self, expr)
+  end
+
+  def select_attr(expr: String) -> Result[Array[String], String]
+    select_attr(self, expr)
+  end
+
+  def query(expr: String) -> Result[XmlQueryResult, String]
+    query_eval(self, expr)
   end
 end
 
@@ -1314,12 +1566,28 @@ class XmlDoc
     @root.attr(name)
   end
 
+  def attr_ns(uri: String, local: String) -> String?
+    @root.attr_ns(uri, local)
+  end
+
+  def resolve_prefix(prefix: String) -> String?
+    @root.resolve_prefix(prefix)
+  end
+
   def child(tag: String) -> XmlNode?
     @root.child(tag)
   end
 
+  def child_ns(uri: String, local: String) -> XmlNode?
+    @root.child_ns(uri, local)
+  end
+
   def children_named(tag: String) -> Array[XmlNode]
     @root.children_named(tag)
+  end
+
+  def children_ns(uri: String, local: String) -> Array[XmlNode]
+    @root.children_ns(uri, local)
   end
 
   def find_all(tag: String) -> Array[XmlNode]
@@ -1331,14 +1599,156 @@ class XmlDoc
     out
   end
 
+  def find_all_ns(uri: String, local: String) -> Array[XmlNode]
+    out = Array[XmlNode].new()
+    if @root.kind == XmlNodeKind.element and @root.namespace_uri == uri and @root.local_name == local
+      out.push(@root)
+    end
+    @root.find_all_ns_into(uri, local, out)
+    out
+  end
+
   def text_content() -> String
     @root.text_content()
   end
+
+  def select(expr: String) -> Result[Array[XmlNode], String]
+    select(@root, expr)
+  end
+
+  def select_first(expr: String) -> Result[XmlNode?, String]
+    select_first(@root, expr)
+  end
+
+  def select_text(expr: String) -> Result[Array[String], String]
+    select_text(@root, expr)
+  end
+
+  def select_attr(expr: String) -> Result[Array[String], String]
+    select_attr(@root, expr)
+  end
+
+  def query(expr: String) -> Result[XmlQueryResult, String]
+    query_eval(@root, expr)
+  end
 end
 
-def parse(src: String) -> Result[XmlDoc, String]
+# --- W3C Namespaces in XML 1.0 Resolution Helpers ---
+
+priv struct QNameParts
+  prefix: String
+  local: String
+  valid: Bool
+end
+
+priv def is_valid_ncname(s: String) -> Bool
+  if s.len == 0
+    return false
+  end
+  first = decode_utf8_at(s, 0)
+  if !first.valid or first.cp == ':' or !is_xml_name_start(first.cp)
+    return false
+  end
+  pos = first.len
+  while pos < s.len
+    step = decode_utf8_at(s, pos)
+    if !step.valid or step.cp == ':' or !is_xml_name_char(step.cp)
+      return false
+    end
+    pos += step.len
+  end
+  true
+end
+
+priv def split_qname(name: String) -> QNameParts
+  colon_pos: Usize = 0
+  colon_count: Usize = 0
+  i: Usize = 0
+  while i < name.len
+    if name[i] == ':'
+      colon_count += 1
+      if colon_count == 1
+        colon_pos = i
+      end
+    end
+    i += 1
+  end
+  if colon_count == 0
+    return QNameParts.new("", name, is_valid_ncname(name))
+  end
+  if colon_count > 1 or colon_pos == 0 or colon_pos + 1 >= name.len
+    return QNameParts.new("", name, false)
+  end
+  pfx = name.slice(0, colon_pos).to_string
+  loc = name.slice(colon_pos + 1, name.len).to_string
+  ok = is_valid_ncname(pfx) and is_valid_ncname(loc)
+  QNameParts.new(pfx, loc, ok)
+end
+
+priv def is_xmlns_prefixed_attr(name: String) -> Bool
+  if name.len < 6
+    return false
+  end
+  name[0] == 'x' and name[1] == 'm' and name[2] == 'l' and name[3] == 'n' and name[4] == 's' and name[5] == ':'
+end
+
+priv def scope_lookup_ns(scope_stack: Array[Array[XmlNsDecl]], prefix: String) -> String?
+  fi = scope_stack.len
+  while fi > 0
+    fi -= 1
+    frame = scope_stack[fi]
+    di = frame.len
+    while di > 0
+      di -= 1
+      if frame[di].prefix == prefix
+        if frame[di].uri.len == 0
+          return nil
+        end
+        return frame[di].uri
+      end
+    end
+  end
+  if prefix == "xml"
+    return xml_ns_uri
+  end
+  if prefix == "xmlns"
+    return xmlns_ns_uri
+  end
+  nil
+end
+
+priv def snapshot_ns_scope(scope_stack: Array[Array[XmlNsDecl]]) -> Array[XmlNsDecl]
+  out = Array[XmlNsDecl].new()
+  fi: Usize = 0
+  while fi < scope_stack.len
+    frame = scope_stack[fi]
+    di: Usize = 0
+    while di < frame.len
+      d = frame[di]
+      updated = false
+      oi: Usize = 0
+      while oi < out.len
+        if out[oi].prefix == d.prefix
+          out[oi] = d
+          updated = true
+          break
+        end
+        oi += 1
+      end
+      if !updated
+        out.push(d)
+      end
+      di += 1
+    end
+    fi += 1
+  end
+  out
+end
+
+priv def parse_internal(src: String, strict_ns: Bool) -> Result[XmlDoc, String]
   lex = XmlLexer.new(src)
   stack = Array[XmlNode].new()
+  scope_stack = Array[Array[XmlNsDecl]].new()
   open_lines = Array[I64].new()
   open_cols = Array[I64].new()
 
@@ -1385,6 +1795,11 @@ def parse(src: String) -> Result[XmlDoc, String]
       saw_doctype = true
     when .pi
       saw_non_decl = true
+      if strict_ns and !is_valid_ncname(tok.name)
+        return Result[XmlDoc, String].err(
+          "xml: colon is not allowed in processing instruction target '#{tok.name}' at line #{tok.line}, col #{tok.col}"
+        )
+      end
       n = pi_node(tok.name, tok.text)
       if stack.len > 0
         stack[stack.len - 1].add_child(n)
@@ -1432,7 +1847,149 @@ def parse(src: String) -> Result[XmlDoc, String]
       if stack.len >= xml_max_depth
         return Result[XmlDoc, String].err("xml: maximum nesting depth (#{xml_max_depth}) exceeded at line #{tok.line}, col #{tok.col}")
       end
-      elem = XmlNode.new(XmlNodeKind.element, tok.name, tok.attrs, Array[XmlNode].new(), "")
+
+      elem_decls = Array[XmlNsDecl].new()
+      ai: Usize = 0
+      while ai < tok.attrs.len
+        a = tok.attrs[ai]
+        if a.name == "xmlns"
+          if strict_ns
+            if a.value == xml_ns_uri
+              return Result[XmlDoc, String].err("xml: default namespace cannot be bound to '#{xml_ns_uri}' at line #{tok.line}, col #{tok.col}")
+            end
+            if a.value == xmlns_ns_uri
+              return Result[XmlDoc, String].err("xml: default namespace cannot be bound to '#{xmlns_ns_uri}' at line #{tok.line}, col #{tok.col}")
+            end
+          end
+          if a.value != xml_ns_uri and a.value != xmlns_ns_uri
+            a.prefix = ""
+            a.local_name = "xmlns"
+            a.namespace_uri = xmlns_ns_uri
+            elem_decls.push(XmlNsDecl.new("", a.value))
+          end
+        elsif is_xmlns_prefixed_attr(a.name)
+          decl_pfx = a.name.slice(6, a.name.len).to_string
+          pfx_ok = is_valid_ncname(decl_pfx)
+          if strict_ns
+            if !pfx_ok
+              return Result[XmlDoc, String].err("xml: invalid namespace declaration '#{a.name}' at line #{tok.line}, col #{tok.col}")
+            end
+            if decl_pfx == "xmlns"
+              return Result[XmlDoc, String].err("xml: reserved prefix 'xmlns' cannot be declared at line #{tok.line}, col #{tok.col}")
+            end
+            if decl_pfx == "xml" and a.value != xml_ns_uri
+              return Result[XmlDoc, String].err("xml: prefix 'xml' can only be bound to '#{xml_ns_uri}' at line #{tok.line}, col #{tok.col}")
+            end
+            if decl_pfx != "xml" and a.value == xml_ns_uri
+              return Result[XmlDoc, String].err("xml: only prefix 'xml' may be bound to '#{xml_ns_uri}' at line #{tok.line}, col #{tok.col}")
+            end
+            if a.value == xmlns_ns_uri
+              return Result[XmlDoc, String].err("xml: namespace URI '#{xmlns_ns_uri}' cannot be bound to prefix '#{decl_pfx}' at line #{tok.line}, col #{tok.col}")
+            end
+          end
+          if pfx_ok and decl_pfx != "xmlns" and !(decl_pfx == "xml" and a.value != xml_ns_uri) and !(decl_pfx != "xml" and a.value == xml_ns_uri) and a.value != xmlns_ns_uri
+            a.prefix = "xmlns"
+            a.local_name = decl_pfx
+            a.namespace_uri = xmlns_ns_uri
+            elem_decls.push(XmlNsDecl.new(decl_pfx, a.value))
+          end
+        end
+        ai += 1
+      end
+
+      scope_stack.push(elem_decls)
+
+      eq = split_qname(tok.name)
+      elem_pfx = ""
+      elem_local = tok.name
+      elem_uri = ""
+      if !eq.valid
+        if strict_ns
+          return Result[XmlDoc, String].err("xml: invalid QName '<#{tok.name}>' at line #{tok.line}, col #{tok.col}")
+        end
+      else
+        elem_pfx = eq.prefix
+        elem_local = eq.local
+        if elem_pfx.len == 0
+          elem_uri = scope_lookup_ns(scope_stack, "") ?? ""
+        else
+          if strict_ns and elem_pfx == "xmlns"
+            return Result[XmlDoc, String].err("xml: reserved prefix 'xmlns' cannot be used on element <#{tok.name}> at line #{tok.line}, col #{tok.col}")
+          end
+          resolved_eu = scope_lookup_ns(scope_stack, elem_pfx)
+          if resolved_eu != nil
+            elem_uri = resolved_eu
+          elsif strict_ns
+            return Result[XmlDoc, String].err("xml: unbound namespace prefix '#{elem_pfx}' on element <#{tok.name}> at line #{tok.line}, col #{tok.col}")
+          end
+        end
+      end
+
+      ai = 0
+      while ai < tok.attrs.len
+        a = tok.attrs[ai]
+        if a.name != "xmlns" and !is_xmlns_prefixed_attr(a.name)
+          aq = split_qname(a.name)
+          if !aq.valid
+            if strict_ns
+              return Result[XmlDoc, String].err("xml: invalid attribute QName '#{a.name}' on <#{tok.name}> at line #{tok.line}, col #{tok.col}")
+            end
+            a.prefix = ""
+            a.local_name = a.name
+            a.namespace_uri = ""
+          else
+            a.prefix = aq.prefix
+            a.local_name = aq.local
+            if aq.prefix.len == 0
+              a.namespace_uri = ""
+            else
+              resolved_au = scope_lookup_ns(scope_stack, aq.prefix)
+              if resolved_au != nil
+                a.namespace_uri = resolved_au
+              elsif strict_ns
+                return Result[XmlDoc, String].err("xml: unbound namespace prefix '#{aq.prefix}' on attribute '#{a.name}' of <#{tok.name}> at line #{tok.line}, col #{tok.col}")
+              else
+                a.namespace_uri = ""
+              end
+            end
+          end
+        end
+        ai += 1
+      end
+
+      if strict_ns
+        ai = 0
+        while ai < tok.attrs.len
+          a1 = tok.attrs[ai]
+          if a1.namespace_uri != xmlns_ns_uri
+            aj: Usize = 0
+            while aj < ai
+              a0 = tok.attrs[aj]
+              if a0.namespace_uri != xmlns_ns_uri and a0.namespace_uri == a1.namespace_uri and a0.local_name == a1.local_name
+                return Result[XmlDoc, String].err(
+                  "xml: duplicate expanded attribute '{#{a1.namespace_uri}}#{a1.local_name}' on <#{tok.name}> at line #{tok.line}, col #{tok.col}"
+                )
+              end
+              aj += 1
+            end
+          end
+          ai += 1
+        end
+      end
+
+      elem = XmlNode.new(
+        XmlNodeKind.element,
+        tok.name,
+        tok.attrs,
+        Array[XmlNode].new(),
+        "",
+        elem_pfx,
+        elem_local,
+        elem_uri,
+        elem_decls
+      )
+      elem.set_ns_scope(snapshot_ns_scope(scope_stack))
+
       if stack.len > 0
         stack[stack.len - 1].add_child(elem)
       else
@@ -1443,6 +2000,8 @@ def parse(src: String) -> Result[XmlDoc, String]
         stack.push(elem)
         open_lines.push(tok.line)
         open_cols.push(tok.col)
+      else
+        _ = scope_stack.pop()
       end
     when .end_elem
       saw_non_decl = true
@@ -1458,6 +2017,7 @@ def parse(src: String) -> Result[XmlDoc, String]
         )
       end
       _ = stack.pop()
+      _ = scope_stack.pop()
       _ = open_lines.pop()
       _ = open_cols.pop()
     end
@@ -1477,6 +2037,70 @@ def parse(src: String) -> Result[XmlDoc, String]
   doc.prologue = prologue
   doc.epilogue = epilogue
   Result[XmlDoc, String].ok(doc)
+end
+
+def parse(src: String) -> Result[XmlDoc, String]
+  parse_internal(src, false)
+end
+
+def parse_ns(src: String) -> Result[XmlDoc, String]
+  parse_internal(src, true)
+end
+
+# --- Streaming XmlWriter Re-exports ---
+
+def writer_compact() -> XmlWriter
+  writer.writer_compact()
+end
+
+def writer_pretty(indent_size: I32 = 2) -> XmlWriter
+  writer.writer_pretty(indent_size)
+end
+
+# --- XPath-Lite Query Selector Re-exports ---
+
+priv def q_node_is_elem(n: XmlNode) -> Bool
+  n.kind == XmlNodeKind.element
+end
+
+priv def q_node_tag(n: XmlNode) -> String
+  n.tag
+end
+
+priv def q_node_attr(n: XmlNode, name: String) -> String?
+  n.attr(name)
+end
+
+priv def q_node_children(n: XmlNode) -> Array[XmlNode]
+  n.children
+end
+
+priv def q_node_text(n: XmlNode) -> String
+  n.text_content()
+end
+
+def parse_query(expr: String) -> Result[XmlQueryExpr, String]
+  query.parse_query(expr)
+end
+
+def select(root: XmlNode, expr: String) -> Result[Array[XmlNode], String]
+  query.eval_select[XmlNode](root, expr, &q_node_is_elem, &q_node_tag, &q_node_attr, &q_node_children)
+end
+
+def select_first(root: XmlNode, expr: String) -> Result[XmlNode?, String]
+  query.eval_select_first[XmlNode](root, expr, &q_node_is_elem, &q_node_tag, &q_node_attr, &q_node_children)
+end
+
+def select_text(root: XmlNode, expr: String) -> Result[Array[String], String]
+  query.eval_select_text[XmlNode](root, expr, &q_node_is_elem, &q_node_tag, &q_node_attr, &q_node_children, &q_node_text)
+end
+
+def select_attr(root: XmlNode, expr: String) -> Result[Array[String], String]
+  query.eval_select_attr[XmlNode](root, expr, &q_node_is_elem, &q_node_tag, &q_node_attr, &q_node_children)
+end
+
+def query_eval(root: XmlNode, expr: String) -> Result[XmlQueryResult, String]
+  query.eval_query[XmlNode](root, expr, &q_node_is_elem, &q_node_tag, &q_node_attr, &q_node_children, &q_node_text)
 end
 
 # --- Serializer ---

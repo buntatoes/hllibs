@@ -8,11 +8,15 @@ enum ConstraintKind
   fixed = 0
   percent = 1
   fill = 2
+  min = 3
+  max = 4
+  ratio = 5
 end
 
 struct Constraint
   kind: ConstraintKind
   value: I32
+  den: I32
 end
 
 @[nogc]
@@ -21,7 +25,7 @@ def constraint_fixed(n: I32) -> Constraint
   if v < 0
     v = 0
   end
-  Constraint { kind: ConstraintKind.fixed, value: v }
+  Constraint { kind: ConstraintKind.fixed, value: v, den: 1 }
 end
 
 @[nogc]
@@ -32,7 +36,7 @@ def constraint_percent(pct: I32) -> Constraint
   elsif v > 100
     v = 100
   end
-  Constraint { kind: ConstraintKind.percent, value: v }
+  Constraint { kind: ConstraintKind.percent, value: v, den: 1 }
 end
 
 @[nogc]
@@ -41,7 +45,22 @@ def constraint_fill(weight: I32 = 1) -> Constraint
   if v < 1
     v = 1
   end
-  Constraint { kind: ConstraintKind.fill, value: v }
+  Constraint { kind: ConstraintKind.fill, value: v, den: 1 }
+end
+
+@[nogc]
+def constraint_min(n: U16) -> Constraint
+  Constraint { kind: ConstraintKind.min, value: n.to_i32, den: 1 }
+end
+
+@[nogc]
+def constraint_max(n: U16) -> Constraint
+  Constraint { kind: ConstraintKind.max, value: n.to_i32, den: 1 }
+end
+
+@[nogc]
+def constraint_ratio(num: U16, den: U16) -> Constraint
+  Constraint { kind: ConstraintKind.ratio, value: num.to_i32, den: den.to_i32 }
 end
 
 struct Rect
@@ -137,12 +156,34 @@ struct Rect
     Rect { x: x0, y: y0, w: nw, h: nh }
   end
 
+  @[nogc]
+  def centered(w: U16, h: U16) -> Rect
+    if @w <= 0 or @h <= 0
+      return Rect { x: @x, y: @y, w: 0, h: 0 }
+    end
+    cw = w.to_i32
+    ch = h.to_i32
+    if cw > @w
+      cw = @w
+    end
+    if ch > @h
+      ch = @h
+    end
+    cx = @x + (@w - cw) / 2
+    cy = @y + (@h - ch) / 2
+    Rect { x: cx, y: cy, w: cw, h: ch }
+  end
+
   def split_h(constraints: Array[Constraint]) -> Array[Rect]
     split_h(self, constraints)
   end
 
   def split_v(constraints: Array[Constraint]) -> Array[Rect]
     split_v(self, constraints)
+  end
+
+  def split_grid(cols: U16, rows: U16) -> Array[Rect]
+    split_grid(self, cols, rows)
   end
 end
 
@@ -160,8 +201,10 @@ def rect_new(x: I32, y: I32, w: I32, h: I32) -> Rect
 end
 
 # Compute 1D segment lengths for `total` units across `constraints`.
-# Fixed and percentage constraints are allocated first (clamped to remaining space),
-# then remaining space is distributed proportionally across fill constraints.
+# Pass 1 allocates fixed, percent, ratio, and min floor sizes (clamped to remaining space).
+# Pass 2 allocates max constraints up to their cap.
+# Pass 3 distributes remaining space proportionally across fill constraints.
+# Pass 4 distributes any still-remaining space across min constraints when no fill is present.
 priv def solve_1d(total: I32, constraints: Array[Constraint]) -> Array[I32]
   n = constraints.len
   sizes = Array[I32].new()
@@ -176,6 +219,7 @@ priv def solve_1d(total: I32, constraints: Array[Constraint]) -> Array[I32]
 
   used: I32 = 0
   fill_weight: I64 = 0
+  min_count: I64 = 0
   i = 0
   while i < n
     c = constraints[i]
@@ -202,6 +246,35 @@ priv def solve_1d(total: I32, constraints: Array[Constraint]) -> Array[I32]
       end
       sizes[i] = want
       used += want
+    when .ratio
+      want_i64: I64 = 0
+      if c.den > 0 and c.value > 0
+        want_i64 = (total.to_i64 * c.value.to_i64) / c.den.to_i64
+      end
+      rem = total - used
+      if want_i64 > rem.to_i64
+        want_i64 = rem.to_i64
+      end
+      if want_i64 < 0
+        want_i64 = 0
+      end
+      want = want_i64.to_i32
+      sizes[i] = want
+      used += want
+    when .min
+      want = c.value
+      rem = total - used
+      if want > rem
+        want = rem
+      end
+      if want < 0
+        want = 0
+      end
+      sizes[i] = want
+      used += want
+      min_count += 1
+    when .max
+      # Allocated in Pass 2 up to cap.
     when .fill
       w = c.value
       if w < 1
@@ -212,6 +285,26 @@ priv def solve_1d(total: I32, constraints: Array[Constraint]) -> Array[I32]
     i += 1
   end
 
+  # Pass 2: bounded max constraints.
+  i = 0
+  while i < n and used < total
+    c = constraints[i]
+    if c.kind == ConstraintKind.max
+      want = c.value
+      rem = total - used
+      if want > rem
+        want = rem
+      end
+      if want < 0
+        want = 0
+      end
+      sizes[i] = want
+      used += want
+    end
+    i += 1
+  end
+
+  # Pass 3: proportional fill constraints.
   rem = total - used
   if rem > 0 and fill_weight > 0
     distributed: I32 = 0
@@ -234,6 +327,28 @@ priv def solve_1d(total: I32, constraints: Array[Constraint]) -> Array[I32]
     leftover = rem - distributed
     if leftover > 0 and last_fill >= 0
       sizes[last_fill.to_usize] = sizes[last_fill.to_usize] + leftover
+    end
+    used = total
+  end
+
+  # Pass 4: expand min constraints when no fill absorbed remaining space.
+  rem = total - used
+  if rem > 0 and min_count > 0
+    distributed: I32 = 0
+    last_min: I64 = -1
+    i = 0
+    while i < n
+      if constraints[i].kind == ConstraintKind.min
+        share = (rem.to_i64 / min_count).to_i32
+        sizes[i] = sizes[i] + share
+        distributed += share
+        last_min = i.to_i64
+      end
+      i += 1
+    end
+    leftover = rem - distributed
+    if leftover > 0 and last_min >= 0
+      sizes[last_min.to_usize] = sizes[last_min.to_usize] + leftover
     end
   end
 
@@ -263,6 +378,37 @@ def split_v(r: Rect, constraints: Array[Constraint]) -> Array[Rect]
     sh = sizes[i]
     out.push(rect_new(r.x, cy, r.w, sh))
     cy += sh
+    i += 1
+  end
+  out
+end
+
+def split_grid(r: Rect, cols: U16, rows: U16) -> Array[Rect]
+  out = Array[Rect].new()
+  if cols == 0 or rows == 0
+    return out
+  end
+  row_cs = Array[Constraint].new()
+  ri: U16 = 0
+  while ri < rows
+    row_cs.push(constraint_fill(1))
+    ri += 1
+  end
+  col_cs = Array[Constraint].new()
+  ci: U16 = 0
+  while ci < cols
+    col_cs.push(constraint_fill(1))
+    ci += 1
+  end
+  row_rects = split_v(r, row_cs)
+  i: Usize = 0
+  while i < row_rects.len
+    cell_rects = split_h(row_rects[i], col_cs)
+    j: Usize = 0
+    while j < cell_rects.len
+      out.push(cell_rects[j])
+      j += 1
+    end
     i += 1
   end
   out

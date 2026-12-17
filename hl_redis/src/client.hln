@@ -1,0 +1,2293 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H Redis RESP2/RESP3 client over std/net (TCP) and std/tls (client TLS),
+# with URL parsing, buffered reading, full core command helpers, pipelining,
+# transactions, and pub/sub.
+
+import "std/result" as result
+import "std/net" as net
+import "std/tls" as tls
+import "std/str" as str
+import "resp" as resp
+
+const default_max_read_buf_len: Usize = 67108864
+const default_redis_port: U16 = 6379
+
+# --- Data types ---
+
+struct RedisUrl
+  host: String
+  port: U16
+  username: String
+  password: String
+  db: I64
+  has_db: Bool
+  use_tls: Bool
+end
+
+struct RedisKv
+  key: String
+  val: String
+end
+
+struct SetOpts
+  nx: Bool
+  xx: Bool
+  ex_sec: I64
+  px_ms: I64
+  keep_ttl: Bool
+  get_old: Bool
+end
+
+def set_opts_default() -> SetOpts
+  SetOpts {
+    nx: false,
+    xx: false,
+    ex_sec: 0,
+    px_ms: 0,
+    keep_ttl: false,
+    get_old: false
+  }
+end
+
+struct ZScoreEntry
+  member: String
+  score: F64
+end
+
+struct StreamEntry
+  id: String
+  fields: Array[RedisKv]
+end
+
+struct StreamReadBatch
+  stream: String
+  entries: Array[StreamEntry]
+end
+
+struct ScanPage
+  cursor: String
+  items: Array[String]
+end
+
+enum PubSubEventKind
+  message
+  pmessage
+  subscribe
+  unsubscribe
+  psubscribe
+  punsubscribe
+end
+
+struct PubSubEvent
+  kind: PubSubEventKind
+  pattern: String
+  channel: String
+  payload: String
+  count: I64
+end
+
+# --- Redis URL parser ---
+
+priv def hex_nibble(c: U8) -> I32
+  if c >= '0' and c <= '9'
+    return (c - '0').to_i32
+  end
+  if c >= 'a' and c <= 'f'
+    return (c - 'a').to_i32 + 10
+  end
+  if c >= 'A' and c <= 'F'
+    return (c - 'A').to_i32 + 10
+  end
+  -1
+end
+
+priv def percent_decode_cred(raw: String) -> Result[String, String]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < raw.len
+    b = raw[i]
+    if b == '%'
+      if i + 2 >= raw.len
+        return Result[String, String].err("truncated percent-encoding in Redis URL credentials")
+      end
+      hi = hex_nibble(raw[i + 1])
+      lo = hex_nibble(raw[i + 2])
+      if hi < 0 or lo < 0
+        return Result[String, String].err("invalid percent-encoding hex digits in Redis URL credentials")
+      end
+      decoded = ((hi << 4) | lo).to_u8
+      if decoded == 0 or decoded == 10 or decoded == 13
+        return Result[String, String].err("forbidden control byte in Redis URL credentials")
+      end
+      out.push(decoded)
+      i += 3
+    else
+      if b == 0 or b == 10 or b == 13
+        return Result[String, String].err("forbidden control byte in Redis URL credentials")
+      end
+      out.push(b)
+      i += 1
+    end
+  end
+  if out.len == 0
+    return Result[String, String].ok("")
+  end
+  Result[String, String].ok(out.as_slice.to_string)
+end
+
+priv def parse_strict_port(s: String) -> Result[U16, String]
+  if s.len == 0 or s.len > 5
+    return Result[U16, String].err("invalid port '#{s}' in Redis URL")
+  end
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c < '0' or c > '9'
+      return Result[U16, String].err("invalid port '#{s}' in Redis URL")
+    end
+    i += 1
+  end
+  v = str.parse_u64(s)
+  if v == nil
+    return Result[U16, String].err("invalid port '#{s}' in Redis URL")
+  end
+  if v == 0 or v > 65535
+    return Result[U16, String].err("port out of range (1-65535) in Redis URL: '#{s}'")
+  end
+  Result[U16, String].ok(v.to_u16)
+end
+
+priv def parse_strict_db(s: String) -> Result[I64, String]
+  if s.len == 0
+    return Result[I64, String].err("empty database index in Redis URL")
+  end
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c < '0' or c > '9'
+      return Result[I64, String].err("invalid database index '#{s}' in Redis URL")
+    end
+    i += 1
+  end
+  v = str.parse_i64(s)
+  if v == nil or v < 0
+    return Result[I64, String].err("database index out of range in Redis URL: '#{s}'")
+  end
+  Result[I64, String].ok(v)
+end
+
+def parse_redis_url(url: String) -> Result[RedisUrl, String]
+  if url.len == 0
+    return Result[RedisUrl, String].err("empty Redis URL")
+  end
+
+  # Strict validation: reject control characters (including CR, LF, NUL) and whitespace
+  ci: Usize = 0
+  while ci < url.len
+    b = url[ci]
+    if b <= 32 or b == 127
+      return Result[RedisUrl, String].err("invalid control or whitespace byte in Redis URL")
+    end
+    ci += 1
+  end
+
+  low = str.to_lower(url)
+  use_tls = false
+  rest = ""
+  if str.starts_with(low, "redis://")
+    use_tls = false
+    rest = url.slice(8, url.len).to_string
+  elsif str.starts_with(low, "rediss://")
+    use_tls = true
+    rest = url.slice(9, url.len).to_string
+  else
+    return Result[RedisUrl, String].err("unsupported or missing Redis URL scheme (expected redis:// or rediss://)")
+  end
+
+  if rest.len == 0
+    return Result[RedisUrl, String].err("missing host in Redis URL")
+  end
+
+  # Split authority from path/query/fragment
+  authority = rest
+  tail = ""
+  split_idx: I64 = -1
+  si: Usize = 0
+  while si < rest.len
+    ch = rest[si]
+    if ch == '/' or ch == '?' or ch == '#' or ch == '\\'
+      split_idx = si.to_i64
+      break
+    end
+    si += 1
+  end
+  if split_idx >= 0
+    authority = rest.slice(0, split_idx.to_usize).to_string
+    tail = rest.slice(split_idx.to_usize, rest.len).to_string
+  end
+
+  if authority.len == 0
+    return Result[RedisUrl, String].err("empty host in Redis URL")
+  end
+
+  # Extract optional userinfo using last '@' so unencoded '@' in password cannot spoof host
+  username = ""
+  password = ""
+  hostport = authority
+  at_idx: I64 = -1
+  ai = authority.len
+  while ai > 0
+    ai -= 1
+    if authority[ai] == '@'
+      at_idx = ai.to_i64
+      break
+    end
+  end
+  if at_idx >= 0
+    userinfo = authority.slice(0, at_idx.to_usize).to_string
+    hostport = authority.slice(at_idx.to_usize + 1, authority.len).to_string
+    colon_pos = str.index_of(userinfo, ":")
+    if colon_pos != nil
+      raw_u = userinfo.slice(0, colon_pos).to_string
+      raw_p = userinfo.slice(colon_pos + 1, userinfo.len).to_string
+      username = percent_decode_cred(raw_u)?
+      password = percent_decode_cred(raw_p)?
+    else
+      username = percent_decode_cred(userinfo)?
+    end
+  end
+
+  if hostport.len == 0
+    return Result[RedisUrl, String].err("empty host in Redis URL")
+  end
+
+  # Parse host and optional :port (supporting bracketed IPv6)
+  host = ""
+  port: U16 = default_redis_port
+  if hostport[0] == '['
+    close_b = str.index_of(hostport, "]")
+    if close_b == nil
+      return Result[RedisUrl, String].err("unclosed IPv6 bracket in Redis URL")
+    end
+    host = hostport.slice(1, close_b).to_string
+    if host.len == 0
+      return Result[RedisUrl, String].err("empty IPv6 host in Redis URL")
+    end
+    if str.contains(host, "[") or str.contains(host, "]")
+      return Result[RedisUrl, String].err("invalid bracket character in IPv6 host in Redis URL")
+    end
+    after = hostport.slice(close_b + 1, hostport.len).to_string
+    if after.len > 0
+      if after[0] != ':'
+        return Result[RedisUrl, String].err("invalid authority suffix after IPv6 host in Redis URL")
+      end
+      port = parse_strict_port(after.slice(1, after.len).to_string)?
+    end
+  else
+    colon_first = str.index_of(hostport, ":")
+    if colon_first != nil
+      host = hostport.slice(0, colon_first).to_string
+      port_part = hostport.slice(colon_first + 1, hostport.len).to_string
+      if str.contains(port_part, ":")
+        return Result[RedisUrl, String].err("unbracketed IPv6 host in Redis URL")
+      end
+      port = parse_strict_port(port_part)?
+    else
+      host = hostport
+    end
+    if str.contains(host, "[") or str.contains(host, "]")
+      return Result[RedisUrl, String].err("invalid bracket character in Redis URL host")
+    end
+  end
+
+  if host.len == 0
+    return Result[RedisUrl, String].err("empty host in Redis URL")
+  end
+
+  # Parse optional /db path
+  db: I64 = 0
+  has_db = false
+  if tail.len > 0
+    if tail[0] != '/'
+      return Result[RedisUrl, String].err("unexpected query, fragment, or path separator in Redis URL")
+    end
+    db_part = tail.slice(1, tail.len).to_string
+    if db_part.len > 0
+      db = parse_strict_db(db_part)?
+      has_db = true
+    end
+  end
+
+  Result[RedisUrl, String].ok(RedisUrl {
+    host: host,
+    port: port,
+    username: username,
+    password: password,
+    db: db,
+    has_db: has_db,
+    use_tls: use_tls
+  })
+end
+
+# --- Internal reply parsing helpers ---
+
+priv def expect_ok(v: resp.RespValue) -> Result[Bool, String]
+  match v
+  when .simple_err(msg)
+    return Result[Bool, String].err(msg)
+  when .simple_str(s)
+    if s == "OK" or s == "QUEUED"
+      return Result[Bool, String].ok(true)
+    end
+    return Result[Bool, String].err("unexpected RESP status reply: '#{s}'")
+  else
+    return Result[Bool, String].err("unexpected RESP reply for status command")
+  end
+end
+
+priv def expect_i64(v: resp.RespValue) -> Result[I64, String]
+  match v
+  when .simple_err(msg)
+    return Result[I64, String].err(msg)
+  when .integer(n)
+    return Result[I64, String].ok(n)
+  else
+    return Result[I64, String].err("expected RESP integer reply")
+  end
+end
+
+priv def expect_string(v: resp.RespValue) -> Result[String, String]
+  match v
+  when .simple_err(msg)
+    return Result[String, String].err(msg)
+  when .simple_str(s)
+    return Result[String, String].ok(s)
+  when .bulk_str(b)
+    return Result[String, String].ok(resp.bytes_to_string(b))
+  when .verbatim_str(_, text)
+    return Result[String, String].ok(text)
+  else
+    return Result[String, String].err("expected RESP string reply")
+  end
+end
+
+priv def expect_opt_string(v: resp.RespValue) -> Result[String?, String]
+  match v
+  when .simple_err(msg)
+    return Result[String?, String].err(msg)
+  when .null_val
+    return Result[String?, String].ok(nil)
+  when .bulk_str(b)
+    return Result[String?, String].ok(resp.bytes_to_string(b))
+  when .simple_str(s)
+    return Result[String?, String].ok(s)
+  when .verbatim_str(_, text)
+    return Result[String?, String].ok(text)
+  else
+    return Result[String?, String].err("expected RESP string or null reply")
+  end
+end
+
+priv def expect_opt_bytes(v: resp.RespValue) -> Result[Array[U8]?, String]
+  match v
+  when .simple_err(msg)
+    return Result[Array[U8]?, String].err(msg)
+  when .null_val
+    return Result[Array[U8]?, String].ok(nil)
+  when .bulk_str(b)
+    return Result[Array[U8]?, String].ok(b)
+  when .simple_str(s)
+    return Result[Array[U8]?, String].ok(resp.string_to_bytes(s))
+  when .verbatim_str(_, text)
+    return Result[Array[U8]?, String].ok(resp.string_to_bytes(text))
+  else
+    return Result[Array[U8]?, String].err("expected RESP bulk bytes or null reply")
+  end
+end
+
+priv def expect_f64(v: resp.RespValue) -> Result[F64, String]
+  match v
+  when .simple_err(msg)
+    return Result[F64, String].err(msg)
+  when .double_val(d)
+    return Result[F64, String].ok(d)
+  when .integer(n)
+    return Result[F64, String].ok(n.to_f64)
+  when .bulk_str(b)
+    return resp.parse_double(resp.bytes_to_string(b))
+  when .simple_str(s)
+    return resp.parse_double(s)
+  else
+    return Result[F64, String].err("expected RESP double or numeric string reply")
+  end
+end
+
+priv def expect_opt_f64(v: resp.RespValue) -> Result[F64?, String]
+  match v
+  when .simple_err(msg)
+    return Result[F64?, String].err(msg)
+  when .null_val
+    return Result[F64?, String].ok(nil)
+  when .double_val(d)
+    return Result[F64?, String].ok(d)
+  when .integer(n)
+    return Result[F64?, String].ok(n.to_f64)
+  when .bulk_str(b)
+    d = resp.parse_double(resp.bytes_to_string(b))?
+    return Result[F64?, String].ok(d)
+  when .simple_str(s)
+    d = resp.parse_double(s)?
+    return Result[F64?, String].ok(d)
+  else
+    return Result[F64?, String].err("expected RESP double, string, or null reply")
+  end
+end
+
+priv def expect_string_list(v: resp.RespValue, cmd_name: String) -> Result[Array[String], String]
+  match v
+  when .simple_err(msg)
+    return Result[Array[String], String].err(msg)
+  when .array(items)
+    out = Array[String].new()
+    i: Usize = 0
+    while i < items.len
+      s = resp.as_string(items[i])
+      if s == nil
+        return Result[Array[String], String].err("non-string element in #{cmd_name} reply")
+      end
+      out.push(s)
+      i += 1
+    end
+    return Result[Array[String], String].ok(out)
+  when .set_val(items)
+    out = Array[String].new()
+    i: Usize = 0
+    while i < items.len
+      s = resp.as_string(items[i])
+      if s == nil
+        return Result[Array[String], String].err("non-string element in #{cmd_name} set reply")
+      end
+      out.push(s)
+      i += 1
+    end
+    return Result[Array[String], String].ok(out)
+  else
+    return Result[Array[String], String].err("expected RESP array or set reply for #{cmd_name}")
+  end
+end
+
+priv def expect_opt_string_array(v: resp.RespValue, cmd_name: String) -> Result[Array[String?], String]
+  match v
+  when .simple_err(msg)
+    return Result[Array[String?], String].err(msg)
+  when .array(items)
+    out = Array[String?].new()
+    i: Usize = 0
+    while i < items.len
+      elem = expect_opt_string(items[i])?
+      out.push(elem)
+      i += 1
+    end
+    return Result[Array[String?], String].ok(out)
+  else
+    return Result[Array[String?], String].err("expected RESP array reply for #{cmd_name}")
+  end
+end
+
+priv def parse_kv_fields(v: resp.RespValue, ctx: String) -> Result[Array[RedisKv], String]
+  match v
+  when .simple_err(msg)
+    return Result[Array[RedisKv], String].err(msg)
+  when .null_val
+    return Result[Array[RedisKv], String].ok(Array[RedisKv].new())
+  when .map_val(pairs)
+    out = Array[RedisKv].new()
+    i: Usize = 0
+    while i < pairs.len
+      ks = resp.as_string(pairs[i].key)
+      vs = resp.as_string(pairs[i].val)
+      if ks == nil or vs == nil
+        return Result[Array[RedisKv], String].err("non-string map entry in #{ctx} reply")
+      end
+      out.push(RedisKv { key: ks, val: vs })
+      i += 1
+    end
+    return Result[Array[RedisKv], String].ok(out)
+  when .array(items)
+    if items.len % 2 != 0
+      return Result[Array[RedisKv], String].err("odd element count in #{ctx} array reply")
+    end
+    out = Array[RedisKv].new()
+    i: Usize = 0
+    while i < items.len
+      ks = resp.as_string(items[i])
+      vs = resp.as_string(items[i + 1])
+      if ks == nil or vs == nil
+        return Result[Array[RedisKv], String].err("non-string pair element in #{ctx} reply")
+      end
+      out.push(RedisKv { key: ks, val: vs })
+      i += 2
+    end
+    return Result[Array[RedisKv], String].ok(out)
+  else
+    return Result[Array[RedisKv], String].err("expected RESP array or map reply for #{ctx}")
+  end
+end
+
+priv def parse_stream_entries(v: resp.RespValue, ctx: String) -> Result[Array[StreamEntry], String]
+  match v
+  when .simple_err(msg)
+    return Result[Array[StreamEntry], String].err(msg)
+  when .null_val
+    return Result[Array[StreamEntry], String].ok(Array[StreamEntry].new())
+  when .array(raw_entries)
+    out = Array[StreamEntry].new()
+    i: Usize = 0
+    while i < raw_entries.len
+      match raw_entries[i]
+      when .array(parts)
+        if parts.len != 2
+          return Result[Array[StreamEntry], String].err("expected 2-element stream entry in #{ctx}")
+        end
+        id_s = resp.as_string(parts[0])
+        if id_s == nil
+          return Result[Array[StreamEntry], String].err("non-string stream entry ID in #{ctx}")
+        end
+        fields = parse_kv_fields(parts[1], ctx)?
+        out.push(StreamEntry { id: id_s, fields: fields })
+      else
+        return Result[Array[StreamEntry], String].err("expected array for stream entry in #{ctx}")
+      end
+      i += 1
+    end
+    return Result[Array[StreamEntry], String].ok(out)
+  else
+    return Result[Array[StreamEntry], String].err("expected RESP array reply for #{ctx}")
+  end
+end
+
+priv def parse_scan_page(v: resp.RespValue, cmd_name: String) -> Result[ScanPage, String]
+  match v
+  when .simple_err(msg)
+    return Result[ScanPage, String].err(msg)
+  when .array(parts)
+    if parts.len != 2
+      return Result[ScanPage, String].err("expected 2-element array reply for #{cmd_name}")
+    end
+    cur = resp.as_string(parts[0])
+    cursor_str = ""
+    if cur != nil
+      cursor_str = cur
+    else
+      cur_n = resp.as_i64(parts[0])
+      if cur_n == nil
+        return Result[ScanPage, String].err("invalid cursor in #{cmd_name} reply")
+      end
+      cursor_str = "#{cur_n}"
+    end
+    items = expect_string_list(parts[1], cmd_name)?
+    return Result[ScanPage, String].ok(ScanPage { cursor: cursor_str, items: items })
+  else
+    return Result[ScanPage, String].err("expected RESP array reply for #{cmd_name}")
+  end
+end
+
+def parse_pubsub_event(v: resp.RespValue) -> Result[PubSubEvent, String]
+  items = Array[resp.RespValue].new()
+  match v
+  when .simple_err(msg)
+    return Result[PubSubEvent, String].err(msg)
+  when .array(arr)
+    items = arr
+  when .push_val(arr)
+    items = arr
+  else
+    return Result[PubSubEvent, String].err("expected RESP array or push frame for pub/sub event")
+  end
+
+  if items.len < 3
+    return Result[PubSubEvent, String].err("pub/sub event frame has fewer than 3 elements")
+  end
+
+  kind_s = resp.as_string(items[0])
+  if kind_s == nil
+    return Result[PubSubEvent, String].err("non-string pub/sub event kind")
+  end
+
+  if kind_s == "message"
+    if items.len != 3
+      return Result[PubSubEvent, String].err("pub/sub message frame requires 3 elements")
+    end
+    ch = resp.as_string(items[1])
+    pl = resp.as_string(items[2])
+    if ch == nil or pl == nil
+      return Result[PubSubEvent, String].err("invalid pub/sub message frame")
+    end
+    return Result[PubSubEvent, String].ok(PubSubEvent {
+      kind: PubSubEventKind.message,
+      pattern: "",
+      channel: ch,
+      payload: pl,
+      count: 0
+    })
+  end
+
+  if kind_s == "pmessage"
+    if items.len != 4
+      return Result[PubSubEvent, String].err("pub/sub pmessage frame requires 4 elements")
+    end
+    pat = resp.as_string(items[1])
+    ch = resp.as_string(items[2])
+    pl = resp.as_string(items[3])
+    if pat == nil or ch == nil or pl == nil
+      return Result[PubSubEvent, String].err("invalid pub/sub pmessage frame")
+    end
+    return Result[PubSubEvent, String].ok(PubSubEvent {
+      kind: PubSubEventKind.pmessage,
+      pattern: pat,
+      channel: ch,
+      payload: pl,
+      count: 0
+    })
+  end
+
+  if kind_s == "subscribe"
+    if items.len != 3
+      return Result[PubSubEvent, String].err("pub/sub subscribe frame requires 3 elements")
+    end
+    ch = expect_opt_string(items[1])? ?? ""
+    cnt = expect_i64(items[2])?
+    return Result[PubSubEvent, String].ok(PubSubEvent {
+      kind: PubSubEventKind.subscribe,
+      pattern: "",
+      channel: ch,
+      payload: "",
+      count: cnt
+    })
+  end
+
+  if kind_s == "unsubscribe"
+    if items.len != 3
+      return Result[PubSubEvent, String].err("pub/sub unsubscribe frame requires 3 elements")
+    end
+    ch = expect_opt_string(items[1])? ?? ""
+    cnt = expect_i64(items[2])?
+    return Result[PubSubEvent, String].ok(PubSubEvent {
+      kind: PubSubEventKind.unsubscribe,
+      pattern: "",
+      channel: ch,
+      payload: "",
+      count: cnt
+    })
+  end
+
+  if kind_s == "psubscribe"
+    if items.len != 3
+      return Result[PubSubEvent, String].err("pub/sub psubscribe frame requires 3 elements")
+    end
+    pat = expect_opt_string(items[1])? ?? ""
+    cnt = expect_i64(items[2])?
+    return Result[PubSubEvent, String].ok(PubSubEvent {
+      kind: PubSubEventKind.psubscribe,
+      pattern: pat,
+      channel: "",
+      payload: "",
+      count: cnt
+    })
+  end
+
+  if kind_s == "punsubscribe"
+    if items.len != 3
+      return Result[PubSubEvent, String].err("pub/sub punsubscribe frame requires 3 elements")
+    end
+    pat = expect_opt_string(items[1])? ?? ""
+    cnt = expect_i64(items[2])?
+    return Result[PubSubEvent, String].ok(PubSubEvent {
+      kind: PubSubEventKind.punsubscribe,
+      pattern: pat,
+      channel: "",
+      payload: "",
+      count: cnt
+    })
+  end
+
+  Result[PubSubEvent, String].err("unknown pub/sub event kind '#{kind_s}'")
+end
+
+priv def build_set_opts_args(key: String, val: String, opts: SetOpts, force_get: Bool) -> Result[Array[String], String]
+  if opts.nx and opts.xx
+    return Result[Array[String], String].err("SET options NX and XX are mutually exclusive")
+  end
+  if opts.ex_sec < 0 or opts.px_ms < 0
+    return Result[Array[String], String].err("SET TTL options must be non-negative")
+  end
+  ttl_modes: I64 = 0
+  if opts.ex_sec > 0
+    ttl_modes += 1
+  end
+  if opts.px_ms > 0
+    ttl_modes += 1
+  end
+  if opts.keep_ttl
+    ttl_modes += 1
+  end
+  if ttl_modes > 1
+    return Result[Array[String], String].err("SET TTL options EX, PX, and KEEPTTL are mutually exclusive")
+  end
+
+  args = Array[String].new()
+  args.push("SET")
+  args.push(key)
+  args.push(val)
+  if opts.nx
+    args.push("NX")
+  elsif opts.xx
+    args.push("XX")
+  end
+  if opts.get_old or force_get
+    args.push("GET")
+  end
+  if opts.ex_sec > 0
+    args.push("EX")
+    args.push("#{opts.ex_sec}")
+  elsif opts.px_ms > 0
+    args.push("PX")
+    args.push("#{opts.px_ms}")
+  elsif opts.keep_ttl
+    args.push("KEEPTTL")
+  end
+  Result[Array[String], String].ok(args)
+end
+
+# --- RedisClient ---
+
+class RedisClient
+  tcp: net.TcpStream?
+  tls_stream: tls.TlsStream?
+  is_tls: Bool
+  read_buf: Array[U8]
+  read_pos: Usize
+  timeout_ms: I64
+  max_read_buf_len: Usize
+  pool_owned: Bool
+
+  def initialize(@tcp: net.TcpStream?, @tls_stream: tls.TlsStream?, @is_tls: Bool)
+    @read_buf = Array[U8].new()
+    @read_pos = 0
+    @timeout_ms = 0
+    @max_read_buf_len = default_max_read_buf_len
+    @pool_owned = false
+  end
+
+  def is_open() -> Bool
+    if @is_tls
+      return @tls_stream != nil
+    end
+    s = @tcp
+    if s == nil
+      return false
+    end
+    s.raw_handle() >= 0
+  end
+
+  def has_buffered_unread() -> Bool
+    @read_pos < @read_buf.len
+  end
+
+  def set_max_read_buf(limit: Usize) -> Void
+    @max_read_buf_len = limit
+  end
+
+  def set_timeout_ms(timeout_ms: I64) -> Bool
+    @timeout_ms = timeout_ms
+    if @is_tls
+      ts = @tls_stream
+      if ts != nil
+        return ts.set_timeout_ms(timeout_ms)
+      end
+      return false
+    end
+    s = @tcp
+    if s != nil
+      return s.set_timeout_ms(timeout_ms)
+    end
+    false
+  end
+
+  def close() -> Void
+    if @is_tls
+      ts = @tls_stream
+      if ts != nil
+        ts.close()
+        @tls_stream = nil
+      end
+    else
+      s = @tcp
+      if s != nil
+        s.close()
+        @tcp = nil
+      end
+    end
+    @read_buf = Array[U8].new()
+    @read_pos = 0
+  end
+
+  def write_all(data: Slice[U8]) -> Result[Bool, String]
+    total: Usize = 0
+    while total < data.len
+      chunk = data.slice(total, data.len)
+      if @is_tls
+        ts = @tls_stream
+        if ts == nil
+          return Result[Bool, String].err("redis TLS connection closed")
+        end
+        wr = ts.write_bytes(chunk)
+        match wr
+        when .err(e)
+          self.close()
+          return Result[Bool, String].err(e)
+        when .ok(n)
+          if n == 0
+            self.close()
+            return Result[Bool, String].err("redis TLS write returned 0 bytes")
+          end
+          total += n
+        end
+      else
+        s = @tcp
+        if s == nil
+          return Result[Bool, String].err("redis TCP connection closed")
+        end
+        wr = s.write_bytes(chunk)
+        match wr
+        when .err(e)
+          self.close()
+          return Result[Bool, String].err(e)
+        when .ok(n)
+          if n == 0
+            self.close()
+            return Result[Bool, String].err("redis TCP write returned 0 bytes")
+          end
+          total += n
+        end
+      end
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  priv def compact_read_buf(force: Bool = false) -> Void
+    if @read_pos == 0
+      return
+    end
+    if @read_pos >= @read_buf.len
+      @read_buf = Array[U8].new()
+      @read_pos = 0
+      return
+    end
+    if force or @read_pos >= 65536
+      rem = Array[U8].new()
+      i = @read_pos
+      while i < @read_buf.len
+        rem.push(@read_buf[i])
+        i += 1
+      end
+      @read_buf = rem
+      @read_pos = 0
+    end
+  end
+
+  priv def read_more() -> Result[Usize, String]
+    if @read_pos > 0
+      self.compact_read_buf(true)
+    end
+    unread = @read_buf.len - @read_pos
+    if unread >= @max_read_buf_len
+      self.close()
+      return Result[Usize, String].err("redis read buffer exceeded max limit")
+    end
+    got: Usize = 0
+    with_arena(8192) do |a|
+      sl = a.alloc_slice[U8](4096)
+      if @is_tls
+        ts = @tls_stream
+        if ts == nil
+          return Result[Usize, String].err("redis TLS connection closed")
+        end
+        rr = ts.read_bytes(sl)
+        match rr
+        when .err(e)
+          self.close()
+          return Result[Usize, String].err(e)
+        when .ok(n)
+          got = n
+        end
+      else
+        s = @tcp
+        if s == nil
+          return Result[Usize, String].err("redis TCP connection closed")
+        end
+        rr = s.read_bytes(sl)
+        match rr
+        when .err(e)
+          self.close()
+          return Result[Usize, String].err(e)
+        when .ok(n)
+          got = n
+        end
+      end
+      if got == 0
+        self.close()
+        return Result[Usize, String].err("redis connection closed by peer")
+      end
+      if got > @max_read_buf_len - unread
+        self.close()
+        return Result[Usize, String].err("redis read buffer exceeded max limit")
+      end
+      i: Usize = 0
+      while i < got
+        @read_buf.push(sl[i])
+        i += 1
+      end
+    end
+    Result[Usize, String].ok(got)
+  end
+
+  def read_value() -> Result[resp.RespValue, String]
+    while true
+      if @read_pos < @read_buf.len
+        dec_r = resp.decode_value(@read_buf.as_slice, @read_pos)
+        match dec_r
+        when .ok(dec)
+          match dec
+          when .complete(val, next_off)
+            @read_pos = next_off
+            self.compact_read_buf()
+            return Result[resp.RespValue, String].ok(val)
+          when .incomplete
+            # Need more bytes from socket
+          end
+        when .err(e)
+          self.close()
+          return Result[resp.RespValue, String].err(e)
+        end
+      end
+      _ = self.read_more()?
+    end
+    Result[resp.RespValue, String].err("unreachable")
+  end
+
+  def command(args: Array[String]) -> Result[resp.RespValue, String]
+    wire = resp.encode_command(args)
+    _ = self.write_all(wire.as_slice)?
+    self.read_value()
+  end
+
+  def command_bytes(args: Array[Array[U8]]) -> Result[resp.RespValue, String]
+    wire = resp.encode_command_bytes(args)
+    _ = self.write_all(wire.as_slice)?
+    self.read_value()
+  end
+
+  # --- Connection / Session commands ---
+
+  def ping() -> Result[String, String]
+    args: Array[String] = ["PING"]
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[String, String].err(msg)
+    when .simple_str(s)
+      return Result[String, String].ok(s)
+    when .bulk_str(b)
+      return Result[String, String].ok(resp.bytes_to_string(b))
+    else
+      return Result[String, String].err("unexpected reply to PING")
+    end
+  end
+
+  def auth(password: String) -> Result[Bool, String]
+    args: Array[String] = ["AUTH", password]
+    v = self.command(args)?
+    expect_ok(v)
+  end
+
+  def auth_user(username: String, password: String) -> Result[Bool, String]
+    args: Array[String] = ["AUTH", username, password]
+    v = self.command(args)?
+    expect_ok(v)
+  end
+
+  def hello(proto_ver: I64) -> Result[resp.RespValue, String]
+    args: Array[String] = ["HELLO", "#{proto_ver}"]
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[resp.RespValue, String].err(msg)
+    else
+      return Result[resp.RespValue, String].ok(v)
+    end
+  end
+
+  def select_db(db: I64) -> Result[Bool, String]
+    args: Array[String] = ["SELECT", "#{db}"]
+    v = self.command(args)?
+    expect_ok(v)
+  end
+
+  # --- Key / String commands ---
+
+  def get(key: String) -> Result[String?, String]
+    args: Array[String] = ["GET", key]
+    v = self.command(args)?
+    expect_opt_string(v)
+  end
+
+  def get_bytes(key: String) -> Result[Array[U8]?, String]
+    args: Array[String] = ["GET", key]
+    v = self.command(args)?
+    expect_opt_bytes(v)
+  end
+
+  def set(key: String, val: String) -> Result[Bool, String]
+    args: Array[String] = ["SET", key, val]
+    v = self.command(args)?
+    expect_ok(v)
+  end
+
+  def set_ex(key: String, val: String, ttl_secs: I64) -> Result[Bool, String]
+    args: Array[String] = ["SET", key, val, "EX", "#{ttl_secs}"]
+    v = self.command(args)?
+    expect_ok(v)
+  end
+
+  def set_opts(key: String, val: String, opts: SetOpts) -> Result[Bool, String]
+    args = build_set_opts_args(key, val, opts, false)?
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[Bool, String].err(msg)
+    when .null_val
+      if opts.get_old and !opts.xx
+        return Result[Bool, String].ok(true)
+      end
+      return Result[Bool, String].ok(false)
+    when .simple_str(s)
+      if s == "OK" or s == "QUEUED"
+        return Result[Bool, String].ok(true)
+      end
+      return Result[Bool, String].err("unexpected RESP status reply for SET: '#{s}'")
+    when .bulk_str(_)
+      if opts.get_old and opts.nx
+        return Result[Bool, String].ok(false)
+      end
+      return Result[Bool, String].ok(true)
+    else
+      return Result[Bool, String].err("unexpected RESP reply for SET")
+    end
+  end
+
+  def set_opts_get(key: String, val: String, opts: SetOpts) -> Result[String?, String]
+    args = build_set_opts_args(key, val, opts, true)?
+    v = self.command(args)?
+    expect_opt_string(v)
+  end
+
+  def set_nx(key: String, val: String) -> Result[Bool, String]
+    args: Array[String] = ["SET", key, val, "NX"]
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[Bool, String].err(msg)
+    when .null_val
+      return Result[Bool, String].ok(false)
+    when .simple_str(s)
+      if s == "OK" or s == "QUEUED"
+        return Result[Bool, String].ok(true)
+      end
+      return Result[Bool, String].err("unexpected RESP status reply for SET NX: '#{s}'")
+    else
+      return Result[Bool, String].err("unexpected RESP reply for SET NX")
+    end
+  end
+
+  def mget(keys: Array[String]) -> Result[Array[String?], String]
+    if keys.len == 0
+      return Result[Array[String?], String].ok(Array[String?].new())
+    end
+    args = Array[String].new()
+    args.push("MGET")
+    i: Usize = 0
+    while i < keys.len
+      args.push(keys[i])
+      i += 1
+    end
+    v = self.command(args)?
+    expect_opt_string_array(v, "MGET")
+  end
+
+  def mset(pairs: Array[RedisKv]) -> Result[Bool, String]
+    if pairs.len == 0
+      return Result[Bool, String].ok(true)
+    end
+    args = Array[String].new()
+    args.push("MSET")
+    i: Usize = 0
+    while i < pairs.len
+      args.push(pairs[i].key)
+      args.push(pairs[i].val)
+      i += 1
+    end
+    v = self.command(args)?
+    expect_ok(v)
+  end
+
+  def del(keys: Array[String]) -> Result[I64, String]
+    if keys.len == 0
+      return Result[I64, String].ok(0)
+    end
+    args = Array[String].new()
+    args.push("DEL")
+    i: Usize = 0
+    while i < keys.len
+      args.push(keys[i])
+      i += 1
+    end
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def unlink(keys: Array[String]) -> Result[I64, String]
+    if keys.len == 0
+      return Result[I64, String].ok(0)
+    end
+    args = Array[String].new()
+    args.push("UNLINK")
+    i: Usize = 0
+    while i < keys.len
+      args.push(keys[i])
+      i += 1
+    end
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def exists(key: String) -> Result[Bool, String]
+    args: Array[String] = ["EXISTS", key]
+    v = self.command(args)?
+    n = expect_i64(v)?
+    Result[Bool, String].ok(n > 0)
+  end
+
+  def expire(key: String, secs: I64) -> Result[Bool, String]
+    args: Array[String] = ["EXPIRE", key, "#{secs}"]
+    v = self.command(args)?
+    n = expect_i64(v)?
+    Result[Bool, String].ok(n > 0)
+  end
+
+  def pexpire(key: String, ms: I64) -> Result[Bool, String]
+    args: Array[String] = ["PEXPIRE", key, "#{ms}"]
+    v = self.command(args)?
+    n = expect_i64(v)?
+    Result[Bool, String].ok(n > 0)
+  end
+
+  def ttl(key: String) -> Result[I64, String]
+    args: Array[String] = ["TTL", key]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def pttl(key: String) -> Result[I64, String]
+    args: Array[String] = ["PTTL", key]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def persist(key: String) -> Result[Bool, String]
+    args: Array[String] = ["PERSIST", key]
+    v = self.command(args)?
+    n = expect_i64(v)?
+    Result[Bool, String].ok(n > 0)
+  end
+
+  def rename_key(old_k: String, new_k: String) -> Result[Bool, String]
+    args: Array[String] = ["RENAME", old_k, new_k]
+    v = self.command(args)?
+    expect_ok(v)
+  end
+
+  def key_type(key: String) -> Result[String, String]
+    args: Array[String] = ["TYPE", key]
+    v = self.command(args)?
+    expect_string(v)
+  end
+
+  def dbsize() -> Result[I64, String]
+    args: Array[String] = ["DBSIZE"]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def incr(key: String) -> Result[I64, String]
+    args: Array[String] = ["INCR", key]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def decr(key: String) -> Result[I64, String]
+    args: Array[String] = ["DECR", key]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def incrby(key: String, delta: I64) -> Result[I64, String]
+    args: Array[String] = ["INCRBY", key, "#{delta}"]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def decrby(key: String, delta: I64) -> Result[I64, String]
+    args: Array[String] = ["DECRBY", key, "#{delta}"]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  # --- Hash commands ---
+
+  def hset(key: String, field: String, val: String) -> Result[I64, String]
+    args: Array[String] = ["HSET", key, field, val]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def hget(key: String, field: String) -> Result[String?, String]
+    args: Array[String] = ["HGET", key, field]
+    v = self.command(args)?
+    expect_opt_string(v)
+  end
+
+  def hdel(key: String, field: String) -> Result[I64, String]
+    args: Array[String] = ["HDEL", key, field]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def hgetall(key: String) -> Result[Array[RedisKv], String]
+    args: Array[String] = ["HGETALL", key]
+    v = self.command(args)?
+    parse_kv_fields(v, "HGETALL")
+  end
+
+  def hmget(key: String, fields: Array[String]) -> Result[Array[String?], String]
+    if fields.len == 0
+      return Result[Array[String?], String].ok(Array[String?].new())
+    end
+    args = Array[String].new()
+    args.push("HMGET")
+    args.push(key)
+    i: Usize = 0
+    while i < fields.len
+      args.push(fields[i])
+      i += 1
+    end
+    v = self.command(args)?
+    expect_opt_string_array(v, "HMGET")
+  end
+
+  def hincrby(key: String, field: String, delta: I64) -> Result[I64, String]
+    args: Array[String] = ["HINCRBY", key, field, "#{delta}"]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def hlen(key: String) -> Result[I64, String]
+    args: Array[String] = ["HLEN", key]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def hexists(key: String, field: String) -> Result[Bool, String]
+    args: Array[String] = ["HEXISTS", key, field]
+    v = self.command(args)?
+    n = expect_i64(v)?
+    Result[Bool, String].ok(n > 0)
+  end
+
+  def hkeys(key: String) -> Result[Array[String], String]
+    args: Array[String] = ["HKEYS", key]
+    v = self.command(args)?
+    expect_string_list(v, "HKEYS")
+  end
+
+  # --- List commands ---
+
+  def lpush(key: String, val: String) -> Result[I64, String]
+    args: Array[String] = ["LPUSH", key, val]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def rpush(key: String, val: String) -> Result[I64, String]
+    args: Array[String] = ["RPUSH", key, val]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def lpop(key: String) -> Result[String?, String]
+    args: Array[String] = ["LPOP", key]
+    v = self.command(args)?
+    expect_opt_string(v)
+  end
+
+  def rpop(key: String) -> Result[String?, String]
+    args: Array[String] = ["RPOP", key]
+    v = self.command(args)?
+    expect_opt_string(v)
+  end
+
+  def llen(key: String) -> Result[I64, String]
+    args: Array[String] = ["LLEN", key]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def lrange(key: String, start: I64, stop: I64) -> Result[Array[String], String]
+    args: Array[String] = ["LRANGE", key, "#{start}", "#{stop}"]
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[Array[String], String].err(msg)
+    when .array(items)
+      out = Array[String].new()
+      i: Usize = 0
+      while i < items.len
+        s = resp.as_string(items[i])
+        if s == nil
+          return Result[Array[String], String].err("non-string element in LRANGE reply")
+        end
+        out.push(s)
+        i += 1
+      end
+      return Result[Array[String], String].ok(out)
+    else
+      return Result[Array[String], String].err("expected RESP array reply for LRANGE")
+    end
+  end
+
+  priv def blocking_pop(cmd: String, keys: Array[String], timeout_sec: I64) -> Result[RedisKv?, String]
+    if keys.len == 0
+      return Result[RedisKv?, String].err("#{cmd} requires at least one key")
+    end
+    if timeout_sec < 0
+      return Result[RedisKv?, String].err("#{cmd} timeout must be non-negative")
+    end
+    args = Array[String].new()
+    args.push(cmd)
+    i: Usize = 0
+    while i < keys.len
+      args.push(keys[i])
+      i += 1
+    end
+    args.push("#{timeout_sec}")
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[RedisKv?, String].err(msg)
+    when .null_val
+      return Result[RedisKv?, String].ok(nil)
+    when .array(items)
+      if items.len != 2
+        return Result[RedisKv?, String].err("expected 2-element array reply for #{cmd}")
+      end
+      k = resp.as_string(items[0])
+      val = resp.as_string(items[1])
+      if k == nil or val == nil
+        return Result[RedisKv?, String].err("non-string elements in #{cmd} reply")
+      end
+      return Result[RedisKv?, String].ok(RedisKv { key: k, val: val })
+    else
+      return Result[RedisKv?, String].err("expected RESP array or null reply for #{cmd}")
+    end
+  end
+
+  def blpop(keys: Array[String], timeout_sec: I64) -> Result[RedisKv?, String]
+    self.blocking_pop("BLPOP", keys, timeout_sec)
+  end
+
+  def brpop(keys: Array[String], timeout_sec: I64) -> Result[RedisKv?, String]
+    self.blocking_pop("BRPOP", keys, timeout_sec)
+  end
+
+  # --- Set commands ---
+
+  def sadd(key: String, members: Array[String]) -> Result[I64, String]
+    if members.len == 0
+      return Result[I64, String].ok(0)
+    end
+    args = Array[String].new()
+    args.push("SADD")
+    args.push(key)
+    i: Usize = 0
+    while i < members.len
+      args.push(members[i])
+      i += 1
+    end
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def srem(key: String, members: Array[String]) -> Result[I64, String]
+    if members.len == 0
+      return Result[I64, String].ok(0)
+    end
+    args = Array[String].new()
+    args.push("SREM")
+    args.push(key)
+    i: Usize = 0
+    while i < members.len
+      args.push(members[i])
+      i += 1
+    end
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def smembers(key: String) -> Result[Array[String], String]
+    args: Array[String] = ["SMEMBERS", key]
+    v = self.command(args)?
+    expect_string_list(v, "SMEMBERS")
+  end
+
+  def sismember(key: String, member: String) -> Result[Bool, String]
+    args: Array[String] = ["SISMEMBER", key, member]
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[Bool, String].err(msg)
+    when .integer(n)
+      return Result[Bool, String].ok(n > 0)
+    when .boolean(b)
+      return Result[Bool, String].ok(b)
+    else
+      return Result[Bool, String].err("expected RESP integer or boolean reply for SISMEMBER")
+    end
+  end
+
+  def scard(key: String) -> Result[I64, String]
+    args: Array[String] = ["SCARD", key]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  priv def set_multi_key_op(cmd: String, keys: Array[String]) -> Result[Array[String], String]
+    if keys.len == 0
+      return Result[Array[String], String].ok(Array[String].new())
+    end
+    args = Array[String].new()
+    args.push(cmd)
+    i: Usize = 0
+    while i < keys.len
+      args.push(keys[i])
+      i += 1
+    end
+    v = self.command(args)?
+    expect_string_list(v, cmd)
+  end
+
+  def sinter(keys: Array[String]) -> Result[Array[String], String]
+    self.set_multi_key_op("SINTER", keys)
+  end
+
+  def sunion(keys: Array[String]) -> Result[Array[String], String]
+    self.set_multi_key_op("SUNION", keys)
+  end
+
+  def sdiff(keys: Array[String]) -> Result[Array[String], String]
+    self.set_multi_key_op("SDIFF", keys)
+  end
+
+  # --- Sorted Set commands ---
+
+  def zadd(key: String, score: F64, member: String) -> Result[I64, String]
+    if score != score
+      return Result[I64, String].err("ZADD score cannot be NaN")
+    end
+    args: Array[String] = ["ZADD", key, resp.format_double(score), member]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def zadd_many(key: String, entries: Array[ZScoreEntry]) -> Result[I64, String]
+    if entries.len == 0
+      return Result[I64, String].ok(0)
+    end
+    args = Array[String].new()
+    args.push("ZADD")
+    args.push(key)
+    i: Usize = 0
+    while i < entries.len
+      if entries[i].score != entries[i].score
+        return Result[I64, String].err("ZADD score cannot be NaN")
+      end
+      args.push(resp.format_double(entries[i].score))
+      args.push(entries[i].member)
+      i += 1
+    end
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def zrem(key: String, members: Array[String]) -> Result[I64, String]
+    if members.len == 0
+      return Result[I64, String].ok(0)
+    end
+    args = Array[String].new()
+    args.push("ZREM")
+    args.push(key)
+    i: Usize = 0
+    while i < members.len
+      args.push(members[i])
+      i += 1
+    end
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def zscore(key: String, member: String) -> Result[F64?, String]
+    args: Array[String] = ["ZSCORE", key, member]
+    v = self.command(args)?
+    expect_opt_f64(v)
+  end
+
+  def zcard(key: String) -> Result[I64, String]
+    args: Array[String] = ["ZCARD", key]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def zrank(key: String, member: String) -> Result[I64?, String]
+    args: Array[String] = ["ZRANK", key, member]
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[I64?, String].err(msg)
+    when .null_val
+      return Result[I64?, String].ok(nil)
+    when .integer(n)
+      return Result[I64?, String].ok(n)
+    else
+      return Result[I64?, String].err("expected RESP integer or null reply for ZRANK")
+    end
+  end
+
+  def zrange(key: String, start: I64, stop: I64) -> Result[Array[String], String]
+    args: Array[String] = ["ZRANGE", key, "#{start}", "#{stop}"]
+    v = self.command(args)?
+    expect_string_list(v, "ZRANGE")
+  end
+
+  def zrange_with_scores(key: String, start: I64, stop: I64) -> Result[Array[ZScoreEntry], String]
+    args: Array[String] = ["ZRANGE", key, "#{start}", "#{stop}", "WITHSCORES"]
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[Array[ZScoreEntry], String].err(msg)
+    when .array(items)
+      out = Array[ZScoreEntry].new()
+      if items.len == 0
+        return Result[Array[ZScoreEntry], String].ok(out)
+      end
+      is_nested = false
+      match items[0]
+      when .array(_)
+        is_nested = true
+      else
+      end
+      if is_nested
+        i: Usize = 0
+        while i < items.len
+          match items[i]
+          when .array(pair)
+            if pair.len != 2
+              return Result[Array[ZScoreEntry], String].err("expected 2-element pair in RESP3 ZRANGE WITHSCORES reply")
+            end
+            ms = resp.as_string(pair[0])
+            if ms == nil
+              return Result[Array[ZScoreEntry], String].err("non-string member in ZRANGE WITHSCORES reply")
+            end
+            sc = expect_f64(pair[1])?
+            out.push(ZScoreEntry { member: ms, score: sc })
+          else
+            return Result[Array[ZScoreEntry], String].err("expected pair array in RESP3 ZRANGE WITHSCORES reply")
+          end
+          i += 1
+        end
+        return Result[Array[ZScoreEntry], String].ok(out)
+      end
+      if items.len % 2 != 0
+        return Result[Array[ZScoreEntry], String].err("odd element count in ZRANGE WITHSCORES reply")
+      end
+      j: Usize = 0
+      while j < items.len
+        ms = resp.as_string(items[j])
+        if ms == nil
+          return Result[Array[ZScoreEntry], String].err("non-string member in ZRANGE WITHSCORES reply")
+        end
+        sc = expect_f64(items[j + 1])?
+        out.push(ZScoreEntry { member: ms, score: sc })
+        j += 2
+      end
+      return Result[Array[ZScoreEntry], String].ok(out)
+    else
+      return Result[Array[ZScoreEntry], String].err("expected RESP array reply for ZRANGE WITHSCORES")
+    end
+  end
+
+  def zrangebyscore(key: String, min_s: String, max_s: String) -> Result[Array[String], String]
+    args: Array[String] = ["ZRANGEBYSCORE", key, min_s, max_s]
+    v = self.command(args)?
+    expect_string_list(v, "ZRANGEBYSCORE")
+  end
+
+  def zincrby(key: String, delta: F64, member: String) -> Result[F64, String]
+    if delta != delta
+      return Result[F64, String].err("ZINCRBY delta cannot be NaN")
+    end
+    args: Array[String] = ["ZINCRBY", key, resp.format_double(delta), member]
+    v = self.command(args)?
+    expect_f64(v)
+  end
+
+  # --- Stream commands ---
+
+  def xadd(stream: String, id: String, fields: Array[RedisKv]) -> Result[String, String]
+    if fields.len == 0
+      return Result[String, String].err("XADD requires at least one field-value pair")
+    end
+    args = Array[String].new()
+    args.push("XADD")
+    args.push(stream)
+    args.push(id)
+    i: Usize = 0
+    while i < fields.len
+      args.push(fields[i].key)
+      args.push(fields[i].val)
+      i += 1
+    end
+    v = self.command(args)?
+    expect_string(v)
+  end
+
+  def xlen(stream: String) -> Result[I64, String]
+    args: Array[String] = ["XLEN", stream]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def xrange(stream: String, start_id: String, end_id: String, count: I64 = 0) -> Result[Array[StreamEntry], String]
+    if count < 0
+      return Result[Array[StreamEntry], String].err("XRANGE count must be non-negative")
+    end
+    args = Array[String].new()
+    args.push("XRANGE")
+    args.push(stream)
+    args.push(start_id)
+    args.push(end_id)
+    if count > 0
+      args.push("COUNT")
+      args.push("#{count}")
+    end
+    v = self.command(args)?
+    parse_stream_entries(v, "XRANGE")
+  end
+
+  def xread(streams: Array[String], ids: Array[String], count: I64 = 0, block_ms: I64 = -1) -> Result[Array[StreamReadBatch], String]
+    if streams.len == 0
+      return Result[Array[StreamReadBatch], String].err("XREAD requires at least one stream")
+    end
+    if streams.len != ids.len
+      return Result[Array[StreamReadBatch], String].err("XREAD streams and ids arrays must have equal length")
+    end
+    if count < 0
+      return Result[Array[StreamReadBatch], String].err("XREAD count must be non-negative")
+    end
+    args = Array[String].new()
+    args.push("XREAD")
+    if count > 0
+      args.push("COUNT")
+      args.push("#{count}")
+    end
+    if block_ms >= 0
+      args.push("BLOCK")
+      args.push("#{block_ms}")
+    end
+    args.push("STREAMS")
+    si: Usize = 0
+    while si < streams.len
+      args.push(streams[si])
+      si += 1
+    end
+    ii: Usize = 0
+    while ii < ids.len
+      args.push(ids[ii])
+      ii += 1
+    end
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[Array[StreamReadBatch], String].err(msg)
+    when .null_val
+      return Result[Array[StreamReadBatch], String].ok(Array[StreamReadBatch].new())
+    when .array(batches)
+      out = Array[StreamReadBatch].new()
+      bi: Usize = 0
+      while bi < batches.len
+        match batches[bi]
+        when .array(pair)
+          if pair.len != 2
+            return Result[Array[StreamReadBatch], String].err("expected 2-element stream batch in XREAD reply")
+          end
+          sname = resp.as_string(pair[0])
+          if sname == nil
+            return Result[Array[StreamReadBatch], String].err("non-string stream name in XREAD reply")
+          end
+          entries = parse_stream_entries(pair[1], "XREAD")?
+          out.push(StreamReadBatch { stream: sname, entries: entries })
+        else
+          return Result[Array[StreamReadBatch], String].err("expected array stream batch in XREAD reply")
+        end
+        bi += 1
+      end
+      return Result[Array[StreamReadBatch], String].ok(out)
+    when .map_val(pairs)
+      out = Array[StreamReadBatch].new()
+      pi: Usize = 0
+      while pi < pairs.len
+        sname = resp.as_string(pairs[pi].key)
+        if sname == nil
+          return Result[Array[StreamReadBatch], String].err("non-string stream name in RESP3 XREAD reply")
+        end
+        entries = parse_stream_entries(pairs[pi].val, "XREAD")?
+        out.push(StreamReadBatch { stream: sname, entries: entries })
+        pi += 1
+      end
+      return Result[Array[StreamReadBatch], String].ok(out)
+    else
+      return Result[Array[StreamReadBatch], String].err("expected RESP array, map, or null reply for XREAD")
+    end
+  end
+
+  def xgroup_create(stream: String, group: String, id: String, mkstream: Bool = false) -> Result[Bool, String]
+    args = Array[String].new()
+    args.push("XGROUP")
+    args.push("CREATE")
+    args.push(stream)
+    args.push(group)
+    args.push(id)
+    if mkstream
+      args.push("MKSTREAM")
+    end
+    v = self.command(args)?
+    expect_ok(v)
+  end
+
+  def xack(stream: String, group: String, ids: Array[String]) -> Result[I64, String]
+    if ids.len == 0
+      return Result[I64, String].ok(0)
+    end
+    args = Array[String].new()
+    args.push("XACK")
+    args.push(stream)
+    args.push(group)
+    i: Usize = 0
+    while i < ids.len
+      args.push(ids[i])
+      i += 1
+    end
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  # --- Cursor Scanning & Lua Scripting ---
+
+  def scan(cursor: String, pattern: String = "", count: I64 = 0) -> Result[ScanPage, String]
+    if count < 0
+      return Result[ScanPage, String].err("SCAN count must be non-negative")
+    end
+    args = Array[String].new()
+    args.push("SCAN")
+    args.push(cursor)
+    if pattern.len > 0
+      args.push("MATCH")
+      args.push(pattern)
+    end
+    if count > 0
+      args.push("COUNT")
+      args.push("#{count}")
+    end
+    v = self.command(args)?
+    parse_scan_page(v, "SCAN")
+  end
+
+  priv def keyed_scan(cmd: String, key: String, cursor: String, pattern: String, count: I64) -> Result[ScanPage, String]
+    if count < 0
+      return Result[ScanPage, String].err("#{cmd} count must be non-negative")
+    end
+    args = Array[String].new()
+    args.push(cmd)
+    args.push(key)
+    args.push(cursor)
+    if pattern.len > 0
+      args.push("MATCH")
+      args.push(pattern)
+    end
+    if count > 0
+      args.push("COUNT")
+      args.push("#{count}")
+    end
+    v = self.command(args)?
+    parse_scan_page(v, cmd)
+  end
+
+  def hscan(key: String, cursor: String, pattern: String = "", count: I64 = 0) -> Result[ScanPage, String]
+    self.keyed_scan("HSCAN", key, cursor, pattern, count)
+  end
+
+  def sscan(key: String, cursor: String, pattern: String = "", count: I64 = 0) -> Result[ScanPage, String]
+    self.keyed_scan("SSCAN", key, cursor, pattern, count)
+  end
+
+  def zscan(key: String, cursor: String, pattern: String = "", count: I64 = 0) -> Result[ScanPage, String]
+    self.keyed_scan("ZSCAN", key, cursor, pattern, count)
+  end
+
+  def eval_script(script: String, keys: Array[String], args: Array[String]) -> Result[resp.RespValue, String]
+    cmd = Array[String].new()
+    cmd.push("EVAL")
+    cmd.push(script)
+    cmd.push("#{keys.len}")
+    ki: Usize = 0
+    while ki < keys.len
+      cmd.push(keys[ki])
+      ki += 1
+    end
+    ai: Usize = 0
+    while ai < args.len
+      cmd.push(args[ai])
+      ai += 1
+    end
+    v = self.command(cmd)?
+    match v
+    when .simple_err(msg)
+      return Result[resp.RespValue, String].err(msg)
+    else
+      return Result[resp.RespValue, String].ok(v)
+    end
+  end
+
+  def evalsha(sha: String, keys: Array[String], args: Array[String]) -> Result[resp.RespValue, String]
+    cmd = Array[String].new()
+    cmd.push("EVALSHA")
+    cmd.push(sha)
+    cmd.push("#{keys.len}")
+    ki: Usize = 0
+    while ki < keys.len
+      cmd.push(keys[ki])
+      ki += 1
+    end
+    ai: Usize = 0
+    while ai < args.len
+      cmd.push(args[ai])
+      ai += 1
+    end
+    v = self.command(cmd)?
+    match v
+    when .simple_err(msg)
+      return Result[resp.RespValue, String].err(msg)
+    else
+      return Result[resp.RespValue, String].ok(v)
+    end
+  end
+
+  def script_load(script: String) -> Result[String, String]
+    args: Array[String] = ["SCRIPT", "LOAD", script]
+    v = self.command(args)?
+    expect_string(v)
+  end
+
+  # --- Pub/Sub commands ---
+
+  def publish(channel: String, msg: String) -> Result[I64, String]
+    args: Array[String] = ["PUBLISH", channel, msg]
+    v = self.command(args)?
+    expect_i64(v)
+  end
+
+  def subscribe(channel: String) -> Result[resp.RespValue, String]
+    args: Array[String] = ["SUBSCRIBE", channel]
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[resp.RespValue, String].err(msg)
+    else
+      return Result[resp.RespValue, String].ok(v)
+    end
+  end
+
+  def unsubscribe(channels: Array[String]) -> Result[resp.RespValue, String]
+    args = Array[String].new()
+    args.push("UNSUBSCRIBE")
+    i: Usize = 0
+    while i < channels.len
+      args.push(channels[i])
+      i += 1
+    end
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[resp.RespValue, String].err(msg)
+    else
+      return Result[resp.RespValue, String].ok(v)
+    end
+  end
+
+  def psubscribe(patterns: Array[String]) -> Result[resp.RespValue, String]
+    if patterns.len == 0
+      return Result[resp.RespValue, String].err("PSUBSCRIBE requires at least one pattern")
+    end
+    args = Array[String].new()
+    args.push("PSUBSCRIBE")
+    i: Usize = 0
+    while i < patterns.len
+      args.push(patterns[i])
+      i += 1
+    end
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[resp.RespValue, String].err(msg)
+    else
+      return Result[resp.RespValue, String].ok(v)
+    end
+  end
+
+  def punsubscribe(patterns: Array[String]) -> Result[resp.RespValue, String]
+    args = Array[String].new()
+    args.push("PUNSUBSCRIBE")
+    i: Usize = 0
+    while i < patterns.len
+      args.push(patterns[i])
+      i += 1
+    end
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[resp.RespValue, String].err(msg)
+    else
+      return Result[resp.RespValue, String].ok(v)
+    end
+  end
+
+  def read_message() -> Result[resp.RespValue, String]
+    self.read_value()
+  end
+
+  def read_pubsub_event() -> Result[PubSubEvent, String]
+    v = self.read_value()?
+    parse_pubsub_event(v)
+  end
+
+  # --- Transactions ---
+
+  def multi() -> Result[Bool, String]
+    args: Array[String] = ["MULTI"]
+    v = self.command(args)?
+    expect_ok(v)
+  end
+
+  def exec_tx() -> Result[Array[resp.RespValue]?, String]
+    args: Array[String] = ["EXEC"]
+    v = self.command(args)?
+    match v
+    when .simple_err(msg)
+      return Result[Array[resp.RespValue]?, String].err(msg)
+    when .null_val
+      return Result[Array[resp.RespValue]?, String].ok(nil)
+    when .array(items)
+      return Result[Array[resp.RespValue]?, String].ok(items)
+    else
+      return Result[Array[resp.RespValue]?, String].err("expected RESP array or null reply for EXEC")
+    end
+  end
+
+  def discard() -> Result[Bool, String]
+    args: Array[String] = ["DISCARD"]
+    v = self.command(args)?
+    expect_ok(v)
+  end
+end
+
+# --- Connection factory functions ---
+
+def from_tcp(stream: net.TcpStream) -> RedisClient
+  RedisClient.new(stream, nil, false)
+end
+
+def from_tls(stream: tls.TlsStream) -> RedisClient
+  RedisClient.new(nil, stream, true)
+end
+
+def connect(host: String, port: U16 = 6379) -> Result[RedisClient, String]
+  stream = net.tcp_connect(host, port)?
+  Result[RedisClient, String].ok(from_tcp(stream))
+end
+
+def connect_timeout(host: String, port: U16, timeout_ms: I64) -> Result[RedisClient, String]
+  stream = net.tcp_connect_timeout(host, port, timeout_ms)?
+  client = from_tcp(stream)
+  if timeout_ms > 0
+    _ = client.set_timeout_ms(timeout_ms)
+  end
+  Result[RedisClient, String].ok(client)
+end
+
+def connect_tls(host: String, port: U16 = 6380) -> Result[RedisClient, String]
+  stream = tls.connect(host, port, 15000)?
+  Result[RedisClient, String].ok(from_tls(stream))
+end
+
+def connect_tls_timeout(host: String, port: U16, timeout_ms: I64) -> Result[RedisClient, String]
+  stream = tls.connect(host, port, timeout_ms)?
+  client = from_tls(stream)
+  if timeout_ms > 0
+    client.timeout_ms = timeout_ms
+  end
+  Result[RedisClient, String].ok(client)
+end
+
+def connect_tls_insecure(host: String, port: U16, timeout_ms: I64 = 15000) -> Result[RedisClient, String]
+  stream = tls.connect_insecure(host, port, timeout_ms)?
+  client = from_tls(stream)
+  if timeout_ms > 0
+    client.timeout_ms = timeout_ms
+  end
+  Result[RedisClient, String].ok(client)
+end
+
+priv def connect_parsed_url(u: RedisUrl, timeout_ms: I64, insecure_tls: Bool) -> Result[RedisClient, String]
+  cli = RedisClient.new(nil, nil, false)
+  if u.use_tls
+    if insecure_tls
+      cli = connect_tls_insecure(u.host, u.port, timeout_ms)?
+    else
+      cli = connect_tls_timeout(u.host, u.port, timeout_ms)?
+    end
+  else
+    if timeout_ms > 0
+      cli = connect_timeout(u.host, u.port, timeout_ms)?
+    else
+      cli = connect(u.host, u.port)?
+    end
+  end
+
+  if u.username.len > 0
+    ar = cli.auth_user(u.username, u.password)
+    match ar
+    when .err(e)
+      cli.close()
+      return Result[RedisClient, String].err(e)
+    when .ok(_)
+    end
+  elsif u.password.len > 0
+    ar = cli.auth(u.password)
+    match ar
+    when .err(e)
+      cli.close()
+      return Result[RedisClient, String].err(e)
+    when .ok(_)
+    end
+  end
+
+  if u.has_db
+    sr = cli.select_db(u.db)
+    match sr
+    when .err(e)
+      cli.close()
+      return Result[RedisClient, String].err(e)
+    when .ok(_)
+    end
+  end
+
+  Result[RedisClient, String].ok(cli)
+end
+
+def connect_url(url: String, timeout_ms: I64 = 5000) -> Result[RedisClient, String]
+  u = parse_redis_url(url)?
+  connect_parsed_url(u, timeout_ms, false)
+end
+
+def connect_url_insecure(url: String, timeout_ms: I64 = 5000) -> Result[RedisClient, String]
+  u = parse_redis_url(url)?
+  connect_parsed_url(u, timeout_ms, true)
+end
+
+# --- RedisPipeline ---
+
+class RedisPipeline
+  buf: Array[U8]
+  count: Usize
+
+  def initialize()
+    @buf = Array[U8].new()
+    @count = 0
+  end
+
+  def len() -> Usize
+    @count
+  end
+
+  def clear() -> Void
+    @buf = Array[U8].new()
+    @count = 0
+  end
+
+  priv def append_bytes(data: Array[U8]) -> Void
+    i: Usize = 0
+    while i < data.len
+      @buf.push(data[i])
+      i += 1
+    end
+  end
+
+  def queue(args: Array[String]) -> Void
+    wire = resp.encode_command(args)
+    self.append_bytes(wire)
+    @count += 1
+  end
+
+  def queue_bytes(args: Array[Array[U8]]) -> Void
+    wire = resp.encode_command_bytes(args)
+    self.append_bytes(wire)
+    @count += 1
+  end
+
+  def get(key: String) -> Void
+    args: Array[String] = ["GET", key]
+    self.queue(args)
+  end
+
+  def set(key: String, val: String) -> Void
+    args: Array[String] = ["SET", key, val]
+    self.queue(args)
+  end
+
+  def set_ex(key: String, val: String, ttl_secs: I64) -> Void
+    args: Array[String] = ["SET", key, val, "EX", "#{ttl_secs}"]
+    self.queue(args)
+  end
+
+  def del(keys: Array[String]) -> Void
+    if keys.len == 0
+      return
+    end
+    args = Array[String].new()
+    args.push("DEL")
+    i: Usize = 0
+    while i < keys.len
+      args.push(keys[i])
+      i += 1
+    end
+    self.queue(args)
+  end
+
+  def incr(key: String) -> Void
+    args: Array[String] = ["INCR", key]
+    self.queue(args)
+  end
+
+  def decr(key: String) -> Void
+    args: Array[String] = ["DECR", key]
+    self.queue(args)
+  end
+
+  def hset(key: String, field: String, val: String) -> Void
+    args: Array[String] = ["HSET", key, field, val]
+    self.queue(args)
+  end
+
+  def hget(key: String, field: String) -> Void
+    args: Array[String] = ["HGET", key, field]
+    self.queue(args)
+  end
+
+  def sadd(key: String, members: Array[String]) -> Void
+    if members.len == 0
+      return
+    end
+    args = Array[String].new()
+    args.push("SADD")
+    args.push(key)
+    i: Usize = 0
+    while i < members.len
+      args.push(members[i])
+      i += 1
+    end
+    self.queue(args)
+  end
+
+  def zadd(key: String, score: F64, member: String) -> Void
+    args: Array[String] = ["ZADD", key, resp.format_double(score), member]
+    self.queue(args)
+  end
+
+  def mget(keys: Array[String]) -> Void
+    if keys.len == 0
+      return
+    end
+    args = Array[String].new()
+    args.push("MGET")
+    i: Usize = 0
+    while i < keys.len
+      args.push(keys[i])
+      i += 1
+    end
+    self.queue(args)
+  end
+
+  def lpush(key: String, val: String) -> Void
+    args: Array[String] = ["LPUSH", key, val]
+    self.queue(args)
+  end
+
+  def rpush(key: String, val: String) -> Void
+    args: Array[String] = ["RPUSH", key, val]
+    self.queue(args)
+  end
+
+  def exec(client: RedisClient) -> Result[Array[resp.RespValue], String]
+    out = Array[resp.RespValue].new()
+    if @count == 0
+      return Result[Array[resp.RespValue], String].ok(out)
+    end
+    n_cmds = @count
+    payload = @buf
+    self.clear()
+    _ = client.write_all(payload.as_slice)?
+    i: Usize = 0
+    while i < n_cmds
+      val_r = client.read_value()
+      match val_r
+      when .ok(val)
+        out.push(val)
+      when .err(e)
+        client.close()
+        return Result[Array[resp.RespValue], String].err(e)
+      end
+      i += 1
+    end
+    Result[Array[resp.RespValue], String].ok(out)
+  end
+end

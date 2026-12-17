@@ -45,6 +45,7 @@ enum MdInline
   soft_break
   hard_break
   raw_html(String)
+  footnote_ref(String, Usize)
 end
 
 class MdHeading
@@ -122,10 +123,59 @@ class MdRefDef
   end
 end
 
-class MdDoc
+class MdFootnoteDef
+  label: String
+  number: Usize
   blocks: Array[MdBlock]
 
-  def initialize(@blocks: Array[MdBlock] = Array[MdBlock].new())
+  def initialize(@label: String, @number: Usize, @blocks: Array[MdBlock])
+  end
+end
+
+enum FrontmatterKind
+  none
+  yaml
+  toml
+end
+
+class MdFrontmatter
+  kind: FrontmatterKind
+  raw: String
+  body_start_line: Usize
+
+  def initialize(
+      @kind: FrontmatterKind = FrontmatterKind.none,
+      @raw: String = "",
+      @body_start_line: Usize = 0
+    )
+  end
+end
+
+class MdDoc
+  blocks: Array[MdBlock]
+  footnotes: Array[MdFootnoteDef]
+
+  def initialize(
+      @blocks: Array[MdBlock] = Array[MdBlock].new(),
+      @footnotes: Array[MdFootnoteDef] = Array[MdFootnoteDef].new()
+    )
+  end
+end
+
+class MdParsedDoc
+  frontmatter: MdFrontmatter
+  doc: MdDoc
+
+  def initialize(@frontmatter: MdFrontmatter, @doc: MdDoc)
+  end
+end
+
+class TocEntry
+  level: I32
+  text: String
+  slug: String
+
+  def initialize(@level: I32, @text: String, @slug: String)
   end
 end
 
@@ -134,18 +184,44 @@ class MdHtmlOptions
   safe_links_only: Bool
   heading_ids: Bool
   hard_breaks: Bool
+  autolink_literals: Bool
+  smart_punctuation: Bool
 
   def initialize(
       @escape_raw_html: Bool = true,
       @safe_links_only: Bool = true,
       @heading_ids: Bool = false,
-      @hard_breaks: Bool = false
+      @hard_breaks: Bool = false,
+      @autolink_literals: Bool = true,
+      @smart_punctuation: Bool = false
+    )
+  end
+
+  def with_autolink_literals(on: Bool) -> MdHtmlOptions
+    MdHtmlOptions.new(
+      @escape_raw_html,
+      @safe_links_only,
+      @heading_ids,
+      @hard_breaks,
+      on,
+      @smart_punctuation
+    )
+  end
+
+  def with_smart_punctuation(on: Bool) -> MdHtmlOptions
+    MdHtmlOptions.new(
+      @escape_raw_html,
+      @safe_links_only,
+      @heading_ids,
+      @hard_breaks,
+      @autolink_literals,
+      on
     )
   end
 end
 
 def default_html_options() -> MdHtmlOptions
-  MdHtmlOptions.new(true, true, false, false)
+  MdHtmlOptions.new(true, true, false, false, true, false)
 end
 
 # --- Low-Level Byte & String Helpers ---
@@ -773,7 +849,82 @@ def next_char_for_flanking(s: String, pos: Usize) -> U8
   s[pos]
 end
 
-def tokenize_inlines(s: String, refs: Array[MdRefDef], allow_links: Bool, depth: I32) -> Array[InlineTok]
+def is_valid_footnote_label(label: String) -> Bool
+  if label.len == 0
+    return false
+  end
+  i: Usize = 0
+  while i < label.len
+    c = label[i]
+    if c <= 0x20 or c == 0x7F or c == '[' or c == ']'
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+class RawFootnoteDef
+  label: String
+  norm_label: String
+  lines: Array[String]
+
+  def initialize(@label: String, @norm_label: String, @lines: Array[String])
+  end
+end
+
+class FootnoteRegistry
+  defs: Array[RawFootnoteDef]
+  order: Array[String]
+
+  def initialize()
+    @defs = Array[RawFootnoteDef].new()
+    @order = Array[String].new()
+  end
+
+  def find_def(norm: String) -> RawFootnoteDef?
+    i: Usize = 0
+    while i < @defs.len
+      if @defs[i].norm_label == norm
+        return @defs[i]
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def register_def(label: String, lines: Array[String]) -> Void
+    norm = str.to_lower(label)
+    if self.find_def(norm) == nil
+      @defs.push(RawFootnoteDef.new(label, norm, lines))
+    end
+  end
+
+  def reference(raw_label: String) -> MdInline?
+    norm = str.to_lower(raw_label)
+    rdef = self.find_def(norm)
+    if rdef == nil
+      return nil
+    end
+    i: Usize = 0
+    while i < @order.len
+      if @order[i] == norm
+        return MdInline.footnote_ref(rdef.label, i + 1)
+      end
+      i += 1
+    end
+    @order.push(norm)
+    MdInline.footnote_ref(rdef.label, @order.len)
+  end
+end
+
+def tokenize_inlines(
+    s: String,
+    refs: Array[MdRefDef],
+    allow_links: Bool,
+    depth: I32,
+    fn_reg: FootnoteRegistry? = nil
+  ) -> Array[InlineTok]
   toks = Array[InlineTok].new()
   lit_buf = Array[U8].new()
   i: Usize = 0
@@ -890,7 +1041,7 @@ def tokenize_inlines(s: String, refs: Array[MdRefDef], allow_links: Bool, depth:
               toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
               lit_buf = Array[U8].new()
             end
-            alt_inlines = parse_inlines_inner(inner_txt, refs, false, depth + 1)
+            alt_inlines = parse_inlines_inner(inner_txt, refs, false, depth + 1, fn_reg)
             img = MdImage.new(dp.url, dp.title, alt_inlines)
             toks.push(InlineTok.new(TokKind.image_node, "", nil, img))
             i = dp.next_pos
@@ -909,12 +1060,62 @@ def tokenize_inlines(s: String, refs: Array[MdRefDef], allow_links: Bool, depth:
                 toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
                 lit_buf = Array[U8].new()
               end
-              alt_inlines = parse_inlines_inner(inner_txt, refs, false, depth + 1)
+              alt_inlines = parse_inlines_inner(inner_txt, refs, false, depth + 1, fn_reg)
               img = MdImage.new(rdef.url, rdef.title, alt_inlines)
               toks.push(InlineTok.new(TokKind.image_node, "", nil, img))
               i = close_ref + 1
               next
             end
+          end
+        else
+          # Shortcut reference image ![label]
+          rdef = lookup_ref_def(refs, inner_txt)
+          if rdef != nil
+            if lit_buf.len > 0
+              toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
+              lit_buf = Array[U8].new()
+            end
+            alt_inlines = parse_inlines_inner(inner_txt, refs, false, depth + 1, fn_reg)
+            img = MdImage.new(rdef.url, rdef.title, alt_inlines)
+            toks.push(InlineTok.new(TokKind.image_node, "", nil, img))
+            i = close_br + 1
+            next
+          end
+        end
+      end
+    end
+
+    # GFM Footnote reference [^label]
+    if c == '[' and allow_links and fn_reg != nil and i + 2 < s.len and s[i + 1] == '^'
+      fn_close: Usize = 0
+      fn_found = false
+      fj = i + 2
+      while fj < s.len
+        fc = s[fj]
+        if fc == ']'
+          fn_close = fj
+          fn_found = true
+          break
+        end
+        if fc <= 0x20 or fc == 0x7F or fc == '['
+          break
+        end
+        fj += 1
+      end
+      if fn_found and fn_close > i + 2
+        fn_after = fn_close + 1
+        is_inline_link = fn_after < s.len and s[fn_after] == '('
+        if !is_inline_link
+          fn_lbl = s.slice(i + 2, fn_close).to_string
+          fn_node = fn_reg.reference(fn_lbl)
+          if fn_node != nil
+            if lit_buf.len > 0
+              toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
+              lit_buf = Array[U8].new()
+            end
+            toks.push(InlineTok.new(TokKind.resolved, "", nil, nil, 0, 0, 0, false, false, true, fn_node))
+            i = fn_after
+            next
           end
         end
       end
@@ -933,7 +1134,7 @@ def tokenize_inlines(s: String, refs: Array[MdRefDef], allow_links: Bool, depth:
               toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
               lit_buf = Array[U8].new()
             end
-            child_inlines = parse_inlines_inner(inner_txt, refs, false, depth + 1)
+            child_inlines = parse_inlines_inner(inner_txt, refs, false, depth + 1, fn_reg)
             lk = MdLink.new(dp.url, dp.title, child_inlines)
             toks.push(InlineTok.new(TokKind.link_node, "", lk))
             i = dp.next_pos
@@ -952,7 +1153,7 @@ def tokenize_inlines(s: String, refs: Array[MdRefDef], allow_links: Bool, depth:
                 toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
                 lit_buf = Array[U8].new()
               end
-              child_inlines = parse_inlines_inner(inner_txt, refs, false, depth + 1)
+              child_inlines = parse_inlines_inner(inner_txt, refs, false, depth + 1, fn_reg)
               lk = MdLink.new(rdef.url, rdef.title, child_inlines)
               toks.push(InlineTok.new(TokKind.link_node, "", lk))
               i = close_ref + 1
@@ -967,7 +1168,7 @@ def tokenize_inlines(s: String, refs: Array[MdRefDef], allow_links: Bool, depth:
               toks.push(InlineTok.new(TokKind.lit, lit_buf.as_slice.to_string))
               lit_buf = Array[U8].new()
             end
-            child_inlines = parse_inlines_inner(inner_txt, refs, false, depth + 1)
+            child_inlines = parse_inlines_inner(inner_txt, refs, false, depth + 1, fn_reg)
             lk = MdLink.new(rdef.url, rdef.title, child_inlines)
             toks.push(InlineTok.new(TokKind.link_node, "", lk))
             i = close_br + 1
@@ -1206,13 +1407,19 @@ def resolve_inline_tokens(toks: Array[InlineTok]) -> Array[MdInline]
   out
 end
 
-def parse_inlines_inner(s: String, refs: Array[MdRefDef], allow_links: Bool, depth: I32) -> Array[MdInline]
-  toks = tokenize_inlines(s, refs, allow_links, depth)
+def parse_inlines_inner(
+    s: String,
+    refs: Array[MdRefDef],
+    allow_links: Bool,
+    depth: I32,
+    fn_reg: FootnoteRegistry? = nil
+  ) -> Array[MdInline]
+  toks = tokenize_inlines(s, refs, allow_links, depth, fn_reg)
   resolve_inline_tokens(toks)
 end
 
-def parse_inlines(s: String, refs: Array[MdRefDef]) -> Array[MdInline]
-  parse_inlines_inner(s, refs, true, 0)
+def parse_inlines(s: String, refs: Array[MdRefDef], fn_reg: FootnoteRegistry? = nil) -> Array[MdInline]
+  parse_inlines_inner(s, refs, true, 0, fn_reg)
 end
 
 # --- Block Parser ---
@@ -1666,6 +1873,53 @@ def is_html_block_start(line: String) -> Bool
   false
 end
 
+struct FootnoteDefHeader
+  ok: Bool
+  label: String
+  first_rest: String
+end
+
+def parse_footnote_def_header(line: String) -> FootnoteDefHeader
+  if line_indent_cols(line) > 3
+    return FootnoteDefHeader.new(false, "", "")
+  end
+  idx = first_non_horiz_idx(line)
+  if idx + 3 >= line.len or line[idx] != '[' or line[idx + 1] != '^'
+    return FootnoteDefHeader.new(false, "", "")
+  end
+  j = idx + 2
+  close_br: Usize = 0
+  found = false
+  while j < line.len
+    c = line[j]
+    if c == ']'
+      close_br = j
+      found = true
+      break
+    end
+    if c <= 0x20 or c == 0x7F or c == '['
+      return FootnoteDefHeader.new(false, "", "")
+    end
+    j += 1
+  end
+  if !found or close_br == idx + 2
+    return FootnoteDefHeader.new(false, "", "")
+  end
+  if close_br + 1 >= line.len or line[close_br + 1] != ':'
+    return FootnoteDefHeader.new(false, "", "")
+  end
+  label = line.slice(idx + 2, close_br).to_string
+  if !is_valid_footnote_label(label)
+    return FootnoteDefHeader.new(false, "", "")
+  end
+  after = close_br + 2
+  rest = ""
+  if after < line.len
+    rest = trim_leading_horiz(line.slice(after, line.len).to_string)
+  end
+  FootnoteDefHeader.new(true, label, rest)
+end
+
 def is_block_interrupt(line: String, in_para: Bool) -> Bool
   if is_blank_line(line)
     return true
@@ -1682,6 +1936,9 @@ def is_block_interrupt(line: String, in_para: Bool) -> Bool
   if is_blockquote_line(line)
     return true
   end
+  if parse_footnote_def_header(line).ok
+    return true
+  end
   mk = parse_list_marker(line)
   if mk.ok
     if in_para
@@ -1693,6 +1950,111 @@ def is_block_interrupt(line: String, in_para: Bool) -> Bool
     return true
   end
   false
+end
+
+struct FootnoteDefParse
+  ok: Bool
+  label: String
+  body_lines: Array[String]
+  lines_used: Usize
+end
+
+def try_parse_footnote_def(lines: Array[String], start_idx: Usize) -> FootnoteDefParse
+  if start_idx >= lines.len
+    return FootnoteDefParse.new(false, "", Array[String].new(), 0)
+  end
+  hdr = parse_footnote_def_header(lines[start_idx])
+  if !hdr.ok
+    return FootnoteDefParse.new(false, "", Array[String].new(), 0)
+  end
+
+  fn_lines = Array[String].new()
+  if hdr.first_rest.len > 0
+    fn_lines.push(hdr.first_rest)
+  end
+
+  fn_in_fence = false
+  fn_fence_ch: U8 = 0
+  fn_fence_len: Usize = 0
+  if hdr.first_rest.len > 0
+    fo0 = parse_fence_open(hdr.first_rest)
+    if fo0.ok
+      fn_in_fence = true
+      fn_fence_ch = fo0.ch
+      fn_fence_len = fo0.len
+    end
+  end
+
+  i = start_idx + 1
+  while i < lines.len
+    nl = lines[i]
+    if is_blank_line(nl)
+      look = i + 1
+      while look < lines.len and is_blank_line(lines[look])
+        look += 1
+      end
+      if look >= lines.len
+        break
+      end
+      if line_indent_cols(lines[look]) >= 4
+        while i < look
+          fn_lines.push("")
+          i += 1
+        end
+        next
+      end
+      break
+    end
+
+    nl_indent = line_indent_cols(nl)
+    if nl_indent >= 4
+      stripped = strip_indent_cols(nl, 4)
+      if fn_in_fence
+        if is_fence_close(stripped, fn_fence_ch, fn_fence_len)
+          fn_in_fence = false
+        end
+      else
+        ifo = parse_fence_open(stripped)
+        if ifo.ok
+          fn_in_fence = true
+          fn_fence_ch = ifo.ch
+          fn_fence_len = ifo.len
+        end
+      end
+      fn_lines.push(stripped)
+      i += 1
+      next
+    end
+
+    if fn_in_fence
+      break
+    end
+    if parse_footnote_def_header(nl).ok
+      break
+    end
+    if fn_lines.len == 0
+      if nl_indent >= 2
+        fn_lines.push(strip_indent_cols(nl, nl_indent))
+        i += 1
+        next
+      end
+      break
+    end
+    if is_blank_line(fn_lines[fn_lines.len - 1])
+      break
+    end
+    if is_block_interrupt(nl, true)
+      break
+    end
+    last_fl = fn_lines[fn_lines.len - 1]
+    if parse_thematic_break(last_fl) or parse_atx_heading(last_fl).ok
+      break
+    end
+    fn_lines.push(trim_leading_horiz(nl))
+    i += 1
+  end
+
+  FootnoteDefParse.new(true, hdr.label, fn_lines, i - start_idx)
 end
 
 struct RefDefParse
@@ -1708,6 +2070,9 @@ def try_parse_ref_def(lines: Array[String], start_idx: Usize) -> RefDefParse
   first = lines[start_idx]
   idx = first_non_horiz_idx(first)
   if idx >= first.len or first[idx] != '['
+    return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
+  end
+  if parse_footnote_def_header(first).ok
     return RefDefParse.new(false, MdRefDef.new("", "", ""), 0)
   end
   # Do not mistake task checkbox [ ] or [x] for a reference definition
@@ -1814,7 +2179,12 @@ def strip_task_prefix(raw_para: String) -> TaskStripResult
   TaskStripResult.new(nil, raw_para)
 end
 
-def collect_ref_defs_pass(lines: Array[String], refs: Array[MdRefDef], depth: I32) -> Void
+def collect_ref_defs_pass(
+    lines: Array[String],
+    refs: Array[MdRefDef],
+    depth: I32,
+    fn_reg: FootnoteRegistry? = nil
+  ) -> Void
   if depth > md_max_depth
     return
   end
@@ -1841,6 +2211,14 @@ def collect_ref_defs_pass(lines: Array[String], refs: Array[MdRefDef], depth: I3
       next
     end
     if line_indent_cols(line) < 4
+      if fn_reg != nil
+        fnd = try_parse_footnote_def(lines, i)
+        if fnd.ok
+          fn_reg.register_def(fnd.label, fnd.body_lines)
+          i += fnd.lines_used
+          next
+        end
+      end
       rd = try_parse_ref_def(lines, i)
       if rd.ok
         if lookup_ref_def(refs, rd.def_val.label) == nil
@@ -1859,7 +2237,13 @@ struct BlockParseResult
   task_checked: Bool?
 end
 
-def parse_blocks_with_raw_first(lines: Array[String], refs: Array[MdRefDef], depth: I32) -> BlockParseResult
+def parse_blocks_with_raw_first(
+    lines: Array[String],
+    refs: Array[MdRefDef],
+    depth: I32,
+    fn_reg: FootnoteRegistry? = nil,
+    in_list_item: Bool = false
+  ) -> BlockParseResult
   blocks = Array[MdBlock].new()
   if depth > md_max_depth
     return BlockParseResult.new(blocks, nil)
@@ -1875,6 +2259,16 @@ def parse_blocks_with_raw_first(lines: Array[String], refs: Array[MdRefDef], dep
     if is_blank_line(line)
       i += 1
       next
+    end
+
+    # GFM footnote definition
+    if fn_reg != nil
+      fnd = try_parse_footnote_def(lines, i)
+      if fnd.ok
+        fn_reg.register_def(fnd.label, fnd.body_lines)
+        i += fnd.lines_used
+        next
+      end
     end
 
     # Reference definition outside paragraph
@@ -1912,7 +2306,7 @@ def parse_blocks_with_raw_first(lines: Array[String], refs: Array[MdRefDef], dep
     # 2. ATX Heading
     atx = parse_atx_heading(line)
     if atx.ok
-      blocks.push(MdBlock.heading(MdHeading.new(atx.level, parse_inlines(atx.text, refs))))
+      blocks.push(MdBlock.heading(MdHeading.new(atx.level, parse_inlines(atx.text, refs, fn_reg))))
       is_first_block = false
       i += 1
       next
@@ -1968,7 +2362,7 @@ def parse_blocks_with_raw_first(lines: Array[String], refs: Array[MdRefDef], dep
         bq_lines.push(cur_line)
         i += 1
       end
-      bq_res = parse_blocks_with_raw_first(bq_lines, refs, depth + 1)
+      bq_res = parse_blocks_with_raw_first(bq_lines, refs, depth + 1, fn_reg, false)
       blocks.push(MdBlock.blockquote(bq_res.blocks))
       is_first_block = false
       next
@@ -2071,7 +2465,7 @@ def parse_blocks_with_raw_first(lines: Array[String], refs: Array[MdRefDef], dep
           i += 1
         end
 
-        item_res = parse_blocks_with_raw_first(item_lines, refs, depth + 1)
+        item_res = parse_blocks_with_raw_first(item_lines, refs, depth + 1, fn_reg, true)
         if item_has_blank and item_res.blocks.len > 1
           any_blank_between = true
         end
@@ -2144,7 +2538,7 @@ def parse_blocks_with_raw_first(lines: Array[String], refs: Array[MdRefDef], dep
           headers = Array[Array[MdInline]].new()
           c_idx: Usize = 0
           while c_idx < hdr_cells.len
-            headers.push(parse_inlines(hdr_cells[c_idx], refs))
+            headers.push(parse_inlines(hdr_cells[c_idx], refs, fn_reg))
             c_idx += 1
           end
           i += 2
@@ -2162,7 +2556,7 @@ def parse_blocks_with_raw_first(lines: Array[String], refs: Array[MdRefDef], dep
             col_i: Usize = 0
             while col_i < aligns.len
               if col_i < raw_cells.len
-                row_cells.push(parse_inlines(raw_cells[col_i], refs))
+                row_cells.push(parse_inlines(raw_cells[col_i], refs, fn_reg))
               else
                 row_cells.push(Array[MdInline].new())
               end
@@ -2211,16 +2605,16 @@ def parse_blocks_with_raw_first(lines: Array[String], refs: Array[MdRefDef], dep
 
     raw_para = trim_trailing_horiz(str.join(para_lines, "\n"))
     if setext_level > 0
-      blocks.push(MdBlock.heading(MdHeading.new(setext_level, parse_inlines(raw_para, refs))))
+      blocks.push(MdBlock.heading(MdHeading.new(setext_level, parse_inlines(raw_para, refs, fn_reg))))
     else
-      if is_first_block
+      if is_first_block and in_list_item
         tsr = strip_task_prefix(raw_para)
         if tsr.checked != nil
           first_task_checked = tsr.checked
           raw_para = tsr.text
         end
       end
-      blocks.push(MdBlock.paragraph(parse_inlines(raw_para, refs)))
+      blocks.push(MdBlock.paragraph(parse_inlines(raw_para, refs, fn_reg)))
     end
     is_first_block = false
   end
@@ -2228,12 +2622,89 @@ def parse_blocks_with_raw_first(lines: Array[String], refs: Array[MdRefDef], dep
   BlockParseResult.new(blocks, first_task_checked)
 end
 
+def parse_lines(lines: Array[String]) -> MdDoc
+  refs = Array[MdRefDef].new()
+  fn_reg = FootnoteRegistry.new()
+  collect_ref_defs_pass(lines, refs, 0, fn_reg)
+  res = parse_blocks_with_raw_first(lines, refs, 0, fn_reg, false)
+
+  footnotes = Array[MdFootnoteDef].new()
+  fi: Usize = 0
+  while fi < fn_reg.order.len
+    norm = fn_reg.order[fi]
+    rdef = fn_reg.find_def(norm)
+    if rdef != nil
+      fn_res = parse_blocks_with_raw_first(rdef.lines, refs, 1, fn_reg, false)
+      footnotes.push(MdFootnoteDef.new(rdef.label, fi + 1, fn_res.blocks))
+    end
+    fi += 1
+  end
+
+  MdDoc.new(res.blocks, footnotes)
+end
+
 def parse(src: String) -> MdDoc
   lines = split_lines_norm(src)
-  refs = Array[MdRefDef].new()
-  collect_ref_defs_pass(lines, refs, 0)
-  res = parse_blocks_with_raw_first(lines, refs, 0)
-  MdDoc.new(res.blocks)
+  parse_lines(lines)
+end
+
+def strip_utf8_bom(src: String) -> String
+  if src.len >= 3 and src[0] == 0xEF and src[1] == 0xBB and src[2] == 0xBF
+    return src.slice(3, src.len).to_string
+  end
+  src
+end
+
+def parse_with_frontmatter(src: String) -> MdParsedDoc
+  clean = strip_utf8_bom(src)
+  lines = split_lines_norm(clean)
+  if lines.len >= 2
+    first = trim_trailing_horiz(lines[0])
+    fm_kind = FrontmatterKind.none
+    if first == "---"
+      fm_kind = FrontmatterKind.yaml
+    elsif first == "+++"
+      fm_kind = FrontmatterKind.toml
+    end
+    if fm_kind != FrontmatterKind.none
+      close_idx: Usize = 0
+      found_close = false
+      i: Usize = 1
+      while i < lines.len
+        cand = trim_trailing_horiz(lines[i])
+        if fm_kind == FrontmatterKind.yaml and (cand == "---" or cand == "...")
+          close_idx = i
+          found_close = true
+          break
+        elsif fm_kind == FrontmatterKind.toml and cand == "+++"
+          close_idx = i
+          found_close = true
+          break
+        end
+        i += 1
+      end
+      if found_close
+        raw_lines = Array[String].new()
+        k: Usize = 1
+        while k < close_idx
+          raw_lines.push(lines[k])
+          k += 1
+        end
+        body_lines = Array[String].new()
+        b = close_idx + 1
+        while b < lines.len
+          body_lines.push(lines[b])
+          b += 1
+        end
+        raw_fm = str.join(raw_lines, "\n")
+        doc = parse_lines(body_lines)
+        fm = MdFrontmatter.new(fm_kind, raw_fm, close_idx + 1)
+        return MdParsedDoc.new(fm, doc)
+      end
+    end
+  end
+  doc = parse_lines(lines)
+  MdParsedDoc.new(MdFrontmatter.new(FrontmatterKind.none, "", 0), doc)
 end
 
 # --- Safety & Slug Helpers ---
@@ -2259,8 +2730,22 @@ def escape_html(s: String) -> String
   out.as_slice.to_string
 end
 
+def ascii_starts_with_ci(s: String, pos: Usize, pat_lower: String) -> Bool
+  if pos + pat_lower.len > s.len
+    return false
+  end
+  k: Usize = 0
+  while k < pat_lower.len
+    if ascii_lower(s[pos + k]) != pat_lower[k]
+      return false
+    end
+    k += 1
+  end
+  true
+end
+
 def normalize_url_for_scheme_check(url: String) -> String
-  # Strip ASCII whitespace/control bytes and decode simple &#...; char refs before ':'
+  # Strip ASCII whitespace/control bytes and decode char refs before ':'
   out = Array[U8].new()
   i: Usize = 0
   while i < url.len
@@ -2269,65 +2754,80 @@ def normalize_url_for_scheme_check(url: String) -> String
       i += 1
       next
     end
-    if c == '&' and i + 2 < url.len and url[i + 1] == '#'
-      semi: Usize = 0
-      found_s = false
-      lim = i + 12
-      if lim > url.len
-        lim = url.len
+    if c == '&'
+      if ascii_starts_with_ci(url, i, "&tab;")
+        i += 5
+        next
       end
-      j = i + 2
-      while j < lim
-        if url[j] == ';'
-          semi = j
-          found_s = true
-          break
+      if ascii_starts_with_ci(url, i, "&newline;")
+        i += 9
+        next
+      end
+      if ascii_starts_with_ci(url, i, "&colon;")
+        out.push(':')
+        i += 7
+        next
+      end
+      if i + 2 < url.len and url[i + 1] == '#'
+        j = i + 2
+        is_hex = false
+        if j < url.len and (url[j] == 'x' or url[j] == 'X')
+          is_hex = true
+          j += 1
         end
-        j += 1
-      end
-      if found_s
-        inner = url.slice(i + 2, semi).to_string
+        d_start = j
         cp: U64 = 0
-        valid_num = true
-        if inner.len >= 2 and (inner[0] == 'x' or inner[0] == 'X')
-          k: Usize = 1
-          while k < inner.len
-            ch = inner[k]
+        digits: Usize = 0
+        while j < url.len
+          ch = url[j]
+          if is_hex
             if ch >= '0' and ch <= '9'
-              cp = cp * 16 + (ch - '0').to_u64
+              if cp <= 0x10FFFF
+                cp = cp * 16 + (ch - '0').to_u64
+              end
+              digits += 1
+              j += 1
             elsif ch >= 'a' and ch <= 'f'
-              cp = cp * 16 + (ch - 'a').to_u64 + 10
+              if cp <= 0x10FFFF
+                cp = cp * 16 + (ch - 'a').to_u64 + 10
+              end
+              digits += 1
+              j += 1
             elsif ch >= 'A' and ch <= 'F'
-              cp = cp * 16 + (ch - 'A').to_u64 + 10
+              if cp <= 0x10FFFF
+                cp = cp * 16 + (ch - 'A').to_u64 + 10
+              end
+              digits += 1
+              j += 1
             else
-              valid_num = false
               break
             end
-            k += 1
-          end
-        elsif inner.len >= 1
-          k: Usize = 0
-          while k < inner.len
-            ch = inner[k]
+          else
             if ch >= '0' and ch <= '9'
-              cp = cp * 10 + (ch - '0').to_u64
+              if cp <= 0x10FFFF
+                cp = cp * 10 + (ch - '0').to_u64
+              end
+              digits += 1
+              j += 1
             else
-              valid_num = false
               break
             end
-            k += 1
           end
-        else
-          valid_num = false
         end
-        if valid_num and (cp <= 0x20 or cp == 0x7F)
-          i = semi + 1
-          next
-        end
-        if valid_num and cp >= 0x21 and cp <= 0x7E
-          out.push(ascii_lower(cp.to_u8))
-          i = semi + 1
-          next
+        if digits > 0 and j > d_start
+          after_ent = j
+          if after_ent < url.len and url[after_ent] == ';'
+            after_ent += 1
+          end
+          if cp <= 0x20 or cp == 0x7F
+            i = after_ent
+            next
+          end
+          if cp >= 0x21 and cp <= 0x7E
+            out.push(ascii_lower(cp.to_u8))
+            i = after_ent
+            next
+          end
         end
       end
     end
@@ -2390,6 +2890,8 @@ def inline_plain_text_into(inlines: Array[MdInline], out: Array[U8]) -> Void
       out.push('\n')
     when .raw_html(s)
       push_str(out, s)
+    when .footnote_ref(_lbl, num)
+      push_str(out, "[#{num}]")
     end
     i += 1
   end
@@ -2449,27 +2951,475 @@ class SlugTracker
   end
 end
 
-def render_inlines_html(inlines: Array[MdInline], out: Array[U8], opts: MdHtmlOptions) -> Void
+class SmartState
+  prev_char: U8
+  last_open_quote: Bool
+
+  def initialize()
+    @prev_char = ' '
+    @last_open_quote = false
+  end
+
+  def reset_break() -> Void
+    @prev_char = ' '
+    @last_open_quote = false
+  end
+
+  def mark_content() -> Void
+    @prev_char = 'a'
+    @last_open_quote = false
+  end
+end
+
+def push_utf8_3(out: Array[U8], b0: U8, b1: U8, b2: U8) -> Void
+  out.push(b0)
+  out.push(b1)
+  out.push(b2)
+end
+
+def emit_smart_escaped_text(
+    s: String,
+    out: Array[U8],
+    smart: Bool,
+    st: SmartState,
+    next_has_content: Bool
+  ) -> Void
+  if s.len == 0
+    return
+  end
+  if !smart
+    push_str(out, escape_html(s))
+    st.prev_char = s[s.len - 1]
+    st.last_open_quote = false
+    return
+  end
+
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '-' and i + 2 < s.len and s[i + 1] == '-' and s[i + 2] == '-'
+      # Em-dash U+2014
+      push_utf8_3(out, 0xE2, 0x80, 0x94)
+      st.prev_char = '-'
+      st.last_open_quote = false
+      i += 3
+      next
+    end
+    if c == '-' and i + 1 < s.len and s[i + 1] == '-'
+      # En-dash U+2013
+      push_utf8_3(out, 0xE2, 0x80, 0x93)
+      st.prev_char = '-'
+      st.last_open_quote = false
+      i += 2
+      next
+    end
+    if c == '.' and i + 2 < s.len and s[i + 1] == '.' and s[i + 2] == '.'
+      # Horizontal ellipsis U+2026
+      push_utf8_3(out, 0xE2, 0x80, 0xA6)
+      st.prev_char = '.'
+      st.last_open_quote = false
+      i += 3
+      next
+    end
+    if c == '"' or c == '\''
+      next_ch: U8 = ' '
+      if i + 1 < s.len
+        next_ch = s[i + 1]
+      elsif next_has_content
+        next_ch = 'a'
+      end
+      prev_is_open = st.last_open_quote or is_ascii_ws(st.prev_char) or \
+        st.prev_char == '(' or st.prev_char == '[' or st.prev_char == '{' or \
+        st.prev_char == '-' or st.prev_char == '/'
+      next_is_ws = is_ascii_ws(next_ch)
+      if c == '"'
+        if prev_is_open and !next_is_ws
+          # Left double quote U+201C
+          push_utf8_3(out, 0xE2, 0x80, 0x9C)
+          st.prev_char = '"'
+          st.last_open_quote = true
+        else
+          # Right double quote U+201D
+          push_utf8_3(out, 0xE2, 0x80, 0x9D)
+          st.prev_char = 'a'
+          st.last_open_quote = false
+        end
+      else
+        if prev_is_open and !next_is_ws
+          # Left single quote U+2018
+          push_utf8_3(out, 0xE2, 0x80, 0x98)
+          st.prev_char = '\''
+          st.last_open_quote = true
+        else
+          # Right single quote / apostrophe U+2019
+          push_utf8_3(out, 0xE2, 0x80, 0x99)
+          st.prev_char = 'a'
+          st.last_open_quote = false
+        end
+      end
+      i += 1
+      next
+    end
+    if c == '&'
+      push_str(out, "&amp;")
+    elsif c == '<'
+      push_str(out, "&lt;")
+    elsif c == '>'
+      push_str(out, "&gt;")
+    else
+      out.push(c)
+    end
+    st.prev_char = c
+    st.last_open_quote = false
+    i += 1
+  end
+end
+
+def is_autolink_boundary_before(c: U8) -> Bool
+  is_ascii_ws(c) or c == '(' or c == '[' or c == '{' or c == '"' or c == '\'' or c == '*' or c == '_' or c == '~'
+end
+
+def is_autolink_trailing_punct(c: U8) -> Bool
+  c == '.' or c == ',' or c == '!' or c == '?' or c == ':' or c == ';' or c == '*' or c == '_' or c == '~' or c == '\''
+end
+
+def trim_autolink_trailing(s: String, start_pos: Usize, end_pos: Usize) -> Usize
+  stop = end_pos
+  changed = true
+  while changed and stop > start_pos
+    changed = false
+    while stop > start_pos and is_autolink_trailing_punct(s[stop - 1])
+      stop -= 1
+      changed = true
+    end
+    if stop > start_pos and s[stop - 1] == ')'
+      open_p: Usize = 0
+      close_p: Usize = 0
+      k = start_pos
+      while k < stop
+        if s[k] == '('
+          open_p += 1
+        elsif s[k] == ')'
+          close_p += 1
+        end
+        k += 1
+      end
+      if close_p > open_p
+        stop -= 1
+        changed = true
+      end
+    end
+    if stop > start_pos and s[stop - 1] == ']'
+      open_b: Usize = 0
+      close_b: Usize = 0
+      k = start_pos
+      while k < stop
+        if s[k] == '['
+          open_b += 1
+        elsif s[k] == ']'
+          close_b += 1
+        end
+        k += 1
+      end
+      if close_b > open_b
+        stop -= 1
+        changed = true
+      end
+    end
+  end
+  stop
+end
+
+def is_valid_autolink_domain(s: String, dom_start: Usize, url_end: Usize) -> Bool
+  if dom_start >= url_end
+    return false
+  end
+  p = dom_start
+  while p < url_end
+    c = s[p]
+    if c == '/' or c == '?' or c == '#' or c == ':'
+      break
+    end
+    if !is_ascii_alnum(c) and c != '-' and c != '_' and c != '.'
+      return false
+    end
+    p += 1
+  end
+  dom_end = p
+  if dom_end <= dom_start + 2
+    return false
+  end
+  if s[dom_start] == '.' or s[dom_end - 1] == '.'
+    return false
+  end
+  # Split segments by '.' and validate per GFM 6.9 (last two segments cannot contain '_')
+  seg_count: Usize = 0
+  seg_has_us = Array[Bool].new()
+  seg_start = dom_start
+  k = dom_start
+  while k <= dom_end
+    if k == dom_end or s[k] == '.'
+      if k == seg_start
+        return false
+      end
+      has_us = false
+      m = seg_start
+      while m < k
+        if s[m] == '_'
+          has_us = true
+        end
+        m += 1
+      end
+      seg_has_us.push(has_us)
+      seg_count += 1
+      seg_start = k + 1
+    end
+    k += 1
+  end
+  if seg_count < 2
+    return false
+  end
+  if seg_has_us[seg_count - 1] or seg_has_us[seg_count - 2]
+    return false
+  end
+  true
+end
+
+def scan_url_candidate_end(s: String, start_pos: Usize) -> Usize
+  p = start_pos
+  while p < s.len
+    c = s[p]
+    if c <= 0x20 or c == '<' or c == '>' or c == '"'
+      break
+    end
+    p += 1
+  end
+  p
+end
+
+def is_email_local_char(c: U8) -> Bool
+  is_ascii_alnum(c) or c == '.' or c == '_' or c == '-' or c == '+'
+end
+
+def is_email_domain_char(c: U8) -> Bool
+  is_ascii_alnum(c) or c == '.' or c == '-' or c == '_'
+end
+
+def match_email_autolink_end(s: String, start_pos: Usize) -> Usize?
+  if start_pos >= s.len or !is_ascii_alnum(s[start_pos])
+    return nil
+  end
+  p = start_pos
+  while p < s.len and is_email_local_char(s[p])
+    p += 1
+  end
+  if p == start_pos or p >= s.len or s[p] != '@'
+    return nil
+  end
+  dom_start = p + 1
+  if dom_start >= s.len or !is_ascii_alnum(s[dom_start])
+    return nil
+  end
+  q = dom_start
+  while q < s.len and is_email_domain_char(s[q])
+    q += 1
+  end
+  # Reject chained email@host@other
+  if q < s.len and s[q] == '@'
+    return nil
+  end
+  # Strip trailing '.' per GFM 6.9
+  while q > dom_start and s[q - 1] == '.'
+    q -= 1
+  end
+  if q <= dom_start
+    return nil
+  end
+  last_ch = s[q - 1]
+  if last_ch == '-' or last_ch == '_'
+    return nil
+  end
+  if !is_valid_autolink_domain(s, dom_start, q)
+    return nil
+  end
+  q
+end
+
+def render_text_with_autolinks(
+    s: String,
+    out: Array[U8],
+    opts: MdHtmlOptions,
+    in_link: Bool,
+    st: SmartState,
+    next_has_content: Bool
+  ) -> Void
+  if !opts.autolink_literals or in_link
+    emit_smart_escaped_text(s, out, opts.smart_punctuation, st, next_has_content)
+    return
+  end
+
+  lit_start: Usize = 0
+  i: Usize = 0
+  while i < s.len
+    at_boundary = i == 0 or is_autolink_boundary_before(s[i - 1])
+    if at_boundary
+      # 1. https:// or http://
+      scheme_len: Usize = 0
+      if ascii_starts_with_ci(s, i, "https://")
+        scheme_len = 8
+      elsif ascii_starts_with_ci(s, i, "http://")
+        scheme_len = 7
+      end
+      if scheme_len > 0
+        raw_end = scan_url_candidate_end(s, i + scheme_len)
+        end_p = trim_autolink_trailing(s, i, raw_end)
+        if end_p > i + scheme_len and is_valid_autolink_domain(s, i + scheme_len, end_p)
+          url_str = s.slice(i, end_p).to_string
+          if i > lit_start
+            emit_smart_escaped_text(s.slice(lit_start, i).to_string, out, opts.smart_punctuation, st, true)
+          end
+          href = url_str
+          if opts.safe_links_only and !is_safe_url(href)
+            href = ""
+          end
+          push_str(out, "<a href=\"")
+          push_str(out, escape_html(href))
+          push_str(out, "\">")
+          push_str(out, escape_html(url_str))
+          push_str(out, "</a>")
+          st.mark_content()
+          i = end_p
+          lit_start = end_p
+          next
+        end
+      end
+
+      # 2. www.domain.tld
+      if ascii_starts_with_ci(s, i, "www.")
+        raw_end = scan_url_candidate_end(s, i + 4)
+        end_p = trim_autolink_trailing(s, i, raw_end)
+        if end_p > i + 4 and is_valid_autolink_domain(s, i + 4, end_p)
+          disp = s.slice(i, end_p).to_string
+          if i > lit_start
+            emit_smart_escaped_text(s.slice(lit_start, i).to_string, out, opts.smart_punctuation, st, true)
+          end
+          href = "http://" + disp
+          if opts.safe_links_only and !is_safe_url(href)
+            href = ""
+          end
+          push_str(out, "<a href=\"")
+          push_str(out, escape_html(href))
+          push_str(out, "\">")
+          push_str(out, escape_html(disp))
+          push_str(out, "</a>")
+          st.mark_content()
+          i = end_p
+          lit_start = end_p
+          next
+        end
+      end
+
+      # 3. Email autolink literal user@domain.tld
+      if is_ascii_alnum(s[i])
+        em_end = match_email_autolink_end(s, i)
+        if em_end != nil
+          addr = s.slice(i, em_end).to_string
+          if i > lit_start
+            emit_smart_escaped_text(s.slice(lit_start, i).to_string, out, opts.smart_punctuation, st, true)
+          end
+          href = "mailto:" + addr
+          if opts.safe_links_only and !is_safe_url(href)
+            href = ""
+          end
+          push_str(out, "<a href=\"")
+          push_str(out, escape_html(href))
+          push_str(out, "\">")
+          push_str(out, escape_html(addr))
+          push_str(out, "</a>")
+          st.mark_content()
+          i = em_end
+          lit_start = em_end
+          next
+        end
+      end
+    end
+    i += 1
+  end
+
+  if lit_start < s.len
+    emit_smart_escaped_text(s.slice(lit_start, s.len).to_string, out, opts.smart_punctuation, st, next_has_content)
+  end
+end
+
+def inline_starts_with_content(node: MdInline) -> Bool
+  match node
+  when .text(t)
+    t.len > 0 and !is_ascii_ws(t[0])
+  when .soft_break
+    false
+  when .hard_break
+    false
+  else
+    true
+  end
+end
+
+def is_raw_html_open_anchor(raw: String) -> Bool
+  if raw.len < 3
+    return false
+  end
+  if raw[0] != '<' or ascii_lower(raw[1]) != 'a'
+    return false
+  end
+  c2 = raw[2]
+  c2 == '>' or is_ascii_ws(c2)
+end
+
+def is_raw_html_close_anchor(raw: String) -> Bool
+  if raw.len < 4
+    return false
+  end
+  if raw[0] != '<' or raw[1] != '/' or ascii_lower(raw[2]) != 'a'
+    return false
+  end
+  c3 = raw[3]
+  c3 == '>' or is_ascii_ws(c3)
+end
+
+def render_inlines_html_inner(
+    inlines: Array[MdInline],
+    out: Array[U8],
+    opts: MdHtmlOptions,
+    in_link: Bool,
+    st: SmartState,
+    outer_next_has_content: Bool
+  ) -> Void
+  raw_a_depth: I32 = 0
   i: Usize = 0
   while i < inlines.len
+    next_has_content = outer_next_has_content
+    if i + 1 < inlines.len
+      next_has_content = inline_starts_with_content(inlines[i + 1])
+    end
     match inlines[i]
     when .text(s)
-      push_str(out, escape_html(s))
+      render_text_with_autolinks(s, out, opts, in_link or raw_a_depth > 0, st, next_has_content)
     when .code(s)
       push_str(out, "<code>")
       push_str(out, escape_html(s))
       push_str(out, "</code>")
+      st.mark_content()
     when .emph(ch)
       push_str(out, "<em>")
-      render_inlines_html(ch, out, opts)
+      render_inlines_html_inner(ch, out, opts, in_link or raw_a_depth > 0, st, next_has_content)
       push_str(out, "</em>")
     when .strong(ch)
       push_str(out, "<strong>")
-      render_inlines_html(ch, out, opts)
+      render_inlines_html_inner(ch, out, opts, in_link or raw_a_depth > 0, st, next_has_content)
       push_str(out, "</strong>")
     when .strike(ch)
       push_str(out, "<del>")
-      render_inlines_html(ch, out, opts)
+      render_inlines_html_inner(ch, out, opts, in_link or raw_a_depth > 0, st, next_has_content)
       push_str(out, "</del>")
     when .link(lk)
       href = lk.url
@@ -2485,8 +3435,9 @@ def render_inlines_html(inlines: Array[MdInline], out: Array[U8], opts: MdHtmlOp
         out.push('"')
       end
       out.push('>')
-      render_inlines_html(lk.children, out, opts)
+      render_inlines_html_inner(lk.children, out, opts, true, st, next_has_content)
       push_str(out, "</a>")
+      st.mark_content()
     when .image(im)
       src_url = im.url
       if opts.safe_links_only and !is_safe_url(src_url)
@@ -2503,23 +3454,39 @@ def render_inlines_html(inlines: Array[MdInline], out: Array[U8], opts: MdHtmlOp
         out.push('"')
       end
       push_str(out, " />")
+      st.mark_content()
     when .soft_break
       if opts.hard_breaks
         push_str(out, "<br />\n")
       else
         out.push('\n')
       end
+      st.reset_break()
     when .hard_break
       push_str(out, "<br />\n")
+      st.reset_break()
     when .raw_html(raw)
       if opts.escape_raw_html
         push_str(out, escape_html(raw))
       else
+        if is_raw_html_open_anchor(raw)
+          raw_a_depth += 1
+        elsif is_raw_html_close_anchor(raw) and raw_a_depth > 0
+          raw_a_depth -= 1
+        end
         push_str(out, raw)
       end
+    when .footnote_ref(_lbl, num)
+      push_str(out, "<sup class=\"footnote-ref\"><a href=\"#fn-#{num}\" id=\"fnref-#{num}\">#{num}</a></sup>")
+      st.mark_content()
     end
     i += 1
   end
+end
+
+def render_inlines_html(inlines: Array[MdInline], out: Array[U8], opts: MdHtmlOptions) -> Void
+  st = SmartState.new()
+  render_inlines_html_inner(inlines, out, opts, false, st, false)
 end
 
 def first_info_lang(info: String) -> String
@@ -2544,12 +3511,25 @@ def align_attr(a: MdAlign) -> String
   end
 end
 
-def render_blocks_html(
+class CodeHookBox
+  cb: Fn(String, String) -> String?
+
+  def initialize(@cb: Fn(String, String) -> String?)
+  end
+
+  def call_hook(lang: String, code: String) -> String?
+    f = @cb
+    f(lang, code)
+  end
+end
+
+def render_blocks_html_hooked(
     blocks: Array[MdBlock],
     out: Array[U8],
     opts: MdHtmlOptions,
     slugs: SlugTracker,
-    tight: Bool
+    tight: Bool,
+    hook: CodeHookBox?
   ) -> Void
   i: Usize = 0
   while i < blocks.len
@@ -2581,18 +3561,28 @@ def render_blocks_html(
       end
     when .code_block(cb)
       lang = first_info_lang(cb.info)
-      if lang.len > 0
-        push_str(out, "<pre><code class=\"language-")
-        push_str(out, escape_html(lang))
-        push_str(out, "\">")
-      else
-        push_str(out, "<pre><code>")
+      handled = false
+      if hook != nil
+        custom = hook.call_hook(lang, cb.code)
+        if custom != nil
+          push_str(out, custom)
+          handled = true
+        end
       end
-      push_str(out, escape_html(cb.code))
-      push_str(out, "</code></pre>\n")
+      if !handled
+        if lang.len > 0
+          push_str(out, "<pre><code class=\"language-")
+          push_str(out, escape_html(lang))
+          push_str(out, "\">")
+        else
+          push_str(out, "<pre><code>")
+        end
+        push_str(out, escape_html(cb.code))
+        push_str(out, "</code></pre>\n")
+      end
     when .blockquote(inner)
       push_str(out, "<blockquote>\n")
-      render_blocks_html(inner, out, opts, slugs, false)
+      render_blocks_html_hooked(inner, out, opts, slugs, false, hook)
       push_str(out, "</blockquote>\n")
     when .list(lst)
       if lst.ordered
@@ -2639,11 +3629,11 @@ def render_blocks_html(
                 rest_blocks.push(it.blocks[bi])
                 bi += 1
               end
-              render_blocks_html(rest_blocks, out, opts, slugs, true)
+              render_blocks_html_hooked(rest_blocks, out, opts, slugs, true, hook)
             end
           else
             out.push('\n')
-            render_blocks_html(it.blocks, out, opts, slugs, lst.tight)
+            render_blocks_html_hooked(it.blocks, out, opts, slugs, lst.tight, hook)
           end
         end
         push_str(out, "</li>\n")
@@ -2707,11 +3697,99 @@ def render_blocks_html(
   end
 end
 
+def render_blocks_html(
+    blocks: Array[MdBlock],
+    out: Array[U8],
+    opts: MdHtmlOptions,
+    slugs: SlugTracker,
+    tight: Bool
+  ) -> Void
+  render_blocks_html_hooked(blocks, out, opts, slugs, tight, nil)
+end
+
+def render_footnotes_html(
+    footnotes: Array[MdFootnoteDef],
+    out: Array[U8],
+    opts: MdHtmlOptions,
+    slugs: SlugTracker,
+    hook: CodeHookBox?
+  ) -> Void
+  active = Array[MdFootnoteDef].new()
+  k: Usize = 0
+  while k < footnotes.len
+    if footnotes[k].number > 0
+      active.push(footnotes[k])
+    end
+    k += 1
+  end
+  if active.len == 0
+    return
+  end
+
+  push_str(out, "<section class=\"footnotes\">\n<ol>\n")
+  i: Usize = 0
+  while i < active.len
+    fn_def = active[i]
+    push_str(out, "<li id=\"fn-#{fn_def.number}\">\n")
+    last_is_para = false
+    if fn_def.blocks.len > 0
+      match fn_def.blocks[fn_def.blocks.len - 1]
+      when .paragraph(_)
+        last_is_para = true
+      else
+      end
+    end
+    if last_is_para
+      if fn_def.blocks.len > 1
+        lead = Array[MdBlock].new()
+        bi: Usize = 0
+        while bi + 1 < fn_def.blocks.len
+          lead.push(fn_def.blocks[bi])
+          bi += 1
+        end
+        render_blocks_html_hooked(lead, out, opts, slugs, false, hook)
+      end
+      match fn_def.blocks[fn_def.blocks.len - 1]
+      when .paragraph(pinlines)
+        push_str(out, "<p>")
+        render_inlines_html(pinlines, out, opts)
+        push_str(out, " <a href=\"#fnref-#{fn_def.number}\" class=\"footnote-backref\">")
+        # Back-arrow U+21A9
+        push_utf8_3(out, 0xE2, 0x86, 0xA9)
+        push_str(out, "</a></p>\n")
+      else
+      end
+    else
+      render_blocks_html_hooked(fn_def.blocks, out, opts, slugs, false, hook)
+      push_str(out, "<p><a href=\"#fnref-#{fn_def.number}\" class=\"footnote-backref\">")
+      push_utf8_3(out, 0xE2, 0x86, 0xA9)
+      push_str(out, "</a></p>\n")
+    end
+    push_str(out, "</li>\n")
+    i += 1
+  end
+  push_str(out, "</ol>\n</section>\n")
+end
+
 def to_html(doc: MdDoc, opts: MdHtmlOptions? = nil) -> String
   o = opts ?? default_html_options()
   out = Array[U8].new()
   slugs = SlugTracker.new()
-  render_blocks_html(doc.blocks, out, o, slugs, false)
+  render_blocks_html_hooked(doc.blocks, out, o, slugs, false, nil)
+  render_footnotes_html(doc.footnotes, out, o, slugs, nil)
+  out.as_slice.to_string
+end
+
+def to_html_with_code_hook(
+    doc: MdDoc,
+    opts: MdHtmlOptions,
+    code_renderer: Fn(String, String) -> String?
+  ) -> String
+  out = Array[U8].new()
+  slugs = SlugTracker.new()
+  hook = CodeHookBox.new(code_renderer)
+  render_blocks_html_hooked(doc.blocks, out, opts, slugs, false, hook)
+  render_footnotes_html(doc.footnotes, out, opts, slugs, hook)
   out.as_slice.to_string
 end
 
@@ -2783,5 +3861,667 @@ end
 def to_plain_text(doc: MdDoc) -> String
   out = Array[U8].new()
   render_blocks_plain(doc.blocks, out)
+  i: Usize = 0
+  while i < doc.footnotes.len
+    fn_def = doc.footnotes[i]
+    if fn_def.number > 0
+      if out.len > 0
+        out.push('\n')
+      end
+      push_str(out, "[#{fn_def.number}] ")
+      render_blocks_plain(fn_def.blocks, out)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+# --- TOC Extraction & AST Walker ---
+
+def extract_toc_blocks(
+    blocks: Array[MdBlock],
+    slugs: SlugTracker,
+    out: Array[TocEntry],
+    depth: I32
+  ) -> Void
+  if depth > md_max_depth
+    return
+  end
+  i: Usize = 0
+  while i < blocks.len
+    match blocks[i]
+    when .heading(h)
+      lvl = h.level
+      if lvl < 1
+        lvl = 1
+      elsif lvl > 6
+        lvl = 6
+      end
+      txt = inline_plain_text(h.inlines)
+      slug = slugs.next_slug(txt)
+      out.push(TocEntry.new(lvl, txt, slug))
+    when .blockquote(inner)
+      extract_toc_blocks(inner, slugs, out, depth + 1)
+    when .list(lst)
+      j: Usize = 0
+      while j < lst.items.len
+        extract_toc_blocks(lst.items[j].blocks, slugs, out, depth + 1)
+        j += 1
+      end
+    else
+    end
+    i += 1
+  end
+end
+
+def extract_toc(doc: MdDoc) -> Array[TocEntry]
+  out = Array[TocEntry].new()
+  slugs = SlugTracker.new()
+  extract_toc_blocks(doc.blocks, slugs, out, 0)
+  out
+end
+
+class BlockVisitorBox
+  cb: Fn(MdBlock) -> Void
+
+  def initialize(@cb: Fn(MdBlock) -> Void)
+  end
+
+  def visit(blk: MdBlock) -> Void
+    f = @cb
+    f(blk)
+  end
+end
+
+def walk_block_list(blocks: Array[MdBlock], box: BlockVisitorBox, depth: I32) -> Void
+  if depth > md_max_depth
+    return
+  end
+  i: Usize = 0
+  while i < blocks.len
+    blk = blocks[i]
+    box.visit(blk)
+    match blk
+    when .blockquote(inner)
+      walk_block_list(inner, box, depth + 1)
+    when .list(lst)
+      j: Usize = 0
+      while j < lst.items.len
+        walk_block_list(lst.items[j].blocks, box, depth + 1)
+        j += 1
+      end
+    else
+    end
+    i += 1
+  end
+end
+
+def walk_blocks(doc: MdDoc, visitor: Fn(MdBlock) -> Void) -> Void
+  box = BlockVisitorBox.new(visitor)
+  walk_block_list(doc.blocks, box, 0)
+  i: Usize = 0
+  while i < doc.footnotes.len
+    walk_block_list(doc.footnotes[i].blocks, box, 0)
+    i += 1
+  end
+end
+
+# --- Canonical Markdown Serializer ---
+
+def max_char_run(s: String, ch: U8) -> Usize
+  best: Usize = 0
+  cur: Usize = 0
+  i: Usize = 0
+  while i < s.len
+    if s[i] == ch
+      cur += 1
+      if cur > best
+        best = cur
+      end
+    else
+      cur = 0
+    end
+    i += 1
+  end
+  best
+end
+
+def push_repeat(out: Array[U8], ch: U8, count: Usize) -> Void
+  k: Usize = 0
+  while k < count
+    out.push(ch)
+    k += 1
+  end
+end
+
+def escape_md_text_into(s: String, out: Array[U8], in_table_cell: Bool) -> Void
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '\\' or c == '*' or c == '`' or c == '[' or c == ']' or c == '<'
+      out.push('\\')
+      out.push(c)
+    elsif c == '|' and in_table_cell
+      out.push('\\')
+      out.push('|')
+    elsif c == '~'
+      prev_tilde = i > 0 and s[i - 1] == '~'
+      next_tilde = i + 1 < s.len and s[i + 1] == '~'
+      if prev_tilde or next_tilde
+        out.push('\\')
+      end
+      out.push('~')
+    elsif c == '_'
+      prev_alnum = i > 0 and is_ascii_alnum(s[i - 1])
+      next_alnum = i + 1 < s.len and is_ascii_alnum(s[i + 1])
+      if !(prev_alnum and next_alnum)
+        out.push('\\')
+      end
+      out.push('_')
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+end
+
+def escape_md_link_dest(url: String) -> String
+  if url.len == 0
+    return "<>"
+  end
+  needs_angle = false
+  p_depth: I32 = 0
+  i: Usize = 0
+  while i < url.len
+    c = url[i]
+    if c <= 0x20 or c == '<' or c == '>' or c == '\\'
+      needs_angle = true
+      break
+    end
+    if c == '('
+      p_depth += 1
+    elsif c == ')'
+      p_depth -= 1
+      if p_depth < 0
+        needs_angle = true
+        break
+      end
+    end
+    i += 1
+  end
+  if p_depth != 0
+    needs_angle = true
+  end
+  if !needs_angle
+    return url
+  end
+  out = Array[U8].new()
+  out.push('<')
+  j: Usize = 0
+  while j < url.len
+    c = url[j]
+    if c == '\\' or c == '>' or c == '<'
+      out.push('\\')
+    end
+    out.push(c)
+    j += 1
+  end
+  out.push('>')
+  out.as_slice.to_string
+end
+
+def escape_md_title(title: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < title.len
+    c = title[i]
+    if c == '\\' or c == '"'
+      out.push('\\')
+    end
+    out.push(c)
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def render_code_span_md(code: String, out: Array[U8], in_table_cell: Bool) -> Void
+  src = code
+  if in_table_cell and str.contains(code, "|")
+    buf = Array[U8].new()
+    k: Usize = 0
+    while k < code.len
+      if code[k] == '|'
+        buf.push('\\')
+      end
+      buf.push(code[k])
+      k += 1
+    end
+    src = buf.as_slice.to_string
+  end
+  delim = max_char_run(src, '`') + 1
+  needs_pad = false
+  if src.len > 0
+    first_c = src[0]
+    last_c = src[src.len - 1]
+    if first_c == '`' or last_c == '`'
+      needs_pad = true
+    elsif first_c == ' ' and last_c == ' '
+      all_sp = true
+      m: Usize = 0
+      while m < src.len
+        if src[m] != ' '
+          all_sp = false
+          break
+        end
+        m += 1
+      end
+      if !all_sp
+        needs_pad = true
+      end
+    end
+  end
+  push_repeat(out, '`', delim)
+  if needs_pad
+    out.push(' ')
+  end
+  push_str(out, src)
+  if needs_pad
+    out.push(' ')
+  end
+  push_repeat(out, '`', delim)
+end
+
+def render_inlines_md(inlines: Array[MdInline], out: Array[U8], in_table_cell: Bool) -> Void
+  i: Usize = 0
+  while i < inlines.len
+    match inlines[i]
+    when .text(s)
+      escape_md_text_into(s, out, in_table_cell)
+    when .code(s)
+      render_code_span_md(s, out, in_table_cell)
+    when .emph(ch)
+      use_us = false
+      if ch.len > 0
+        match ch[0]
+        when .emph(_)
+          use_us = true
+        else
+        end
+      end
+      if use_us
+        out.push('_')
+        render_inlines_md(ch, out, in_table_cell)
+        out.push('_')
+      else
+        out.push('*')
+        render_inlines_md(ch, out, in_table_cell)
+        out.push('*')
+      end
+    when .strong(ch)
+      push_str(out, "**")
+      render_inlines_md(ch, out, in_table_cell)
+      push_str(out, "**")
+    when .strike(ch)
+      push_str(out, "~~")
+      render_inlines_md(ch, out, in_table_cell)
+      push_str(out, "~~")
+    when .link(lk)
+      out.push('[')
+      render_inlines_md(lk.children, out, in_table_cell)
+      push_str(out, "](")
+      push_str(out, escape_md_link_dest(lk.url))
+      if lk.title.len > 0
+        push_str(out, " \"")
+        push_str(out, escape_md_title(lk.title))
+        out.push('"')
+      end
+      out.push(')')
+    when .image(im)
+      push_str(out, "![")
+      render_inlines_md(im.alt, out, in_table_cell)
+      push_str(out, "](")
+      push_str(out, escape_md_link_dest(im.url))
+      if im.title.len > 0
+        push_str(out, " \"")
+        push_str(out, escape_md_title(im.title))
+        out.push('"')
+      end
+      out.push(')')
+    when .soft_break
+      if in_table_cell
+        out.push(' ')
+      else
+        out.push('\n')
+      end
+    when .hard_break
+      if in_table_cell
+        out.push(' ')
+      else
+        push_str(out, "  \n")
+      end
+    when .raw_html(raw)
+      push_str(out, raw)
+    when .footnote_ref(lbl, _num)
+      push_str(out, "[^")
+      push_str(out, lbl)
+      out.push(']')
+    end
+    i += 1
+  end
+end
+
+def guard_md_para_line_start(line: String) -> String
+  if line.len == 0
+    return line
+  end
+  c = line[0]
+  if c == '>'
+    return "\\" + line
+  end
+  if c == '#'
+    k: Usize = 0
+    while k < line.len and line[k] == '#'
+      k += 1
+    end
+    if k <= 6 and (k == line.len or is_horiz_ws(line[k]))
+      return "\\" + line
+    end
+  end
+  if (c == '-' or c == '+') and (line.len == 1 or is_horiz_ws(line[1]) or (c == '-' and line.len >= 2 and line[1] == '-'))
+    return "\\" + line
+  end
+  if c == '='
+    all_eq = true
+    k: Usize = 0
+    while k < line.len
+      if line[k] != '='
+        all_eq = false
+        break
+      end
+      k += 1
+    end
+    if all_eq
+      return "\\" + line
+    end
+  end
+  if is_ascii_digit(c)
+    k: Usize = 0
+    while k < line.len and is_ascii_digit(line[k]) and k < 9
+      k += 1
+    end
+    if k < line.len and (line[k] == '.' or line[k] == ')') and (k + 1 == line.len or is_horiz_ws(line[k + 1]))
+      return line.slice(0, k).to_string + "\\" + line.slice(k, line.len).to_string
+    end
+  end
+  line
+end
+
+def align_md_marker(a: MdAlign) -> String
+  match a
+  when .left
+    ":---"
+  when .center
+    ":---:"
+  when .right
+    "---:"
+  when .none
+    "---"
+  end
+end
+
+def trim_one_trailing_nl(s: String) -> String
+  if s.len > 0 and s[s.len - 1] == '\n'
+    return s.slice(0, s.len - 1).to_string
+  end
+  s
+end
+
+def render_blocks_md(blocks: Array[MdBlock], out: Array[U8], tight: Bool, depth: I32) -> Void
+  if depth > md_max_depth
+    return
+  end
+  i: Usize = 0
+  while i < blocks.len
+    if i > 0 and !tight
+      out.push('\n')
+    end
+    match blocks[i]
+    when .heading(h)
+      lvl = h.level
+      if lvl < 1
+        lvl = 1
+      elsif lvl > 6
+        lvl = 6
+      end
+      push_repeat(out, '#', lvl.to_usize)
+      if h.inlines.len > 0
+        out.push(' ')
+        render_inlines_md(h.inlines, out, false)
+      end
+      out.push('\n')
+    when .paragraph(inlines)
+      pbuf = Array[U8].new()
+      render_inlines_md(inlines, pbuf, false)
+      pstr = pbuf.as_slice.to_string
+      plines = split_lines_norm(pstr)
+      pi: Usize = 0
+      while pi < plines.len
+        if pi > 0
+          out.push('\n')
+        end
+        push_str(out, guard_md_para_line_start(plines[pi]))
+        pi += 1
+      end
+      out.push('\n')
+    when .code_block(cb)
+      use_tilde = str.contains(cb.info, "`")
+      fch: U8 = '`'
+      if use_tilde
+        fch = '~'
+      end
+      max_run = max_char_run(cb.code, fch)
+      flen: Usize = 3
+      if max_run >= flen
+        flen = max_run + 1
+      end
+      push_repeat(out, fch, flen)
+      if cb.info.len > 0
+        push_str(out, cb.info)
+      end
+      out.push('\n')
+      if cb.code.len > 0
+        push_str(out, cb.code)
+        if cb.code[cb.code.len - 1] != '\n'
+          out.push('\n')
+        end
+      end
+      push_repeat(out, fch, flen)
+      out.push('\n')
+    when .blockquote(inner)
+      if inner.len == 0
+        push_str(out, ">\n")
+      else
+        ibuf = Array[U8].new()
+        render_blocks_md(inner, ibuf, false, depth + 1)
+        istr = trim_one_trailing_nl(ibuf.as_slice.to_string)
+        ilines = split_lines_norm(istr)
+        li: Usize = 0
+        while li < ilines.len
+          if ilines[li].len == 0
+            push_str(out, ">\n")
+          else
+            push_str(out, "> ")
+            push_str(out, ilines[li])
+            out.push('\n')
+          end
+          li += 1
+        end
+      end
+    when .list(lst)
+      j: Usize = 0
+      while j < lst.items.len
+        if j > 0 and !lst.tight
+          out.push('\n')
+        end
+        it = lst.items[j]
+        marker = ""
+        if lst.ordered
+          num = lst.start + j.to_i64
+          d_str = "."
+          if lst.delimiter == ')'
+            d_str = ")"
+          end
+          marker = "#{num}#{d_str} "
+        else
+          d_str = "-"
+          if lst.delimiter == '*'
+            d_str = "*"
+          elsif lst.delimiter == '+'
+            d_str = "+"
+          end
+          marker = "#{d_str} "
+        end
+        chk_prefix = ""
+        chk = it.checked
+        if chk != nil
+          if chk
+            chk_prefix = "[x] "
+          else
+            chk_prefix = "[ ] "
+          end
+        end
+        if it.blocks.len == 0
+          if chk_prefix.len > 0
+            push_str(out, marker)
+            push_str(out, trim_trailing_horiz(chk_prefix))
+            out.push('\n')
+          else
+            push_str(out, trim_trailing_horiz(marker))
+            out.push('\n')
+          end
+        else
+          ibuf = Array[U8].new()
+          render_blocks_md(it.blocks, ibuf, lst.tight, depth + 1)
+          istr = trim_one_trailing_nl(ibuf.as_slice.to_string)
+          ilines = split_lines_norm(istr)
+          li: Usize = 0
+          while li < ilines.len
+            if li == 0
+              push_str(out, marker)
+              if chk_prefix.len > 0
+                push_str(out, chk_prefix)
+              end
+              push_str(out, ilines[li])
+              out.push('\n')
+            elsif ilines[li].len == 0
+              out.push('\n')
+            else
+              push_repeat(out, ' ', marker.len)
+              push_str(out, ilines[li])
+              out.push('\n')
+            end
+            li += 1
+          end
+        end
+        j += 1
+      end
+    when .table(tbl)
+      cols = tbl.alignments.len
+      if tbl.headers.len > cols
+        cols = tbl.headers.len
+      end
+      # Header row
+      out.push('|')
+      c: Usize = 0
+      while c < cols
+        out.push(' ')
+        if c < tbl.headers.len
+          render_inlines_md(tbl.headers[c], out, true)
+        end
+        push_str(out, " |")
+        c += 1
+      end
+      out.push('\n')
+      # Delimiter row
+      out.push('|')
+      c = 0
+      while c < cols
+        al = MdAlign.none
+        if c < tbl.alignments.len
+          al = tbl.alignments[c]
+        end
+        out.push(' ')
+        push_str(out, align_md_marker(al))
+        push_str(out, " |")
+        c += 1
+      end
+      out.push('\n')
+      # Body rows
+      r: Usize = 0
+      while r < tbl.rows.len
+        row = tbl.rows[r]
+        out.push('|')
+        c = 0
+        while c < cols
+          out.push(' ')
+          if c < row.len
+            render_inlines_md(row[c], out, true)
+          end
+          push_str(out, " |")
+          c += 1
+        end
+        out.push('\n')
+        r += 1
+      end
+    when .thematic_break
+      push_str(out, "---\n")
+    when .html_block(raw)
+      push_str(out, raw)
+      if raw.len == 0 or raw[raw.len - 1] != '\n'
+        out.push('\n')
+      end
+    end
+    i += 1
+  end
+end
+
+def to_markdown(doc: MdDoc) -> String
+  out = Array[U8].new()
+  render_blocks_md(doc.blocks, out, false, 0)
+  fi: Usize = 0
+  while fi < doc.footnotes.len
+    fn_def = doc.footnotes[fi]
+    if out.len > 0
+      out.push('\n')
+    end
+    if fn_def.blocks.len == 0
+      push_str(out, "[^")
+      push_str(out, fn_def.label)
+      push_str(out, "]:\n")
+    else
+      fbuf = Array[U8].new()
+      render_blocks_md(fn_def.blocks, fbuf, false, 1)
+      fstr = trim_one_trailing_nl(fbuf.as_slice.to_string)
+      flines = split_lines_norm(fstr)
+      li: Usize = 0
+      while li < flines.len
+        if li == 0
+          push_str(out, "[^")
+          push_str(out, fn_def.label)
+          push_str(out, "]: ")
+          push_str(out, flines[li])
+          out.push('\n')
+        elsif flines[li].len == 0
+          out.push('\n')
+        else
+          push_str(out, "    ")
+          push_str(out, flines[li])
+          out.push('\n')
+        end
+        li += 1
+      end
+    end
+    fi += 1
+  end
   out.as_slice.to_string
 end

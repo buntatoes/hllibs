@@ -1,0 +1,501 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Data visualization widgets for hl_tui: sparklines, vertical bar charts,
+# smooth eighth-block horizontal gauges, and high-resolution BrailleCanvas.
+
+import "std/unicode" as uni
+import "cell" as cell
+import "layout" as layout
+
+priv def is_finite_f64(v: F64) -> Bool
+  ((bitcast[U64](v) >> 52) & 0x7FF) != 0x7FF
+end
+
+# Draw a sparkline using Unicode eighth-block elements (U+2581..U+2588).
+# When `values.len > area.w`, the most recent `area.w` samples are rendered.
+def draw_sparkline(buf: cell.Buffer, area: layout.Rect, values: Array[F64], style: cell.Style = cell.style_default()) -> Void
+  if area.is_empty() or values.len == 0
+    return
+  end
+  w_u = area.w.to_usize
+  start: Usize = 0
+  count = values.len
+  if count > w_u
+    start = count - w_u
+    count = w_u
+  end
+
+  min_v: F64 = 0.0
+  max_v: F64 = 0.0
+  found = false
+  i: Usize = 0
+  while i < count
+    v = values[start + i]
+    if is_finite_f64(v)
+      if !found
+        min_v = v
+        max_v = v
+        found = true
+      else
+        if v < min_v
+          min_v = v
+        end
+        if v > max_v
+          max_v = v
+        end
+      end
+    end
+    i += 1
+  end
+  if !found
+    return
+  end
+
+  total_units = area.h * 8
+  span = max_v - min_v
+  half_span = max_v * 0.5 - min_v * 0.5
+  use_half = !is_finite_f64(span)
+  i = 0
+  while i < count
+    x = area.x + i.to_i32
+    v = values[start + i]
+    if !is_finite_f64(v)
+      r: I32 = 0
+      while r < area.h
+        buf.put_char(x, area.y + r, 32, style)
+        r += 1
+      end
+      i += 1
+      next
+    end
+    t: F64 = 0.0
+    if use_half and half_span > 0.0
+      t = (v * 0.5 - min_v * 0.5) / half_span
+    elsif !use_half and span > 0.0
+      t = (v - min_v) / span
+    elsif max_v > 0.0
+      t = 1.0
+    end
+    if !is_finite_f64(t) or t < 0.0
+      t = 0.0
+    elsif t > 1.0
+      t = 1.0
+    end
+    units = 1 + (t * (total_units - 1).to_f64 + 0.5).to_i32
+    if units < 1
+      units = 1
+    elsif units > total_units
+      units = total_units
+    end
+    row_from_bottom: I32 = 0
+    while row_from_bottom < area.h
+      y = area.y + area.h - 1 - row_from_bottom
+      row_base = row_from_bottom * 8
+      if units >= row_base + 8
+        buf.put_char(x, y, 0x2588, style)
+      elsif units > row_base
+        buf.put_char(x, y, 0x2580 + (units - row_base).to_u32, style)
+      else
+        buf.put_char(x, y, 32, style)
+      end
+      row_from_bottom += 1
+    end
+    i += 1
+  end
+end
+
+struct BarItem
+  label: String
+  value: F64
+  style: cell.Style
+end
+
+# Draw a vertical bar chart with eighth-block precision and a bottom label row.
+# Pass `max_val <= 0.0` to auto-scale to the largest bar value.
+def draw_bar_chart(buf: cell.Buffer, area: layout.Rect, bars: Array[BarItem], max_val: F64, label_style: cell.Style = cell.style_default()) -> Void
+  if area.is_empty() or bars.len == 0
+    return
+  end
+  scale_max = max_val
+  if !is_finite_f64(scale_max) or !(scale_max > 0.0)
+    scale_max = 0.0
+    bi: Usize = 0
+    while bi < bars.len
+      v = bars[bi].value
+      if is_finite_f64(v) and v > scale_max
+        scale_max = v
+      end
+      bi += 1
+    end
+    if !is_finite_f64(scale_max) or !(scale_max > 0.0)
+      scale_max = 1.0
+    end
+  end
+
+  n = bars.len.to_i32
+  gap: I32 = 0
+  bar_w: I32 = 1
+  if n == 1
+    bar_w = area.w
+  elsif area.w >= n * 2 - 1
+    gap = 1
+    bar_w = (area.w - (n - 1)) / n
+  else
+    gap = 0
+    bar_w = 1
+  end
+  if bar_w < 1
+    bar_w = 1
+  end
+
+  has_labels = area.h >= 2
+  bar_h = area.h
+  if has_labels
+    bar_h = area.h - 1
+  end
+  max_eighths = bar_h * 8
+
+  buf.fill_rect(area.x, area.y, area.w, area.h, cell.cell_blank(label_style))
+
+  idx: I32 = 0
+  while idx < n
+    bx = area.x + idx * (bar_w + gap)
+    if bx >= area.x + area.w
+      break
+    end
+    bw = bar_w
+    if bx + bw > area.x + area.w
+      bw = (area.x + area.w) - bx
+    end
+    bar = bars[idx.to_usize]
+    v = bar.value
+    ratio: F64 = 0.0
+    if is_finite_f64(v) and v > 0.0
+      ratio = v / scale_max
+      if !is_finite_f64(ratio) or ratio > 1.0
+        ratio = 1.0
+      elsif ratio < 0.0
+        ratio = 0.0
+      end
+    end
+    eighths = (ratio * max_eighths.to_f64 + 0.5).to_i32
+    if eighths < 0
+      eighths = 0
+    elsif eighths > max_eighths
+      eighths = max_eighths
+    end
+
+    r: I32 = 0
+    while r < bar_h
+      y = area.y + bar_h - 1 - r
+      row_base = r * 8
+      if eighths >= row_base + 8
+        buf.fill_rect(bx, y, bw, 1, cell.cell_from_char(0x2588, bar.style))
+      elsif eighths > row_base
+        cp = 0x2580 + (eighths - row_base).to_u32
+        buf.fill_rect(bx, y, bw, 1, cell.cell_from_char(cp, bar.style))
+      end
+      r += 1
+    end
+
+    if has_labels and bar.label.len > 0
+      lw = cell.str_display_width(bar.label).to_i32
+      lx = bx
+      if lw < bw
+        lx = bx + (bw - lw) / 2
+      end
+      _ = buf.put_str_clipped(lx, area.y + area.h - 1, (bx + bw) - lx, bar.label, label_style)
+    end
+    idx += 1
+  end
+end
+
+# Draw a smooth horizontal gauge using Unicode eighth blocks (U+2588..U+258F) and centered label.
+def draw_gauge(buf: cell.Buffer, area: layout.Rect, ratio: F64, label: String, filled_style: cell.Style, empty_style: cell.Style) -> Void
+  if area.is_empty()
+    return
+  end
+  r = ratio
+  if !(r >= 0.0)
+    r = 0.0
+  elsif r > 1.0
+    r = 1.0
+  end
+  max_eighths = area.w * 8
+  total_eighths = (r * max_eighths.to_f64 + 0.5).to_i32
+  if total_eighths < 0
+    total_eighths = 0
+  elsif total_eighths > max_eighths
+    total_eighths = max_eighths
+  end
+  full_cols = total_eighths / 8
+  partial = total_eighths % 8
+
+  ry: I32 = 0
+  while ry < area.h
+    y = area.y + ry
+    x: I32 = 0
+    while x < area.w
+      if x < full_cols
+        buf.put_char(area.x + x, y, 0x2588, filled_style)
+      elsif x == full_cols and partial > 0
+        cp = 0x2590 - partial.to_u32
+        buf.put_char(area.x + x, y, cp, filled_style)
+      else
+        buf.put_char(area.x + x, y, 0x2591, empty_style)
+      end
+      x += 1
+    end
+    ry += 1
+  end
+
+  if label.len > 0
+    mid_y = area.y + area.h / 2
+    lw = cell.str_display_width(label).to_i32
+    start_x: I32 = 0
+    if lw < area.w
+      start_x = (area.w - lw) / 2
+    end
+    src = label.slice(0, label.len)
+    i: Usize = 0
+    col = start_x
+    while i < src.len and col < area.w
+      cp: U32 = 32
+      if src[i] < 0x80
+        cp = src[i].to_u32
+        i += 1
+      else
+        step = uni.decode_utf8_bytes(src.ptr, src.len, i)
+        cp = step.cp
+        if step.size == 0
+          i += 1
+        else
+          i += step.size
+        end
+      end
+      sanitized = cell.sanitize_cell_cp(cp)
+      cw = cell.char_display_width(sanitized).to_i32
+      if cw == 0
+        next
+      end
+      if cw == 2 and col + 2 > area.w
+        break
+      end
+      st = empty_style
+      if col < full_cols or (col == full_cols and partial >= 4)
+        st = filled_style
+      end
+      buf.put_char(area.x + col, mid_y, sanitized, st)
+      col += cw
+    end
+  end
+end
+
+@[nogc]
+priv def braille_dot_bit(sx: I32, sy: I32) -> U8
+  if sx == 0
+    if sy == 0
+      return 0x01
+    elsif sy == 1
+      return 0x02
+    elsif sy == 2
+      return 0x04
+    end
+    return 0x40
+  end
+  if sy == 0
+    return 0x08
+  elsif sy == 1
+    return 0x10
+  elsif sy == 2
+    return 0x20
+  end
+  0x80
+end
+
+# Sub-pixel canvas mapping (width_cells * 2) x (height_cells * 4) pixels onto
+# Unicode Braille patterns (U+2800..U+28FF).
+class BrailleCanvas
+  width_cells: I32
+  height_cells: I32
+  pixel_width: I32
+  pixel_height: I32
+  cells: Array[U8]
+
+  def initialize(width_cells: I32, height_cells: I32)
+    w = width_cells
+    h = height_cells
+    if w < 0
+      w = 0
+    end
+    if h < 0
+      h = 0
+    end
+    @width_cells = w
+    @height_cells = h
+    @pixel_width = w * 2
+    @pixel_height = h * 4
+    @cells = Array[U8].new()
+    total = (w.to_i64 * h.to_i64).to_usize
+    i: Usize = 0
+    while i < total
+      @cells.push(0)
+      i += 1
+    end
+  end
+
+  def clear() -> Void
+    i: Usize = 0
+    while i < @cells.len
+      @cells[i] = 0
+      i += 1
+    end
+  end
+
+  def get_pixel(px: I32, py: I32) -> Bool
+    if px < 0 or py < 0 or px >= @pixel_width or py >= @pixel_height
+      return false
+    end
+    cx = px / 2
+    cy = py / 4
+    sx = px % 2
+    sy = py % 4
+    idx = (cy.to_i64 * @width_cells.to_i64 + cx.to_i64).to_usize
+    (@cells[idx] & braille_dot_bit(sx, sy)) != 0
+  end
+
+  def set_pixel(px: I32, py: I32) -> Void
+    if px < 0 or py < 0 or px >= @pixel_width or py >= @pixel_height
+      return
+    end
+    cx = px / 2
+    cy = py / 4
+    sx = px % 2
+    sy = py % 4
+    idx = (cy.to_i64 * @width_cells.to_i64 + cx.to_i64).to_usize
+    @cells[idx] = @cells[idx] | braille_dot_bit(sx, sy)
+  end
+
+  def unset_pixel(px: I32, py: I32) -> Void
+    if px < 0 or py < 0 or px >= @pixel_width or py >= @pixel_height
+      return
+    end
+    cx = px / 2
+    cy = py / 4
+    sx = px % 2
+    sy = py % 4
+    idx = (cy.to_i64 * @width_cells.to_i64 + cx.to_i64).to_usize
+    @cells[idx] = @cells[idx] & (~braille_dot_bit(sx, sy))
+  end
+
+  def draw_line(x0: I32, y0: I32, x1: I32, y1: I32) -> Void
+    cx = x0.to_i64
+    cy = y0.to_i64
+    tx = x1.to_i64
+    ty = y1.to_i64
+    dx = tx - cx
+    sx: I64 = 1
+    if dx < 0
+      dx = -dx
+      sx = -1
+    end
+    dy = ty - cy
+    sy: I64 = 1
+    if dy < 0
+      dy = -dy
+      sy = -1
+    end
+    err = dx - dy
+    while true
+      self.set_pixel(cx.to_i32, cy.to_i32)
+      if cx == tx and cy == ty
+        break
+      end
+      e2 = err * 2
+      if e2 > -dy
+        err -= dy
+        cx += sx
+      end
+      if e2 < dx
+        err += dx
+        cy += sy
+      end
+    end
+  end
+
+  def draw_rect(x: I32, y: I32, w: I32, h: I32) -> Void
+    if w <= 0 or h <= 0
+      return
+    end
+    x1 = x + w - 1
+    y1 = y + h - 1
+    self.draw_line(x, y, x1, y)
+    self.draw_line(x, y1, x1, y1)
+    self.draw_line(x, y, x, y1)
+    self.draw_line(x1, y, x1, y1)
+  end
+
+  def draw_circle(cx: I32, cy: I32, r: I32) -> Void
+    if r < 0
+      return
+    end
+    if r == 0
+      self.set_pixel(cx, cy)
+      return
+    end
+    x = r
+    y: I32 = 0
+    err = 1 - x
+    while x >= y
+      self.set_pixel(cx + x, cy + y)
+      self.set_pixel(cx + y, cy + x)
+      self.set_pixel(cx - y, cy + x)
+      self.set_pixel(cx - x, cy + y)
+      self.set_pixel(cx - x, cy - y)
+      self.set_pixel(cx - y, cy - x)
+      self.set_pixel(cx + y, cy - x)
+      self.set_pixel(cx + x, cy - y)
+      y += 1
+      if err < 0
+        err += 2 * y + 1
+      else
+        x -= 1
+        err += 2 * (y - x) + 1
+      end
+    end
+  end
+
+  def cell_char(cx: I32, cy: I32) -> U32
+    if cx < 0 or cy < 0 or cx >= @width_cells or cy >= @height_cells
+      return 0x2800
+    end
+    idx = (cy.to_i64 * @width_cells.to_i64 + cx.to_i64).to_usize
+    0x2800 + @cells[idx].to_u32
+  end
+
+  def render_into(buf: cell.Buffer, area: layout.Rect, style: cell.Style = cell.style_default()) -> Void
+    if area.is_empty() or @width_cells <= 0 or @height_cells <= 0
+      return
+    end
+    cw = @width_cells
+    if area.w < cw
+      cw = area.w
+    end
+    ch = @height_cells
+    if area.h < ch
+      ch = area.h
+    end
+    cy: I32 = 0
+    while cy < ch
+      cx: I32 = 0
+      while cx < cw
+        idx = (cy.to_i64 * @width_cells.to_i64 + cx.to_i64).to_usize
+        cp = 0x2800 + @cells[idx].to_u32
+        buf.put_char(area.x + cx, area.y + cy, cp, style)
+        cx += 1
+      end
+      cy += 1
+    end
+  end
+end

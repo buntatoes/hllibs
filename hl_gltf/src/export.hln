@@ -1,0 +1,669 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H glTF 2.0 JSON (embedded base64 data URI) and GLB binary exporter.
+
+import "std/base64" as base64
+import "std/json" as json
+import "std/result"
+import "hl_linalg" as la
+import "glb" as glb
+
+priv const exp_comp_u32: U32 = 5125
+priv const exp_comp_f32: U32 = 5126
+priv const exp_target_array: U32 = 34962
+priv const exp_target_elem: U32 = 34963
+priv const exp_mode_triangles: U32 = 4
+
+priv class ExpBufferView
+  byte_offset: Usize
+  byte_length: Usize
+  target: U32
+
+  def initialize(@byte_offset: Usize, @byte_length: Usize, @target: U32)
+  end
+end
+
+priv class ExpAccessor
+  buffer_view: Usize
+  byte_offset: Usize
+  component_type: U32
+  count: Usize
+  type_str: String
+  has_minmax: Bool
+  min_vals: Array[F64]
+  max_vals: Array[F64]
+
+  def initialize(
+    @buffer_view: Usize,
+    @byte_offset: Usize,
+    @component_type: U32,
+    @count: Usize,
+    @type_str: String,
+    @has_minmax: Bool,
+    @min_vals: Array[F64],
+    @max_vals: Array[F64]
+  )
+  end
+end
+
+priv class ExpMaterial
+  name: String
+  base_color: la.Vec4
+  metallic: F32
+  roughness: F32
+  double_sided: Bool
+
+  def initialize(
+    @name: String,
+    @base_color: la.Vec4,
+    @metallic: F32,
+    @roughness: F32,
+    @double_sided: Bool
+  )
+  end
+end
+
+priv class ExpMesh
+  name: String
+  pos_acc: I64
+  norm_acc: I64
+  uv_acc: I64
+  ind_acc: I64
+  material_idx: I64
+  mode: U32
+
+  def initialize(
+    @name: String,
+    @pos_acc: I64,
+    @norm_acc: I64,
+    @uv_acc: I64,
+    @ind_acc: I64,
+    @material_idx: I64,
+    @mode: U32
+  )
+  end
+end
+
+priv class ExpCamera
+  name: String
+  is_ortho: Bool
+  yfov: F32
+  aspect_ratio: F32
+  xmag: F32
+  ymag: F32
+  znear: F32
+  zfar: F32
+
+  def initialize(
+    @name: String,
+    @is_ortho: Bool,
+    @yfov: F32,
+    @aspect_ratio: F32,
+    @xmag: F32,
+    @ymag: F32,
+    @znear: F32,
+    @zfar: F32
+  )
+  end
+end
+
+priv class ExpNode
+  name: String
+  mesh_idx: I64
+  camera_idx: I64
+  translation: la.Vec3
+  rotation: la.Quat
+  scale: la.Vec3
+  children: Array[Usize]
+
+  def initialize(
+    @name: String,
+    @mesh_idx: I64,
+    @camera_idx: I64,
+    @translation: la.Vec3,
+    @rotation: la.Quat,
+    @scale: la.Vec3,
+    @children: Array[Usize]
+  )
+  end
+end
+
+priv class ExpScene
+  name: String
+  roots: Array[Usize]
+
+  def initialize(@name: String, @roots: Array[Usize])
+  end
+end
+
+priv def push_jf(fields: Array[json.JsonField], key: String, val: json.JsonValue) -> Void
+  fields.push(json.JsonField.new(key, val))
+end
+
+priv def copy_usize_array(src: Array[Usize]) -> Array[Usize]
+  out = Array[Usize].new()
+  i: Usize = 0
+  while i < src.len
+    out.push(src[i])
+    i += 1
+  end
+  out
+end
+
+class GltfBuilder
+  generator: String
+  bin: Array[U8]
+  buffer_views: Array[ExpBufferView]
+  accessors: Array[ExpAccessor]
+  materials: Array[ExpMaterial]
+  meshes: Array[ExpMesh]
+  cameras: Array[ExpCamera]
+  nodes: Array[ExpNode]
+  scenes: Array[ExpScene]
+
+  def initialize(@generator: String = "hl_gltf")
+    @bin = Array[U8].new()
+    @buffer_views = Array[ExpBufferView].new()
+    @accessors = Array[ExpAccessor].new()
+    @materials = Array[ExpMaterial].new()
+    @meshes = Array[ExpMesh].new()
+    @cameras = Array[ExpCamera].new()
+    @nodes = Array[ExpNode].new()
+    @scenes = Array[ExpScene].new()
+  end
+
+  priv def pad_bin_4() -> Void
+    while (@bin.len & 3) != 0
+      @bin.push(0)
+    end
+  end
+
+  priv def push_f32(v: F32) -> Void
+    glb.push_u32_le(@bin, bitcast[U32](v))
+  end
+
+  priv def append_vec3_accessor(data: Array[la.Vec3], with_bounds: Bool) -> Usize
+    self.pad_bin_4()
+    start = @bin.len
+    min_vals = Array[F64].new()
+    max_vals = Array[F64].new()
+    has_mm = with_bounds and data.len > 0
+    min_x: F64 = 0.0
+    min_y: F64 = 0.0
+    min_z: F64 = 0.0
+    max_x: F64 = 0.0
+    max_y: F64 = 0.0
+    max_z: F64 = 0.0
+    if has_mm
+      min_x = data[0].x.to_f64
+      min_y = data[0].y.to_f64
+      min_z = data[0].z.to_f64
+      max_x = min_x
+      max_y = min_y
+      max_z = min_z
+    end
+    i: Usize = 0
+    while i < data.len
+      v = data[i]
+      self.push_f32(v.x)
+      self.push_f32(v.y)
+      self.push_f32(v.z)
+      if has_mm
+        dx = v.x.to_f64
+        dy = v.y.to_f64
+        dz = v.z.to_f64
+        if dx < min_x
+          min_x = dx
+        end
+        if dy < min_y
+          min_y = dy
+        end
+        if dz < min_z
+          min_z = dz
+        end
+        if dx > max_x
+          max_x = dx
+        end
+        if dy > max_y
+          max_y = dy
+        end
+        if dz > max_z
+          max_z = dz
+        end
+      end
+      i += 1
+    end
+    if has_mm
+      min_vals.push(min_x)
+      min_vals.push(min_y)
+      min_vals.push(min_z)
+      max_vals.push(max_x)
+      max_vals.push(max_y)
+      max_vals.push(max_z)
+    end
+    byte_len = @bin.len - start
+    bv_idx = @buffer_views.len
+    @buffer_views.push(ExpBufferView.new(start, byte_len, exp_target_array))
+    acc_idx = @accessors.len
+    @accessors.push(ExpAccessor.new(
+      bv_idx, 0, exp_comp_f32, data.len, "VEC3", has_mm, min_vals, max_vals
+    ))
+    acc_idx
+  end
+
+  priv def append_vec2_accessor(data: Array[la.Vec2]) -> Usize
+    self.pad_bin_4()
+    start = @bin.len
+    i: Usize = 0
+    while i < data.len
+      v = data[i]
+      self.push_f32(v.x)
+      self.push_f32(v.y)
+      i += 1
+    end
+    byte_len = @bin.len - start
+    bv_idx = @buffer_views.len
+    @buffer_views.push(ExpBufferView.new(start, byte_len, exp_target_array))
+    acc_idx = @accessors.len
+    @accessors.push(ExpAccessor.new(
+      bv_idx, 0, exp_comp_f32, data.len, "VEC2", false, Array[F64].new(), Array[F64].new()
+    ))
+    acc_idx
+  end
+
+  priv def append_u32_accessor(data: Array[U32]) -> Usize
+    self.pad_bin_4()
+    start = @bin.len
+    i: Usize = 0
+    while i < data.len
+      glb.push_u32_le(@bin, data[i])
+      i += 1
+    end
+    byte_len = @bin.len - start
+    bv_idx = @buffer_views.len
+    @buffer_views.push(ExpBufferView.new(start, byte_len, exp_target_elem))
+    acc_idx = @accessors.len
+    @accessors.push(ExpAccessor.new(
+      bv_idx, 0, exp_comp_u32, data.len, "SCALAR", false, Array[F64].new(), Array[F64].new()
+    ))
+    acc_idx
+  end
+
+  def add_pbr_material(
+    name: String,
+    base_color: la.Vec4,
+    metallic: F32,
+    roughness: F32,
+    double_sided: Bool = false
+  ) -> Usize
+    idx = @materials.len
+    @materials.push(ExpMaterial.new(name, base_color, metallic, roughness, double_sided))
+    idx
+  end
+
+  def add_mesh_primitive(
+    name: String,
+    positions: Array[la.Vec3],
+    normals: Array[la.Vec3],
+    uvs: Array[la.Vec2],
+    indices: Array[U32],
+    material_idx: I64 = -1
+  ) -> Usize
+    pos_acc: I64 = -1
+    if positions.len > 0
+      pos_acc = self.append_vec3_accessor(positions, true).to_i64
+    end
+    norm_acc: I64 = -1
+    if normals.len > 0
+      norm_acc = self.append_vec3_accessor(normals, false).to_i64
+    end
+    uv_acc: I64 = -1
+    if uvs.len > 0
+      uv_acc = self.append_vec2_accessor(uvs).to_i64
+    end
+    ind_acc: I64 = -1
+    if indices.len > 0
+      ind_acc = self.append_u32_accessor(indices).to_i64
+    end
+    idx = @meshes.len
+    @meshes.push(ExpMesh.new(name, pos_acc, norm_acc, uv_acc, ind_acc, material_idx, exp_mode_triangles))
+    idx
+  end
+
+  def add_camera_perspective(
+    name: String,
+    yfov: F32,
+    znear: F32,
+    zfar: F32 = 0.0.to_f32,
+    aspect_ratio: F32 = 0.0.to_f32
+  ) -> Usize
+    idx = @cameras.len
+    @cameras.push(ExpCamera.new(name, false, yfov, aspect_ratio, 0.0.to_f32, 0.0.to_f32, znear, zfar))
+    idx
+  end
+
+  def add_camera_orthographic(
+    name: String,
+    xmag: F32,
+    ymag: F32,
+    znear: F32,
+    zfar: F32
+  ) -> Usize
+    idx = @cameras.len
+    @cameras.push(ExpCamera.new(name, true, 0.0.to_f32, 0.0.to_f32, xmag, ymag, znear, zfar))
+    idx
+  end
+
+  def add_node(
+    name: String,
+    mesh_idx: I64,
+    translation: la.Vec3,
+    rotation: la.Quat,
+    scale: la.Vec3,
+    children: Array[Usize],
+    camera_idx: I64 = -1
+  ) -> Usize
+    q = rotation
+    if q.length_sq() <= 0.000000000001.to_f32
+      q = la.quat_identity()
+    else
+      q = q.normalize()
+    end
+    idx = @nodes.len
+    @nodes.push(ExpNode.new(name, mesh_idx, camera_idx, translation, q, scale, copy_usize_array(children)))
+    idx
+  end
+
+  def add_scene(name: String, roots: Array[Usize]) -> Usize
+    idx = @scenes.len
+    @scenes.push(ExpScene.new(name, copy_usize_array(roots)))
+    idx
+  end
+
+  priv def build_json_string(embed_base64: Bool) -> String
+    root_fields = Array[json.JsonField].new()
+
+    # asset
+    asset_fields = Array[json.JsonField].new()
+    push_jf(asset_fields, "version", json.j_str("2.0"))
+    if @generator.len > 0
+      push_jf(asset_fields, "generator", json.j_str(@generator))
+    end
+    push_jf(root_fields, "asset", json.j_obj(asset_fields))
+
+    # scene & scenes
+    if @scenes.len > 0
+      push_jf(root_fields, "scene", json.j_int(0))
+      sc_arr = Array[json.JsonValue].new()
+      si: Usize = 0
+      while si < @scenes.len
+        sc = @scenes[si]
+        sf = Array[json.JsonField].new()
+        if sc.name.len > 0
+          push_jf(sf, "name", json.j_str(sc.name))
+        end
+        if sc.roots.len > 0
+          rn = Array[json.JsonValue].new()
+          ri: Usize = 0
+          while ri < sc.roots.len
+            rn.push(json.j_int(sc.roots[ri].to_i64))
+            ri += 1
+          end
+          push_jf(sf, "nodes", json.j_arr(rn))
+        end
+        sc_arr.push(json.j_obj(sf))
+        si += 1
+      end
+      push_jf(root_fields, "scenes", json.j_arr(sc_arr))
+    end
+
+    # nodes
+    if @nodes.len > 0
+      n_arr = Array[json.JsonValue].new()
+      ni: Usize = 0
+      while ni < @nodes.len
+        nd = @nodes[ni]
+        nf = Array[json.JsonField].new()
+        if nd.name.len > 0
+          push_jf(nf, "name", json.j_str(nd.name))
+        end
+        if nd.mesh_idx >= 0
+          push_jf(nf, "mesh", json.j_int(nd.mesh_idx))
+        end
+        if nd.camera_idx >= 0
+          push_jf(nf, "camera", json.j_int(nd.camera_idx))
+        end
+        if nd.children.len > 0
+          ch = Array[json.JsonValue].new()
+          ci: Usize = 0
+          while ci < nd.children.len
+            ch.push(json.j_int(nd.children[ci].to_i64))
+            ci += 1
+          end
+          push_jf(nf, "children", json.j_arr(ch))
+        end
+        if nd.translation.x != 0.0.to_f32 or nd.translation.y != 0.0.to_f32 or nd.translation.z != 0.0.to_f32
+          ta = Array[json.JsonValue].new()
+          ta.push(json.j_num(nd.translation.x.to_f64))
+          ta.push(json.j_num(nd.translation.y.to_f64))
+          ta.push(json.j_num(nd.translation.z.to_f64))
+          push_jf(nf, "translation", json.j_arr(ta))
+        end
+        if nd.rotation.x != 0.0.to_f32 or nd.rotation.y != 0.0.to_f32 or nd.rotation.z != 0.0.to_f32 or nd.rotation.w != 1.0.to_f32
+          ra = Array[json.JsonValue].new()
+          ra.push(json.j_num(nd.rotation.x.to_f64))
+          ra.push(json.j_num(nd.rotation.y.to_f64))
+          ra.push(json.j_num(nd.rotation.z.to_f64))
+          ra.push(json.j_num(nd.rotation.w.to_f64))
+          push_jf(nf, "rotation", json.j_arr(ra))
+        end
+        if nd.scale.x != 1.0.to_f32 or nd.scale.y != 1.0.to_f32 or nd.scale.z != 1.0.to_f32
+          sa = Array[json.JsonValue].new()
+          sa.push(json.j_num(nd.scale.x.to_f64))
+          sa.push(json.j_num(nd.scale.y.to_f64))
+          sa.push(json.j_num(nd.scale.z.to_f64))
+          push_jf(nf, "scale", json.j_arr(sa))
+        end
+        n_arr.push(json.j_obj(nf))
+        ni += 1
+      end
+      push_jf(root_fields, "nodes", json.j_arr(n_arr))
+    end
+
+    # cameras
+    if @cameras.len > 0
+      c_arr = Array[json.JsonValue].new()
+      ci: Usize = 0
+      while ci < @cameras.len
+        cam = @cameras[ci]
+        cf = Array[json.JsonField].new()
+        if cam.name.len > 0
+          push_jf(cf, "name", json.j_str(cam.name))
+        end
+        if cam.is_ortho
+          push_jf(cf, "type", json.j_str("orthographic"))
+          of = Array[json.JsonField].new()
+          push_jf(of, "xmag", json.j_num(cam.xmag.to_f64))
+          push_jf(of, "ymag", json.j_num(cam.ymag.to_f64))
+          push_jf(of, "znear", json.j_num(cam.znear.to_f64))
+          push_jf(of, "zfar", json.j_num(cam.zfar.to_f64))
+          push_jf(cf, "orthographic", json.j_obj(of))
+        else
+          push_jf(cf, "type", json.j_str("perspective"))
+          pf = Array[json.JsonField].new()
+          if cam.aspect_ratio > 0.0.to_f32
+            push_jf(pf, "aspectRatio", json.j_num(cam.aspect_ratio.to_f64))
+          end
+          push_jf(pf, "yfov", json.j_num(cam.yfov.to_f64))
+          if cam.zfar > 0.0.to_f32
+            push_jf(pf, "zfar", json.j_num(cam.zfar.to_f64))
+          end
+          push_jf(pf, "znear", json.j_num(cam.znear.to_f64))
+          push_jf(cf, "perspective", json.j_obj(pf))
+        end
+        c_arr.push(json.j_obj(cf))
+        ci += 1
+      end
+      push_jf(root_fields, "cameras", json.j_arr(c_arr))
+    end
+
+    # materials
+    if @materials.len > 0
+      m_arr = Array[json.JsonValue].new()
+      mi: Usize = 0
+      while mi < @materials.len
+        mat = @materials[mi]
+        mf = Array[json.JsonField].new()
+        if mat.name.len > 0
+          push_jf(mf, "name", json.j_str(mat.name))
+        end
+        pbr_f = Array[json.JsonField].new()
+        bcf = Array[json.JsonValue].new()
+        bcf.push(json.j_num(mat.base_color.x.to_f64))
+        bcf.push(json.j_num(mat.base_color.y.to_f64))
+        bcf.push(json.j_num(mat.base_color.z.to_f64))
+        bcf.push(json.j_num(mat.base_color.w.to_f64))
+        push_jf(pbr_f, "baseColorFactor", json.j_arr(bcf))
+        push_jf(pbr_f, "metallicFactor", json.j_num(mat.metallic.to_f64))
+        push_jf(pbr_f, "roughnessFactor", json.j_num(mat.roughness.to_f64))
+        push_jf(mf, "pbrMetallicRoughness", json.j_obj(pbr_f))
+        if mat.double_sided
+          push_jf(mf, "doubleSided", json.j_bool(true))
+        end
+        m_arr.push(json.j_obj(mf))
+        mi += 1
+      end
+      push_jf(root_fields, "materials", json.j_arr(m_arr))
+    end
+
+    # meshes
+    if @meshes.len > 0
+      me_arr = Array[json.JsonValue].new()
+      mi: Usize = 0
+      while mi < @meshes.len
+        mesh = @meshes[mi]
+        mef = Array[json.JsonField].new()
+        if mesh.name.len > 0
+          push_jf(mef, "name", json.j_str(mesh.name))
+        end
+        attr_f = Array[json.JsonField].new()
+        if mesh.pos_acc >= 0
+          push_jf(attr_f, "POSITION", json.j_int(mesh.pos_acc))
+        end
+        if mesh.norm_acc >= 0
+          push_jf(attr_f, "NORMAL", json.j_int(mesh.norm_acc))
+        end
+        if mesh.uv_acc >= 0
+          push_jf(attr_f, "TEXCOORD_0", json.j_int(mesh.uv_acc))
+        end
+        pf = Array[json.JsonField].new()
+        push_jf(pf, "attributes", json.j_obj(attr_f))
+        if mesh.ind_acc >= 0
+          push_jf(pf, "indices", json.j_int(mesh.ind_acc))
+        end
+        if mesh.material_idx >= 0
+          push_jf(pf, "material", json.j_int(mesh.material_idx))
+        end
+        push_jf(pf, "mode", json.j_int(mesh.mode.to_i64))
+        prims = Array[json.JsonValue].new()
+        prims.push(json.j_obj(pf))
+        push_jf(mef, "primitives", json.j_arr(prims))
+        me_arr.push(json.j_obj(mef))
+        mi += 1
+      end
+      push_jf(root_fields, "meshes", json.j_arr(me_arr))
+    end
+
+    # accessors
+    if @accessors.len > 0
+      a_arr = Array[json.JsonValue].new()
+      ai: Usize = 0
+      while ai < @accessors.len
+        ac = @accessors[ai]
+        af = Array[json.JsonField].new()
+        push_jf(af, "bufferView", json.j_int(ac.buffer_view.to_i64))
+        if ac.byte_offset > 0
+          push_jf(af, "byteOffset", json.j_int(ac.byte_offset.to_i64))
+        end
+        push_jf(af, "componentType", json.j_int(ac.component_type.to_i64))
+        push_jf(af, "count", json.j_int(ac.count.to_i64))
+        push_jf(af, "type", json.j_str(ac.type_str))
+        if ac.has_minmax
+          mn = Array[json.JsonValue].new()
+          mx = Array[json.JsonValue].new()
+          k: Usize = 0
+          while k < ac.min_vals.len
+            mn.push(json.j_num(ac.min_vals[k]))
+            k += 1
+          end
+          k = 0
+          while k < ac.max_vals.len
+            mx.push(json.j_num(ac.max_vals[k]))
+            k += 1
+          end
+          push_jf(af, "min", json.j_arr(mn))
+          push_jf(af, "max", json.j_arr(mx))
+        end
+        a_arr.push(json.j_obj(af))
+        ai += 1
+      end
+      push_jf(root_fields, "accessors", json.j_arr(a_arr))
+    end
+
+    # bufferViews
+    if @buffer_views.len > 0
+      bv_arr = Array[json.JsonValue].new()
+      bi: Usize = 0
+      while bi < @buffer_views.len
+        bv = @buffer_views[bi]
+        bvf = Array[json.JsonField].new()
+        push_jf(bvf, "buffer", json.j_int(0))
+        push_jf(bvf, "byteOffset", json.j_int(bv.byte_offset.to_i64))
+        push_jf(bvf, "byteLength", json.j_int(bv.byte_length.to_i64))
+        if bv.target != 0
+          push_jf(bvf, "target", json.j_int(bv.target.to_i64))
+        end
+        bv_arr.push(json.j_obj(bvf))
+        bi += 1
+      end
+      push_jf(root_fields, "bufferViews", json.j_arr(bv_arr))
+    end
+
+    # buffers
+    if @bin.len > 0
+      buf_arr = Array[json.JsonValue].new()
+      bf = Array[json.JsonField].new()
+      push_jf(bf, "byteLength", json.j_int(@bin.len.to_i64))
+      if embed_base64
+        uri = "data:application/octet-stream;base64," + base64.encode(@bin.as_slice)
+        push_jf(bf, "uri", json.j_str(uri))
+      end
+      buf_arr.push(json.j_obj(bf))
+      push_jf(root_fields, "buffers", json.j_arr(buf_arr))
+    end
+
+    json.stringify(json.j_obj(root_fields))
+  end
+
+  def build_gltf_json_embedded() -> String
+    self.build_json_string(true)
+  end
+
+  def build_glb() -> Result[Array[U8], String]
+    json_str = self.build_json_string(false)
+    json_padded = glb.align4(json_str.len)
+    bin_padded: Usize = 0
+    if @bin.len > 0
+      bin_padded = glb.align4(@bin.len)
+    end
+    total_len = glb.glb_header_size + 8 + json_padded
+    if @bin.len > 0
+      total_len += 8 + bin_padded
+    end
+    if total_len.to_u64 > 0xFFFFFFFF
+      return Result[Array[U8], String].err("GLB payload exceeds 4 GiB header limit")
+    end
+    Result[Array[U8], String].ok(glb.glb_pack(json_str, @bin.as_slice))
+  end
+end

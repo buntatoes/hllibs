@@ -1,0 +1,671 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# SDL2/SDL3 gamecontrollerdb.txt mapping parser, GUID encoder,
+# built-in standard controller database, and @[nogc] raw state mapper.
+
+import "std/binary" as binary
+import "std/hex" as hex
+import "std/str" as str
+import "buttons" as btn
+import "state" as st
+
+@[repr(U8)]
+enum MappingSourceKind
+  none = 0
+  button = 1
+  axis = 2
+  hat = 3
+end
+
+struct MappingSource
+  kind: MappingSourceKind
+  index: U16
+  hat_mask: U8
+  invert: Bool
+  half_pos: Bool
+  half_neg: Bool
+end
+
+@[nogc]
+def mapping_source_none() -> MappingSource
+  MappingSource.new(MappingSourceKind.none, 0, 0, false, false, false)
+end
+
+struct ControllerMapping
+  guid: String
+  name: String
+  platform: String
+  btn_a: MappingSource
+  btn_b: MappingSource
+  btn_x: MappingSource
+  btn_y: MappingSource
+  btn_lb: MappingSource
+  btn_rb: MappingSource
+  btn_back: MappingSource
+  btn_start: MappingSource
+  btn_guide: MappingSource
+  btn_ls: MappingSource
+  btn_rs: MappingSource
+  btn_dpad_up: MappingSource
+  btn_dpad_down: MappingSource
+  btn_dpad_left: MappingSource
+  btn_dpad_right: MappingSource
+  axis_lx: MappingSource
+  axis_ly: MappingSource
+  axis_rx: MappingSource
+  axis_ry: MappingSource
+  axis_lt: MappingSource
+  axis_rt: MappingSource
+end
+
+def controller_mapping_empty(guid: String, name: String) -> ControllerMapping
+  z = mapping_source_none()
+  ControllerMapping.new(
+    guid, name, "",
+    z, z, z, z,
+    z, z, z, z, z, z, z,
+    z, z, z, z,
+    z, z, z, z, z, z
+  )
+end
+
+# Encodes the standard 16-byte SDL2 GUID (little-endian bustype, 0, vendor, 0,
+# product, 0, version, 0) as a 32-character lowercase hexadecimal string.
+def sdl_guid_from_ids(bustype: U16, vendor: U16, product: U16, version: U16) -> String
+  raw = StaticArray[U8, 16].zero()
+  binary.ptr_put_u16_le(&raw[0], 0, bustype)
+  binary.ptr_put_u16_le(&raw[0], 2, 0)
+  binary.ptr_put_u16_le(&raw[0], 4, vendor)
+  binary.ptr_put_u16_le(&raw[0], 6, 0)
+  binary.ptr_put_u16_le(&raw[0], 8, product)
+  binary.ptr_put_u16_le(&raw[0], 10, 0)
+  binary.ptr_put_u16_le(&raw[0], 12, version)
+  binary.ptr_put_u16_le(&raw[0], 14, 0)
+  hex.encode(raw.as_slice)
+end
+
+def default_mapping_platform() -> String
+  if Target.os == "windows"
+    return "Windows"
+  elsif Target.os == "macos"
+    return "Mac OS X"
+  end
+  "Linux"
+end
+
+def normalize_platform_name(plat: String) -> String
+  p = str.trim(plat)
+  if p.len == 0
+    return ""
+  end
+  if str.equal_fold(p, "linux") or str.equal_fold(p, "freebsd")
+    return "Linux"
+  elsif str.equal_fold(p, "windows") or str.equal_fold(p, "win32")
+    return "Windows"
+  elsif str.equal_fold(p, "mac os x") or str.equal_fold(p, "macos") or str.equal_fold(p, "darwin") or str.equal_fold(p, "osx")
+    return "Mac OS X"
+  end
+  p
+end
+
+def parse_mapping_source(spec: String) -> MappingSource?
+  s = str.trim(spec)
+  if s.len == 0
+    return nil
+  end
+  half_pos = false
+  half_neg = false
+  invert = false
+
+  start: Usize = 0
+  stop = s.len
+
+  if start < stop and s[start] == '+'
+    half_pos = true
+    start += 1
+  elsif start < stop and s[start] == '-'
+    half_neg = true
+    start += 1
+  end
+
+  while stop > start
+    last = s[stop - 1]
+    if last == '~'
+      invert = true
+      stop -= 1
+    elsif last == '+'
+      half_pos = true
+      stop -= 1
+    elsif last == '-'
+      half_neg = true
+      stop -= 1
+    else
+      break
+    end
+  end
+
+  if half_pos and half_neg
+    return nil
+  end
+  if start >= stop
+    return nil
+  end
+
+  tag = s[start]
+  body = s.slice(start + 1, stop).to_string
+  if body.len == 0
+    return nil
+  end
+
+  if tag == 'b'
+    idx_opt = str.parse_u64(body)
+    if idx_opt == nil
+      return nil
+    end
+    idx = idx_opt
+    if idx > 65535
+      return nil
+    end
+    return MappingSource.new(MappingSourceKind.button, idx.to_u16, 0, invert, half_pos, half_neg)
+  elsif tag == 'a'
+    idx_opt = str.parse_u64(body)
+    if idx_opt == nil
+      return nil
+    end
+    idx = idx_opt
+    if idx > 65535
+      return nil
+    end
+    return MappingSource.new(MappingSourceKind.axis, idx.to_u16, 0, invert, half_pos, half_neg)
+  elsif tag == 'h'
+    dot_opt = str.index_of(body, ".")
+    if dot_opt == nil
+      return nil
+    end
+    dot_i = dot_opt
+    hi_str = body.slice(0, dot_i).to_string
+    hm_str = body.slice(dot_i + 1, body.len).to_string
+    hi_opt = str.parse_u64(hi_str)
+    hm_opt = str.parse_u64(hm_str)
+    if hi_opt == nil or hm_opt == nil
+      return nil
+    end
+    hi = hi_opt
+    hm = hm_opt
+    if hi > 65535 or hm > 255
+      return nil
+    end
+    return MappingSource.new(MappingSourceKind.hat, hi.to_u16, hm.to_u8, invert, half_pos, half_neg)
+  end
+
+  nil
+end
+
+def parse_mapping_line(line: String) -> ControllerMapping?
+  trimmed = str.trim(line)
+  if trimmed.len == 0 or trimmed[0] == '#'
+    return nil
+  end
+  parts = str.split(trimmed, ',')
+  if parts.len < 3
+    return nil
+  end
+  guid = str.to_lower(str.trim(parts[0]))
+  name = str.trim(parts[1])
+  if guid.len == 0 or name.len == 0
+    return nil
+  end
+
+  m = controller_mapping_empty(guid, name)
+  valid_fields: Usize = 0
+  i: Usize = 2
+  while i < parts.len
+    tok = str.trim(parts[i])
+    if tok.len == 0
+      i += 1
+      next
+    end
+    col_opt = str.index_of(tok, ":")
+    if col_opt == nil
+      i += 1
+      next
+    end
+    col = col_opt
+    raw_key = str.trim(tok.slice(0, col).to_string)
+    val = str.trim(tok.slice(col + 1, tok.len).to_string)
+    if raw_key.len == 0 or val.len == 0
+      i += 1
+      next
+    end
+
+    key = str.to_lower(raw_key)
+    if key == "platform"
+      m.platform = val
+      i += 1
+      next
+    end
+
+    # Strip optional SDL3 output half-axis prefix (+/-) if present on key
+    if key.len > 1 and (key[0] == '+' or key[0] == '-')
+      key = key.slice(1, key.len).to_string
+    end
+
+    src_opt = parse_mapping_source(val)
+    if src_opt == nil
+      i += 1
+      next
+    end
+    src = src_opt
+
+    if key == "a"
+      m.btn_a = src
+      valid_fields += 1
+    elsif key == "b"
+      m.btn_b = src
+      valid_fields += 1
+    elsif key == "x"
+      m.btn_x = src
+      valid_fields += 1
+    elsif key == "y"
+      m.btn_y = src
+      valid_fields += 1
+    elsif key == "leftshoulder"
+      m.btn_lb = src
+      valid_fields += 1
+    elsif key == "rightshoulder"
+      m.btn_rb = src
+      valid_fields += 1
+    elsif key == "back"
+      m.btn_back = src
+      valid_fields += 1
+    elsif key == "start"
+      m.btn_start = src
+      valid_fields += 1
+    elsif key == "guide"
+      m.btn_guide = src
+      valid_fields += 1
+    elsif key == "leftstick"
+      m.btn_ls = src
+      valid_fields += 1
+    elsif key == "rightstick"
+      m.btn_rs = src
+      valid_fields += 1
+    elsif key == "dpup"
+      m.btn_dpad_up = src
+      valid_fields += 1
+    elsif key == "dpdown"
+      m.btn_dpad_down = src
+      valid_fields += 1
+    elsif key == "dpleft"
+      m.btn_dpad_left = src
+      valid_fields += 1
+    elsif key == "dpright"
+      m.btn_dpad_right = src
+      valid_fields += 1
+    elsif key == "leftx"
+      m.axis_lx = src
+      valid_fields += 1
+    elsif key == "lefty"
+      m.axis_ly = src
+      valid_fields += 1
+    elsif key == "rightx"
+      m.axis_rx = src
+      valid_fields += 1
+    elsif key == "righty"
+      m.axis_ry = src
+      valid_fields += 1
+    elsif key == "lefttrigger"
+      m.axis_lt = src
+      valid_fields += 1
+    elsif key == "righttrigger"
+      m.axis_rt = src
+      valid_fields += 1
+    end
+    i += 1
+  end
+
+  if valid_fields == 0
+    return nil
+  end
+  m
+end
+
+@[nogc]
+def eval_source_digital(src: MappingSource, raw_buttons: U64, raw_axes: Slice[F32], raw_hat_mask: U8) -> Bool
+  pressed = false
+  if src.kind == MappingSourceKind.button
+    if src.index < 64
+      pressed = ((raw_buttons >> src.index.to_u64) & 1) != 0
+    end
+  elsif src.kind == MappingSourceKind.hat
+    if src.index == 0
+      pressed = (raw_hat_mask & src.hat_mask) != 0
+    end
+  elsif src.kind == MappingSourceKind.axis
+    idx = src.index.to_usize
+    if idx < raw_axes.len
+      v = st.clamp_unit_f32(raw_axes[idx], -1.0.to_f32, 1.0.to_f32)
+      if src.invert
+        v = -v
+      end
+      if src.half_neg
+        pressed = v < -0.5.to_f32
+      else
+        pressed = v > 0.5.to_f32
+      end
+    end
+    return pressed
+  else
+    return false
+  end
+  if src.invert
+    return !pressed
+  end
+  pressed
+end
+
+@[nogc]
+def eval_source_axis_signed(src: MappingSource, raw_buttons: U64, raw_axes: Slice[F32], raw_hat_mask: U8) -> F32
+  if src.kind == MappingSourceKind.axis
+    idx = src.index.to_usize
+    if idx >= raw_axes.len
+      return 0.0.to_f32
+    end
+    v = st.clamp_unit_f32(raw_axes[idx], -1.0.to_f32, 1.0.to_f32)
+    if src.half_pos
+      if v < 0.0.to_f32
+        v = 0.0.to_f32
+      end
+    elsif src.half_neg
+      if v > 0.0.to_f32
+        v = 0.0.to_f32
+      else
+        v = -v
+      end
+    end
+    if src.invert
+      v = -v
+    end
+    return st.clamp_unit_f32(v, -1.0.to_f32, 1.0.to_f32)
+  elsif src.kind == MappingSourceKind.button or src.kind == MappingSourceKind.hat
+    if eval_source_digital(src, raw_buttons, raw_axes, raw_hat_mask)
+      return 1.0.to_f32
+    end
+  end
+  0.0.to_f32
+end
+
+@[nogc]
+def eval_source_trigger(src: MappingSource, raw_buttons: U64, raw_axes: Slice[F32], raw_hat_mask: U8) -> F32
+  if src.kind == MappingSourceKind.axis
+    idx = src.index.to_usize
+    if idx >= raw_axes.len
+      return 0.0.to_f32
+    end
+    v = st.clamp_unit_f32(raw_axes[idx], -1.0.to_f32, 1.0.to_f32)
+    out: F32 = 0.0.to_f32
+    if src.half_pos
+      if v > 0.0.to_f32
+        out = v
+      end
+    elsif src.half_neg
+      if v < 0.0.to_f32
+        out = -v
+      end
+    else
+      out = (v + 1.0.to_f32) * 0.5.to_f32
+    end
+    if src.invert
+      out = 1.0.to_f32 - out
+    end
+    return st.clamp_unit_f32(out, 0.0.to_f32, 1.0.to_f32)
+  elsif src.kind == MappingSourceKind.button or src.kind == MappingSourceKind.hat
+    if eval_source_digital(src, raw_buttons, raw_axes, raw_hat_mask)
+      return 1.0.to_f32
+    end
+  end
+  0.0.to_f32
+end
+
+@[nogc]
+def apply_raw_state(mapping: ControllerMapping, raw_buttons: U64, raw_axes: Slice[F32], raw_hat_mask: U8, dz: st.DeadzoneConfig, out_state: Ptr[st.GamepadState]) -> Void
+  btns: U32 = 0
+  if eval_source_digital(mapping.btn_a, raw_buttons, raw_axes, raw_hat_mask)
+    btns = btns | btn.btn_a
+  end
+  if eval_source_digital(mapping.btn_b, raw_buttons, raw_axes, raw_hat_mask)
+    btns = btns | btn.btn_b
+  end
+  if eval_source_digital(mapping.btn_x, raw_buttons, raw_axes, raw_hat_mask)
+    btns = btns | btn.btn_x
+  end
+  if eval_source_digital(mapping.btn_y, raw_buttons, raw_axes, raw_hat_mask)
+    btns = btns | btn.btn_y
+  end
+  if eval_source_digital(mapping.btn_lb, raw_buttons, raw_axes, raw_hat_mask)
+    btns = btns | btn.btn_lb
+  end
+  if eval_source_digital(mapping.btn_rb, raw_buttons, raw_axes, raw_hat_mask)
+    btns = btns | btn.btn_rb
+  end
+  if eval_source_digital(mapping.btn_back, raw_buttons, raw_axes, raw_hat_mask)
+    btns = btns | btn.btn_back
+  end
+  if eval_source_digital(mapping.btn_start, raw_buttons, raw_axes, raw_hat_mask)
+    btns = btns | btn.btn_start
+  end
+  if eval_source_digital(mapping.btn_guide, raw_buttons, raw_axes, raw_hat_mask)
+    btns = btns | btn.btn_guide
+  end
+  if eval_source_digital(mapping.btn_ls, raw_buttons, raw_axes, raw_hat_mask)
+    btns = btns | btn.btn_ls
+  end
+  if eval_source_digital(mapping.btn_rs, raw_buttons, raw_axes, raw_hat_mask)
+    btns = btns | btn.btn_rs
+  end
+  if eval_source_digital(mapping.btn_dpad_up, raw_buttons, raw_axes, raw_hat_mask)
+    btns = btns | btn.btn_dpad_up
+  end
+  if eval_source_digital(mapping.btn_dpad_down, raw_buttons, raw_axes, raw_hat_mask)
+    btns = btns | btn.btn_dpad_down
+  end
+  if eval_source_digital(mapping.btn_dpad_left, raw_buttons, raw_axes, raw_hat_mask)
+    btns = btns | btn.btn_dpad_left
+  end
+  if eval_source_digital(mapping.btn_dpad_right, raw_buttons, raw_axes, raw_hat_mask)
+    btns = btns | btn.btn_dpad_right
+  end
+
+  rlx = eval_source_axis_signed(mapping.axis_lx, raw_buttons, raw_axes, raw_hat_mask)
+  rly = eval_source_axis_signed(mapping.axis_ly, raw_buttons, raw_axes, raw_hat_mask)
+  rrx = eval_source_axis_signed(mapping.axis_rx, raw_buttons, raw_axes, raw_hat_mask)
+  rry = eval_source_axis_signed(mapping.axis_ry, raw_buttons, raw_axes, raw_hat_mask)
+  rlt = eval_source_trigger(mapping.axis_lt, raw_buttons, raw_axes, raw_hat_mask)
+  rrt = eval_source_trigger(mapping.axis_rt, raw_buttons, raw_axes, raw_hat_mask)
+
+  ls = dz.apply_stick(rlx, rly)
+  rs = dz.apply_stick(rrx, rry)
+
+  out_state.prev_buttons = out_state.buttons
+  out_state.buttons = btns
+  out_state.lx = ls.x
+  out_state.ly = ls.y
+  out_state.rx = rs.x
+  out_state.ry = rs.y
+  out_state.lt = dz.apply_trigger(rlt)
+  out_state.rt = dz.apply_trigger(rrt)
+  out_state.connected = true
+  if out_state.name.len == 0
+    out_state.name = mapping.name
+  end
+end
+
+priv def make_builtin_line(bustype: U16, vendor: U16, product: U16, version: U16, name: String, body: String, platform: String) -> String
+  g = sdl_guid_from_ids(bustype, vendor, product, version)
+  "#{g},#{name},#{body},platform:#{platform},"
+end
+
+class MappingDb
+  entries: Array[ControllerMapping]
+
+  def initialize()
+    @entries = Array[ControllerMapping].new()
+  end
+
+  def len() -> Usize
+    @entries.len
+  end
+
+  def add(m: ControllerMapping) -> Void
+    norm_p = normalize_platform_name(m.platform)
+    i: Usize = 0
+    while i < @entries.len
+      if @entries[i].guid == m.guid and normalize_platform_name(@entries[i].platform) == norm_p
+        @entries[i] = m
+        return
+      end
+      i += 1
+    end
+    @entries.push(m)
+  end
+
+  def load_db_text(txt: String) -> Usize
+    lines = str.split(txt, '\n')
+    added: Usize = 0
+    i: Usize = 0
+    while i < lines.len
+      m_opt = parse_mapping_line(lines[i])
+      if m_opt != nil
+        self.add(m_opt)
+        added += 1
+      end
+      i += 1
+    end
+    added
+  end
+
+  def find_by_guid(guid: String, platform: String = "") -> ControllerMapping?
+    target_guid = str.to_lower(str.trim(guid))
+    if target_guid.len == 0
+      return nil
+    end
+    plat = platform
+    if plat.len == 0
+      plat = default_mapping_platform()
+    end
+    norm_plat = normalize_platform_name(plat)
+
+    fallback_idx: I64 = -1
+    i: Usize = 0
+    while i < @entries.len
+      e = @entries[i]
+      if e.guid == target_guid
+        ep = normalize_platform_name(e.platform)
+        if ep == norm_plat
+          return e
+        elsif ep.len == 0 and fallback_idx < 0
+          fallback_idx = i.to_i64
+        end
+      end
+      i += 1
+    end
+    if fallback_idx >= 0
+      return @entries[fallback_idx.to_usize]
+    end
+    nil
+  end
+
+  def find_by_ids(bustype: U16, vendor: U16, product: U16, version: U16, platform: String = "") -> ControllerMapping?
+    exact = self.find_by_guid(sdl_guid_from_ids(bustype, vendor, product, version), platform)
+    if exact != nil
+      return exact
+    end
+    if version != 0
+      return self.find_by_guid(sdl_guid_from_ids(bustype, vendor, product, 0), platform)
+    end
+    nil
+  end
+
+  def load_builtins() -> Usize
+    xbox_linux = "a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,guide:b8,leftstick:b9,rightstick:b10,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5"
+    xbox_win = "a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,leftstick:b8,rightstick:b9,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:a4,righttrigger:a5"
+    xbox_mac = "a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b9,start:b8,guide:b10,leftstick:b6,rightstick:b7,dpup:b11,dpdown:b12,dpleft:b13,dpright:b14,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5"
+
+    ps_linux = "a:b0,b:b1,x:b3,y:b2,leftshoulder:b4,rightshoulder:b5,back:b8,start:b9,guide:b10,leftstick:b11,rightstick:b12,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5"
+    ps_hid = "a:b1,b:b2,x:b0,y:b3,leftshoulder:b4,rightshoulder:b5,back:b8,start:b9,guide:b12,leftstick:b10,rightstick:b11,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a5,lefttrigger:a3,righttrigger:a4"
+
+    switch_linux = "a:b0,b:b1,x:b3,y:b2,leftshoulder:b4,rightshoulder:b5,back:b8,start:b9,guide:b12,leftstick:b10,rightstick:b11,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:b6,righttrigger:b7"
+    switch_hid = "a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b8,start:b9,guide:b12,leftstick:b10,rightstick:b11,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:b6,righttrigger:b7"
+
+    deck_linux = "a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,guide:b8,leftstick:b9,rightstick:b10,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5"
+    pro2_linux = "a:b0,b:b1,x:b3,y:b4,leftshoulder:b6,rightshoulder:b7,back:b10,start:b11,guide:b12,leftstick:b13,rightstick:b14,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:a5,righttrigger:a4"
+    pro2_hid = "a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,guide:b10,leftstick:b8,rightstick:b9,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:a4,righttrigger:a5"
+
+    usb: U16 = 0x0003
+    lines: Array[String] = [
+      # Xbox 360
+      make_builtin_line(usb, 0x045E, 0x028E, 0x0114, "Xbox 360 Controller", xbox_linux, "Linux"),
+      make_builtin_line(usb, 0x045E, 0x028E, 0x0000, "Xbox 360 Controller", xbox_win, "Windows"),
+      make_builtin_line(usb, 0x045E, 0x028E, 0x0000, "Xbox 360 Controller", xbox_mac, "Mac OS X"),
+      # Xbox One S
+      make_builtin_line(usb, 0x045E, 0x02EA, 0x0301, "Xbox One Controller", xbox_linux, "Linux"),
+      make_builtin_line(usb, 0x045E, 0x02EA, 0x0000, "Xbox One Controller", xbox_win, "Windows"),
+      make_builtin_line(usb, 0x045E, 0x02EA, 0x0000, "Xbox One Controller", xbox_mac, "Mac OS X"),
+      # Xbox Series X|S
+      make_builtin_line(usb, 0x045E, 0x0B12, 0x0505, "Xbox Series X Controller", xbox_linux, "Linux"),
+      make_builtin_line(usb, 0x045E, 0x0B12, 0x0000, "Xbox Series X Controller", xbox_win, "Windows"),
+      make_builtin_line(usb, 0x045E, 0x0B12, 0x0000, "Xbox Series X Controller", xbox_mac, "Mac OS X"),
+      # DualShock 4 v1 & v2
+      make_builtin_line(usb, 0x054C, 0x05C4, 0x0111, "Sony DualShock 4", ps_linux, "Linux"),
+      make_builtin_line(usb, 0x054C, 0x05C4, 0x0000, "Sony DualShock 4", ps_hid, "Windows"),
+      make_builtin_line(usb, 0x054C, 0x05C4, 0x0000, "Sony DualShock 4", ps_hid, "Mac OS X"),
+      make_builtin_line(usb, 0x054C, 0x09CC, 0x0111, "Sony DualShock 4 v2", ps_linux, "Linux"),
+      make_builtin_line(usb, 0x054C, 0x09CC, 0x0000, "Sony DualShock 4 v2", ps_hid, "Windows"),
+      make_builtin_line(usb, 0x054C, 0x09CC, 0x0000, "Sony DualShock 4 v2", ps_hid, "Mac OS X"),
+      # DualSense
+      make_builtin_line(usb, 0x054C, 0x0CE6, 0x0111, "Sony DualSense", ps_linux, "Linux"),
+      make_builtin_line(usb, 0x054C, 0x0CE6, 0x0000, "Sony DualSense", ps_hid, "Windows"),
+      make_builtin_line(usb, 0x054C, 0x0CE6, 0x0000, "Sony DualSense", ps_hid, "Mac OS X"),
+      # Nintendo Switch Pro
+      make_builtin_line(usb, 0x057E, 0x2009, 0x0111, "Nintendo Switch Pro Controller", switch_linux, "Linux"),
+      make_builtin_line(usb, 0x057E, 0x2009, 0x0000, "Nintendo Switch Pro Controller", switch_hid, "Windows"),
+      make_builtin_line(usb, 0x057E, 0x2009, 0x0000, "Nintendo Switch Pro Controller", switch_hid, "Mac OS X"),
+      # Steam Deck
+      make_builtin_line(usb, 0x28DE, 0x1205, 0x0111, "Steam Deck", deck_linux, "Linux"),
+      make_builtin_line(usb, 0x28DE, 0x1205, 0x0000, "Steam Deck", xbox_win, "Windows"),
+      make_builtin_line(usb, 0x28DE, 0x1205, 0x0000, "Steam Deck", xbox_mac, "Mac OS X"),
+      # 8BitDo Pro 2
+      make_builtin_line(usb, 0x2DC8, 0x6003, 0x0111, "8BitDo Pro 2", pro2_linux, "Linux"),
+      make_builtin_line(usb, 0x2DC8, 0x6003, 0x0000, "8BitDo Pro 2", pro2_hid, "Windows"),
+      make_builtin_line(usb, 0x2DC8, 0x6003, 0x0000, "8BitDo Pro 2", pro2_hid, "Mac OS X")
+    ]
+
+    added: Usize = 0
+    i: Usize = 0
+    while i < lines.len
+      m_opt = parse_mapping_line(lines[i])
+      if m_opt != nil
+        self.add(m_opt)
+        added += 1
+      end
+      i += 1
+    end
+    added
+  end
+
+  def with_builtins() -> MappingDb
+    _ = self.load_builtins()
+    self
+  end
+
+  def apply_raw_state(m: ControllerMapping, raw_buttons: U64, raw_axes: Slice[F32], raw_hat_mask: U8, dz: st.DeadzoneConfig, out_state: Ptr[st.GamepadState]) -> Void
+    apply_raw_state(m, raw_buttons, raw_axes, raw_hat_mask, dz, out_state)
+  end
+end
+
+def mapping_db_with_builtins() -> MappingDb
+  db = MappingDb.new()
+  _ = db.load_builtins()
+  db
+end

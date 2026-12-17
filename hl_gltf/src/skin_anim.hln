@@ -1,0 +1,415 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Animation keyframe sampling (STEP, LINEAR slerp, CUBICSPLINE Hermite),
+# posed node world-transform evaluation, and skeletal joint matrix computation.
+
+import "std/math" as math
+import "std/result"
+import "hl_linalg" as la
+
+const interp_linear: U8 = 0
+const interp_step: U8 = 1
+const interp_cubicspline: U8 = 2
+
+class NodePose
+  translation: la.Vec3
+  rotation: la.Quat
+  scale: la.Vec3
+  weights: Array[F32]
+  has_matrix: Bool
+  matrix: la.Mat4
+
+  def initialize(
+    @translation: la.Vec3,
+    @rotation: la.Quat,
+    @scale: la.Vec3,
+    @weights: Array[F32],
+    @has_matrix: Bool = false,
+    @matrix: la.Mat4 = la.mat4_identity()
+  )
+  end
+
+  def to_local_mat4() -> la.Mat4
+    if @has_matrix
+      return @matrix
+    end
+    t = la.mat4_translate(@translation)
+    q = @rotation
+    if q.length_sq() <= 0.000000000001.to_f32
+      q = la.quat_identity()
+    else
+      q = q.normalize()
+    end
+    r = q.to_mat4()
+    s = la.mat4_scale(@scale)
+    t * r * s
+  end
+end
+
+struct KeyframeSpan
+  idx0: Usize
+  idx1: Usize
+  u: F32
+  dt: F32
+end
+
+def wrap_anim_time(time_sec: F32, duration: F32, looping: Bool) -> F32
+  if !looping or duration <= 0.0.to_f32
+    return time_sec
+  end
+  t = time_sec.to_f64
+  d = duration.to_f64
+  wrapped = t - math.floor(t / d) * d
+  if wrapped < 0.0 or wrapped >= d
+    wrapped = 0.0
+  end
+  wrapped.to_f32
+end
+
+def find_keyframe_span(times: Array[F32], t: F32) -> KeyframeSpan
+  n = times.len
+  if n <= 1 or t <= times[0]
+    return KeyframeSpan.new(0, 0, 0.0.to_f32, 0.0.to_f32)
+  end
+  last = n - 1
+  if t >= times[last]
+    return KeyframeSpan.new(last, last, 0.0.to_f32, 0.0.to_f32)
+  end
+
+  lo: Usize = 0
+  hi = last
+  while lo + 1 < hi
+    mid = lo + (hi - lo) / 2
+    if times[mid] <= t
+      lo = mid
+    else
+      hi = mid
+    end
+  end
+
+  t0 = times[lo].to_f64
+  t1 = times[hi].to_f64
+  dt = t1 - t0
+  u: F64 = 0.0
+  if dt > 0.0
+    u = (t.to_f64 - t0) / dt
+    if u < 0.0
+      u = 0.0
+    elsif u > 1.0
+      u = 1.0
+    end
+  else
+    dt = 0.0
+  end
+  KeyframeSpan.new(lo, hi, u.to_f32, dt.to_f32)
+end
+
+def hermite_f32(v0: F32, b0: F32, v1: F32, a1: F32, u: F32, dt: F32) -> F32
+  t = u.to_f64
+  t2 = t * t
+  t3 = t2 * t
+  h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+  h10 = t3 - 2.0 * t2 + t
+  h01 = -2.0 * t3 + 3.0 * t2
+  h11 = t3 - t2
+  d = dt.to_f64
+  (h00 * v0.to_f64 + d * h10 * b0.to_f64 + h01 * v1.to_f64 + d * h11 * a1.to_f64).to_f32
+end
+
+priv def vec4_to_unit_quat(v: la.Vec4) -> la.Quat
+  q = la.Quat.new(v.x, v.y, v.z, v.w)
+  if q.length_sq() <= 0.000000000001.to_f32
+    return la.quat_identity()
+  end
+  q.normalize()
+end
+
+def sample_vec3_track(
+  times: Array[F32],
+  values: Array[la.Vec3],
+  interp_code: U8,
+  t: F32
+) -> Result[la.Vec3, String]
+  n = times.len
+  if n == 0
+    return Result[la.Vec3, String].err("animation input timestamps are empty")
+  end
+  if interp_code == interp_cubicspline
+    if values.len != n * 3
+      return Result[la.Vec3, String].err("CUBICSPLINE vec3 output count must equal 3 * keyframe count")
+    end
+    span = find_keyframe_span(times, t)
+    if span.idx0 == span.idx1
+      return Result[la.Vec3, String].ok(values[span.idx0 * 3 + 1])
+    end
+    v0 = values[span.idx0 * 3 + 1]
+    b0 = values[span.idx0 * 3 + 2]
+    a1 = values[span.idx1 * 3]
+    v1 = values[span.idx1 * 3 + 1]
+    return Result[la.Vec3, String].ok(la.vec3(
+      hermite_f32(v0.x, b0.x, v1.x, a1.x, span.u, span.dt),
+      hermite_f32(v0.y, b0.y, v1.y, a1.y, span.u, span.dt),
+      hermite_f32(v0.z, b0.z, v1.z, a1.z, span.u, span.dt)
+    ))
+  end
+
+  if values.len != n
+    return Result[la.Vec3, String].err("vec3 animation output count must equal keyframe count")
+  end
+  span = find_keyframe_span(times, t)
+  if interp_code == interp_step or span.idx0 == span.idx1
+    return Result[la.Vec3, String].ok(values[span.idx0])
+  end
+  Result[la.Vec3, String].ok(values[span.idx0].lerp(values[span.idx1], span.u))
+end
+
+def sample_quat_track(
+  times: Array[F32],
+  values: Array[la.Vec4],
+  interp_code: U8,
+  t: F32
+) -> Result[la.Quat, String]
+  n = times.len
+  if n == 0
+    return Result[la.Quat, String].err("animation input timestamps are empty")
+  end
+  if interp_code == interp_cubicspline
+    if values.len != n * 3
+      return Result[la.Quat, String].err("CUBICSPLINE rotation output count must equal 3 * keyframe count")
+    end
+    span = find_keyframe_span(times, t)
+    if span.idx0 == span.idx1
+      return Result[la.Quat, String].ok(vec4_to_unit_quat(values[span.idx0 * 3 + 1]))
+    end
+    v0 = values[span.idx0 * 3 + 1]
+    b0 = values[span.idx0 * 3 + 2]
+    a1 = values[span.idx1 * 3]
+    v1 = values[span.idx1 * 3 + 1]
+    rx = hermite_f32(v0.x, b0.x, v1.x, a1.x, span.u, span.dt)
+    ry = hermite_f32(v0.y, b0.y, v1.y, a1.y, span.u, span.dt)
+    rz = hermite_f32(v0.z, b0.z, v1.z, a1.z, span.u, span.dt)
+    rw = hermite_f32(v0.w, b0.w, v1.w, a1.w, span.u, span.dt)
+    return Result[la.Quat, String].ok(vec4_to_unit_quat(la.vec4(rx, ry, rz, rw)))
+  end
+
+  if values.len != n
+    return Result[la.Quat, String].err("rotation animation output count must equal keyframe count")
+  end
+  span = find_keyframe_span(times, t)
+  q0 = vec4_to_unit_quat(values[span.idx0])
+  if interp_code == interp_step or span.idx0 == span.idx1
+    return Result[la.Quat, String].ok(q0)
+  end
+  q1 = vec4_to_unit_quat(values[span.idx1])
+  Result[la.Quat, String].ok(q0.slerp(q1, span.u).normalize())
+end
+
+def sample_weights_track(
+  times: Array[F32],
+  values: Array[F32],
+  interp_code: U8,
+  t: F32
+) -> Result[Array[F32], String]
+  n = times.len
+  if n == 0
+    return Result[Array[F32], String].err("animation input timestamps are empty")
+  end
+  if interp_code == interp_cubicspline
+    stride_frames = n * 3
+    if values.len == 0 or (values.len % stride_frames) != 0
+      return Result[Array[F32], String].err("CUBICSPLINE weights output count must be a non-zero multiple of 3 * keyframe count")
+    end
+    m = values.len / stride_frames
+    span = find_keyframe_span(times, t)
+    out = Array[F32].new()
+    if span.idx0 == span.idx1
+      base = span.idx0 * 3 * m + m
+      j: Usize = 0
+      while j < m
+        out.push(values[base + j])
+        j += 1
+      end
+      return Result[Array[F32], String].ok(out)
+    end
+    base0 = span.idx0 * 3 * m
+    base1 = span.idx1 * 3 * m
+    j: Usize = 0
+    while j < m
+      v0 = values[base0 + m + j]
+      b0 = values[base0 + 2 * m + j]
+      a1 = values[base1 + j]
+      v1 = values[base1 + m + j]
+      out.push(hermite_f32(v0, b0, v1, a1, span.u, span.dt))
+      j += 1
+    end
+    return Result[Array[F32], String].ok(out)
+  end
+
+  if values.len == 0 or (values.len % n) != 0
+    return Result[Array[F32], String].err("weights animation output count must be a non-zero multiple of keyframe count")
+  end
+  m = values.len / n
+  span = find_keyframe_span(times, t)
+  out = Array[F32].new()
+  base0 = span.idx0 * m
+  if interp_code == interp_step or span.idx0 == span.idx1
+    j: Usize = 0
+    while j < m
+      out.push(values[base0 + j])
+      j += 1
+    end
+    return Result[Array[F32], String].ok(out)
+  end
+  base1 = span.idx1 * m
+  j: Usize = 0
+  while j < m
+    w0 = values[base0 + j]
+    w1 = values[base1 + j]
+    out.push(w0 + (w1 - w0) * span.u)
+    j += 1
+  end
+  Result[Array[F32], String].ok(out)
+end
+
+priv struct PoseStackEntry
+  idx: Usize
+  parent_world: la.Mat4
+end
+
+priv def traverse_pose_world(
+  children_lists: Array[Array[Usize]],
+  poses: Array[NodePose],
+  start_idx: Usize,
+  start_parent_world: la.Mat4,
+  world: Array[la.Mat4],
+  visited: Array[Bool]
+) -> Void
+  stack = Array[PoseStackEntry].new()
+  stack.push(PoseStackEntry.new(start_idx, start_parent_world))
+  while stack.len > 0
+    entry = stack.pop()
+    if entry == nil
+      break
+    end
+    idx = entry.idx
+    if idx >= poses.len or visited[idx]
+      next
+    end
+    visited[idx] = true
+    w = entry.parent_world * poses[idx].to_local_mat4()
+    world[idx] = w
+    children = children_lists[idx]
+    ci = children.len
+    while ci > 0
+      ci -= 1
+      stack.push(PoseStackEntry.new(children[ci], w))
+    end
+  end
+end
+
+def eval_pose_world_transforms(
+  children_lists: Array[Array[Usize]],
+  scene_roots_lists: Array[Array[Usize]],
+  poses: Array[NodePose]
+) -> Result[Array[la.Mat4], String]
+  if children_lists.len != poses.len
+    return Result[Array[la.Mat4], String].err("poses length (#{poses.len}) does not match node count (#{children_lists.len})")
+  end
+  n = poses.len
+  world = Array[la.Mat4].new()
+  visited = Array[Bool].new()
+  has_parent = Array[Bool].new()
+  ident = la.mat4_identity()
+
+  i: Usize = 0
+  while i < n
+    world.push(ident)
+    visited.push(false)
+    has_parent.push(false)
+    i += 1
+  end
+
+  i = 0
+  while i < n
+    ch = children_lists[i]
+    j: Usize = 0
+    while j < ch.len
+      if ch[j] < n
+        has_parent[ch[j]] = true
+      end
+      j += 1
+    end
+    i += 1
+  end
+
+  s: Usize = 0
+  while s < scene_roots_lists.len
+    snodes = scene_roots_lists[s]
+    k: Usize = 0
+    while k < snodes.len
+      traverse_pose_world(children_lists, poses, snodes[k], ident, world, visited)
+      k += 1
+    end
+    s += 1
+  end
+
+  i = 0
+  while i < n
+    if !visited[i] and !has_parent[i]
+      traverse_pose_world(children_lists, poses, i, ident, world, visited)
+    end
+    i += 1
+  end
+
+  i = 0
+  while i < n
+    if !visited[i]
+      traverse_pose_world(children_lists, poses, i, ident, world, visited)
+    end
+    i += 1
+  end
+
+  Result[Array[la.Mat4], String].ok(world)
+end
+
+def eval_joint_matrices(
+  joints: Array[Usize],
+  ibms: Array[la.Mat4],
+  world_transforms: Array[la.Mat4],
+  mesh_node_idx_opt: Usize?
+) -> Result[Array[la.Mat4], String]
+  inv_mesh = la.mat4_identity()
+  if mesh_node_idx_opt != nil
+    m_idx = mesh_node_idx_opt
+    if m_idx >= world_transforms.len
+      return Result[Array[la.Mat4], String].err("mesh node index #{m_idx} out of bounds for world_transforms")
+    end
+    inv_opt = world_transforms[m_idx].inverse()
+    if inv_opt == nil
+      return Result[Array[la.Mat4], String].err("mesh node #{m_idx} world transform is singular")
+    end
+    inv_mesh = inv_opt
+  end
+
+  use_ibms = ibms.len > 0
+  if use_ibms and ibms.len < joints.len
+    return Result[Array[la.Mat4], String].err("inverseBindMatrices count (#{ibms.len}) smaller than skin joints count (#{joints.len})")
+  end
+
+  out = Array[la.Mat4].new()
+  i: Usize = 0
+  while i < joints.len
+    j_node = joints[i]
+    if j_node >= world_transforms.len
+      return Result[Array[la.Mat4], String].err("skin joint node index #{j_node} out of bounds")
+    end
+    ibm = la.mat4_identity()
+    if use_ibms
+      ibm = ibms[i]
+    end
+    out.push(inv_mesh * world_transforms[j_node] * ibm)
+    i += 1
+  end
+  Result[Array[la.Mat4], String].ok(out)
+end

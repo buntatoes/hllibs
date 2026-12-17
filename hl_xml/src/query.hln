@@ -1,0 +1,762 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# XPath-lite query parser and generic evaluator for H XML DOM trees.
+
+import "std/result" as result
+
+enum XmlQueryAxis
+  child
+  descendant
+  self_node
+end
+
+enum XmlQueryPredKind
+  attr_exists
+  attr_eq
+  index_1based
+end
+
+enum XmlQueryProjKind
+  nodes
+  text
+  attr
+end
+
+enum XmlQueryResultKind
+  nodes
+  texts
+  attrs
+end
+
+class XmlQueryPred
+  kind: XmlQueryPredKind
+  attr_name: String
+  attr_val: String
+  index: Usize
+
+  def initialize(
+      @kind: XmlQueryPredKind,
+      @attr_name: String = "",
+      @attr_val: String = "",
+      @index: Usize = 0
+    )
+  end
+end
+
+class XmlQueryStep
+  axis: XmlQueryAxis
+  name: String
+  is_wildcard: Bool
+  preds: Array[XmlQueryPred]
+  include_self: Bool
+
+  def initialize(
+      @axis: XmlQueryAxis,
+      @name: String,
+      @is_wildcard: Bool,
+      @preds: Array[XmlQueryPred],
+      @include_self: Bool = false
+    )
+  end
+end
+
+class XmlQueryExpr
+  absolute: Bool
+  starts_descendant: Bool
+  steps: Array[XmlQueryStep]
+  proj: XmlQueryProjKind
+  proj_attr: String
+
+  def initialize(
+      @absolute: Bool,
+      @starts_descendant: Bool,
+      @steps: Array[XmlQueryStep],
+      @proj: XmlQueryProjKind,
+      @proj_attr: String = ""
+    )
+  end
+end
+
+class XmlQueryResult[N]
+  kind: XmlQueryResultKind
+  nodes: Array[N]
+  values: Array[String]
+
+  def initialize(
+      @kind: XmlQueryResultKind,
+      @nodes: Array[N],
+      @values: Array[String]
+    )
+  end
+end
+
+priv struct QueryUtf8Step
+  cp: U32
+  len: Usize
+  valid: Bool
+end
+
+priv struct QueryNameRes
+  name: String
+  next_pos: Usize
+  ok: Bool
+end
+
+priv def query_is_ws(c: U8) -> Bool
+  c == ' ' or c == '\t' or c == '\n' or c == '\r'
+end
+
+priv def query_decode_utf8_at(s: String, pos: Usize) -> QueryUtf8Step
+  if pos >= s.len
+    return QueryUtf8Step.new(0, 0, false)
+  end
+  b0 = s[pos]
+  if b0 < 0x80
+    return QueryUtf8Step.new(b0.to_u32, 1, true)
+  end
+  if b0 >= 0xC2 and b0 <= 0xDF
+    if pos + 1 >= s.len
+      return QueryUtf8Step.new(0, 1, false)
+    end
+    b1 = s[pos + 1]
+    if (b1 & 0xC0) != 0x80
+      return QueryUtf8Step.new(0, 1, false)
+    end
+    cp = ((b0.to_u32 & 0x1F) << 6) | (b1.to_u32 & 0x3F)
+    return QueryUtf8Step.new(cp, 2, true)
+  end
+  if b0 >= 0xE0 and b0 <= 0xEF
+    if pos + 2 >= s.len
+      return QueryUtf8Step.new(0, 1, false)
+    end
+    b1 = s[pos + 1]
+    b2 = s[pos + 2]
+    if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80
+      return QueryUtf8Step.new(0, 1, false)
+    end
+    if b0 == 0xE0 and b1 < 0xA0
+      return QueryUtf8Step.new(0, 1, false)
+    end
+    if b0 == 0xED and b1 > 0x9F
+      return QueryUtf8Step.new(0, 1, false)
+    end
+    cp = ((b0.to_u32 & 0x0F) << 12) | ((b1.to_u32 & 0x3F) << 6) | (b2.to_u32 & 0x3F)
+    return QueryUtf8Step.new(cp, 3, true)
+  end
+  if b0 >= 0xF0 and b0 <= 0xF4
+    if pos + 3 >= s.len
+      return QueryUtf8Step.new(0, 1, false)
+    end
+    b1 = s[pos + 1]
+    b2 = s[pos + 2]
+    b3 = s[pos + 3]
+    if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80
+      return QueryUtf8Step.new(0, 1, false)
+    end
+    if b0 == 0xF0 and b1 < 0x90
+      return QueryUtf8Step.new(0, 1, false)
+    end
+    if b0 == 0xF4 and b1 > 0x8F
+      return QueryUtf8Step.new(0, 1, false)
+    end
+    cp = ((b0.to_u32 & 0x07) << 18) | ((b1.to_u32 & 0x3F) << 12) | ((b2.to_u32 & 0x3F) << 6) | (b3.to_u32 & 0x3F)
+    return QueryUtf8Step.new(cp, 4, true)
+  end
+  QueryUtf8Step.new(0, 1, false)
+end
+
+priv def query_is_name_start(cp: U32) -> Bool
+  if cp == ':' or cp == '_'
+    return true
+  end
+  if cp >= 'A'.to_u32 and cp <= 'Z'.to_u32
+    return true
+  end
+  if cp >= 'a'.to_u32 and cp <= 'z'.to_u32
+    return true
+  end
+  if (cp >= 0xC0 and cp <= 0xD6) or (cp >= 0xD8 and cp <= 0xF6) or (cp >= 0xF8 and cp <= 0x2FF)
+    return true
+  end
+  if (cp >= 0x370 and cp <= 0x37D) or (cp >= 0x37F and cp <= 0x1FFF)
+    return true
+  end
+  if cp == 0x200C or cp == 0x200D or (cp >= 0x2070 and cp <= 0x218F)
+    return true
+  end
+  if (cp >= 0x2C00 and cp <= 0x2FEF) or (cp >= 0x3001 and cp <= 0xD7FF)
+    return true
+  end
+  if (cp >= 0xF900 and cp <= 0xFDCF) or (cp >= 0xFDF0 and cp <= 0xFFFD)
+    return true
+  end
+  cp >= 0x10000 and cp <= 0xEFFFF
+end
+
+priv def query_is_name_char(cp: U32) -> Bool
+  if query_is_name_start(cp)
+    return true
+  end
+  if cp == '-' or cp == '.' or (cp >= '0'.to_u32 and cp <= '9'.to_u32)
+    return true
+  end
+  if cp == 0xB7 or (cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x203F and cp <= 0x2040)
+    return true
+  end
+  false
+end
+
+priv def query_read_name(s: String, start: Usize, limit: Usize) -> QueryNameRes
+  if start >= limit
+    return QueryNameRes.new("", start, false)
+  end
+  first = query_decode_utf8_at(s, start)
+  if !first.valid or start + first.len > limit or !query_is_name_start(first.cp)
+    return QueryNameRes.new("", start, false)
+  end
+  pos = start + first.len
+  while pos < limit
+    step = query_decode_utf8_at(s, pos)
+    if !step.valid or pos + step.len > limit or !query_is_name_char(step.cp)
+      break
+    end
+    pos += step.len
+  end
+  QueryNameRes.new(s.slice(start, pos).to_string, pos, true)
+end
+
+priv def query_starts_with(s: String, pos: Usize, limit: Usize, lit: String) -> Bool
+  if pos + lit.len > limit
+    return false
+  end
+  i: Usize = 0
+  while i < lit.len
+    if s[pos + i] != lit[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv struct QueryPredsRes
+  preds: Array[XmlQueryPred]
+  next_pos: Usize
+end
+
+priv def parse_predicates(s: String, start_pos: Usize, limit: Usize) -> Result[QueryPredsRes, String]
+  preds = Array[XmlQueryPred].new()
+  pos = start_pos
+  while pos < limit and s[pos] == '['
+    open_pos = pos
+    pos += 1
+    while pos < limit and query_is_ws(s[pos])
+      pos += 1
+    end
+    if pos >= limit
+      return Result[QueryPredsRes, String].err("xml query: unterminated predicate '[' at offset #{open_pos}")
+    end
+    if s[pos] == ']'
+      return Result[QueryPredsRes, String].err("xml query: empty predicate '[]' at offset #{open_pos}")
+    end
+    if s[pos] == '@'
+      pos += 1
+      nr = query_read_name(s, pos, limit)
+      if !nr.ok
+        return Result[QueryPredsRes, String].err("xml query: expected valid attribute name after '@' at offset #{pos}")
+      end
+      aname = nr.name
+      pos = nr.next_pos
+      while pos < limit and query_is_ws(s[pos])
+        pos += 1
+      end
+      if pos < limit and s[pos] == ']'
+        pos += 1
+        preds.push(XmlQueryPred.new(XmlQueryPredKind.attr_exists, aname, "", 0))
+      elsif pos < limit and s[pos] == '='
+        pos += 1
+        while pos < limit and query_is_ws(s[pos])
+          pos += 1
+        end
+        if pos >= limit or (s[pos] != '"' and s[pos] != '\'')
+          return Result[QueryPredsRes, String].err("xml query: expected quoted attribute value at offset #{pos}")
+        end
+        q = s[pos]
+        q_pos = pos
+        pos += 1
+        val_start = pos
+        while pos < limit and s[pos] != q
+          pos += 1
+        end
+        if pos >= limit
+          return Result[QueryPredsRes, String].err("xml query: unterminated string literal in predicate at offset #{q_pos}")
+        end
+        aval = s.slice(val_start, pos).to_string
+        pos += 1
+        while pos < limit and query_is_ws(s[pos])
+          pos += 1
+        end
+        if pos >= limit or s[pos] != ']'
+          return Result[QueryPredsRes, String].err("xml query: expected ']' to close predicate started at offset #{open_pos}")
+        end
+        pos += 1
+        preds.push(XmlQueryPred.new(XmlQueryPredKind.attr_eq, aname, aval, 0))
+      else
+        return Result[QueryPredsRes, String].err("xml query: expected '=' or ']' in attribute predicate at offset #{pos}")
+      end
+    elsif s[pos] >= '0' and s[pos] <= '9'
+      idx: U64 = 0
+      while pos < limit and s[pos] >= '0' and s[pos] <= '9'
+        if idx > 1000000000
+          return Result[QueryPredsRes, String].err("xml query: index predicate out of range at offset #{open_pos}")
+        end
+        idx = idx * 10 + (s[pos] - '0').to_u64
+        pos += 1
+      end
+      while pos < limit and query_is_ws(s[pos])
+        pos += 1
+      end
+      if pos >= limit or s[pos] != ']'
+        return Result[QueryPredsRes, String].err("xml query: expected ']' after index predicate at offset #{pos}")
+      end
+      pos += 1
+      if idx == 0
+        return Result[QueryPredsRes, String].err("xml query: index predicate is 1-based and must be >= 1 (got 0) at offset #{open_pos}")
+      end
+      preds.push(XmlQueryPred.new(XmlQueryPredKind.index_1based, "", "", idx.to_usize))
+    else
+      return Result[QueryPredsRes, String].err("xml query: invalid predicate at offset #{open_pos}")
+    end
+  end
+  Result[QueryPredsRes, String].ok(QueryPredsRes.new(preds, pos))
+end
+
+def parse_query(expr: String) -> Result[XmlQueryExpr, String]
+  start: Usize = 0
+  while start < expr.len and query_is_ws(expr[start])
+    start += 1
+  end
+  limit = expr.len
+  while limit > start and query_is_ws(expr[limit - 1])
+    limit -= 1
+  end
+  if start >= limit
+    return Result[XmlQueryExpr, String].err("xml query: empty query expression")
+  end
+
+  pos = start
+  absolute = false
+  starts_descendant = false
+  next_axis = XmlQueryAxis.child
+
+  if expr[pos] == '/'
+    absolute = true
+    pos += 1
+    if pos >= limit
+      return Result[XmlQueryExpr, String].err("xml query: expected path step after '/'")
+    end
+    if expr[pos] == '/'
+      starts_descendant = true
+      next_axis = XmlQueryAxis.descendant
+      pos += 1
+      if pos >= limit
+        return Result[XmlQueryExpr, String].err("xml query: expected path step after '//'")
+      end
+      if expr[pos] == '/'
+        return Result[XmlQueryExpr, String].err("xml query: unexpected '///' at offset #{start}")
+      end
+    end
+  end
+
+  steps = Array[XmlQueryStep].new()
+  proj = XmlQueryProjKind.nodes
+  proj_attr = ""
+
+  while pos < limit
+    if expr[pos] == '@'
+      if absolute and !starts_descendant and steps.len == 0
+        return Result[XmlQueryExpr, String].err("xml query: attribute projection '/@...' requires an element step before it")
+      end
+      pos += 1
+      nr = query_read_name(expr, pos, limit)
+      if !nr.ok
+        return Result[XmlQueryExpr, String].err("xml query: expected valid attribute name after '@' at offset #{pos}")
+      end
+      proj_attr = nr.name
+      pos = nr.next_pos
+      if pos < limit
+        return Result[XmlQueryExpr, String].err("xml query: unexpected token after '@#{proj_attr}' at offset #{pos}")
+      end
+      if next_axis == XmlQueryAxis.descendant
+        steps.push(XmlQueryStep.new(XmlQueryAxis.descendant, "*", true, Array[XmlQueryPred].new(), true))
+      end
+      proj = XmlQueryProjKind.attr
+      break
+    end
+
+    if query_starts_with(expr, pos, limit, "text(")
+      if absolute and !starts_descendant and steps.len == 0
+        return Result[XmlQueryExpr, String].err("xml query: '/text()' requires an element step before it")
+      end
+      if pos + 6 <= limit and expr[pos + 5] == ')'
+        pos += 6
+        if pos < limit
+          return Result[XmlQueryExpr, String].err("xml query: unexpected token after 'text()' at offset #{pos}")
+        end
+        if next_axis == XmlQueryAxis.descendant
+          steps.push(XmlQueryStep.new(XmlQueryAxis.descendant, "*", true, Array[XmlQueryPred].new(), true))
+        end
+        proj = XmlQueryProjKind.text
+        break
+      end
+      return Result[XmlQueryExpr, String].err("xml query: malformed 'text()' projection at offset #{pos}")
+    end
+
+    if expr[pos] == '.'
+      if pos + 1 < limit and expr[pos + 1] == '.'
+        return Result[XmlQueryExpr, String].err("xml query: parent axis '..' is not supported at offset #{pos}")
+      end
+      if absolute and !starts_descendant and steps.len == 0
+        return Result[XmlQueryExpr, String].err("xml query: unexpected '.' immediately after leading '/'")
+      end
+      if next_axis == XmlQueryAxis.descendant
+        return Result[XmlQueryExpr, String].err("xml query: unexpected '.' after '//' at offset #{pos}")
+      end
+      pos += 1
+      pr = parse_predicates(expr, pos, limit)?
+      pos = pr.next_pos
+      steps.push(XmlQueryStep.new(XmlQueryAxis.self_node, ".", false, pr.preds))
+    elsif expr[pos] == '*'
+      pos += 1
+      pr = parse_predicates(expr, pos, limit)?
+      pos = pr.next_pos
+      steps.push(XmlQueryStep.new(next_axis, "*", true, pr.preds))
+    else
+      nr = query_read_name(expr, pos, limit)
+      if !nr.ok
+        return Result[XmlQueryExpr, String].err("xml query: invalid path step at offset #{pos}")
+      end
+      step_name = nr.name
+      pos = nr.next_pos
+      if pos < limit and expr[pos] == '('
+        return Result[XmlQueryExpr, String].err("xml query: unsupported function '#{step_name}()' at offset #{pos}")
+      end
+      pr = parse_predicates(expr, pos, limit)?
+      pos = pr.next_pos
+      steps.push(XmlQueryStep.new(next_axis, step_name, false, pr.preds))
+    end
+
+    if pos >= limit
+      break
+    end
+    if expr[pos] == '/'
+      slash_pos = pos
+      pos += 1
+      if pos >= limit
+        return Result[XmlQueryExpr, String].err("xml query: trailing '/' at offset #{slash_pos}")
+      end
+      if expr[pos] == '/'
+        pos += 1
+        if pos >= limit
+          return Result[XmlQueryExpr, String].err("xml query: trailing '//' at offset #{slash_pos}")
+        end
+        if expr[pos] == '/'
+          return Result[XmlQueryExpr, String].err("xml query: unexpected '///' at offset #{slash_pos}")
+        end
+        next_axis = XmlQueryAxis.descendant
+      else
+        next_axis = XmlQueryAxis.child
+      end
+    else
+      return Result[XmlQueryExpr, String].err("xml query: unexpected character at offset #{pos}")
+    end
+  end
+
+  Result[XmlQueryExpr, String].ok(XmlQueryExpr.new(absolute, starts_descendant, steps, proj, proj_attr))
+end
+
+priv def push_unique_node[N](out: Array[N], node: N) -> Void
+  i: Usize = 0
+  while i < out.len
+    if out[i] == node
+      return
+    end
+    i += 1
+  end
+  out.push(node)
+end
+
+priv def collect_descendants_matching[N](
+    node: N,
+    include_self: Bool,
+    name: String,
+    is_wildcard: Bool,
+    is_elem: Fn(N) -> Bool,
+    get_tag: Fn(N) -> String,
+    get_children: Fn(N) -> Array[N],
+    out: Array[N]
+  ) -> Void
+  if include_self and is_elem(node)
+    if is_wildcard or get_tag(node) == name
+      out.push(node)
+    end
+  end
+  ch = get_children(node)
+  i: Usize = 0
+  while i < ch.len
+    c = ch[i]
+    if is_elem(c)
+      if is_wildcard or get_tag(c) == name
+        out.push(c)
+      end
+      collect_descendants_matching[N](c, false, name, is_wildcard, is_elem, get_tag, get_children, out)
+    end
+    i += 1
+  end
+end
+
+priv def apply_predicates[N](
+    cand: Array[N],
+    preds: Array[XmlQueryPred],
+    get_attr: Fn(N, String) -> String?
+  ) -> Array[N]
+  cur = cand
+  pi: Usize = 0
+  while pi < preds.len
+    if cur.len == 0
+      break
+    end
+    pred = preds[pi]
+    nxt = Array[N].new()
+    match pred.kind
+    when .attr_exists
+      ni: Usize = 0
+      while ni < cur.len
+        if get_attr(cur[ni], pred.attr_name) != nil
+          nxt.push(cur[ni])
+        end
+        ni += 1
+      end
+    when .attr_eq
+      ni: Usize = 0
+      while ni < cur.len
+        v = get_attr(cur[ni], pred.attr_name)
+        if v != nil and v == pred.attr_val
+          nxt.push(cur[ni])
+        end
+        ni += 1
+      end
+    when .index_1based
+      if pred.index >= 1 and pred.index <= cur.len
+        nxt.push(cur[pred.index - 1])
+      end
+    end
+    cur = nxt
+    pi += 1
+  end
+  cur
+end
+
+priv def eval_steps[N](
+    root: N,
+    q: XmlQueryExpr,
+    is_elem: Fn(N) -> Bool,
+    get_tag: Fn(N) -> String,
+    get_attr: Fn(N, String) -> String?,
+    get_children: Fn(N) -> Array[N]
+  ) -> Array[N]
+  current = Array[N].new()
+  if q.steps.len == 0
+    if is_elem(root)
+      current.push(root)
+    end
+    return current
+  end
+
+  start_idx: Usize = 0
+  if q.absolute
+    s0 = q.steps[0]
+    cand0 = Array[N].new()
+    if q.starts_descendant
+      collect_descendants_matching[N](root, true, s0.name, s0.is_wildcard, is_elem, get_tag, get_children, cand0)
+    else
+      if is_elem(root) and (s0.is_wildcard or get_tag(root) == s0.name)
+        cand0.push(root)
+      end
+    end
+    current = apply_predicates[N](cand0, s0.preds, get_attr)
+    start_idx = 1
+  else
+    current.push(root)
+    start_idx = 0
+  end
+
+  si = start_idx
+  while si < q.steps.len
+    if current.len == 0
+      break
+    end
+    step = q.steps[si]
+    next_nodes = Array[N].new()
+    ci: Usize = 0
+    while ci < current.len
+      ctx = current[ci]
+      cand = Array[N].new()
+      match step.axis
+      when .self_node
+        if is_elem(ctx)
+          cand.push(ctx)
+        end
+      when .child
+        ch = get_children(ctx)
+        ki: Usize = 0
+        while ki < ch.len
+          c = ch[ki]
+          if is_elem(c) and (step.is_wildcard or get_tag(c) == step.name)
+            cand.push(c)
+          end
+          ki += 1
+        end
+      when .descendant
+        collect_descendants_matching[N](ctx, step.include_self, step.name, step.is_wildcard, is_elem, get_tag, get_children, cand)
+      end
+      filtered = apply_predicates[N](cand, step.preds, get_attr)
+      fi: Usize = 0
+      while fi < filtered.len
+        push_unique_node[N](next_nodes, filtered[fi])
+        fi += 1
+      end
+      ci += 1
+    end
+    current = next_nodes
+    si += 1
+  end
+
+  current
+end
+
+def eval_select[N](
+    root: N,
+    expr: String,
+    is_elem: Fn(N) -> Bool,
+    get_tag: Fn(N) -> String,
+    get_attr: Fn(N, String) -> String?,
+    get_children: Fn(N) -> Array[N]
+  ) -> Result[Array[N], String]
+  q = parse_query(expr)?
+  if q.proj == XmlQueryProjKind.attr
+    return Result[Array[N], String].err("xml query: '@#{q.proj_attr}' projection cannot be used with select(); use select_attr()")
+  end
+  if q.proj == XmlQueryProjKind.text
+    return Result[Array[N], String].err("xml query: 'text()' projection cannot be used with select(); use select_text()")
+  end
+  Result[Array[N], String].ok(eval_steps[N](root, q, is_elem, get_tag, get_attr, get_children))
+end
+
+def eval_select_first[N](
+    root: N,
+    expr: String,
+    is_elem: Fn(N) -> Bool,
+    get_tag: Fn(N) -> String,
+    get_attr: Fn(N, String) -> String?,
+    get_children: Fn(N) -> Array[N]
+  ) -> Result[N?, String]
+  nodes = eval_select[N](root, expr, is_elem, get_tag, get_attr, get_children)?
+  if nodes.len == 0
+    return Result[N?, String].ok(nil)
+  end
+  Result[N?, String].ok(nodes[0])
+end
+
+def eval_select_text[N](
+    root: N,
+    expr: String,
+    is_elem: Fn(N) -> Bool,
+    get_tag: Fn(N) -> String,
+    get_attr: Fn(N, String) -> String?,
+    get_children: Fn(N) -> Array[N],
+    get_text: Fn(N) -> String
+  ) -> Result[Array[String], String]
+  q = parse_query(expr)?
+  if q.proj == XmlQueryProjKind.attr
+    return Result[Array[String], String].err("xml query: '@#{q.proj_attr}' projection cannot be used with select_text(); use select_attr()")
+  end
+  nodes = eval_steps[N](root, q, is_elem, get_tag, get_attr, get_children)
+  out = Array[String].new()
+  i: Usize = 0
+  while i < nodes.len
+    out.push(get_text(nodes[i]))
+    i += 1
+  end
+  Result[Array[String], String].ok(out)
+end
+
+def eval_select_attr[N](
+    root: N,
+    expr: String,
+    is_elem: Fn(N) -> Bool,
+    get_tag: Fn(N) -> String,
+    get_attr: Fn(N, String) -> String?,
+    get_children: Fn(N) -> Array[N]
+  ) -> Result[Array[String], String]
+  q = parse_query(expr)?
+  if q.proj != XmlQueryProjKind.attr
+    return Result[Array[String], String].err("xml query: select_attr() requires a '/@attr' terminal projection")
+  end
+  nodes = eval_steps[N](root, q, is_elem, get_tag, get_attr, get_children)
+  out = Array[String].new()
+  i: Usize = 0
+  while i < nodes.len
+    v = get_attr(nodes[i], q.proj_attr)
+    if v != nil
+      out.push(v)
+    end
+    i += 1
+  end
+  Result[Array[String], String].ok(out)
+end
+
+def eval_query[N](
+    root: N,
+    expr: String,
+    is_elem: Fn(N) -> Bool,
+    get_tag: Fn(N) -> String,
+    get_attr: Fn(N, String) -> String?,
+    get_children: Fn(N) -> Array[N],
+    get_text: Fn(N) -> String
+  ) -> Result[XmlQueryResult[N], String]
+  q = parse_query(expr)?
+  nodes = eval_steps[N](root, q, is_elem, get_tag, get_attr, get_children)
+  match q.proj
+  when .nodes
+    Result[XmlQueryResult[N], String].ok(
+      XmlQueryResult[N].new(XmlQueryResultKind.nodes, nodes, Array[String].new())
+    )
+  when .text
+    vals = Array[String].new()
+    i: Usize = 0
+    while i < nodes.len
+      vals.push(get_text(nodes[i]))
+      i += 1
+    end
+    Result[XmlQueryResult[N], String].ok(
+      XmlQueryResult[N].new(XmlQueryResultKind.texts, nodes, vals)
+    )
+  when .attr
+    vals = Array[String].new()
+    matched = Array[N].new()
+    i: Usize = 0
+    while i < nodes.len
+      v = get_attr(nodes[i], q.proj_attr)
+      if v != nil
+        matched.push(nodes[i])
+        vals.push(v)
+      end
+      i += 1
+    end
+    Result[XmlQueryResult[N], String].ok(
+      XmlQueryResult[N].new(XmlQueryResultKind.attrs, matched, vals)
+    )
+  end
+end

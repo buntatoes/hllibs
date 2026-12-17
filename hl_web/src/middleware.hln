@@ -1,0 +1,615 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Cookie parsing/formatting, gzip compression helpers, Basic/Bearer auth
+# helpers, thread-safe token-bucket rate limiting, and Accept content
+# negotiation for hl_web.
+
+import "std/str" as str
+import "std/map" as map
+import "std/result" as result
+import "std/base64" as base64
+import "std/compress/gzip" as gzip
+import "std/thread" as thread
+import "std/time" as time
+
+# ---------------------------------------------------------------------------
+# Cookies (RFC 6265 / 6265bis)
+# ---------------------------------------------------------------------------
+
+enum SameSite
+  none_s
+  lax
+  strict
+end
+
+struct CookiePair
+  name: String
+  value: String
+end
+
+struct Cookie
+  name: String
+  value: String
+  path: String
+  domain: String
+  max_age: I64
+  has_max_age: Bool
+  http_only: Bool
+  secure: Bool
+  same_site: SameSite
+end
+
+def default_cookie(name: String, value: String) -> Cookie
+  Cookie {
+    name: name,
+    value: value,
+    path: "/",
+    domain: "",
+    max_age: 0,
+    has_max_age: false,
+    http_only: true,
+    secure: false,
+    same_site: SameSite.lax,
+  }
+end
+
+priv def is_valid_cookie_name(s: String) -> Bool
+  if s.len == 0
+    return false
+  end
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c <= 32 or c >= 127 or c == ';' or c == '=' or c == '"' or c == ',' or c == '\\'
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def sanitize_cookie_field(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c >= 32 and c != 127 and c != ';'
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+priv def same_site_label(ss: SameSite) -> String
+  match ss
+  when .none_s
+    "None"
+  when .lax
+    "Lax"
+  when .strict
+    "Strict"
+  end
+end
+
+def format_set_cookie(c: Cookie) -> String
+  if !is_valid_cookie_name(c.name)
+    return ""
+  end
+  clean_val = sanitize_cookie_field(c.value)
+  out = "#{c.name}=#{clean_val}"
+  clean_path = sanitize_cookie_field(c.path)
+  if clean_path.len > 0
+    out = out + "; Path=#{clean_path}"
+  end
+  clean_domain = sanitize_cookie_field(c.domain)
+  if clean_domain.len > 0
+    out = out + "; Domain=#{clean_domain}"
+  end
+  if c.has_max_age
+    out = out + "; Max-Age=#{c.max_age}"
+  end
+  if c.http_only
+    out = out + "; HttpOnly"
+  end
+  if c.secure
+    out = out + "; Secure"
+  end
+  out = out + "; SameSite=#{same_site_label(c.same_site)}"
+  out
+end
+
+def parse_cookies(hdr: String) -> Array[CookiePair]
+  out = Array[CookiePair].new()
+  if hdr.len == 0
+    return out
+  end
+  parts = str.split(hdr, ';')
+  i: Usize = 0
+  while i < parts.len
+    seg = str.trim(parts[i])
+    if seg.len > 0
+      eq = str.index_of(seg, "=")
+      if eq != nil
+        k = str.trim(seg.slice(0, eq).to_string)
+        v = str.trim(seg.slice(eq + 1, seg.len).to_string)
+        if v.len >= 2 and v[0] == '"' and v[v.len - 1] == '"'
+          v = v.slice(1, v.len - 1).to_string
+        end
+        if k.len > 0
+          out.push(CookiePair { name: k, value: v })
+        end
+      end
+    end
+    i += 1
+  end
+  out
+end
+
+# ---------------------------------------------------------------------------
+# Quality Value & Header Helpers
+# ---------------------------------------------------------------------------
+
+priv def parse_qvalue(raw: String) -> F64?
+  s = str.trim(raw)
+  if s.len == 0
+    return nil
+  end
+  dot_seen = false
+  int_part: I64 = 0
+  frac_part: F64 = 0.0
+  frac_div: F64 = 1.0
+  digits: Usize = 0
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '.'
+      if dot_seen
+        return nil
+      end
+      dot_seen = true
+    elsif c >= '0' and c <= '9'
+      d = (c - '0').to_i64
+      digits += 1
+      if !dot_seen
+        if int_part > 10
+          return nil
+        end
+        int_part = int_part * 10 + d
+      else
+        if frac_div < 1000000.0
+          frac_div *= 10.0
+          frac_part = frac_part + d.to_f64 / frac_div
+        end
+      end
+    else
+      return nil
+    end
+    i += 1
+  end
+  if digits == 0
+    return nil
+  end
+  val = int_part.to_f64 + frac_part
+  if val < 0.0 or val > 1.0
+    return nil
+  end
+  val
+end
+
+priv def parse_item_qvalue(params: Array[String], start_idx: Usize) -> F64
+  q: F64 = 1.0
+  i = start_idx
+  while i < params.len
+    seg = str.trim(params[i])
+    eq = str.index_of(seg, "=")
+    if eq != nil
+      k = str.to_lower(str.trim(seg.slice(0, eq).to_string))
+      if k == "q"
+        v_raw = seg.slice(eq + 1, seg.len).to_string
+        qv = parse_qvalue(v_raw)
+        if qv != nil
+          q = qv
+        else
+          q = 0.0
+        end
+      end
+    end
+    i += 1
+  end
+  q
+end
+
+# ---------------------------------------------------------------------------
+# Gzip Compression Helpers
+# ---------------------------------------------------------------------------
+
+struct GzipConfig
+  min_bytes: Usize
+end
+
+def default_gzip_config() -> GzipConfig
+  GzipConfig { min_bytes: 512 }
+end
+
+def accepts_gzip(accept_encoding: String) -> Bool
+  if accept_encoding.len == 0
+    return false
+  end
+  has_explicit = false
+  explicit_q: F64 = 0.0
+  has_star = false
+  star_q: F64 = 0.0
+
+  items = str.split(accept_encoding, ',')
+  i: Usize = 0
+  while i < items.len
+    raw_item = str.trim(items[i])
+    if raw_item.len > 0
+      segs = str.split(raw_item, ';')
+      coding = str.to_lower(str.trim(segs[0]))
+      q = parse_item_qvalue(segs, 1)
+      if coding == "gzip" or coding == "x-gzip"
+        if !has_explicit or q > explicit_q
+          explicit_q = q
+        end
+        has_explicit = true
+      elsif coding == "*"
+        if !has_star or q > star_q
+          star_q = q
+        end
+        has_star = true
+      end
+    end
+    i += 1
+  end
+
+  if has_explicit
+    return explicit_q > 0.0
+  end
+  if has_star
+    return star_q > 0.0
+  end
+  false
+end
+
+def is_compressible_mime(content_type: String) -> Bool
+  if content_type.len == 0
+    return true
+  end
+  mt = content_type
+  semi = str.index_of(mt, ";")
+  if semi != nil
+    mt = mt.slice(0, semi).to_string
+  end
+  low = str.to_lower(str.trim(mt))
+  if low.len == 0
+    return true
+  end
+  if str.starts_with(low, "image/") or str.starts_with(low, "video/") or str.starts_with(low, "audio/")
+    return false
+  end
+  if low == "application/gzip" or low == "application/x-gzip" or low == "application/zip"
+    return false
+  end
+  true
+end
+
+def gzip_compress_bytes(data: Slice[U8]) -> Array[U8]
+  gzip.compress(data)
+end
+
+def append_vary_token(existing: String?, token: String) -> String
+  if existing == nil
+    return token
+  end
+  cur = str.trim(existing)
+  if cur.len == 0
+    return token
+  end
+  target_low = str.to_lower(token)
+  parts = str.split(cur, ',')
+  i: Usize = 0
+  while i < parts.len
+    tok = str.to_lower(str.trim(parts[i]))
+    if tok == target_low or tok == "*"
+      return cur
+    end
+    i += 1
+  end
+  cur + ", " + token
+end
+
+# ---------------------------------------------------------------------------
+# Basic & Bearer Auth Helpers
+# ---------------------------------------------------------------------------
+
+struct BasicAuthCreds
+  username: String
+  password: String
+end
+
+def parse_basic_auth(auth_header: String) -> BasicAuthCreds?
+  trimmed = str.trim(auth_header)
+  if trimmed.len < 6
+    return nil
+  end
+  prefix = str.to_lower(trimmed.slice(0, 6).to_string)
+  if prefix != "basic "
+    return nil
+  end
+  b64 = str.trim(trimmed.slice(6, trimmed.len).to_string)
+  if b64.len == 0
+    return nil
+  end
+  dec_r = base64.decode_to_str(b64)
+  match dec_r
+  when .ok(decoded)
+    colon = str.index_of(decoded, ":")
+    if colon == nil
+      return nil
+    end
+    user = decoded.slice(0, colon).to_string
+    pass = decoded.slice(colon + 1, decoded.len).to_string
+    return BasicAuthCreds { username: user, password: pass }
+  when .err(_)
+    return nil
+  end
+end
+
+def format_basic_challenge(realm: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < realm.len
+    c = realm[i]
+    if c >= 32 and c != 127
+      if c == '"' or c == '\\'
+        out.push('\\')
+      end
+      out.push(c)
+    end
+    i += 1
+  end
+  clean = out.as_slice.to_string
+  "Basic realm=\"#{clean}\""
+end
+
+def parse_bearer_token(auth_header: String) -> String?
+  trimmed = str.trim(auth_header)
+  if trimmed.len < 7
+    return nil
+  end
+  prefix = str.to_lower(trimmed.slice(0, 7).to_string)
+  if prefix != "bearer "
+    return nil
+  end
+  tok = str.trim(trimmed.slice(7, trimmed.len).to_string)
+  if tok.len == 0
+    return nil
+  end
+  tok
+end
+
+# ---------------------------------------------------------------------------
+# Thread-Safe Token-Bucket Rate Limiter
+# ---------------------------------------------------------------------------
+
+struct RateLimitConfig
+  capacity: I64
+  refill_per_sec: F64
+end
+
+def default_rate_limit_config() -> RateLimitConfig
+  RateLimitConfig { capacity: 60, refill_per_sec: 10.0 }
+end
+
+priv class TokenBucket
+  tokens: F64
+  last_ns: I64
+
+  def initialize(@tokens: F64, @last_ns: I64)
+  end
+end
+
+priv def is_finite_f64(v: F64) -> Bool
+  ((bitcast[U64](v) >> 52) & 0x7FF) != 0x7FF
+end
+
+priv const rate_limit_max_buckets: Usize = 4096
+
+class RateLimiter
+  cfg: RateLimitConfig
+  mtx: thread.Mutex
+  buckets: map.StrKeyMap[TokenBucket]
+
+  def initialize(@cfg: RateLimitConfig)
+    @mtx = thread.Mutex.new()
+    @buckets = map.StrKeyMap[TokenBucket].new()
+  end
+
+  priv def evict_stale_locked(now: I64, cap_f: F64, rate: F64) -> Void
+    keys = @buckets.all_keys()
+    i: Usize = 0
+    while i < keys.len
+      k = keys[i]
+      b_opt = @buckets.get(k)
+      if b_opt != nil
+        b = b_opt
+        eff = b.tokens
+        elapsed_ns = now - b.last_ns
+        if elapsed_ns > 0 and rate > 0.0
+          eff = eff + (elapsed_ns.to_f64 / 1000000000.0) * rate
+        end
+        if eff >= cap_f
+          _ = @buckets.remove(k)
+        end
+      end
+      i += 1
+    end
+    if @buckets.len() < rate_limit_max_buckets
+      return
+    end
+    rem_keys = @buckets.all_keys()
+    if rem_keys.len == 0
+      return
+    end
+    oldest_key = rem_keys[0]
+    oldest_ns: I64 = now
+    has_oldest = false
+    j: Usize = 0
+    while j < rem_keys.len
+      rk = rem_keys[j]
+      rb_opt = @buckets.get(rk)
+      if rb_opt != nil
+        if !has_oldest or rb_opt.last_ns < oldest_ns
+          oldest_ns = rb_opt.last_ns
+          oldest_key = rk
+          has_oldest = true
+        end
+      end
+      j += 1
+    end
+    if has_oldest
+      _ = @buckets.remove(oldest_key)
+    end
+  end
+
+  def check_retry_after(key: String) -> I64
+    cap_f = @cfg.capacity.to_f64
+    if cap_f <= 0.0
+      return 1
+    end
+    rate = @cfg.refill_per_sec
+    if !is_finite_f64(rate) or rate < 0.0
+      rate = 0.0
+    end
+    @mtx.lock()
+    now = time.monotonic_ns()
+    b_opt = @buckets.get(key)
+    bucket = TokenBucket.new(cap_f, now)
+    if b_opt != nil
+      bucket = b_opt
+      elapsed_ns = now - bucket.last_ns
+      if elapsed_ns > 0 and rate > 0.0
+        elapsed_sec = elapsed_ns.to_f64 / 1000000000.0
+        added = elapsed_sec * rate
+        if !is_finite_f64(added) or bucket.tokens + added > cap_f
+          bucket.tokens = cap_f
+        else
+          bucket.tokens = bucket.tokens + added
+        end
+      end
+      bucket.last_ns = now
+    else
+      if @buckets.len() >= rate_limit_max_buckets
+        self.evict_stale_locked(now, cap_f, rate)
+      end
+      @buckets.set(key, bucket)
+    end
+
+    if bucket.tokens >= 1.0
+      bucket.tokens = bucket.tokens - 1.0
+      @mtx.unlock()
+      return 0
+    end
+
+    needed = 1.0 - bucket.tokens
+    retry: I64 = 60
+    if rate > 0.0
+      secs_f = needed / rate
+      if !is_finite_f64(secs_f) or secs_f > 86400.0
+        secs_f = 86400.0
+      end
+      retry = secs_f.to_i64
+      if retry.to_f64 < secs_f
+        retry += 1
+      end
+      if retry < 1
+        retry = 1
+      end
+    end
+    @mtx.unlock()
+    retry
+  end
+
+  def allow(key: String) -> Bool
+    self.check_retry_after(key) == 0
+  end
+
+  def reset(key: String) -> Void
+    @mtx.lock()
+    _ = @buckets.remove(key)
+    @mtx.unlock()
+  end
+
+  def reset_all() -> Void
+    @mtx.lock()
+    @buckets = map.StrKeyMap[TokenBucket].new()
+    @mtx.unlock()
+  end
+
+  def destroy() -> Void
+    @mtx.destroy()
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Content Negotiation (RFC 9110 Accept Header)
+# ---------------------------------------------------------------------------
+
+def accepts_media_type(accept_header: String?, media_type: String) -> Bool
+  target = media_type
+  t_semi = str.index_of(target, ";")
+  if t_semi != nil
+    target = target.slice(0, t_semi).to_string
+  end
+  target_low = str.to_lower(str.trim(target))
+  slash = str.index_of(target_low, "/")
+  if slash == nil or slash == 0 or slash + 1 >= target_low.len
+    return false
+  end
+  target_type = target_low.slice(0, slash).to_string
+  type_wild = target_type + "/*"
+
+  if accept_header == nil
+    return true
+  end
+  hdr = str.trim(accept_header)
+  if hdr.len == 0
+    return true
+  end
+
+  best_spec: I32 = 0
+  best_q: F64 = 0.0
+
+  ranges = str.split(hdr, ',')
+  i: Usize = 0
+  while i < ranges.len
+    item = str.trim(ranges[i])
+    if item.len > 0
+      segs = str.split(item, ';')
+      mt = str.to_lower(str.trim(segs[0]))
+      q = parse_item_qvalue(segs, 1)
+      spec: I32 = 0
+      if mt == target_low
+        spec = 3
+      elsif mt == type_wild
+        spec = 2
+      elsif mt == "*/*"
+        spec = 1
+      end
+      if spec > 0
+        if spec > best_spec
+          best_spec = spec
+          best_q = q
+        elsif spec == best_spec and q > best_q
+          best_q = q
+        end
+      end
+    end
+    i += 1
+  end
+
+  best_spec > 0 and best_q > 0.0
+end

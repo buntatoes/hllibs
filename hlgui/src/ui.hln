@@ -8,6 +8,26 @@ import "hlgraphics/color"
 import "hlgraphics/font"
 import "hlgraphics/canvas"
 import "hlwin/events"
+import "theme" as th
+import "widgets_ext" as wx
+
+type TableColumn = wx.TableColumn
+type TableResult = wx.TableResult
+type ToastKind = wx.ToastKind
+
+@[nogc]
+def theme_high_contrast() -> Theme
+  th.theme_high_contrast()
+end
+
+@[nogc]
+def theme_with_accent(t: Theme, accent: Color) -> Theme
+  th.theme_with_accent(t, accent)
+end
+
+def color_to_hex_string(c: Color) -> String
+  wx.color_to_hex_string(c)
+end
 
 @[repr(U32)]
 enum LayoutDir
@@ -80,7 +100,7 @@ class DeferredPopup
 end
 
 def ui_utf8_prev_char(s: String, pos: Usize) -> Usize
-  if pos == 0
+  if pos == 0 or s.len == 0
     return 0
   end
   p = pos - 1
@@ -113,6 +133,58 @@ def ui_utf8_snap_boundary(s: String, pos: Usize) -> Usize
     p -= 1
   end
   p
+end
+
+priv def ui_ml_snap_boundary(s: String, pos: Usize) -> Usize
+  p = ui_utf8_snap_boundary(s, pos)
+  if p > 0 and p < s.len and s[p - 1] == 13 and s[p] == 10
+    p -= 1
+  end
+  p
+end
+
+priv def ui_ml_prev_char(s: String, pos: Usize) -> Usize
+  p = ui_ml_snap_boundary(s, pos)
+  if p >= 2 and s[p - 2] == 13 and s[p - 1] == 10
+    return p - 2
+  end
+  ui_utf8_prev_char(s, p)
+end
+
+priv def ui_ml_next_char(s: String, pos: Usize) -> Usize
+  p = ui_ml_snap_boundary(s, pos)
+  if p + 1 < s.len and s[p] == 13 and s[p + 1] == 10
+    return p + 2
+  end
+  ui_utf8_next_char(s, p)
+end
+
+priv const ui_i64_max: I64 = 9223372036854775807
+priv const ui_i64_min: I64 = -9223372036854775807 - 1
+
+priv def ui_sat_add_mul_i64(base: I64, count: I64, step: I64) -> I64
+  if count == 0 or step <= 0
+    return base
+  end
+  if count > 0
+    if count > ui_i64_max / step
+      return ui_i64_max
+    end
+    delta = count * step
+    if base > ui_i64_max - delta
+      return ui_i64_max
+    end
+    return base + delta
+  end
+  # count < 0, step > 0
+  if count < ui_i64_min / step
+    return ui_i64_min
+  end
+  delta = count * step
+  if base < ui_i64_min - delta
+    return ui_i64_min
+  end
+  base + delta
 end
 
 def ui_str_slice_bytes(s: String, start: Usize, end_pos: Usize) -> String
@@ -236,6 +308,7 @@ class InputState
   key_end: Bool
   key_escape: Bool
   ctrl_key: U8
+  pressed_keys: Array[I32]
 
   def initialize()
     @mouse_x = -1
@@ -274,6 +347,7 @@ class InputState
     @key_end = false
     @key_escape = false
     @ctrl_key = 0
+    @pressed_keys = Array[I32].new()
   end
 
   def clear_frame_edges() -> Void
@@ -304,6 +378,11 @@ class InputState
     @key_end = false
     @key_escape = false
     @ctrl_key = 0
+    @pressed_keys = Array[I32].new()
+  end
+
+  def push_key(key: I32) -> Void
+    @pressed_keys.push(key)
   end
 
   def push_text(s: String) -> Void
@@ -364,6 +443,10 @@ class InputState
     @key_end = ev.key_end
     @key_escape = ev.key_escape or ev.escape_pressed
     @ctrl_key = ev.ctrl_key
+    @pressed_keys = Array[I32].new()
+    if ev.f11_pressed
+      @pressed_keys.push(290)
+    end
   end
 end
 
@@ -396,6 +479,27 @@ class Ui
   has_get_clipboard_hook: Bool
   set_clipboard_hook: Fn(String) -> Void
   get_clipboard_hook: Fn() -> String
+  dpi_scale: F32
+  last_rect: Rect
+  tree_states: Array[wx.TreeNodeState]
+  split_states: Array[wx.SplitState]
+  table_states: Array[wx.TableState]
+  drag_states: Array[wx.NumberDragState]
+  multiline_states: Array[wx.MultilineState]
+  deferred_tooltips: Array[wx.DeferredTooltip]
+  open_menu_id: String
+  open_menu_width: I32
+  in_menu_bar: Bool
+  in_menu_group: Bool
+  menu_group_x: I32
+  menu_group_y: I32
+  menu_group_w: I32
+  menu_group_open: Bool
+  menu_group_just_opened: Bool
+  menu_group_consumed: Bool
+  menu_group_items: Array[String]
+  menu_group_hov: I32
+  menu_bar_rect: Rect
 
   def initialize(canvas: Canvas, theme: Theme, input: InputState)
     @canvas = canvas
@@ -429,6 +533,100 @@ class Ui
     @get_clipboard_hook = fn() -> String do
       ""
     end
+    @dpi_scale = 1.0.to_f32
+    @last_rect = Rect.new(0, 0, 0, 0)
+    @tree_states = Array[wx.TreeNodeState].new()
+    @split_states = Array[wx.SplitState].new()
+    @table_states = Array[wx.TableState].new()
+    @drag_states = Array[wx.NumberDragState].new()
+    @multiline_states = Array[wx.MultilineState].new()
+    @deferred_tooltips = Array[wx.DeferredTooltip].new()
+    @open_menu_id = ""
+    @open_menu_width = 160
+    @in_menu_bar = false
+    @in_menu_group = false
+    @menu_group_x = 0
+    @menu_group_y = 0
+    @menu_group_w = 160
+    @menu_group_open = false
+    @menu_group_just_opened = false
+    @menu_group_consumed = false
+    @menu_group_items = Array[String].new()
+    @menu_group_hov = -1
+    @menu_bar_rect = Rect.new(0, 0, 0, 0)
+  end
+
+  def set_scale(scale: F32) -> Void
+    if scale != scale
+      @dpi_scale = 1.0.to_f32
+      return
+    end
+    s = scale
+    if s < 0.5.to_f32
+      s = 0.5.to_f32
+    elsif s > 4.0.to_f32
+      s = 4.0.to_f32
+    end
+    @dpi_scale = s
+  end
+
+  def scale() -> F32
+    @dpi_scale
+  end
+
+  def scaled_i32(px: I32) -> I32
+    if @dpi_scale == 1.0.to_f32
+      return px
+    end
+    if px >= 0
+      return (px.to_f32 * @dpi_scale + 0.5.to_f32).to_i32
+    end
+    0 - (((0 - px).to_f32 * @dpi_scale) + 0.5.to_f32).to_i32
+  end
+
+  def shortcut(ctrl: Bool, shift: Bool, alt: Bool, key: I32) -> Bool
+    if @input.ctrl_down != ctrl or @input.shift_down != shift or @input.alt_down != alt
+      return false
+    end
+    want = key
+    if want >= 65 and want <= 90
+      want = want + 32
+    end
+    pi: Usize = 0
+    while pi < @input.pressed_keys.len
+      pk = @input.pressed_keys[pi]
+      if pk >= 65 and pk <= 90
+        pk = pk + 32
+      end
+      if pk == want
+        return true
+      end
+      pi += 1
+    end
+    if ctrl and @input.ctrl_key != 0
+      if ui_ascii_lower(@input.ctrl_key).to_i32 == want
+        return true
+      end
+    end
+    ti: Usize = 0
+    while ti < @input.typed_chars.len
+      if ui_ascii_lower(@input.typed_chars[ti]).to_i32 == want
+        return true
+      end
+      ti += 1
+    end
+    if want == 13 or want == 10
+      return @input.key_enter or @input.enter_pressed
+    elsif want == 27
+      return @input.key_escape or @input.escape_pressed
+    elsif want == 9
+      return @input.key_tab or @input.tab_pressed
+    elsif want == 8
+      return @input.key_backspace or (@input.backspace_count > 0)
+    elsif want == 127
+      return @input.key_delete
+    end
+    false
   end
 
   def set_clipboard_hooks(setter: Fn(String) -> Void, getter: Fn() -> String) -> Void
@@ -614,6 +812,16 @@ class Ui
     @clip_stack = Array[Rect].new()
     @clip_stack.push(Rect.new(0, 0, @canvas.width, @canvas.height))
     @deferred_popups = Array[DeferredPopup].new()
+    @deferred_tooltips = Array[wx.DeferredTooltip].new()
+    @last_rect = Rect.new(0, 0, 0, 0)
+    @in_menu_bar = false
+    @in_menu_group = false
+    @menu_group_open = false
+    @menu_group_just_opened = false
+    @menu_group_consumed = false
+    @menu_group_items = Array[String].new()
+    @menu_group_hov = -1
+    @menu_bar_rect = Rect.new(0, 0, 0, 0)
     @next_overlay_rect = Rect.new(0, 0, 0, 0)
     @modal_open = false
     @in_modal = false
@@ -649,42 +857,75 @@ class Ui
     @frame_focus_ids = Array[U32].new()
 
     canvas_clear_gradient(&@canvas, @theme.bg, @theme.bg_bottom)
-    pad: I32 = 22
+    pad: I32 = self.scaled_i32(22)
     root = Rect.new(pad, pad, @canvas.width - pad * 2, @canvas.height - pad * 2)
-    @layouts.push(LayoutFrame.new(root, 12, LayoutDir.vertical))
+    @layouts.push(LayoutFrame.new(root, self.scaled_i32(12), LayoutDir.vertical))
   end
 
   def render_deferred_popups() -> Void
-    if @deferred_popups.len == 0
+    if @deferred_popups.len == 0 and @deferred_tooltips.len == 0
       return
     end
+    canvas_bounds = Rect.new(0, 0, @canvas.width, @canvas.height)
     pi: Usize = 0
     while pi < @deferred_popups.len
       pop = @deferred_popups[pi]
-      canvas_fill_shadow(&@canvas, pop.rect, 8, 10, 4, @theme.shadow)
-      canvas_fill_rounded_rect(&@canvas, pop.rect, 8, @theme.panel_bg, 1, @theme.panel_border)
-      item_h: I32 = 28
-      ii: Usize = 0
-      while ii < pop.items.len
-        idx = ii.to_i32
-        ir = Rect.new(pop.rect.x + 4, pop.rect.y + 4 + idx * item_h, pop.rect.w - 8, item_h - 2)
-        if idx == pop.hovered
-          canvas_fill_rounded_rect(&@canvas, ir, 5, @theme.surface_hover, 0, @theme.surface_hover)
-        elsif !pop.is_context and idx == pop.selected
-          canvas_fill_rounded_rect(&@canvas, ir, 5, color_with_alpha(@theme.accent, 42), 0, @theme.accent)
+      if pop.rect.w > 0 and pop.rect.h > 0
+        self.push_clip(canvas_bounds)
+        canvas_fill_shadow(&@canvas, pop.rect, 8, 10, 4, @theme.shadow)
+        canvas_fill_rounded_rect(&@canvas, pop.rect, 8, @theme.panel_bg, 1, @theme.panel_border)
+        self.push_clip(pop.rect)
+        item_h: I32 = 28
+        ii: Usize = 0
+        while ii < pop.items.len
+          idx = ii.to_i32
+          ir = Rect.new(pop.rect.x + 4, pop.rect.y + 4 + idx * item_h, pop.rect.w - 8, item_h - 2)
+          if ir.w > 0 and ir.h > 0
+            if idx == pop.hovered
+              canvas_fill_rounded_rect(&@canvas, ir, 5, @theme.surface_hover, 0, @theme.surface_hover)
+            elsif !pop.is_context and idx == pop.selected
+              canvas_fill_rounded_rect(&@canvas, ir, 5, color_with_alpha(@theme.accent, 42), 0, @theme.accent)
+            end
+            th = canvas_text_height_px(&@canvas, 13, false)
+            tcol = @theme.text
+            if !pop.is_context and idx == pop.selected
+              tcol = @theme.accent
+            end
+            canvas_draw_text_px(&@canvas, ir.x + 10, ir.y + (ir.h - th) / 2 + 1, pop.items[ii], 13, !pop.is_context and idx == pop.selected, tcol)
+            if !pop.is_context and idx == pop.selected and ir.w > 16
+              canvas_fill_circle(&@canvas, ir.x + ir.w - 10, ir.y + ir.h / 2, 3, @theme.accent)
+            end
+          end
+          ii += 1
         end
-        th = canvas_text_height_px(&@canvas, 13, false)
-        tcol = @theme.text
-        if !pop.is_context and idx == pop.selected
-          tcol = @theme.accent
-        end
-        canvas_draw_text_px(&@canvas, ir.x + 10, ir.y + (ir.h - th) / 2 + 1, pop.items[ii], 13, !pop.is_context and idx == pop.selected, tcol)
-        if !pop.is_context and idx == pop.selected
-          canvas_fill_circle(&@canvas, ir.x + ir.w - 10, ir.y + ir.h / 2, 3, @theme.accent)
-        end
-        ii += 1
+        self.pop_clip()
+        self.pop_clip()
       end
       pi += 1
+    end
+    ti: Usize = 0
+    while ti < @deferred_tooltips.len
+      tip = @deferred_tooltips[ti]
+      if tip.rect.w > 0 and tip.rect.h > 0
+        self.push_clip(canvas_bounds)
+        canvas_fill_shadow(&@canvas, tip.rect, 6, 8, 3, @theme.shadow)
+        canvas_fill_rounded_rect(&@canvas, tip.rect, 6, @theme.panel_header_bg, 1, @theme.accent)
+        self.push_clip(tip.rect)
+        tip_font = self.scaled_i32(12)
+        tip_th = canvas_text_height_px(&@canvas, tip_font, false)
+        canvas_draw_text_px(
+          &@canvas,
+          tip.rect.x + self.scaled_i32(10),
+          tip.rect.y + (tip.rect.h - tip_th) / 2 + 1,
+          tip.text,
+          tip_font,
+          false,
+          @theme.text
+        )
+        self.pop_clip()
+        self.pop_clip()
+      end
+      ti += 1
     end
   end
 
@@ -742,15 +983,17 @@ class Ui
         lf.max_cross = h
       end
     end
+    @last_rect = r
     r
   end
 
   def space(px: I32) -> Void
+    spx = self.scaled_i32(px)
     lf = self.current_layout()
     if lf.dir == LayoutDir.vertical
-      lf.cursor_y = lf.cursor_y + px
+      lf.cursor_y = lf.cursor_y + spx
     else
-      lf.cursor_x = lf.cursor_x + px
+      lf.cursor_x = lf.cursor_x + spx
     end
   end
 
@@ -1135,6 +1378,7 @@ class Ui
       if hovered_box and @input.mouse_pressed
         @open_combo_id = id
         @open_ctx_id = ""
+        @open_menu_id = ""
         @focused_id = wid
         item_h: I32 = 28
         menu_h = items.len.to_i32 * item_h + 8
@@ -1204,6 +1448,7 @@ class Ui
     if @input.right_pressed and !@modal_open and !@prev_modal_open and rect_contains(target, @input.mouse_x, @input.mouse_y) and rect_contains(self.current_clip(), @input.mouse_x, @input.mouse_y)
       @open_ctx_id = id
       @open_combo_id = ""
+      @open_menu_id = ""
       @ctx_x = @input.mouse_x
       @ctx_y = @input.mouse_y
     end
@@ -1409,33 +1654,37 @@ class Ui
   end
 
   def heading(text: String) -> Void
-    tw = canvas_measure_text_px(&@canvas, text, 24, true)
-    r = self.allocate(tw, 30)
-    canvas_draw_text_px(&@canvas, r.x, r.y + 1, text, 24, true, @theme.text)
+    fpx = self.scaled_i32(24)
+    tw = canvas_measure_text_px(&@canvas, text, fpx, true)
+    r = self.allocate(tw, self.scaled_i32(30))
+    canvas_draw_text_px(&@canvas, r.x, r.y + 1, text, fpx, true, @theme.text)
   end
 
   def subheading(text: String) -> Void
-    tw = canvas_measure_text_px(&@canvas, text, 17, true)
-    r = self.allocate(tw, 24)
-    canvas_draw_text_px(&@canvas, r.x, r.y + 1, text, 17, true, @theme.text)
+    fpx = self.scaled_i32(17)
+    tw = canvas_measure_text_px(&@canvas, text, fpx, true)
+    r = self.allocate(tw, self.scaled_i32(24))
+    canvas_draw_text_px(&@canvas, r.x, r.y + 1, text, fpx, true, @theme.text)
   end
 
   def label(text: String) -> Void
-    tw = canvas_measure_text_px(&@canvas, text, 14, false)
-    th = canvas_text_height_px(&@canvas, 14, false)
+    fpx = self.scaled_i32(14)
+    tw = canvas_measure_text_px(&@canvas, text, fpx, false)
+    th = canvas_text_height_px(&@canvas, fpx, false)
     lf = self.current_layout()
-    lh: I32 = 20
+    lh: I32 = self.scaled_i32(20)
     if lf.dir == LayoutDir.horizontal and lf.bounds.h > lh
       lh = lf.bounds.h
     end
     r = self.allocate(tw, lh)
-    canvas_draw_text_px(&@canvas, r.x, r.y + (r.h - th) / 2 + 1, text, 14, false, @theme.text)
+    canvas_draw_text_px(&@canvas, r.x, r.y + (r.h - th) / 2 + 1, text, fpx, false, @theme.text)
   end
 
   def muted_label(text: String) -> Void
-    tw = canvas_measure_text_px(&@canvas, text, 12, false)
-    r = self.allocate(tw, 17)
-    canvas_draw_text_px(&@canvas, r.x, r.y + 1, text, 12, false, @theme.text_muted)
+    fpx = self.scaled_i32(12)
+    tw = canvas_measure_text_px(&@canvas, text, fpx, false)
+    r = self.allocate(tw, self.scaled_i32(17))
+    canvas_draw_text_px(&@canvas, r.x, r.y + 1, text, fpx, false, @theme.text_muted)
   end
 
   def kv_row(key: String, value: String, val_col: Color) -> Void
@@ -1452,13 +1701,15 @@ class Ui
   def button(text: String) -> Bool
     id = self.alloc_widget_id()
     self.register_focusable(id)
-    tw = canvas_measure_text_px(&@canvas, text, 14, true)
-    th = canvas_text_height_px(&@canvas, 14, true)
-    bw = tw + 28
-    if bw < 84
-      bw = 84
+    fpx = self.scaled_i32(14)
+    tw = canvas_measure_text_px(&@canvas, text, fpx, true)
+    th = canvas_text_height_px(&@canvas, fpx, true)
+    bw = tw + self.scaled_i32(28)
+    min_bw = self.scaled_i32(84)
+    if bw < min_bw
+      bw = min_bw
     end
-    r = self.allocate(bw, 34)
+    r = self.allocate(bw, self.scaled_i32(34))
     hovered = self.is_hovered(r)
     if hovered
       @cursor_hint = CursorShape.pointer
@@ -1490,10 +1741,10 @@ class Ui
       border = @theme.accent
     end
 
-    canvas_fill_rounded_gradient(&@canvas, r, 8, top_c, bot_c, false, 1, border, @theme.panel_highlight)
+    canvas_fill_rounded_gradient(&@canvas, r, self.scaled_i32(8), top_c, bot_c, false, 1, border, @theme.panel_highlight)
     tx = r.x + (r.w - tw) / 2
     ty = r.y + (r.h - th) / 2 + 1
-    canvas_draw_text_px(&@canvas, tx, ty, text, 14, true, @theme.text)
+    canvas_draw_text_px(&@canvas, tx, ty, text, fpx, true, @theme.text)
     clicked
   end
 
@@ -2012,4 +2263,1973 @@ class Ui
     self.pop_clip()
     out
   end
+
+  def find_or_create_tree_state(id: String, default_open: Bool) -> wx.TreeNodeState
+    i: Usize = 0
+    while i < @tree_states.len
+      if @tree_states[i].id == id
+        return @tree_states[i]
+      end
+      i += 1
+    end
+    st = wx.TreeNodeState.new(id, default_open)
+    @tree_states.push(st)
+    st
+  end
+
+  def set_tree_open(id: String, open: Bool) -> Void
+    st = self.find_or_create_tree_state(id, open)
+    st.open = open
+  end
+
+  def is_tree_open(id: String) -> Bool
+    i: Usize = 0
+    while i < @tree_states.len
+      if @tree_states[i].id == id
+        return @tree_states[i].open
+      end
+      i += 1
+    end
+    false
+  end
+
+  def find_or_create_split_state(id: String, default_ratio: F32) -> wx.SplitState
+    i: Usize = 0
+    while i < @split_states.len
+      if @split_states[i].id == id
+        return @split_states[i]
+      end
+      i += 1
+    end
+    st = wx.SplitState.new(id, default_ratio)
+    @split_states.push(st)
+    st
+  end
+
+  def get_split_ratio(id: String) -> F32
+    i: Usize = 0
+    while i < @split_states.len
+      if @split_states[i].id == id
+        return @split_states[i].ratio
+      end
+      i += 1
+    end
+    0.5.to_f32
+  end
+
+  def set_split_ratio(id: String, ratio: F32) -> Void
+    st = self.find_or_create_split_state(id, ratio)
+    st.ratio = ratio
+  end
+
+  def find_or_create_table_state(id: String) -> wx.TableState
+    i: Usize = 0
+    while i < @table_states.len
+      if @table_states[i].id == id
+        return @table_states[i]
+      end
+      i += 1
+    end
+    st = wx.TableState.new(id)
+    @table_states.push(st)
+    st
+  end
+
+  def find_or_create_drag_state(id: String) -> wx.NumberDragState
+    i: Usize = 0
+    while i < @drag_states.len
+      if @drag_states[i].id == id
+        return @drag_states[i]
+      end
+      i += 1
+    end
+    st = wx.NumberDragState.new(id)
+    @drag_states.push(st)
+    st
+  end
+
+  def find_or_create_multiline_state(id: String) -> wx.MultilineState
+    i: Usize = 0
+    while i < @multiline_states.len
+      if @multiline_states[i].id == id
+        return @multiline_states[i]
+      end
+      i += 1
+    end
+    st = wx.MultilineState.new(id)
+    @multiline_states.push(st)
+    st
+  end
+
+  def multiline_cursor(id: String) -> Usize
+    i: Usize = 0
+    while i < @multiline_states.len
+      if @multiline_states[i].id == id
+        return @multiline_states[i].cursor
+      end
+      i += 1
+    end
+    0
+  end
+
+  def multiline_scroll_y(id: String) -> I32
+    i: Usize = 0
+    while i < @multiline_states.len
+      if @multiline_states[i].id == id
+        return @multiline_states[i].scroll_y
+      end
+      i += 1
+    end
+    0
+  end
+
+  def table(
+      id: String,
+      columns: Array[TableColumn],
+      rows: Array[Array[String]],
+      selected_row: I32,
+      height: I32 = 0
+    ) -> TableResult
+    wid = self.alloc_widget_id()
+    self.register_focusable(wid)
+    st = self.find_or_create_table_state(id)
+
+    header_h = self.scaled_i32(30)
+    row_h = self.scaled_i32(26)
+    total_h = height
+    if total_h <= 0
+      total_h = header_h + rows.len.to_i32 * row_h + 4
+      if total_h < header_h + 4
+        total_h = header_h + 4
+      end
+    end
+    outer = self.allocate(0, total_h)
+    canvas_fill_rounded_rect(&@canvas, outer, 8, @theme.input_bg, 1, @theme.panel_border)
+
+    inner_x = outer.x + 1
+    inner_y = outer.y + 1
+    inner_w = outer.w - 2
+    if inner_w < 1
+      inner_w = 1
+    end
+
+    # Compute resolved column widths
+    col_ws = Array[I32].new()
+    fixed_sum: I32 = 0
+    flex_count: I32 = 0
+    ci: Usize = 0
+    while ci < columns.len
+      cw = columns[ci].width
+      if cw > 0
+        scw = self.scaled_i32(cw)
+        col_ws.push(scw)
+        fixed_sum = fixed_sum + scw
+      else
+        col_ws.push(0)
+        flex_count += 1
+      end
+      ci += 1
+    end
+    if flex_count > 0
+      rem_w = inner_w - fixed_sum
+      if rem_w < flex_count * 40
+        rem_w = flex_count * 40
+      end
+      each_w = rem_w / flex_count
+      ci = 0
+      while ci < col_ws.len
+        if col_ws[ci] == 0
+          col_ws[ci] = each_w
+        end
+        ci += 1
+      end
+    end
+
+    # Header row clipped inside outer bounds
+    avail_inner_h = outer.h - 2
+    if avail_inner_h < 0
+      avail_inner_h = 0
+    end
+    vis_hdr_h = header_h
+    if vis_hdr_h > avail_inner_h
+      vis_hdr_h = avail_inner_h
+    end
+    hdr_rect = Rect.new(inner_x, inner_y, inner_w, vis_hdr_h)
+    if vis_hdr_h > 0
+      canvas_fill_rect(&@canvas, hdr_rect, @theme.panel_header_bg)
+      hdr_font = self.scaled_i32(13)
+      hdr_th = canvas_text_height_px(&@canvas, hdr_font, true)
+
+      self.push_clip(hdr_rect)
+      cx = inner_x
+      ci = 0
+      while ci < columns.len
+        col = columns[ci]
+        cw = col_ws[ci]
+        if ci + 1 == columns.len and cx + cw < inner_x + inner_w
+          cw = (inner_x + inner_w) - cx
+        end
+        hcell = Rect.new(cx, inner_y, cw, vis_hdr_h)
+        h_hov = self.is_hovered(hcell)
+        if col.sortable and h_hov
+          @cursor_hint = CursorShape.pointer
+          canvas_fill_rect(&@canvas, hcell, @theme.surface_hover)
+        elsif st.sort_col == ci.to_i32
+          canvas_fill_rect(&@canvas, hcell, color_with_alpha(@theme.accent, 24))
+        end
+        if col.sortable and h_hov and @input.mouse_pressed
+          if st.sort_col == ci.to_i32
+            st.sort_asc = !st.sort_asc
+          else
+            st.sort_col = ci.to_i32
+            st.sort_asc = true
+          end
+          @focused_id = wid
+        end
+
+        text_reserve: I32 = 12
+        if st.sort_col == ci.to_i32
+          text_reserve = self.scaled_i32(26)
+        end
+        if cw > text_reserve and vis_hdr_h > 4
+          self.push_clip(Rect.new(cx + 6, inner_y + 2, cw - text_reserve, vis_hdr_h - 4))
+          tcol = @theme.text
+          if st.sort_col == ci.to_i32
+            tcol = @theme.accent
+          end
+          canvas_draw_text_px(&@canvas, cx + 8, inner_y + (vis_hdr_h - hdr_th) / 2 + 1, col.title, hdr_font, true, tcol)
+          self.pop_clip()
+        end
+
+        if st.sort_col == ci.to_i32 and cw > 18
+          arrow_s = "v"
+          if st.sort_asc
+            arrow_s = "^"
+          end
+          aw = canvas_measure_text_px(&@canvas, arrow_s, hdr_font, true)
+          canvas_draw_text_px(&@canvas, cx + cw - aw - 8, inner_y + (vis_hdr_h - hdr_th) / 2 + 1, arrow_s, hdr_font, true, @theme.accent)
+        end
+        if ci > 0 and vis_hdr_h > 8
+          canvas_fill_rect(&@canvas, Rect.new(cx, inner_y + 4, 1, vis_hdr_h - 8), @theme.panel_border)
+        end
+        cx = cx + cw
+        ci += 1
+      end
+      self.pop_clip()
+      canvas_fill_rect(&@canvas, Rect.new(inner_x, inner_y + vis_hdr_h - 1, inner_w, 1), @theme.panel_border)
+    end
+
+    # Body rows with optional vertical scrolling
+    body_y = inner_y + vis_hdr_h
+    body_h = (outer.y + outer.h - 1) - body_y
+    if body_h < 0
+      body_h = 0
+    end
+    body_rect = Rect.new(inner_x, body_y, inner_w, body_h)
+
+    scroll_st = self.find_or_create_scroll("table:" + id)
+    content_h = rows.len.to_i32 * row_h
+    if self.is_hovered(body_rect) and @input.scroll_y != 0 and content_h > body_h
+      scroll_st.scroll_y = scroll_st.scroll_y + @input.scroll_y * row_h
+    end
+    max_sy = content_h - body_h
+    if max_sy < 0
+      max_sy = 0
+    end
+    if scroll_st.scroll_y < 0
+      scroll_st.scroll_y = 0
+    elsif scroll_st.scroll_y > max_sy
+      scroll_st.scroll_y = max_sy
+    end
+
+    out_sel = selected_row
+    clicked = false
+    row_font = self.scaled_i32(13)
+    row_th = canvas_text_height_px(&@canvas, row_font, false)
+    stripe_col = color_lerp(@theme.input_bg, @theme.surface, 0.45.to_f32)
+
+    self.push_clip(body_rect)
+    ri: Usize = 0
+    while ri < rows.len
+      ridx = ri.to_i32
+      ry = body_y + ridx * row_h - scroll_st.scroll_y
+      if ry + row_h > body_y and ry < body_y + body_h
+        row_r = Rect.new(inner_x, ry, inner_w, row_h)
+        row_hov = self.is_hovered(row_r)
+        if row_hov
+          @cursor_hint = CursorShape.pointer
+        end
+        if row_hov and @input.mouse_pressed
+          out_sel = ridx
+          clicked = true
+          @focused_id = wid
+        end
+
+        is_sel = (ridx == out_sel)
+        if is_sel
+          canvas_fill_rect(&@canvas, row_r, color_with_alpha(@theme.accent, 64))
+          canvas_fill_rect(&@canvas, Rect.new(row_r.x, row_r.y, 3, row_r.h), @theme.accent)
+        elsif row_hov
+          canvas_fill_rect(&@canvas, row_r, @theme.surface_hover)
+        elsif (ridx % 2) == 1
+          canvas_fill_rect(&@canvas, row_r, stripe_col)
+        end
+
+        row_cells = rows[ri]
+        cx = inner_x
+        ci = 0
+        while ci < columns.len
+          cw = col_ws[ci]
+          if ci + 1 == columns.len and cx + cw < inner_x + inner_w
+            cw = (inner_x + inner_w) - cx
+          end
+          if ci < row_cells.len and cw > 10
+            cell_clip = Rect.new(cx + 6, ry + 2, cw - 12, row_h - 4)
+            self.push_clip(cell_clip)
+            cell_col = @theme.text
+            if is_sel
+              cell_col = @theme.text
+            end
+            canvas_draw_text_px(&@canvas, cx + 8, ry + (row_h - row_th) / 2 + 1, row_cells[ci], row_font, is_sel, cell_col)
+            self.pop_clip()
+          end
+          cx = cx + cw
+          ci += 1
+        end
+      end
+      ri += 1
+    end
+    self.pop_clip()
+
+    @last_rect = outer
+    TableResult.new(out_sel, st.sort_col, st.sort_asc, clicked)
+  end
+
+  def tree_node(id: String, label: String, depth: I32, default_open: Bool = false) -> Bool
+    wid = self.alloc_widget_id()
+    self.register_focusable(wid)
+    st = self.find_or_create_tree_state(id, default_open)
+
+    row_h = self.scaled_i32(26)
+    r = self.allocate(0, row_h)
+    hovered = self.is_hovered(r)
+    if hovered
+      @cursor_hint = CursorShape.pointer
+    end
+    if hovered and @input.mouse_pressed
+      @active_id = wid
+      @focused_id = wid
+      st.open = !st.open
+    end
+    if @focused_id == wid
+      if @input.enter_pressed or @input.key_enter
+        st.open = !st.open
+      elsif @input.key_right
+        st.open = true
+      elsif @input.key_left
+        st.open = false
+      end
+    end
+
+    if hovered
+      canvas_fill_rounded_rect(&@canvas, r, 6, @theme.surface_hover, 0, @theme.surface_hover)
+    elsif @focused_id == wid
+      canvas_fill_rounded_rect(&@canvas, r, 6, color_with_alpha(@theme.accent, 28), 1, @theme.accent)
+    end
+
+    d = depth
+    if d < 0
+      d = 0
+    end
+    step_w = self.scaled_i32(18)
+    gi: I32 = 0
+    while gi < d
+      gx = r.x + 8 + gi * step_w
+      canvas_fill_rect(&@canvas, Rect.new(gx, r.y + 2, 1, r.h - 4), color_with_alpha(@theme.panel_border, 140))
+      gi += 1
+    end
+
+    indent = d * step_w
+    tri_cx = r.x + indent + self.scaled_i32(10)
+    tri_cy = r.y + r.h / 2
+    tri_col = @theme.text_muted
+    if st.open or hovered
+      tri_col = @theme.accent
+    end
+    wx.draw_disclosure_triangle(&@canvas, tri_cx, tri_cy, st.open, tri_col)
+
+    font_px = self.scaled_i32(13)
+    th = canvas_text_height_px(&@canvas, font_px, st.open)
+    text_x = tri_cx + self.scaled_i32(12)
+    clip_w = (r.x + r.w - 6) - text_x
+    if clip_w > 0
+      self.push_clip(Rect.new(text_x, r.y + 2, clip_w, r.h - 4))
+      canvas_draw_text_px(&@canvas, text_x, r.y + (r.h - th) / 2 + 1, label, font_px, st.open, @theme.text)
+      self.pop_clip()
+    end
+
+    @last_rect = r
+    st.open
+  end
+
+  def split_h(
+      id: String,
+      height: I32,
+      default_ratio: F32,
+      min_ratio: F32,
+      max_ratio: F32,
+      left: Fn() -> Void,
+      right: Fn() -> Void
+    ) -> F32
+    lo = min_ratio
+    hi = max_ratio
+    if !wx.is_finite_f32(lo) or lo < 0.05.to_f32
+      lo = 0.05.to_f32
+    elsif lo > 0.95.to_f32
+      lo = 0.95.to_f32
+    end
+    if !wx.is_finite_f32(hi) or hi > 0.95.to_f32
+      hi = 0.95.to_f32
+    elsif hi < 0.05.to_f32
+      hi = 0.05.to_f32
+    end
+    if hi < lo
+      hi = lo
+    end
+    init_r = default_ratio
+    if !wx.is_finite_f32(init_r)
+      init_r = (lo + hi) * 0.5.to_f32
+    elsif init_r < lo
+      init_r = lo
+    elsif init_r > hi
+      init_r = hi
+    end
+
+    wid = self.alloc_widget_id()
+    st = self.find_or_create_split_state(id, init_r)
+    if !wx.is_finite_f32(st.ratio) or st.ratio < lo
+      st.ratio = lo
+    elsif st.ratio > hi
+      st.ratio = hi
+    end
+
+    h = height
+    if h <= 0
+      parent = self.current_layout()
+      h = (parent.bounds.y + parent.bounds.h) - parent.cursor_y
+      if h < 80
+        h = 200
+      end
+    end
+    outer = self.allocate(0, h)
+
+    handle_w = self.scaled_i32(8)
+    if outer.w <= 0
+      handle_w = 0
+    elsif handle_w > outer.w
+      handle_w = outer.w
+    end
+    usable_w = outer.w - handle_w
+    if usable_w < 0
+      usable_w = 0
+    end
+    left_w: I32 = 0
+    if usable_w > 0
+      left_w = (usable_w.to_f32 * st.ratio + 0.5.to_f32).to_i32
+      if left_w < 0
+        left_w = 0
+      elsif left_w > usable_w
+        left_w = usable_w
+      end
+    end
+    handle = Rect.new(outer.x + left_w, outer.y, handle_w, outer.h)
+    hit = Rect.new(handle.x - 2, handle.y, handle.w + 4, handle.h)
+
+    hovered = handle_w > 0 and self.is_hovered(hit)
+    if hovered or st.dragging
+      @cursor_hint = CursorShape.pointer
+    end
+    if hovered and @input.mouse_pressed
+      @active_id = wid
+      @focused_id = wid
+      st.dragging = true
+    end
+    if st.dragging and @active_id == wid and @input.mouse_down and usable_w > 0
+      nr = (@input.mouse_x - outer.x - handle_w / 2).to_f32 / usable_w.to_f32
+      if !wx.is_finite_f32(nr) or nr < lo
+        nr = lo
+      elsif nr > hi
+        nr = hi
+      end
+      st.ratio = nr
+      left_w = (usable_w.to_f32 * st.ratio + 0.5.to_f32).to_i32
+      if left_w < 0
+        left_w = 0
+      elsif left_w > usable_w
+        left_w = usable_w
+      end
+      handle = Rect.new(outer.x + left_w, outer.y, handle_w, outer.h)
+    end
+    if !@input.mouse_down
+      st.dragging = false
+    end
+
+    right_x = outer.x + left_w + handle_w
+    right_w = (outer.x + outer.w) - right_x
+    if right_w < 0
+      right_w = 0
+    end
+    left_rect = Rect.new(outer.x, outer.y, left_w, outer.h)
+    right_rect = Rect.new(right_x, outer.y, right_w, outer.h)
+
+    gap = self.scaled_i32(8)
+    self.push_clip(left_rect)
+    @layouts.push(LayoutFrame.new(left_rect, gap, LayoutDir.vertical))
+    left()
+    _ = @layouts.pop()
+    self.pop_clip()
+
+    self.push_clip(right_rect)
+    @layouts.push(LayoutFrame.new(right_rect, gap, LayoutDir.vertical))
+    right()
+    _ = @layouts.pop()
+    self.pop_clip()
+
+    bar_col = @theme.panel_border
+    if st.dragging
+      bar_col = @theme.accent
+    elsif hovered
+      bar_col = @theme.surface_hover
+    end
+    canvas_fill_rounded_rect(&@canvas, handle, 3, bar_col, 0, bar_col)
+    grip_col = @theme.text_muted
+    if hovered or st.dragging
+      grip_col = @theme.accent_text
+      if !st.dragging
+        grip_col = @theme.accent
+      end
+    end
+    gx = handle.x + handle.w / 2
+    gy = handle.y + handle.h / 2
+    canvas_fill_circle(&@canvas, gx, gy - 8, 1, grip_col)
+    canvas_fill_circle(&@canvas, gx, gy, 1, grip_col)
+    canvas_fill_circle(&@canvas, gx, gy + 8, 1, grip_col)
+
+    @last_rect = outer
+    st.ratio
+  end
+
+  def split_v(
+      id: String,
+      height: I32,
+      default_ratio: F32,
+      min_ratio: F32,
+      max_ratio: F32,
+      top: Fn() -> Void,
+      bottom: Fn() -> Void
+    ) -> F32
+    lo = min_ratio
+    hi = max_ratio
+    if !wx.is_finite_f32(lo) or lo < 0.05.to_f32
+      lo = 0.05.to_f32
+    elsif lo > 0.95.to_f32
+      lo = 0.95.to_f32
+    end
+    if !wx.is_finite_f32(hi) or hi > 0.95.to_f32
+      hi = 0.95.to_f32
+    elsif hi < 0.05.to_f32
+      hi = 0.05.to_f32
+    end
+    if hi < lo
+      hi = lo
+    end
+    init_r = default_ratio
+    if !wx.is_finite_f32(init_r)
+      init_r = (lo + hi) * 0.5.to_f32
+    elsif init_r < lo
+      init_r = lo
+    elsif init_r > hi
+      init_r = hi
+    end
+
+    wid = self.alloc_widget_id()
+    st = self.find_or_create_split_state(id, init_r)
+    if !wx.is_finite_f32(st.ratio) or st.ratio < lo
+      st.ratio = lo
+    elsif st.ratio > hi
+      st.ratio = hi
+    end
+
+    h = height
+    if h <= 0
+      parent = self.current_layout()
+      h = (parent.bounds.y + parent.bounds.h) - parent.cursor_y
+      if h < 80
+        h = 240
+      end
+    end
+    outer = self.allocate(0, h)
+
+    handle_h = self.scaled_i32(8)
+    if outer.h <= 0
+      handle_h = 0
+    elsif handle_h > outer.h
+      handle_h = outer.h
+    end
+    usable_h = outer.h - handle_h
+    if usable_h < 0
+      usable_h = 0
+    end
+    top_h: I32 = 0
+    if usable_h > 0
+      top_h = (usable_h.to_f32 * st.ratio + 0.5.to_f32).to_i32
+      if top_h < 0
+        top_h = 0
+      elsif top_h > usable_h
+        top_h = usable_h
+      end
+    end
+    handle = Rect.new(outer.x, outer.y + top_h, outer.w, handle_h)
+    hit = Rect.new(handle.x, handle.y - 2, handle.w, handle.h + 4)
+
+    hovered = handle_h > 0 and self.is_hovered(hit)
+    if hovered or st.dragging
+      @cursor_hint = CursorShape.pointer
+    end
+    if hovered and @input.mouse_pressed
+      @active_id = wid
+      @focused_id = wid
+      st.dragging = true
+    end
+    if st.dragging and @active_id == wid and @input.mouse_down and usable_h > 0
+      nr = (@input.mouse_y - outer.y - handle_h / 2).to_f32 / usable_h.to_f32
+      if !wx.is_finite_f32(nr) or nr < lo
+        nr = lo
+      elsif nr > hi
+        nr = hi
+      end
+      st.ratio = nr
+      top_h = (usable_h.to_f32 * st.ratio + 0.5.to_f32).to_i32
+      if top_h < 0
+        top_h = 0
+      elsif top_h > usable_h
+        top_h = usable_h
+      end
+      handle = Rect.new(outer.x, outer.y + top_h, outer.w, handle_h)
+    end
+    if !@input.mouse_down
+      st.dragging = false
+    end
+
+    bot_y = outer.y + top_h + handle_h
+    bot_h = (outer.y + outer.h) - bot_y
+    if bot_h < 0
+      bot_h = 0
+    end
+    top_rect = Rect.new(outer.x, outer.y, outer.w, top_h)
+    bot_rect = Rect.new(outer.x, bot_y, outer.w, bot_h)
+
+    gap = self.scaled_i32(8)
+    self.push_clip(top_rect)
+    @layouts.push(LayoutFrame.new(top_rect, gap, LayoutDir.vertical))
+    top()
+    _ = @layouts.pop()
+    self.pop_clip()
+
+    self.push_clip(bot_rect)
+    @layouts.push(LayoutFrame.new(bot_rect, gap, LayoutDir.vertical))
+    bottom()
+    _ = @layouts.pop()
+    self.pop_clip()
+
+    bar_col = @theme.panel_border
+    if st.dragging
+      bar_col = @theme.accent
+    elsif hovered
+      bar_col = @theme.surface_hover
+    end
+    canvas_fill_rounded_rect(&@canvas, handle, 3, bar_col, 0, bar_col)
+    grip_col = @theme.text_muted
+    if hovered or st.dragging
+      grip_col = @theme.accent_text
+      if !st.dragging
+        grip_col = @theme.accent
+      end
+    end
+    gx = handle.x + handle.w / 2
+    gy = handle.y + handle.h / 2
+    canvas_fill_circle(&@canvas, gx - 8, gy, 1, grip_col)
+    canvas_fill_circle(&@canvas, gx, gy, 1, grip_col)
+    canvas_fill_circle(&@canvas, gx + 8, gy, 1, grip_col)
+
+    @last_rect = outer
+    st.ratio
+  end
+
+  def tooltip_for(r: Rect, text: String) -> Void
+    if text.len == 0 or r.w <= 0 or r.h <= 0
+      return
+    end
+    if !self.is_hovered(r)
+      return
+    end
+    fpx = self.scaled_i32(12)
+    tw = canvas_measure_text_px(&@canvas, text, fpx, false)
+    th = canvas_text_height_px(&@canvas, fpx, false)
+    tip_r = wx.compute_tooltip_rect(
+      @input.mouse_x,
+      @input.mouse_y,
+      tw,
+      th,
+      self.scaled_i32(10),
+      self.scaled_i32(6),
+      @canvas.width,
+      @canvas.height
+    )
+    @deferred_tooltips.push(wx.DeferredTooltip.new(tip_r, text))
+  end
+
+  def tooltip_for_last(text: String) -> Void
+    self.tooltip_for(@last_rect, text)
+  end
+
+  def tooltip(text: String) -> Void
+    self.tooltip_for(@last_rect, text)
+  end
+
+  def toast(message: String, kind: ToastKind) -> Bool
+    wid = self.alloc_widget_id()
+    self.register_focusable(wid)
+    r = self.allocate(0, self.scaled_i32(40))
+    accent_col = wx.toast_accent_color(@theme, kind)
+    bg_col = color_lerp(@theme.panel_bg, accent_col, 0.16.to_f32)
+    bdr_col = color_with_alpha(accent_col, 175)
+
+    self.push_clip(r)
+    canvas_fill_rounded_rect(&@canvas, r, 8, bg_col, 1, bdr_col)
+    if r.h > 6
+      canvas_fill_rounded_rect(&@canvas, Rect.new(r.x + 1, r.y + 3, 4, r.h - 6), 2, accent_col, 0, accent_col)
+    end
+    canvas_fill_circle(&@canvas, r.x + self.scaled_i32(19), r.y + r.h / 2, self.scaled_i32(6), accent_col)
+
+    btn_sz = self.scaled_i32(24)
+    if btn_sz > r.w
+      btn_sz = r.w
+    end
+    if btn_sz > r.h
+      btn_sz = r.h
+    end
+    if btn_sz < 0
+      btn_sz = 0
+    end
+    close_x = r.x + r.w - btn_sz - self.scaled_i32(8)
+    if close_x < r.x
+      close_x = r.x
+    end
+    close_r = Rect.new(close_x, r.y + (r.h - btn_sz) / 2, btn_sz, btn_sz)
+    close_hov = btn_sz > 0 and self.is_hovered(close_r)
+    if close_hov
+      @cursor_hint = CursorShape.pointer
+    end
+    dismissed = false
+    if close_hov and @input.mouse_pressed
+      @focused_id = wid
+      dismissed = true
+    elsif @focused_id == wid and (@input.enter_pressed or @input.key_enter)
+      dismissed = true
+    end
+
+    if btn_sz > 0
+      close_bg = color_with_alpha(@theme.surface, 160)
+      if close_hov
+        close_bg = @theme.surface_hover
+      end
+      canvas_fill_rounded_rect(&@canvas, close_r, 5, close_bg, 1, @theme.panel_border)
+      xf = self.scaled_i32(11)
+      xw = canvas_measure_text_px(&@canvas, "X", xf, true)
+      xh = canvas_text_height_px(&@canvas, xf, true)
+      canvas_draw_text_px(&@canvas, close_r.x + (close_r.w - xw) / 2, close_r.y + (close_r.h - xh) / 2 + 1, "X", xf, true, @theme.text)
+    end
+
+    msg_x = r.x + self.scaled_i32(34)
+    msg_w = (close_r.x - 8) - msg_x
+    if msg_w > 0 and r.h > 8
+      mf = self.scaled_i32(13)
+      mh = canvas_text_height_px(&@canvas, mf, false)
+      self.push_clip(Rect.new(msg_x, r.y + 4, msg_w, r.h - 8))
+      canvas_draw_text_px(&@canvas, msg_x, r.y + (r.h - mh) / 2 + 1, message, mf, false, @theme.text)
+      self.pop_clip()
+    end
+    self.pop_clip()
+
+    @last_rect = r
+    dismissed
+  end
+
+  def color_picker(id: String, color: Color) -> Color
+    _ = id
+    card = self.allocate(0, self.scaled_i32(142))
+    canvas_fill_rounded_rect(&@canvas, card, 8, @theme.panel_bg, 1, @theme.panel_border)
+
+    pad = self.scaled_i32(10)
+    r_val = color.r
+    g_val = color.g
+    b_val = color.b
+    a_val = color.a
+
+    row_y0 = card.y + self.scaled_i32(42)
+    row_step = self.scaled_i32(23)
+    lbl_w = self.scaled_i32(20)
+    val_w = self.scaled_i32(36)
+    track_x = card.x + pad + lbl_w
+    track_w = card.w - pad * 2 - lbl_w - val_w - 6
+    if track_w < 20
+      track_w = 20
+    end
+    track_h = self.scaled_i32(10)
+
+    # Interactive R, G, B, A sliders
+    ch: I32 = 0
+    while ch < 4
+      ch_id = self.alloc_widget_id()
+      self.register_focusable(ch_id)
+      ry = row_y0 + ch * row_step
+      track = Rect.new(track_x, ry + self.scaled_i32(5), track_w, track_h)
+      hit = Rect.new(track.x - 6, track.y - 6, track.w + 12, track.h + 12)
+      hov = self.is_hovered(hit)
+      if hov or @active_id == ch_id
+        @cursor_hint = CursorShape.pointer
+      end
+      if hov and @input.mouse_pressed
+        @active_id = ch_id
+        @focused_id = ch_id
+      end
+      if @active_id == ch_id and @input.mouse_down and track.w > 0
+        t = (@input.mouse_x - track.x).to_f32 / track.w.to_f32
+        if t < 0.0.to_f32
+          t = 0.0.to_f32
+        elsif t > 1.0.to_f32
+          t = 1.0.to_f32
+        end
+        nv = (t * 255.0.to_f32 + 0.5.to_f32).to_u8
+        if ch == 0
+          r_val = nv
+        elsif ch == 1
+          g_val = nv
+        elsif ch == 2
+          b_val = nv
+        else
+          a_val = nv
+        end
+      end
+
+      ch_lbl = "R"
+      ch_v = r_val
+      c0 = rgb(0, g_val, b_val)
+      c1 = rgb(255, g_val, b_val)
+      knob_c = rgb(239, 68, 68)
+      if ch == 1
+        ch_lbl = "G"
+        ch_v = g_val
+        c0 = rgb(r_val, 0, b_val)
+        c1 = rgb(r_val, 255, b_val)
+        knob_c = rgb(34, 197, 94)
+      elsif ch == 2
+        ch_lbl = "B"
+        ch_v = b_val
+        c0 = rgb(r_val, g_val, 0)
+        c1 = rgb(r_val, g_val, 255)
+        knob_c = rgb(59, 130, 246)
+      elsif ch == 3
+        ch_lbl = "A"
+        ch_v = a_val
+        c0 = @theme.input_bg
+        c1 = rgb(r_val, g_val, b_val)
+        knob_c = @theme.accent
+      end
+
+      lfpx = self.scaled_i32(12)
+      canvas_draw_text_px(&@canvas, card.x + pad, ry + 3, ch_lbl, lfpx, true, @theme.text_muted)
+      canvas_fill_rounded_gradient(&@canvas, track, 5, c0, c1, true, 1, @theme.panel_border, rgba(255, 255, 255, 30))
+      kx = track.x + ((track.w.to_f32 * ch_v.to_f32) / 255.0.to_f32 + 0.5.to_f32).to_i32
+      ky = track.y + track.h / 2
+      if hov or @active_id == ch_id
+        canvas_fill_circle(&@canvas, kx, ky, 9, color_with_alpha(@theme.accent, 80))
+      end
+      canvas_fill_circle(&@canvas, kx, ky, 6, rgb(255, 255, 255))
+      canvas_fill_circle(&@canvas, kx, ky, 3, knob_c)
+
+      vstr = "#{ch_v}"
+      vw = canvas_measure_text_px(&@canvas, vstr, lfpx, false)
+      canvas_draw_text_px(&@canvas, card.x + card.w - pad - vw, ry + 3, vstr, lfpx, false, @theme.text)
+      ch += 1
+    end
+
+    out_col = Color.new(r_val, g_val, b_val, a_val)
+
+    # Top row: live swatch preview + hex readout (#RRGGBB) + alpha readout
+    swatch = Rect.new(card.x + pad, card.y + pad, self.scaled_i32(42), self.scaled_i32(24))
+    # Checkerboard backdrop behind alpha swatch
+    half_w = swatch.w / 2
+    half_h = swatch.h / 2
+    canvas_fill_rect(&@canvas, Rect.new(swatch.x, swatch.y, half_w, half_h), rgb(200, 200, 200))
+    canvas_fill_rect(&@canvas, Rect.new(swatch.x + half_w, swatch.y, swatch.w - half_w, half_h), rgb(110, 110, 110))
+    canvas_fill_rect(&@canvas, Rect.new(swatch.x, swatch.y + half_h, half_w, swatch.h - half_h), rgb(110, 110, 110))
+    canvas_fill_rect(&@canvas, Rect.new(swatch.x + half_w, swatch.y + half_h, swatch.w - half_w, swatch.h - half_h), rgb(200, 200, 200))
+    canvas_fill_rect(&@canvas, swatch, out_col)
+    canvas_fill_rounded_rect(&@canvas, swatch, 4, rgba(0, 0, 0, 0), 1, @theme.panel_border)
+
+    hex_str = color_to_hex_string(out_col)
+    hfpx = self.scaled_i32(13)
+    hth = canvas_text_height_px(&@canvas, hfpx, true)
+    canvas_draw_text_px(&@canvas, swatch.x + swatch.w + self.scaled_i32(10), swatch.y + (swatch.h - hth) / 2 + 1, hex_str, hfpx, true, @theme.text)
+
+    astr = "A: #{a_val}"
+    afpx = self.scaled_i32(12)
+    aw = canvas_measure_text_px(&@canvas, astr, afpx, false)
+    ath = canvas_text_height_px(&@canvas, afpx, false)
+    canvas_draw_text_px(&@canvas, card.x + card.w - pad - aw, swatch.y + (swatch.h - ath) / 2 + 1, astr, afpx, false, @theme.text_muted)
+
+    @last_rect = card
+    out_col
+  end
+
+  def number_drag_i64(id: String, label: String, val: I64, step: I64, min_v: I64, max_v: I64) -> I64
+    wid = self.alloc_widget_id()
+    self.register_focusable(wid)
+    st = self.find_or_create_drag_state(id)
+
+    lo = min_v
+    hi = max_v
+    if hi < lo
+      hi = lo
+    end
+    st_step = step
+    if st_step <= 0
+      st_step = 1
+    end
+
+    out = val
+    if out < lo
+      out = lo
+    elsif out > hi
+      out = hi
+    end
+
+    r = self.allocate(0, self.scaled_i32(32))
+    hovered = self.is_hovered(r)
+    if hovered or st.active
+      @cursor_hint = CursorShape.pointer
+    end
+
+    if hovered and @input.mouse_pressed
+      @active_id = wid
+      @focused_id = wid
+      st.active = true
+      st.start_x = @input.mouse_x
+      st.start_i64 = out
+    end
+    if st.active and @active_id == wid and @input.mouse_down
+      dx = @input.mouse_x - st.start_x
+      if dx != 0
+        out = ui_sat_add_mul_i64(st.start_i64, dx.to_i64, st_step)
+      elsif @input.mouse_dx != 0
+        out = ui_sat_add_mul_i64(out, @input.mouse_dx.to_i64, st_step)
+        st.start_i64 = out
+      end
+      if out < lo
+        out = lo
+      elsif out > hi
+        out = hi
+      end
+    end
+    if !@input.mouse_down
+      st.active = false
+    end
+
+    if @focused_id == wid
+      if @input.key_left
+        out = ui_sat_add_mul_i64(out, -1, st_step)
+      elsif @input.key_right
+        out = ui_sat_add_mul_i64(out, 1, st_step)
+      end
+      if out < lo
+        out = lo
+      elsif out > hi
+        out = hi
+      end
+    end
+
+    border = @theme.panel_border
+    bw: I32 = 1
+    if st.active or @focused_id == wid
+      border = @theme.accent
+      bw = 2
+    elsif hovered
+      border = @theme.text_muted
+    end
+    canvas_fill_rounded_rect(&@canvas, r, 7, @theme.input_bg, bw, border)
+
+    if hi > lo
+      span64 = hi.to_f64 - lo.to_f64
+      frac64: F64 = 0.0
+      if span64 > 0.0
+        frac64 = (out.to_f64 - lo.to_f64) / span64
+      end
+      if frac64 != frac64 or frac64 < 0.0
+        frac64 = 0.0
+      elsif frac64 > 1.0
+        frac64 = 1.0
+      end
+      fw = ((r.w - 4).to_f64 * frac64 + 0.5).to_i32
+      if fw > 0 and r.h > 4
+        canvas_fill_rounded_rect(&@canvas, Rect.new(r.x + 2, r.y + 2, fw, r.h - 4), 5, color_with_alpha(@theme.accent, 40), 0, @theme.accent)
+      end
+    end
+
+    fpx = self.scaled_i32(13)
+    th = canvas_text_height_px(&@canvas, fpx, false)
+    ty = r.y + (r.h - th) / 2 + 1
+    vstr = "#{out}"
+    vw = canvas_measure_text_px(&@canvas, vstr, fpx, true)
+    if label.len > 0
+      lclip_w = r.w - vw - 28
+      if lclip_w > 0
+        self.push_clip(Rect.new(r.x + 10, r.y + 2, lclip_w, r.h - 4))
+        canvas_draw_text_px(&@canvas, r.x + 10, ty, label, fpx, false, @theme.text_muted)
+        self.pop_clip()
+      end
+    end
+    canvas_draw_text_px(&@canvas, r.x + r.w - vw - 10, ty, vstr, fpx, true, @theme.text)
+    @last_rect = r
+    out
+  end
+
+  def number_drag_f32(id: String, label: String, val: F32, step: F32, min_v: F32, max_v: F32) -> F32
+    wid = self.alloc_widget_id()
+    self.register_focusable(wid)
+    st = self.find_or_create_drag_state(id)
+
+    lo = min_v
+    hi = max_v
+    if !wx.is_finite_f32(lo)
+      lo = 0.0.to_f32
+    end
+    if !wx.is_finite_f32(hi) or hi < lo
+      hi = lo
+    end
+    st_step = step
+    if !wx.is_finite_f32(st_step) or st_step <= 0.0.to_f32
+      st_step = 0.1.to_f32
+    end
+
+    out = val
+    if !wx.is_finite_f32(out) or out < lo
+      out = lo
+    elsif out > hi
+      out = hi
+    end
+
+    r = self.allocate(0, self.scaled_i32(32))
+    hovered = self.is_hovered(r)
+    if hovered or st.active
+      @cursor_hint = CursorShape.pointer
+    end
+
+    if hovered and @input.mouse_pressed
+      @active_id = wid
+      @focused_id = wid
+      st.active = true
+      st.start_x = @input.mouse_x
+      st.start_f32 = out
+    end
+    if st.active and @active_id == wid and @input.mouse_down
+      dx = @input.mouse_x - st.start_x
+      if dx != 0
+        out = st.start_f32 + dx.to_f32 * st_step
+      elsif @input.mouse_dx != 0
+        out = out + @input.mouse_dx.to_f32 * st_step
+        st.start_f32 = out
+      end
+      if !wx.is_finite_f32(out) or out < lo
+        out = lo
+      elsif out > hi
+        out = hi
+      end
+    end
+    if !@input.mouse_down
+      st.active = false
+    end
+
+    if @focused_id == wid
+      if @input.key_left
+        out = out - st_step
+      elsif @input.key_right
+        out = out + st_step
+      end
+      if !wx.is_finite_f32(out) or out < lo
+        out = lo
+      elsif out > hi
+        out = hi
+      end
+    end
+
+    border = @theme.panel_border
+    bw: I32 = 1
+    if st.active or @focused_id == wid
+      border = @theme.accent
+      bw = 2
+    elsif hovered
+      border = @theme.text_muted
+    end
+    canvas_fill_rounded_rect(&@canvas, r, 7, @theme.input_bg, bw, border)
+
+    if hi > lo
+      span64 = hi.to_f64 - lo.to_f64
+      frac64: F64 = 0.0
+      if span64 > 0.0
+        frac64 = (out.to_f64 - lo.to_f64) / span64
+      end
+      if frac64 != frac64 or frac64 < 0.0
+        frac64 = 0.0
+      elsif frac64 > 1.0
+        frac64 = 1.0
+      end
+      fw = ((r.w - 4).to_f64 * frac64 + 0.5).to_i32
+      if fw > 0 and r.h > 4
+        canvas_fill_rounded_rect(&@canvas, Rect.new(r.x + 2, r.y + 2, fw, r.h - 4), 5, color_with_alpha(@theme.accent, 40), 0, @theme.accent)
+      end
+    end
+
+    fpx = self.scaled_i32(13)
+    th = canvas_text_height_px(&@canvas, fpx, false)
+    ty = r.y + (r.h - th) / 2 + 1
+    vstr = wx.ui_format_f32_2(out)
+    vw = canvas_measure_text_px(&@canvas, vstr, fpx, true)
+    if label.len > 0
+      lclip_w = r.w - vw - 28
+      if lclip_w > 0
+        self.push_clip(Rect.new(r.x + 10, r.y + 2, lclip_w, r.h - 4))
+        canvas_draw_text_px(&@canvas, r.x + 10, ty, label, fpx, false, @theme.text_muted)
+        self.pop_clip()
+      end
+    end
+    canvas_draw_text_px(&@canvas, r.x + r.w - vw - 10, ty, vstr, fpx, true, @theme.text)
+    @last_rect = r
+    out
+  end
+
+  def multiline_text_input(id: String, text: String, height: I32, show_line_numbers: Bool = false) -> String
+    wid = self.alloc_widget_id()
+    self.register_focusable(wid)
+    st = self.find_or_create_multiline_state(id)
+
+    box_h = height
+    if box_h < 48
+      box_h = 48
+    end
+    box = self.allocate(0, box_h)
+    hovered = self.is_hovered(box)
+    if hovered
+      @cursor_hint = CursorShape.text
+    end
+
+    font_px = self.scaled_i32(13)
+    line_h = self.scaled_i32(20)
+    gutter_w: I32 = 0
+    if show_line_numbers
+      gutter_w = self.scaled_i32(40)
+    end
+    text_x = box.x + gutter_w + 8
+    text_y = box.y + 6
+    text_w = box.w - gutter_w - 22
+    text_h = box.h - 12
+    if text_w < 16
+      text_w = 16
+    end
+    if text_h < line_h
+      text_h = line_h
+    end
+    text_area = Rect.new(text_x, text_y, text_w, text_h)
+
+    out = text
+    if !st.initialized
+      st.cursor = out.len
+      st.sel_anchor = out.len
+      st.initialized = true
+    end
+    st.cursor = ui_ml_snap_boundary(out, st.cursor)
+    st.sel_anchor = ui_ml_snap_boundary(out, st.sel_anchor)
+
+    if hovered and @input.scroll_y != 0
+      st.scroll_y = st.scroll_y + @input.scroll_y * line_h
+    end
+
+    spans = wx.ml_compute_line_spans(out)
+    if hovered and @input.mouse_pressed
+      @focused_id = wid
+      rel_y = @input.mouse_y - text_y + st.scroll_y
+      li_i = rel_y / line_h
+      if li_i < 0
+        li_i = 0
+      elsif li_i >= spans.len.to_i32
+        li_i = spans.len.to_i32 - 1
+      end
+      sp = spans[li_i.to_usize]
+      rel_x = @input.mouse_x - text_x
+      if rel_x <= 0
+        st.cursor = sp.start
+      else
+        line_str = ui_str_slice_bytes(out, sp.start, sp.end_pos)
+        pos: Usize = 0
+        best_pos = line_str.len
+        while pos < line_str.len
+          nxt = ui_utf8_next_char(line_str, pos)
+          w_cur = canvas_measure_text_px(&@canvas, ui_str_slice_bytes(line_str, 0, pos), font_px, false)
+          w_nxt = canvas_measure_text_px(&@canvas, ui_str_slice_bytes(line_str, 0, nxt), font_px, false)
+          mid = (w_cur + w_nxt) / 2
+          if rel_x <= mid
+            best_pos = pos
+            break
+          end
+          pos = nxt
+        end
+        st.cursor = sp.start + best_pos
+      end
+      if !@input.shift_down
+        st.sel_anchor = st.cursor
+      end
+    end
+
+    focused = (@focused_id == wid)
+    max_bytes: Usize = 65536
+    if focused
+      sel_lo = st.sel_anchor
+      sel_hi = st.cursor
+      if sel_lo > sel_hi
+        tmp = sel_lo
+        sel_lo = sel_hi
+        sel_hi = tmp
+      end
+      has_sel = sel_lo != sel_hi
+
+      # Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V
+      if @input.ctrl_down and @input.ctrl_key != 0
+        ck = ui_ascii_lower(@input.ctrl_key)
+        if ck == 97
+          st.sel_anchor = 0
+          st.cursor = out.len
+        elsif ck == 99
+          if has_sel
+            self.set_clipboard(ui_str_slice_bytes(out, sel_lo, sel_hi))
+          end
+        elsif ck == 120
+          if has_sel
+            self.set_clipboard(ui_str_slice_bytes(out, sel_lo, sel_hi))
+            empty_b = Array[U8].new()
+            out = ui_str_replace_range(out, sel_lo, sel_hi, empty_b, max_bytes)
+            st.cursor = sel_lo
+            st.sel_anchor = sel_lo
+          end
+        elsif ck == 118
+          clip = self.get_clipboard()
+          if clip.len > 0
+            ins = Array[U8].new()
+            ci: Usize = 0
+            while ci < clip.len
+              b = clip[ci]
+              if b == 10 or (b >= 32 and b != 127)
+                ins.push(b)
+              end
+              ci += 1
+            end
+            before_len = out.len
+            removed = sel_hi - sel_lo
+            out = ui_str_replace_range(out, sel_lo, sel_hi, ins, max_bytes)
+            inserted = (out.len + removed) - before_len
+            st.cursor = sel_lo + inserted
+            st.sel_anchor = st.cursor
+          end
+        end
+      end
+
+      spans = wx.ml_compute_line_spans(out)
+      sel_lo = st.sel_anchor
+      sel_hi = st.cursor
+      if sel_lo > sel_hi
+        tmp = sel_lo
+        sel_lo = sel_hi
+        sel_hi = tmp
+      end
+      has_sel = sel_lo != sel_hi
+
+      # Navigation: Left, Right, Up, Down, Home, End
+      if @input.key_left
+        if @input.shift_down
+          st.cursor = ui_ml_prev_char(out, st.cursor)
+        else
+          if has_sel
+            st.cursor = sel_lo
+          else
+            st.cursor = ui_ml_prev_char(out, st.cursor)
+          end
+          st.sel_anchor = st.cursor
+        end
+      end
+      if @input.key_right
+        if @input.shift_down
+          st.cursor = ui_ml_next_char(out, st.cursor)
+        else
+          if has_sel
+            st.cursor = sel_hi
+          else
+            st.cursor = ui_ml_next_char(out, st.cursor)
+          end
+          st.sel_anchor = st.cursor
+        end
+      end
+      if @input.key_up
+        cur_li = wx.ml_pos_to_line_idx(spans, st.cursor)
+        if cur_li > 0
+          col_off = st.cursor - spans[cur_li].start
+          prev_sp = spans[cur_li - 1]
+          target = prev_sp.start + col_off
+          if target > prev_sp.end_pos
+            target = prev_sp.end_pos
+          end
+          st.cursor = ui_ml_snap_boundary(out, target)
+          if st.cursor < prev_sp.start
+            st.cursor = prev_sp.start
+          end
+        else
+          st.cursor = 0
+        end
+        if !@input.shift_down
+          st.sel_anchor = st.cursor
+        end
+      end
+      if @input.key_down
+        cur_li = wx.ml_pos_to_line_idx(spans, st.cursor)
+        if cur_li + 1 < spans.len
+          col_off = st.cursor - spans[cur_li].start
+          next_sp = spans[cur_li + 1]
+          target = next_sp.start + col_off
+          if target > next_sp.end_pos
+            target = next_sp.end_pos
+          end
+          st.cursor = ui_ml_snap_boundary(out, target)
+          if st.cursor < next_sp.start
+            st.cursor = next_sp.start
+          end
+        else
+          st.cursor = out.len
+        end
+        if !@input.shift_down
+          st.sel_anchor = st.cursor
+        end
+      end
+      if @input.key_home
+        cur_li = wx.ml_pos_to_line_idx(spans, st.cursor)
+        st.cursor = spans[cur_li].start
+        if !@input.shift_down
+          st.sel_anchor = st.cursor
+        end
+      end
+      if @input.key_end
+        cur_li = wx.ml_pos_to_line_idx(spans, st.cursor)
+        st.cursor = spans[cur_li].end_pos
+        if !@input.shift_down
+          st.sel_anchor = st.cursor
+        end
+      end
+
+      # Enter inserts newline
+      if @input.enter_pressed or @input.key_enter
+        sel_lo = st.sel_anchor
+        sel_hi = st.cursor
+        if sel_lo > sel_hi
+          tmp = sel_lo
+          sel_lo = sel_hi
+          sel_hi = tmp
+        end
+        nl = Array[U8].new()
+        nl.push(10)
+        before_len = out.len
+        removed = sel_hi - sel_lo
+        out = ui_str_replace_range(out, sel_lo, sel_hi, nl, max_bytes)
+        inserted = (out.len + removed) - before_len
+        st.cursor = sel_lo + inserted
+        st.sel_anchor = st.cursor
+      end
+
+      # Backspace
+      b_left = @input.backspace_count
+      if b_left == 0 and @input.key_backspace
+        b_left = 1
+      end
+      while b_left > 0
+        sel_lo = st.sel_anchor
+        sel_hi = st.cursor
+        if sel_lo > sel_hi
+          tmp = sel_lo
+          sel_lo = sel_hi
+          sel_hi = tmp
+        end
+        empty_b = Array[U8].new()
+        if sel_lo != sel_hi
+          out = ui_str_replace_range(out, sel_lo, sel_hi, empty_b, max_bytes)
+          st.cursor = sel_lo
+          st.sel_anchor = sel_lo
+        elsif st.cursor > 0
+          prev_p = ui_ml_prev_char(out, st.cursor)
+          out = ui_str_replace_range(out, prev_p, st.cursor, empty_b, max_bytes)
+          st.cursor = prev_p
+          st.sel_anchor = prev_p
+        end
+        b_left -= 1
+      end
+
+      # Delete
+      if @input.key_delete
+        sel_lo = st.sel_anchor
+        sel_hi = st.cursor
+        if sel_lo > sel_hi
+          tmp = sel_lo
+          sel_lo = sel_hi
+          sel_hi = tmp
+        end
+        empty_b = Array[U8].new()
+        if sel_lo != sel_hi
+          out = ui_str_replace_range(out, sel_lo, sel_hi, empty_b, max_bytes)
+          st.cursor = sel_lo
+          st.sel_anchor = sel_lo
+        elsif st.cursor < out.len
+          next_p = ui_ml_next_char(out, st.cursor)
+          out = ui_str_replace_range(out, st.cursor, next_p, empty_b, max_bytes)
+          st.sel_anchor = st.cursor
+        end
+      end
+
+      # Typed UTF-8 text
+      if @input.typed_chars.len > 0 and !@input.ctrl_down
+        sel_lo = st.sel_anchor
+        sel_hi = st.cursor
+        if sel_lo > sel_hi
+          tmp = sel_lo
+          sel_lo = sel_hi
+          sel_hi = tmp
+        end
+        before_len = out.len
+        removed = sel_hi - sel_lo
+        out = ui_str_replace_range(out, sel_lo, sel_hi, @input.typed_chars, max_bytes)
+        inserted = (out.len + removed) - before_len
+        st.cursor = sel_lo + inserted
+        st.sel_anchor = st.cursor
+      end
+
+      st.cursor = ui_ml_snap_boundary(out, st.cursor)
+      st.sel_anchor = ui_ml_snap_boundary(out, st.sel_anchor)
+    end
+
+    spans = wx.ml_compute_line_spans(out)
+    cur_line = wx.ml_pos_to_line_idx(spans, st.cursor)
+
+    # Keep cursor line visible when focused
+    if focused and (@input.enter_pressed or @input.key_enter or @input.key_up or @input.key_down or @input.typed_chars.len > 0)
+      cy_rel = cur_line.to_i32 * line_h
+      if cy_rel < st.scroll_y
+        st.scroll_y = cy_rel
+      elsif cy_rel + line_h > st.scroll_y + text_h
+        st.scroll_y = cy_rel + line_h - text_h
+      end
+    end
+
+    content_h = spans.len.to_i32 * line_h
+    max_scroll = content_h - text_h
+    if max_scroll < 0
+      max_scroll = 0
+    end
+    if st.scroll_y < 0
+      st.scroll_y = 0
+    elsif st.scroll_y > max_scroll
+      st.scroll_y = max_scroll
+    end
+
+    border = @theme.panel_border
+    bw: I32 = 1
+    if focused
+      border = @theme.input_focus_border
+      bw = 2
+    elsif hovered
+      border = @theme.text_muted
+    end
+    canvas_fill_rounded_rect(&@canvas, box, 8, @theme.input_bg, bw, border)
+
+    # Optional line-number gutter
+    if show_line_numbers
+      gutter_r = Rect.new(box.x + 2, box.y + 2, gutter_w - 2, box.h - 4)
+      self.push_clip(gutter_r)
+      canvas_fill_rect(&@canvas, gutter_r, @theme.panel_header_bg)
+      num_font = self.scaled_i32(11)
+      num_th = canvas_text_height_px(&@canvas, num_font, false)
+      li: Usize = 0
+      while li < spans.len
+        ly = text_y + li.to_i32 * line_h - st.scroll_y
+        if ly + line_h > box.y and ly < box.y + box.h
+          nstr = "#{li.to_i32 + 1}"
+          nw = canvas_measure_text_px(&@canvas, nstr, num_font, false)
+          ncol = @theme.text_muted
+          if focused and li == cur_line
+            ncol = @theme.accent
+          end
+          canvas_draw_text_px(&@canvas, box.x + gutter_w - nw - 6, ly + (line_h - num_th) / 2 + 1, nstr, num_font, focused and li == cur_line, ncol)
+        end
+        li += 1
+      end
+      self.pop_clip()
+      canvas_fill_rect(&@canvas, Rect.new(box.x + gutter_w, box.y + 3, 1, box.h - 6), @theme.panel_border)
+    end
+
+    # Clipped text + selection + caret
+    self.push_clip(text_area)
+    th = canvas_text_height_px(&@canvas, font_px, false)
+    s_lo = st.sel_anchor
+    s_hi = st.cursor
+    if s_lo > s_hi
+      tmp = s_lo
+      s_lo = s_hi
+      s_hi = tmp
+    end
+    has_sel = focused and s_lo != s_hi
+
+    li: Usize = 0
+    while li < spans.len
+      ly = text_y + li.to_i32 * line_h - st.scroll_y
+      if ly + line_h > text_y and ly < text_y + text_h
+        sp = spans[li]
+        line_str = ui_str_slice_bytes(out, sp.start, sp.end_pos)
+
+        if has_sel and s_hi > sp.start and s_lo <= sp.end_pos
+          ls0 = s_lo
+          if ls0 < sp.start
+            ls0 = sp.start
+          end
+          ls1 = s_hi
+          if ls1 > sp.end_pos
+            ls1 = sp.end_pos
+          end
+          x0 = text_x + canvas_measure_text_px(&@canvas, ui_str_slice_bytes(out, sp.start, ls0), font_px, false)
+          x1 = text_x + canvas_measure_text_px(&@canvas, ui_str_slice_bytes(out, sp.start, ls1), font_px, false)
+          if s_hi > sp.end_pos
+            x1 = x1 + 6
+          end
+          if x1 > x0
+            canvas_fill_rect(&@canvas, Rect.new(x0, ly + 1, x1 - x0, line_h - 2), color_with_alpha(@theme.accent, 85))
+          end
+        end
+
+        canvas_draw_text_px(&@canvas, text_x, ly + (line_h - th) / 2 + 1, line_str, font_px, false, @theme.text)
+
+        if focused and li == cur_line
+          cx = text_x + canvas_measure_text_px(&@canvas, ui_str_slice_bytes(out, sp.start, st.cursor), font_px, false) + 1
+          canvas_fill_rect(&@canvas, Rect.new(cx, ly + 2, 2, line_h - 4), @theme.accent)
+        end
+      end
+      li += 1
+    end
+    self.pop_clip()
+
+    # Vertical scrollbar when overflowing
+    if content_h > text_h and box.h > 20
+      track = Rect.new(box.x + box.w - 10, box.y + 4, 6, box.h - 8)
+      canvas_fill_rounded_rect(&@canvas, track, 3, @theme.panel_bg, 0, @theme.panel_bg)
+      thumb_h = (track.h * text_h) / content_h
+      if thumb_h < 18
+        thumb_h = 18
+      end
+      if thumb_h > track.h
+        thumb_h = track.h
+      end
+      thumb_y = track.y
+      if max_scroll > 0 and track.h > thumb_h
+        thumb_y = track.y + ((track.h - thumb_h) * st.scroll_y) / max_scroll
+      end
+      canvas_fill_rounded_rect(&@canvas, Rect.new(track.x, thumb_y, track.w, thumb_h), 3, @theme.text_muted, 0, @theme.text_muted)
+    end
+
+    @last_rect = box
+    out
+  end
+
+  def menu_bar() -> Void
+    bar_h = self.scaled_i32(30)
+    bar = self.allocate(0, bar_h)
+    canvas_fill_rounded_rect(&@canvas, bar, 6, @theme.panel_header_bg, 1, @theme.panel_border)
+    inner = Rect.new(bar.x + 6, bar.y + 3, bar.w - 12, bar.h - 6)
+    @in_menu_bar = true
+    @menu_bar_rect = bar
+    @layouts.push(LayoutFrame.new(inner, 4, LayoutDir.horizontal))
+    yield self
+    _ = @layouts.pop()
+    @in_menu_bar = false
+    @last_rect = bar
+  end
+
+  def menu(title: String, items: Array[String]) -> I32
+    wid = self.alloc_widget_id()
+    self.register_focusable(wid)
+    fpx = self.scaled_i32(13)
+    tw = canvas_measure_text_px(&@canvas, title, fpx, false)
+    th = canvas_text_height_px(&@canvas, fpx, false)
+    btn_h = self.scaled_i32(24)
+    btn = self.allocate(tw + self.scaled_i32(20), btn_h)
+    hovered_btn = self.is_hovered(btn)
+    if hovered_btn
+      @cursor_hint = CursorShape.pointer
+    end
+
+    is_open = (@open_menu_id == title)
+    just_opened = false
+
+    # Smooth hover switch across menus in the same bar when another menu is open
+    if !is_open and @open_menu_id.len > 0 and @in_menu_bar and hovered_btn and !@prev_modal_open
+      @open_menu_id = title
+      is_open = true
+      just_opened = true
+    elsif !is_open and hovered_btn and @input.mouse_pressed and !@prev_modal_open
+      @open_menu_id = title
+      @open_combo_id = ""
+      @open_ctx_id = ""
+      @focused_id = wid
+      is_open = true
+      just_opened = true
+    end
+
+    picked: I32 = -1
+    if is_open
+      item_h: I32 = 28
+      max_w: I32 = 160
+      ii: Usize = 0
+      while ii < items.len
+        iw = canvas_measure_text_px(&@canvas, items[ii], 13, false) + 32
+        if iw > max_w
+          max_w = iw
+        end
+        ii += 1
+      end
+      menu_h = items.len.to_i32 * item_h + 8
+      if menu_h < 32
+        menu_h = 32
+      end
+      if @canvas.width > 0 and max_w > @canvas.width
+        max_w = @canvas.width
+      end
+      if @canvas.height > 0 and menu_h > @canvas.height
+        menu_h = @canvas.height
+      end
+      margin_x: I32 = 4
+      if @canvas.width < max_w + 8
+        margin_x = 0
+      end
+      margin_y: I32 = 4
+      if @canvas.height < menu_h + 8
+        margin_y = 0
+      end
+      mx = btn.x
+      my = btn.y + btn.h + 4
+      max_x = @canvas.width - max_w - margin_x
+      max_y = @canvas.height - menu_h - margin_y
+      if mx > max_x
+        mx = max_x
+      end
+      if my > max_y
+        above_y = btn.y - menu_h - 4
+        if above_y >= margin_y and above_y <= max_y
+          my = above_y
+        else
+          my = max_y
+        end
+      end
+      if mx < margin_x
+        mx = margin_x
+      end
+      if my < margin_y
+        my = margin_y
+      end
+      mr = Rect.new(mx, my, max_w, menu_h)
+
+      hov_idx: I32 = -1
+      if !@prev_modal_open and rect_contains(mr, @input.mouse_x, @input.mouse_y)
+        @cursor_hint = CursorShape.pointer
+        rel = @input.mouse_y - (mr.y + 4)
+        if rel >= 0
+          cand = rel / item_h
+          if cand >= 0 and cand < items.len.to_i32
+            hov_idx = cand
+          end
+        end
+      end
+
+      if !just_opened and !@prev_modal_open
+        if @input.escape_pressed or @input.key_escape
+          @open_menu_id = ""
+          is_open = false
+        elsif @input.mouse_pressed
+          if hov_idx >= 0
+            picked = hov_idx
+            @open_menu_id = ""
+            is_open = false
+          else
+            @open_menu_id = ""
+            is_open = false
+          end
+        end
+      end
+
+      if is_open
+        @next_overlay_rect = mr
+        @deferred_popups.push(DeferredPopup.new(mr, items, -1, hov_idx, true))
+      end
+    end
+
+    if is_open
+      canvas_fill_rounded_rect(&@canvas, btn, 5, color_with_alpha(@theme.accent, 52), 1, @theme.accent)
+    elsif hovered_btn
+      canvas_fill_rounded_rect(&@canvas, btn, 5, @theme.surface_hover, 0, @theme.surface_hover)
+    end
+    tcol = @theme.text
+    if is_open
+      tcol = @theme.accent
+    end
+    canvas_draw_text_px(&@canvas, btn.x + (btn.w - tw) / 2, btn.y + (btn.h - th) / 2 + 1, title, fpx, is_open, tcol)
+    @last_rect = btn
+    picked
+  end
+
+  def menu_group(title: String) -> Void
+    wid = self.alloc_widget_id()
+    self.register_focusable(wid)
+    fpx = self.scaled_i32(13)
+    tw = canvas_measure_text_px(&@canvas, title, fpx, false)
+    th = canvas_text_height_px(&@canvas, fpx, false)
+    btn_h = self.scaled_i32(24)
+    btn = self.allocate(tw + self.scaled_i32(20), btn_h)
+    hovered_btn = self.is_hovered(btn)
+    if hovered_btn
+      @cursor_hint = CursorShape.pointer
+    end
+
+    is_open = (@open_menu_id == title)
+    just_opened = false
+    if !is_open and @open_menu_id.len > 0 and @in_menu_bar and hovered_btn and !@prev_modal_open
+      @open_menu_id = title
+      is_open = true
+      just_opened = true
+    elsif !is_open and hovered_btn and @input.mouse_pressed and !@prev_modal_open
+      @open_menu_id = title
+      @open_combo_id = ""
+      @open_ctx_id = ""
+      @focused_id = wid
+      is_open = true
+      just_opened = true
+    end
+
+    if is_open
+      mx = btn.x
+      my = btn.y + btn.h + 4
+      mw = @open_menu_width
+      if mw < 160
+        mw = 160
+      end
+      if @canvas.width > 0 and mw > @canvas.width
+        mw = @canvas.width
+      end
+      gm_x: I32 = 4
+      if @canvas.width < mw + 8
+        gm_x = 0
+      end
+      if mx > @canvas.width - mw - gm_x
+        mx = @canvas.width - mw - gm_x
+      end
+      if mx < gm_x
+        mx = gm_x
+      end
+      @in_menu_group = true
+      @menu_group_x = mx
+      @menu_group_y = my
+      @menu_group_w = mw
+      @menu_group_open = true
+      @menu_group_just_opened = just_opened
+      @menu_group_consumed = false
+      @menu_group_items = Array[String].new()
+      @menu_group_hov = -1
+      yield self
+      @in_menu_group = false
+      @menu_group_open = false
+
+      item_h: I32 = 28
+      max_w: I32 = 160
+      ii: Usize = 0
+      while ii < @menu_group_items.len
+        iw = canvas_measure_text_px(&@canvas, @menu_group_items[ii], 13, false) + 32
+        if iw > max_w
+          max_w = iw
+        end
+        ii += 1
+      end
+      @open_menu_width = max_w
+      menu_h = @menu_group_items.len.to_i32 * item_h + 8
+      if menu_h < 32
+        menu_h = 32
+      end
+      if @canvas.width > 0 and max_w > @canvas.width
+        max_w = @canvas.width
+      end
+      if @canvas.height > 0 and menu_h > @canvas.height
+        menu_h = @canvas.height
+      end
+      margin_x: I32 = 4
+      if @canvas.width < max_w + 8
+        margin_x = 0
+      end
+      margin_y: I32 = 4
+      if @canvas.height < menu_h + 8
+        margin_y = 0
+      end
+      max_x = @canvas.width - max_w - margin_x
+      max_y = @canvas.height - menu_h - margin_y
+      if mx > max_x
+        mx = max_x
+      end
+      if my > max_y
+        above_y = btn.y - menu_h - 4
+        if above_y >= margin_y and above_y <= max_y
+          my = above_y
+        else
+          my = max_y
+        end
+      end
+      if mx < margin_x
+        mx = margin_x
+      end
+      if my < margin_y
+        my = margin_y
+      end
+      mr = Rect.new(mx, my, max_w, menu_h)
+
+      if @menu_group_consumed
+        @open_menu_id = ""
+        is_open = false
+      elsif !just_opened and !@prev_modal_open
+        if @input.escape_pressed or @input.key_escape
+          @open_menu_id = ""
+          is_open = false
+        elsif @input.mouse_pressed
+          @open_menu_id = ""
+          is_open = false
+        end
+      end
+
+      if is_open and @menu_group_items.len > 0
+        @next_overlay_rect = mr
+        @deferred_popups.push(DeferredPopup.new(mr, @menu_group_items, -1, @menu_group_hov, true))
+      end
+    end
+
+    if is_open
+      canvas_fill_rounded_rect(&@canvas, btn, 5, color_with_alpha(@theme.accent, 52), 1, @theme.accent)
+    elsif hovered_btn
+      canvas_fill_rounded_rect(&@canvas, btn, 5, @theme.surface_hover, 0, @theme.surface_hover)
+    end
+    tcol = @theme.text
+    if is_open
+      tcol = @theme.accent
+    end
+    canvas_draw_text_px(&@canvas, btn.x + (btn.w - tw) / 2, btn.y + (btn.h - th) / 2 + 1, title, fpx, is_open, tcol)
+    @last_rect = btn
+  end
+
+  def menu_item(label: String, shortcut_hint: String = "") -> Bool
+    if @in_menu_group
+      if !@menu_group_open
+        return false
+      end
+      disp = label
+      if shortcut_hint.len > 0
+        disp = label + "   " + shortcut_hint
+      end
+      idx = @menu_group_items.len.to_i32
+      @menu_group_items.push(disp)
+      item_h: I32 = 28
+      ir = Rect.new(@menu_group_x + 4, @menu_group_y + 4 + idx * item_h, @menu_group_w - 8, item_h - 2)
+      if !@prev_modal_open and rect_contains(ir, @input.mouse_x, @input.mouse_y)
+        @menu_group_hov = idx
+        @cursor_hint = CursorShape.pointer
+        if !@menu_group_just_opened and @input.mouse_pressed and !@menu_group_consumed
+          @menu_group_consumed = true
+          return true
+        end
+      end
+      return false
+    end
+
+    # Direct top-level item inside a menu_bar
+    wid = self.alloc_widget_id()
+    self.register_focusable(wid)
+    fpx = self.scaled_i32(13)
+    tw = canvas_measure_text_px(&@canvas, label, fpx, false)
+    th = canvas_text_height_px(&@canvas, fpx, false)
+    btn = self.allocate(tw + self.scaled_i32(20), self.scaled_i32(24))
+    hov = self.is_hovered(btn)
+    if hov
+      @cursor_hint = CursorShape.pointer
+    end
+    clicked = false
+    if hov and @input.mouse_pressed
+      @focused_id = wid
+      @open_menu_id = ""
+      clicked = true
+    end
+    if hov
+      canvas_fill_rounded_rect(&@canvas, btn, 5, @theme.surface_hover, 0, @theme.surface_hover)
+    end
+    canvas_draw_text_px(&@canvas, btn.x + (btn.w - tw) / 2, btn.y + (btn.h - th) / 2 + 1, label, fpx, false, @theme.text)
+    @last_rect = btn
+    clicked
+  end
+
+  def sparkline(values: Array[F32], height: I32, color: Color) -> Void
+    h = height
+    if h < 16
+      h = 16
+    end
+    r = self.allocate(0, h)
+    canvas_fill_rounded_rect(&@canvas, r, 6, @theme.input_bg, 1, @theme.panel_border)
+    inner = Rect.new(r.x + 4, r.y + 4, r.w - 8, r.h - 8)
+    wx.draw_sparkline_canvas(&@canvas, inner, values, color)
+    @last_rect = r
+  end
+
+  def plot_lines(values: Array[F32], min_v: F32, max_v: F32, height: I32, line_color: Color) -> Void
+    h = height
+    if h < 24
+      h = 24
+    end
+    r = self.allocate(0, h)
+    canvas_fill_rounded_rect(&@canvas, r, 8, @theme.input_bg, 1, @theme.panel_border)
+    inner = Rect.new(r.x + 8, r.y + 8, r.w - 16, r.h - 16)
+    wx.draw_plot_lines_canvas(
+      &@canvas,
+      inner,
+      values,
+      min_v,
+      max_v,
+      line_color,
+      color_with_alpha(@theme.panel_border, 120),
+      @theme.text_muted
+    )
+    @last_rect = r
+  end
 end
+
+type UiCtx = Ui

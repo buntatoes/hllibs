@@ -1,0 +1,1074 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# RFC 8536 TZif v1/v2/v3 parser, POSIX TZ rule evaluator, host zoneinfo loader,
+# and built-in static IANA timezone database.
+
+import "std/binary" as binary
+import "std/fs" as fs
+import "std/result" as result
+
+struct TzType
+  utoff: I32
+  is_dst: Bool
+  abbr: String
+end
+
+struct TzTransition
+  at_unix_sec: I64
+  type_idx: Usize
+end
+
+@[repr(I32)]
+enum PosixTzDateKind
+  month_week_day = 0
+  julian_no_leap = 1
+  zero_based_julian = 2
+end
+
+struct PosixTzDate
+  kind: PosixTzDateKind
+  month: I32
+  week: I32
+  day: I32
+  time_sec: I32
+end
+
+struct PosixTzRule
+  std_abbr: String
+  std_off: I32
+  has_dst: Bool
+  dst_abbr: String
+  dst_off: I32
+  dst_start: PosixTzDate
+  dst_end: PosixTzDate
+end
+
+struct TimeZone
+  name: String
+  transitions: Array[TzTransition]
+  types: Array[TzType]
+  footer_rule: PosixTzRule?
+end
+
+struct TzInfo
+  utoff: I32
+  is_dst: Bool
+  abbr: String
+end
+
+struct PosixParseNum
+  value: I32
+  next_pos: Usize
+end
+
+struct PosixParseStr
+  value: String
+  next_pos: Usize
+end
+
+struct PosixParseDateRes
+  date: PosixTzDate
+  next_pos: Usize
+end
+
+struct TzHeader
+  version: U8
+  isutcnt: Usize
+  isstdcnt: Usize
+  leapcnt: Usize
+  timecnt: Usize
+  typecnt: Usize
+  charcnt: Usize
+end
+
+@[nogc]
+def tz_is_leap_year(year: I32) -> Bool
+  (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+end
+
+@[nogc]
+def tz_days_in_month(year: I32, month: I32) -> I32
+  if month == 1 or month == 3 or month == 5 or month == 7 or month == 8 or month == 10 or month == 12
+    return 31
+  end
+  if month == 4 or month == 6 or month == 9 or month == 11
+    return 30
+  end
+  if month == 2
+    if tz_is_leap_year(year)
+      return 29
+    end
+    return 28
+  end
+  0
+end
+
+@[nogc]
+def tz_days_from_civil(year: I32, month: I32, day: I32) -> I64
+  y: I64 = year.to_i64
+  if month <= 2
+    y -= 1
+  end
+  era: I64 = 0
+  if y >= 0
+    era = y / 400
+  else
+    era = (y - 399) / 400
+  end
+  yoe = y - era * 400
+  m_adj: I64 = 0
+  if month > 2
+    m_adj = month.to_i64 - 3
+  else
+    m_adj = month.to_i64 + 9
+  end
+  doy = (153 * m_adj + 2) / 5 + day.to_i64 - 1
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+end
+
+@[nogc]
+def tz_year_from_unix_sec(unix_sec: I64) -> I32
+  days = unix_sec / 86400
+  rem = unix_sec % 86400
+  if rem < 0
+    days -= 1
+  end
+  z = days + 719468
+  era: I64 = 0
+  if z >= 0
+    era = z / 146097
+  else
+    era = (z - 146096) / 146097
+  end
+  doe = z - era * 146097
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  y = yoe + era * 400
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  mp = (5 * doy + 2) / 153
+  m: I64 = 0
+  if mp < 10
+    m = mp + 3
+  else
+    m = mp - 9
+  end
+  if m <= 2
+    y += 1
+  end
+  y.to_i32
+end
+
+@[nogc]
+def tz_weekday_from_days(days: I64) -> I32
+  (((days + 4) % 7 + 7) % 7).to_i32
+end
+
+@[nogc]
+def tz_is_alpha(c: U8) -> Bool
+  (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+end
+
+@[nogc]
+def tz_is_digit(c: U8) -> Bool
+  c >= 48 and c <= 57
+end
+
+def tz_slice_string(s: String, start: Usize, stop: Usize) -> String
+  if stop <= start or start >= s.len
+    return ""
+  end
+  end_idx = stop
+  if end_idx > s.len
+    end_idx = s.len
+  end
+  buf = Array[U8].new()
+  i = start
+  while i < end_idx
+    buf.push(s[i])
+    i += 1
+  end
+  buf.as_slice.to_string
+end
+
+def tz_bytes_string(bytes: Slice[U8], start: Usize, stop: Usize) -> String
+  if stop <= start or start >= bytes.len
+    return ""
+  end
+  end_idx = stop
+  if end_idx > bytes.len
+    end_idx = bytes.len
+  end
+  buf = Array[U8].new()
+  i = start
+  while i < end_idx
+    buf.push(bytes[i])
+    i += 1
+  end
+  buf.as_slice.to_string
+end
+
+def posix_parse_abbr(spec: String, start: Usize) -> Result[PosixParseStr, String]
+  if start >= spec.len
+    return Result[PosixParseStr, String].err("posix tz: expected timezone abbreviation")
+  end
+  if spec[start] == 60
+    # Quoted angle-bracket abbreviation: <+04>, <-03>, <GMT+0>
+    pos = start + 1
+    while pos < spec.len and spec[pos] != 62
+      c = spec[pos]
+      ok = tz_is_alpha(c) or tz_is_digit(c) or c == 43 or c == 45
+      if !ok
+        return Result[PosixParseStr, String].err("posix tz: invalid character in quoted abbreviation")
+      end
+      pos += 1
+    end
+    if pos >= spec.len or spec[pos] != 62
+      return Result[PosixParseStr, String].err("posix tz: unterminated quoted abbreviation")
+    end
+    if pos == start + 1
+      return Result[PosixParseStr, String].err("posix tz: empty quoted abbreviation")
+    end
+    abbr = tz_slice_string(spec, start + 1, pos)
+    return Result[PosixParseStr, String].ok(PosixParseStr.new(abbr, pos + 1))
+  end
+
+  pos = start
+  while pos < spec.len and tz_is_alpha(spec[pos])
+    pos += 1
+  end
+  if pos == start
+    return Result[PosixParseStr, String].err("posix tz: invalid unquoted abbreviation")
+  end
+  abbr = tz_slice_string(spec, start, pos)
+  Result[PosixParseStr, String].ok(PosixParseStr.new(abbr, pos))
+end
+
+def posix_parse_uint(spec: String, start: Usize, max_digits: Usize) -> Result[PosixParseNum, String]
+  pos = start
+  val: I32 = 0
+  digits: Usize = 0
+  while pos < spec.len and tz_is_digit(spec[pos]) and digits < max_digits
+    val = val * 10 + (spec[pos] - 48).to_i32
+    pos += 1
+    digits += 1
+  end
+  if digits == 0
+    return Result[PosixParseNum, String].err("posix tz: expected unsigned integer")
+  end
+  Result[PosixParseNum, String].ok(PosixParseNum.new(val, pos))
+end
+
+# Parses [+|-]hh[:mm[:ss]].
+# When invert_sign is true (POSIX zone offset), positive POSIX values map to
+# negative UTC offsets (west of UTC), matching ISO 8601 / TzType.utoff.
+def posix_parse_hms(
+  spec: String,
+  start: Usize,
+  max_hours: I32,
+  invert_sign: Bool
+) -> Result[PosixParseNum, String]
+  pos = start
+  if pos >= spec.len
+    return Result[PosixParseNum, String].err("posix tz: expected time offset")
+  end
+  neg = false
+  if spec[pos] == 45
+    neg = true
+    pos += 1
+  elsif spec[pos] == 43
+    pos += 1
+  end
+
+  hr_res = posix_parse_uint(spec, pos, 3)?
+  hours = hr_res.value
+  pos = hr_res.next_pos
+  if hours > max_hours
+    return Result[PosixParseNum, String].err("posix tz: hour value out of range")
+  end
+
+  mins: I32 = 0
+  secs: I32 = 0
+  if pos < spec.len and spec[pos] == 58
+    pos += 1
+    mn_res = posix_parse_uint(spec, pos, 2)?
+    mins = mn_res.value
+    pos = mn_res.next_pos
+    if mins > 59
+      return Result[PosixParseNum, String].err("posix tz: minute value out of range")
+    end
+    if pos < spec.len and spec[pos] == 58
+      pos += 1
+      sc_res = posix_parse_uint(spec, pos, 2)?
+      secs = sc_res.value
+      pos = sc_res.next_pos
+      if secs > 59
+        return Result[PosixParseNum, String].err("posix tz: second value out of range")
+      end
+    end
+  end
+
+  total = hours * 3600 + mins * 60 + secs
+  if invert_sign
+    if !neg
+      total = -total
+    end
+  else
+    if neg
+      total = -total
+    end
+  end
+  Result[PosixParseNum, String].ok(PosixParseNum.new(total, pos))
+end
+
+def posix_parse_date(spec: String, start: Usize) -> Result[PosixParseDateRes, String]
+  if start >= spec.len
+    return Result[PosixParseDateRes, String].err("posix tz: expected transition rule")
+  end
+  pos = start
+  kind = PosixTzDateKind.month_week_day
+  month: I32 = 0
+  week: I32 = 0
+  day: I32 = 0
+
+  if spec[pos] == 77
+    # Mm.w.d
+    pos += 1
+    m_res = posix_parse_uint(spec, pos, 2)?
+    month = m_res.value
+    pos = m_res.next_pos
+    if month < 1 or month > 12
+      return Result[PosixParseDateRes, String].err("posix tz: month out of range (1..12)")
+    end
+    if pos >= spec.len or spec[pos] != 46
+      return Result[PosixParseDateRes, String].err("posix tz: expected '.' after month")
+    end
+    pos += 1
+    w_res = posix_parse_uint(spec, pos, 1)?
+    week = w_res.value
+    pos = w_res.next_pos
+    if week < 1 or week > 5
+      return Result[PosixParseDateRes, String].err("posix tz: week out of range (1..5)")
+    end
+    if pos >= spec.len or spec[pos] != 46
+      return Result[PosixParseDateRes, String].err("posix tz: expected '.' after week")
+    end
+    pos += 1
+    d_res = posix_parse_uint(spec, pos, 1)?
+    day = d_res.value
+    pos = d_res.next_pos
+    if day < 0 or day > 6
+      return Result[PosixParseDateRes, String].err("posix tz: weekday out of range (0..6)")
+    end
+    kind = PosixTzDateKind.month_week_day
+  elsif spec[pos] == 74
+    # Jn (1..365, Feb 29 not counted)
+    pos += 1
+    n_res = posix_parse_uint(spec, pos, 3)?
+    day = n_res.value
+    pos = n_res.next_pos
+    if day < 1 or day > 365
+      return Result[PosixParseDateRes, String].err("posix tz: J-day out of range (1..365)")
+    end
+    kind = PosixTzDateKind.julian_no_leap
+  elsif tz_is_digit(spec[pos])
+    # n (0..365, Feb 29 counted in leap years)
+    n_res = posix_parse_uint(spec, pos, 3)?
+    day = n_res.value
+    pos = n_res.next_pos
+    if day < 0 or day > 365
+      return Result[PosixParseDateRes, String].err("posix tz: zero-based day out of range (0..365)")
+    end
+    kind = PosixTzDateKind.zero_based_julian
+  else
+    return Result[PosixParseDateRes, String].err("posix tz: invalid transition date specifier")
+  end
+
+  time_sec: I32 = 7200
+  if pos < spec.len and spec[pos] == 47
+    pos += 1
+    # RFC 8536 v3 allows signed transition hours in -167..167
+    t_res = posix_parse_hms(spec, pos, 167, false)?
+    time_sec = t_res.value
+    pos = t_res.next_pos
+  end
+
+  Result[PosixParseDateRes, String].ok(
+    PosixParseDateRes.new(PosixTzDate.new(kind, month, week, day, time_sec), pos)
+  )
+end
+
+def default_dst_start() -> PosixTzDate
+  PosixTzDate.new(PosixTzDateKind.month_week_day, 3, 2, 0, 7200)
+end
+
+def default_dst_end() -> PosixTzDate
+  PosixTzDate.new(PosixTzDateKind.month_week_day, 11, 1, 0, 7200)
+end
+
+def parse_posix_tz(spec: String) -> Result[PosixTzRule, String]
+  if spec.len == 0
+    return Result[PosixTzRule, String].err("posix tz: empty specification")
+  end
+  std_res = posix_parse_abbr(spec, 0)?
+  std_abbr = std_res.value
+  pos = std_res.next_pos
+
+  std_off_res = posix_parse_hms(spec, pos, 24, true)?
+  std_off = std_off_res.value
+  pos = std_off_res.next_pos
+
+  if pos == spec.len
+    return Result[PosixTzRule, String].ok(
+      PosixTzRule.new(std_abbr, std_off, false, "", std_off, default_dst_start(), default_dst_end())
+    )
+  end
+
+  dst_res = posix_parse_abbr(spec, pos)?
+  dst_abbr = dst_res.value
+  pos = dst_res.next_pos
+
+  dst_off = std_off + 3600
+  if pos < spec.len and (spec[pos] == 43 or spec[pos] == 45 or tz_is_digit(spec[pos]))
+    dst_off_res = posix_parse_hms(spec, pos, 24, true)?
+    dst_off = dst_off_res.value
+    pos = dst_off_res.next_pos
+  end
+
+  dst_start = default_dst_start()
+  dst_end = default_dst_end()
+  if pos < spec.len
+    if spec[pos] != 44
+      return Result[PosixTzRule, String].err("posix tz: expected ',' before DST start rule")
+    end
+    pos += 1
+    s_res = posix_parse_date(spec, pos)?
+    dst_start = s_res.date
+    pos = s_res.next_pos
+    if pos >= spec.len or spec[pos] != 44
+      return Result[PosixTzRule, String].err("posix tz: expected ',' before DST end rule")
+    end
+    pos += 1
+    e_res = posix_parse_date(spec, pos)?
+    dst_end = e_res.date
+    pos = e_res.next_pos
+  end
+
+  if pos != spec.len
+    return Result[PosixTzRule, String].err("posix tz: trailing characters in specification")
+  end
+
+  Result[PosixTzRule, String].ok(
+    PosixTzRule.new(std_abbr, std_off, true, dst_abbr, dst_off, dst_start, dst_end)
+  )
+end
+
+@[nogc]
+def posix_date_days_in_year(d: PosixTzDate, year: I32) -> I64
+  match d.kind
+  when .month_week_day
+    first_days = tz_days_from_civil(year, d.month, 1)
+    first_wd = tz_weekday_from_days(first_days)
+    delta = (d.day - first_wd + 7) % 7
+    dom = 1 + delta + (d.week - 1) * 7
+    dim = tz_days_in_month(year, d.month)
+    if d.week == 5 and dom > dim
+      dom -= 7
+    end
+    tz_days_from_civil(year, d.month, dom)
+  when .julian_no_leap
+    jan1 = tz_days_from_civil(year, 1, 1)
+    leap_adj: I64 = 0
+    if tz_is_leap_year(year) and d.day >= 60
+      leap_adj = 1
+    end
+    jan1 + (d.day - 1).to_i64 + leap_adj
+  when .zero_based_julian
+    tz_days_from_civil(year, 1, 1) + d.day.to_i64
+  end
+end
+
+@[nogc]
+def posix_transition_utc(d: PosixTzDate, year: I32, active_off: I32) -> I64
+  posix_date_days_in_year(d, year) * 86400 + d.time_sec.to_i64 - active_off.to_i64
+end
+
+def eval_posix_rule(rule: PosixTzRule, unix_sec: I64) -> TzInfo
+  if !rule.has_dst
+    return TzInfo.new(rule.std_off, false, rule.std_abbr)
+  end
+
+  # Evaluate transitions across [y-1, y, y+1] so northern/southern hemispheres,
+  # negative DST, extreme UTC offsets, and extended transition times near year
+  # boundaries all resolve without special cases.
+  y = tz_year_from_unix_sec(unix_sec)
+
+  # Permanent DST check (e.g. 0/0 .. J365/25 where end(y-1) >= start(y))
+  s_cur = posix_transition_utc(rule.dst_start, y, rule.std_off)
+  e_prev = posix_transition_utc(rule.dst_end, y - 1, rule.dst_off)
+  if s_cur <= e_prev
+    return TzInfo.new(rule.dst_off, true, rule.dst_abbr)
+  end
+
+  ts: StaticArray[I64, 6] = [
+    posix_transition_utc(rule.dst_start, y - 1, rule.std_off),
+    e_prev,
+    s_cur,
+    posix_transition_utc(rule.dst_end, y, rule.dst_off),
+    posix_transition_utc(rule.dst_start, y + 1, rule.std_off),
+    posix_transition_utc(rule.dst_end, y + 1, rule.dst_off)
+  ]
+  flags: StaticArray[Bool, 6] = [true, false, true, false, true, false]
+
+  # Insertion sort 6 transitions in ascending timestamp order
+  i: Usize = 1
+  while i < 6
+    kt = ts[i]
+    kf = flags[i]
+    j = i
+    while j > 0 and ts[j - 1] > kt
+      ts[j] = ts[j - 1]
+      flags[j] = flags[j - 1]
+      j -= 1
+    end
+    ts[j] = kt
+    flags[j] = kf
+    i += 1
+  end
+
+  in_dst = !flags[0]
+  k: Usize = 0
+  while k < 6
+    if unix_sec >= ts[k]
+      in_dst = flags[k]
+    else
+      break
+    end
+    k += 1
+  end
+
+  if in_dst
+    return TzInfo.new(rule.dst_off, true, rule.dst_abbr)
+  end
+  TzInfo.new(rule.std_off, false, rule.std_abbr)
+end
+
+def tzif_parse_header(bytes: Slice[U8], off: Usize) -> Result[TzHeader, String]
+  if off + 44 > bytes.len
+    return Result[TzHeader, String].err("tzif: truncated 44-byte header")
+  end
+  if bytes[off] != 84 or bytes[off + 1] != 90 or bytes[off + 2] != 105 or bytes[off + 3] != 102
+    return Result[TzHeader, String].err("tzif: invalid magic bytes")
+  end
+  ver = bytes[off + 4]
+  if ver != 0 and ver != 50 and ver != 51 and ver != 52
+    return Result[TzHeader, String].err("tzif: unsupported format version")
+  end
+
+  isutcnt = binary.get_u32_be(bytes, off + 20).to_usize
+  isstdcnt = binary.get_u32_be(bytes, off + 24).to_usize
+  leapcnt = binary.get_u32_be(bytes, off + 28).to_usize
+  timecnt = binary.get_u32_be(bytes, off + 32).to_usize
+  typecnt = binary.get_u32_be(bytes, off + 36).to_usize
+  charcnt = binary.get_u32_be(bytes, off + 40).to_usize
+
+  if typecnt == 0
+    return Result[TzHeader, String].err("tzif: typecnt must be at least 1")
+  end
+  if charcnt == 0
+    return Result[TzHeader, String].err("tzif: charcnt must be at least 1")
+  end
+  if isutcnt != 0 and isutcnt != typecnt
+    return Result[TzHeader, String].err("tzif: isutcnt must be 0 or equal to typecnt")
+  end
+  if isstdcnt != 0 and isstdcnt != typecnt
+    return Result[TzHeader, String].err("tzif: isstdcnt must be 0 or equal to typecnt")
+  end
+  if timecnt > 1000000 or typecnt > 65536 or charcnt > 1000000 or leapcnt > 1000000
+    return Result[TzHeader, String].err("tzif: header counts exceed safety bounds")
+  end
+
+  Result[TzHeader, String].ok(
+    TzHeader.new(ver, isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt)
+  )
+end
+
+@[nogc]
+def tzif_block_size(h: TzHeader, time_size: U64) -> U64
+  h.timecnt.to_u64 * (time_size + 1) + \
+    h.typecnt.to_u64 * 6 + \
+    h.charcnt.to_u64 + \
+    h.leapcnt.to_u64 * (time_size + 4) + \
+    h.isstdcnt.to_u64 + \
+    h.isutcnt.to_u64
+end
+
+def tzif_parse_block(
+  bytes: Slice[U8],
+  data_off: Usize,
+  h: TzHeader,
+  is_64bit: Bool,
+  name: String,
+  footer_rule: PosixTzRule?
+) -> Result[TimeZone, String]
+  time_size: Usize = 4
+  if is_64bit
+    time_size = 8
+  end
+  bsize = tzif_block_size(h, time_size.to_u64)
+  if data_off.to_u64 + bsize > bytes.len.to_u64
+    return Result[TimeZone, String].err("tzif: truncated data block")
+  end
+
+  times_off = data_off
+  tidx_off = times_off + h.timecnt * time_size
+  ttinfo_off = tidx_off + h.timecnt
+  chars_off = ttinfo_off + h.typecnt * 6
+
+  # Parse local time types (ttinfo)
+  types = Array[TzType].new()
+  ti: Usize = 0
+  while ti < h.typecnt
+    rec_off = ttinfo_off + ti * 6
+    utoff = bitcast[I32](binary.get_u32_be(bytes, rec_off))
+    if utoff == (-2147483647 - 1)
+      return Result[TimeZone, String].err("tzif: forbidden -2^31 utoff value")
+    end
+    isdst_b = bytes[rec_off + 4]
+    if isdst_b > 1
+      return Result[TimeZone, String].err("tzif: invalid isdst flag (must be 0 or 1)")
+    end
+    desig_idx = bytes[rec_off + 5].to_usize
+    if desig_idx >= h.charcnt
+      return Result[TimeZone, String].err("tzif: designation index out of bounds")
+    end
+    end_idx = desig_idx
+    while end_idx < h.charcnt and bytes[chars_off + end_idx] != 0
+      end_idx += 1
+    end
+    if end_idx >= h.charcnt
+      return Result[TimeZone, String].err("tzif: unterminated timezone designation string")
+    end
+    abbr = tz_bytes_string(bytes, chars_off + desig_idx, chars_off + end_idx)
+    types.push(TzType.new(utoff, isdst_b == 1, abbr))
+    ti += 1
+  end
+
+  # Parse transition times and type indices
+  transitions = Array[TzTransition].new()
+  i: Usize = 0
+  prev_t: I64 = 0
+  while i < h.timecnt
+    t_sec: I64 = 0
+    if is_64bit
+      t_sec = bitcast[I64](binary.get_u64_be(bytes, times_off + i * 8))
+    else
+      t_sec = bitcast[I32](binary.get_u32_be(bytes, times_off + i * 4)).to_i64
+    end
+    if i > 0 and t_sec <= prev_t
+      return Result[TimeZone, String].err("tzif: transition times must be strictly ascending")
+    end
+    prev_t = t_sec
+    type_idx = bytes[tidx_off + i].to_usize
+    if type_idx >= h.typecnt
+      return Result[TimeZone, String].err("tzif: transition type index out of bounds")
+    end
+    transitions.push(TzTransition.new(t_sec, type_idx))
+    i += 1
+  end
+
+  # Validate optional std/wall and UT/local indicator bytes (must be 0 or 1 per RFC 8536)
+  leap_off = chars_off + h.charcnt
+  std_off = leap_off + h.leapcnt * (time_size + 4)
+  ut_off = std_off + h.isstdcnt
+  si: Usize = 0
+  while si < h.isstdcnt
+    if bytes[std_off + si] > 1
+      return Result[TimeZone, String].err("tzif: invalid std/wall indicator byte")
+    end
+    si += 1
+  end
+  ui: Usize = 0
+  while ui < h.isutcnt
+    if bytes[ut_off + ui] > 1
+      return Result[TimeZone, String].err("tzif: invalid UT/local indicator byte")
+    end
+    ui += 1
+  end
+
+  Result[TimeZone, String].ok(TimeZone.new(name, transitions, types, footer_rule))
+end
+
+def parse_tzif(bytes: Slice[U8], name: String) -> Result[TimeZone, String]
+  h1 = tzif_parse_header(bytes, 0)?
+  v1_size = tzif_block_size(h1, 4)
+  if 44 + v1_size > bytes.len.to_u64
+    return Result[TimeZone, String].err("tzif: truncated v1 data block")
+  end
+
+  if h1.version == 0
+    return tzif_parse_block(bytes, 44, h1, false, name, nil)
+  end
+
+  # Version 2/3/4: skip v1 block and parse 64-bit block + newline-delimited POSIX TZ footer
+  v2_hdr_off = (44 + v1_size).to_usize
+  h2 = tzif_parse_header(bytes, v2_hdr_off)?
+  if h2.version == 0
+    return Result[TimeZone, String].err("tzif: second header cannot be version 1")
+  end
+  v2_data_off = v2_hdr_off + 44
+  v2_size = tzif_block_size(h2, 8)
+  if v2_data_off.to_u64 + v2_size > bytes.len.to_u64
+    return Result[TimeZone, String].err("tzif: truncated v2/v3 64-bit data block")
+  end
+
+  footer_off = (v2_data_off.to_u64 + v2_size).to_usize
+  if footer_off + 2 > bytes.len or bytes[footer_off] != 10
+    return Result[TimeZone, String].err("tzif: missing or malformed footer leading newline")
+  end
+
+  f_start = footer_off + 1
+  f_end = f_start
+  while f_end < bytes.len and bytes[f_end] != 10
+    f_end += 1
+  end
+  if f_end >= bytes.len or bytes[f_end] != 10
+    return Result[TimeZone, String].err("tzif: unterminated POSIX TZ footer")
+  end
+  if f_end + 1 != bytes.len
+    return Result[TimeZone, String].err("tzif: trailing bytes after POSIX TZ footer")
+  end
+
+  footer_opt: PosixTzRule? = nil
+  if f_end > f_start
+    footer_str = tz_bytes_string(bytes, f_start, f_end)
+    parsed_rule = parse_posix_tz(footer_str)?
+    footer_opt = parsed_rule
+  end
+
+  tzif_parse_block(bytes, v2_data_off, h2, true, name, footer_opt)
+end
+
+def tz_info_at(tz: TimeZone, unix_sec: I64) -> TzInfo
+  tlen = tz.transitions.len
+  if tlen == 0
+    rule_opt = tz.footer_rule
+    if rule_opt != nil
+      return eval_posix_rule(rule_opt, unix_sec)
+    end
+    if tz.types.len > 0
+      t0 = tz.types[0]
+      return TzInfo.new(t0.utoff, t0.is_dst, t0.abbr)
+    end
+    return TzInfo.new(0, false, "UTC")
+  end
+
+  # Before the first transition: RFC 8536 Section 3.2 selects the first
+  # standard-time type (or types[0] if none are standard).
+  if unix_sec < tz.transitions[0].at_unix_sec
+    i: Usize = 0
+    while i < tz.types.len
+      if !tz.types[i].is_dst
+        ti = tz.types[i]
+        return TzInfo.new(ti.utoff, ti.is_dst, ti.abbr)
+      end
+      i += 1
+    end
+    if tz.types.len > 0
+      t0 = tz.types[0]
+      return TzInfo.new(t0.utoff, t0.is_dst, t0.abbr)
+    end
+    return TzInfo.new(0, false, "UTC")
+  end
+
+  # At or after the final transition: apply POSIX TZ footer rule when present.
+  last_tr = tz.transitions[tlen - 1]
+  if unix_sec >= last_tr.at_unix_sec
+    rule_opt = tz.footer_rule
+    if rule_opt != nil
+      return eval_posix_rule(rule_opt, unix_sec)
+    end
+    if last_tr.type_idx < tz.types.len
+      lt = tz.types[last_tr.type_idx]
+      return TzInfo.new(lt.utoff, lt.is_dst, lt.abbr)
+    end
+    return TzInfo.new(0, false, "UTC")
+  end
+
+  # Binary search for largest index lo where transitions[lo].at_unix_sec <= unix_sec
+  lo: Usize = 0
+  hi: Usize = tlen - 1
+  while lo + 1 < hi
+    mid = lo + (hi - lo) / 2
+    if tz.transitions[mid].at_unix_sec <= unix_sec
+      lo = mid
+    else
+      hi = mid
+    end
+  end
+
+  idx = tz.transitions[lo].type_idx
+  if idx < tz.types.len
+    tt = tz.types[idx]
+    return TzInfo.new(tt.utoff, tt.is_dst, tt.abbr)
+  end
+  TzInfo.new(0, false, "UTC")
+end
+
+def offset_at(tz: TimeZone, unix_sec: I64) -> I32
+  tz_info_at(tz, unix_sec).utoff
+end
+
+def is_dst_at(tz: TimeZone, unix_sec: I64) -> Bool
+  tz_info_at(tz, unix_sec).is_dst
+end
+
+def abbr_at(tz: TimeZone, unix_sec: I64) -> String
+  tz_info_at(tz, unix_sec).abbr
+end
+
+def timezone_from_posix(name: String, posix_spec: String) -> TimeZone?
+  match parse_posix_tz(posix_spec)
+  when .ok(rule)
+    types = Array[TzType].new()
+    types.push(TzType.new(rule.std_off, false, rule.std_abbr))
+    if rule.has_dst
+      types.push(TzType.new(rule.dst_off, true, rule.dst_abbr))
+    end
+    transitions = Array[TzTransition].new()
+    return TimeZone.new(name, transitions, types, rule)
+  when .err(_)
+    return nil
+  end
+end
+
+def builtin_posix_spec(name: String) -> String?
+  if name == "UTC" or name == "Etc/UTC"
+    return "UTC0"
+  elsif name == "GMT" or name == "Etc/GMT"
+    return "GMT0"
+  elsif name == "America/New_York" or name == "America/Toronto"
+    return "EST5EDT,M3.2.0,M11.1.0"
+  elsif name == "America/Chicago"
+    return "CST6CDT,M3.2.0,M11.1.0"
+  elsif name == "America/Denver"
+    return "MST7MDT,M3.2.0,M11.1.0"
+  elsif name == "America/Phoenix" or name == "America/Vancouver"
+    return "MST7"
+  elsif name == "America/Los_Angeles"
+    return "PST8PDT,M3.2.0,M11.1.0"
+  elsif name == "America/Anchorage"
+    return "AKST9AKDT,M3.2.0,M11.1.0"
+  elsif name == "Pacific/Honolulu"
+    return "HST10"
+  elsif name == "America/Mexico_City"
+    return "CST6"
+  elsif name == "America/Sao_Paulo" or name == "America/Argentina/Buenos_Aires"
+    return "<-03>3"
+  elsif name == "America/Bogota"
+    return "<-05>5"
+  elsif name == "Europe/London"
+    return "GMT0BST,M3.5.0/1,M10.5.0"
+  elsif name == "Europe/Dublin"
+    return "IST-1GMT0,M10.5.0,M3.5.0/1"
+  elsif name == "Europe/Lisbon"
+    return "WET0WEST,M3.5.0/1,M10.5.0"
+  elsif name == "Europe/Paris" or name == "Europe/Berlin" or name == "Europe/Madrid" or \
+        name == "Europe/Rome" or name == "Europe/Amsterdam" or name == "Europe/Zurich" or \
+        name == "Europe/Stockholm" or name == "Europe/Warsaw"
+    return "CET-1CEST,M3.5.0,M10.5.0/3"
+  elsif name == "Europe/Athens" or name == "Europe/Helsinki"
+    return "EET-2EEST,M3.5.0/3,M10.5.0/4"
+  elsif name == "Europe/Istanbul"
+    return "<+03>-3"
+  elsif name == "Europe/Moscow"
+    return "MSK-3"
+  elsif name == "Africa/Cairo"
+    return "EET-2EEST,M4.5.5/0,M10.5.4/24"
+  elsif name == "Africa/Johannesburg"
+    return "SAST-2"
+  elsif name == "Africa/Lagos"
+    return "WAT-1"
+  elsif name == "Africa/Nairobi"
+    return "EAT-3"
+  elsif name == "Asia/Dubai"
+    return "<+04>-4"
+  elsif name == "Asia/Kolkata"
+    return "IST-5:30"
+  elsif name == "Asia/Dhaka"
+    return "<+06>-6"
+  elsif name == "Asia/Bangkok"
+    return "<+07>-7"
+  elsif name == "Asia/Jakarta"
+    return "WIB-7"
+  elsif name == "Asia/Singapore"
+    return "<+08>-8"
+  elsif name == "Asia/Shanghai" or name == "Asia/Taipei"
+    return "CST-8"
+  elsif name == "Asia/Hong_Kong"
+    return "HKT-8"
+  elsif name == "Asia/Seoul"
+    return "KST-9"
+  elsif name == "Asia/Tokyo"
+    return "JST-9"
+  elsif name == "Australia/Perth"
+    return "AWST-8"
+  elsif name == "Australia/Adelaide"
+    return "ACST-9:30ACDT,M10.1.0,M4.1.0/3"
+  elsif name == "Australia/Brisbane"
+    return "AEST-10"
+  elsif name == "Australia/Sydney" or name == "Australia/Melbourne"
+    return "AEST-10AEDT,M10.1.0,M4.1.0/3"
+  elsif name == "Pacific/Auckland"
+    return "NZST-12NZDT,M9.5.0,M4.1.0/3"
+  end
+  nil
+end
+
+def builtin_timezone(name: String) -> TimeZone?
+  spec = builtin_posix_spec(name)
+  if spec == nil
+    return nil
+  end
+  timezone_from_posix(name, spec)
+end
+
+def builtin_timezone_names() -> Array[String]
+  out = Array[String].new()
+  out.push("UTC")
+  out.push("Etc/UTC")
+  out.push("GMT")
+  out.push("America/New_York")
+  out.push("America/Chicago")
+  out.push("America/Denver")
+  out.push("America/Phoenix")
+  out.push("America/Los_Angeles")
+  out.push("America/Anchorage")
+  out.push("Pacific/Honolulu")
+  out.push("America/Toronto")
+  out.push("America/Vancouver")
+  out.push("America/Mexico_City")
+  out.push("America/Sao_Paulo")
+  out.push("America/Argentina/Buenos_Aires")
+  out.push("America/Bogota")
+  out.push("Europe/London")
+  out.push("Europe/Dublin")
+  out.push("Europe/Lisbon")
+  out.push("Europe/Paris")
+  out.push("Europe/Berlin")
+  out.push("Europe/Madrid")
+  out.push("Europe/Rome")
+  out.push("Europe/Amsterdam")
+  out.push("Europe/Zurich")
+  out.push("Europe/Stockholm")
+  out.push("Europe/Warsaw")
+  out.push("Europe/Athens")
+  out.push("Europe/Helsinki")
+  out.push("Europe/Istanbul")
+  out.push("Europe/Moscow")
+  out.push("Africa/Cairo")
+  out.push("Africa/Johannesburg")
+  out.push("Africa/Lagos")
+  out.push("Africa/Nairobi")
+  out.push("Asia/Dubai")
+  out.push("Asia/Kolkata")
+  out.push("Asia/Dhaka")
+  out.push("Asia/Bangkok")
+  out.push("Asia/Jakarta")
+  out.push("Asia/Singapore")
+  out.push("Asia/Shanghai")
+  out.push("Asia/Hong_Kong")
+  out.push("Asia/Taipei")
+  out.push("Asia/Seoul")
+  out.push("Asia/Tokyo")
+  out.push("Australia/Perth")
+  out.push("Australia/Adelaide")
+  out.push("Australia/Brisbane")
+  out.push("Australia/Sydney")
+  out.push("Australia/Melbourne")
+  out.push("Pacific/Auckland")
+  out
+end
+
+@[nogc]
+def is_valid_tz_name(name: String) -> Bool
+  if name.len == 0 or name.len > 255
+    return false
+  end
+  if name[0] == 47 or name[0] == 92 or name[name.len - 1] == 47
+    return false
+  end
+  seg_start: Usize = 0
+  i: Usize = 0
+  while i < name.len
+    c = name[i]
+    if c == 0 or c == 92 or c < 33 or c > 126
+      return false
+    end
+    if c == 47
+      seg_len = i - seg_start
+      if seg_len == 0
+        return false
+      end
+      if seg_len == 1 and name[seg_start] == 46
+        return false
+      end
+      if seg_len == 2 and name[seg_start] == 46 and name[seg_start + 1] == 46
+        return false
+      end
+      seg_start = i + 1
+    end
+    i += 1
+  end
+  last_len = name.len - seg_start
+  if last_len == 0
+    return false
+  end
+  if last_len == 1 and name[seg_start] == 46
+    return false
+  end
+  if last_len == 2 and name[seg_start] == 46 and name[seg_start + 1] == 46
+    return false
+  end
+  true
+end
+
+def try_load_zoneinfo_file(path: String, name: String) -> TimeZone?
+  if !fs.is_file(path)
+    return nil
+  end
+  match fs.read_bytes(path)
+  when .ok(raw)
+    match parse_tzif(raw.as_slice, name)
+    when .ok(tz)
+      return tz
+    when .err(_)
+      return nil
+    end
+  when .err(_)
+    return nil
+  end
+end
+
+def load_timezone(name: String) -> Result[TimeZone, String]
+  if !is_valid_tz_name(name)
+    return Result[TimeZone, String].err("invalid timezone name: #{name}")
+  end
+
+  tz1 = try_load_zoneinfo_file("/usr/share/zoneinfo/" + name, name)
+  if tz1 != nil
+    return Result[TimeZone, String].ok(tz1)
+  end
+
+  tz2 = try_load_zoneinfo_file("/var/db/timezone/zoneinfo/" + name, name)
+  if tz2 != nil
+    return Result[TimeZone, String].ok(tz2)
+  end
+
+  bt = builtin_timezone(name)
+  if bt != nil
+    return Result[TimeZone, String].ok(bt)
+  end
+
+  Result[TimeZone, String].err("timezone not found: #{name}")
+end

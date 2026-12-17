@@ -211,16 +211,123 @@ end
 struct Cell
   ch: U32
   style: Style
+  wide_cont: Bool
 
   @[nogc]
   def ==(other: Cell) -> Bool
-    @ch == other.ch and @style == other.style
+    @ch == other.ch and @style == other.style and @wide_cont == other.wide_cont
   end
 end
 
 @[nogc]
+def char_display_width(cp: U32) -> U8
+  # Fast path for printable ASCII.
+  if cp >= 0x20 and cp <= 0x7E
+    return 1
+  end
+  # C0/C1 control characters and DEL.
+  if cp < 0x20 or (cp >= 0x7F and cp <= 0x9F)
+    return 0
+  end
+  # Zero-width joiners/spaces, BOM, variation selectors, and Hangul Jamo medial/final.
+  if cp == 0x200B or cp == 0x200C or cp == 0x200D or cp == 0xFEFF
+    return 0
+  end
+  if (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0xE0100 and cp <= 0xE01EF)
+    return 0
+  end
+  if (cp >= 0x1160 and cp <= 0x11FF) or (cp >= 0xD7B0 and cp <= 0xD7FF)
+    return 0
+  end
+  cat = uni.category(cp)
+  if cat == uni.Category.mn or cat == uni.Category.me or cat == uni.Category.cf
+    return 0
+  end
+  # Private Use Area (including Nerd Font icons U+E000..U+F8FF) renders as single-width.
+  if cp >= 0xE000 and cp <= 0xF8FF
+    return 1
+  end
+  # Box Drawing, Block Elements, and Braille Patterns render as single-width.
+  if (cp >= 0x2500 and cp <= 0x259F) or (cp >= 0x2800 and cp <= 0x28FF)
+    return 1
+  end
+  # East Asian Wide / Fullwidth and standard Emoji Presentation blocks.
+  if (cp >= 0x1100 and cp <= 0x115F) or cp == 0x2329 or cp == 0x232A
+    return 2
+  end
+  if cp == 0x231A or cp == 0x231B or (cp >= 0x23E9 and cp <= 0x23EC) or cp == 0x23F0 or cp == 0x23F3
+    return 2
+  end
+  if cp == 0x25FD or cp == 0x25FE or cp == 0x2614 or cp == 0x2615 or (cp >= 0x2648 and cp <= 0x2653)
+    return 2
+  end
+  if cp == 0x267F or cp == 0x2693 or cp == 0x26A1 or cp == 0x26AA or cp == 0x26AB or cp == 0x26BD or cp == 0x26BE
+    return 2
+  end
+  if cp == 0x26C4 or cp == 0x26C5 or cp == 0x26CE or cp == 0x26D4 or cp == 0x26EA or cp == 0x26F2 or cp == 0x26F3 or cp == 0x26F5 or cp == 0x26FA or cp == 0x26FD
+    return 2
+  end
+  if cp == 0x2705 or cp == 0x270A or cp == 0x270B or cp == 0x2728 or cp == 0x274C or cp == 0x274E or (cp >= 0x2753 and cp <= 0x2755) or cp == 0x2757 or (cp >= 0x2795 and cp <= 0x2797) or cp == 0x27B0 or cp == 0x27BF
+    return 2
+  end
+  if cp == 0x2B1B or cp == 0x2B1C or cp == 0x2B50 or cp == 0x2B55
+    return 2
+  end
+  if (cp >= 0x2E80 and cp <= 0x303E) or (cp >= 0x3040 and cp <= 0x32FF) or (cp >= 0x3300 and cp <= 0x4DBF) or (cp >= 0x4E00 and cp <= 0xA4CF)
+    return 2
+  end
+  if (cp >= 0xA960 and cp <= 0xA97F) or (cp >= 0xAC00 and cp <= 0xD7A3)
+    return 2
+  end
+  if (cp >= 0xF900 and cp <= 0xFAFF) or (cp >= 0xFE10 and cp <= 0xFE19) or (cp >= 0xFE30 and cp <= 0xFE6F)
+    return 2
+  end
+  if (cp >= 0xFF01 and cp <= 0xFF60) or (cp >= 0xFFE0 and cp <= 0xFFE6)
+    return 2
+  end
+  if (cp >= 0x16FE0 and cp <= 0x16FFF) or (cp >= 0x17000 and cp <= 0x18D7F) or (cp >= 0x1AFF0 and cp <= 0x1B2FF)
+    return 2
+  end
+  if cp == 0x1F004 or cp == 0x1F0CF or cp == 0x1F18E or (cp >= 0x1F191 and cp <= 0x1F19A)
+    return 2
+  end
+  if (cp >= 0x1F200 and cp <= 0x1F2FF) or (cp >= 0x1F300 and cp <= 0x1F64F) or (cp >= 0x1F680 and cp <= 0x1F6FF)
+    return 2
+  end
+  if (cp >= 0x1F7E0 and cp <= 0x1F7EB) or cp == 0x1F7F0 or (cp >= 0x1F900 and cp <= 0x1F9FF) or (cp >= 0x1FA70 and cp <= 0x1FAFF)
+    return 2
+  end
+  if (cp >= 0x20000 and cp <= 0x2FFFD) or (cp >= 0x30000 and cp <= 0x3FFFD)
+    return 2
+  end
+  1
+end
+
+@[nogc]
+def str_display_width(s: String) -> Usize
+  src = s.slice(0, s.len)
+  i: Usize = 0
+  total: Usize = 0
+  while i < src.len
+    if src[i] < 0x80
+      total += char_display_width(src[i].to_u32).to_usize
+      i += 1
+    else
+      step = uni.decode_utf8_bytes(src.ptr, src.len, i)
+      total += char_display_width(step.cp).to_usize
+      if step.size == 0
+        i += 1
+      else
+        i += step.size
+      end
+    end
+  end
+  total
+end
+
+@[nogc]
 def cell_blank(style: Style = style_default()) -> Cell
-  Cell { ch: 32, style: style }
+  Cell { ch: 32, style: style, wide_cont: false }
 end
 
 @[nogc]
@@ -233,7 +340,12 @@ end
 
 @[nogc]
 def cell_from_char(ch: U32, style: Style = style_default()) -> Cell
-  Cell { ch: sanitize_cell_cp(ch), style: style }
+  Cell { ch: sanitize_cell_cp(ch), style: style, wide_cont: false }
+end
+
+@[nogc]
+priv def cell_wide_cont(style: Style) -> Cell
+  Cell { ch: 32, style: style, wide_cont: true }
 end
 
 class Buffer
@@ -270,12 +382,50 @@ class Buffer
     (y.to_i64 * @width.to_i64 + x.to_i64).to_usize
   end
 
+  priv def clear_orphan_at(x: I32, y: I32) -> Void
+    if !self.in_bounds(x, y)
+      return
+    end
+    old = @cells[self.cell_index(x, y)]
+    if old.wide_cont
+      if x > 0
+        left_idx = self.cell_index(x - 1, y)
+        left = @cells[left_idx]
+        if !left.wide_cont and char_display_width(sanitize_cell_cp(left.ch)) == 2
+          @cells[left_idx] = cell_blank(left.style)
+        end
+      end
+    elsif char_display_width(sanitize_cell_cp(old.ch)) == 2
+      if x + 1 < @width
+        right_idx = self.cell_index(x + 1, y)
+        right = @cells[right_idx]
+        if right.wide_cont
+          @cells[right_idx] = cell_blank(right.style)
+        end
+      end
+    end
+  end
+
   def set_cell(x: I32, y: I32, cell: Cell) -> Void
     if !self.in_bounds(x, y)
       return
     end
-    idx = self.cell_index(x, y)
-    @cells[idx] = cell
+    self.clear_orphan_at(x, y)
+    if cell.wide_cont
+      @cells[self.cell_index(x, y)] = cell_blank(cell.style)
+      return
+    end
+    if char_display_width(sanitize_cell_cp(cell.ch)) == 2
+      if x + 1 >= @width
+        @cells[self.cell_index(x, y)] = cell_blank(cell.style)
+        return
+      end
+      self.clear_orphan_at(x + 1, y)
+      @cells[self.cell_index(x, y)] = Cell { ch: cell.ch, style: cell.style, wide_cont: false }
+      @cells[self.cell_index(x + 1, y)] = cell_wide_cont(cell.style)
+      return
+    end
+    @cells[self.cell_index(x, y)] = cell
   end
 
   def get_cell(x: I32, y: I32) -> Cell
@@ -320,14 +470,35 @@ class Buffer
       if cp == 10 or cp == 13
         break
       end
+      sanitized = sanitize_cell_cp(cp)
+      cw = char_display_width(sanitized)
+      if cw == 0
+        next
+      end
       cx = x + col
       if cx >= @width
         break
       end
-      if cx >= 0
-        self.set_cell(cx, y, cell_from_char(cp, style))
+      if cw == 2
+        if col + 2 > max_w or cx + 1 >= @width
+          if cx >= 0
+            self.set_cell(cx, y, cell_blank(style))
+          end
+          col += 1
+          break
+        end
+        if cx == -1
+          self.set_cell(0, y, cell_blank(style))
+        elsif cx >= 0
+          self.set_cell(cx, y, cell_from_char(sanitized, style))
+        end
+        col += 2
+      else
+        if cx >= 0
+          self.set_cell(cx, y, cell_from_char(sanitized, style))
+        end
+        col += 1
       end
-      col += 1
     end
     col
   end
@@ -355,12 +526,30 @@ class Buffer
     if x0 >= x1 or y0 >= y1
       return
     end
+    is_wide = !cell.wide_cont and char_display_width(sanitize_cell_cp(cell.ch)) == 2
     ry = y0
     while ry < y1
+      self.clear_orphan_at(x0, ry)
+      if x1 - 1 > x0
+        self.clear_orphan_at(x1 - 1, ry)
+      end
       rx = x0
-      while rx < x1
-        @cells[self.cell_index(rx, ry)] = cell
-        rx += 1
+      if is_wide
+        while rx < x1
+          if rx + 1 < x1
+            @cells[self.cell_index(rx, ry)] = Cell { ch: cell.ch, style: cell.style, wide_cont: false }
+            @cells[self.cell_index(rx + 1, ry)] = cell_wide_cont(cell.style)
+            rx += 2
+          else
+            @cells[self.cell_index(rx, ry)] = cell_blank(cell.style)
+            rx += 1
+          end
+        end
+      else
+        while rx < x1
+          @cells[self.cell_index(rx, ry)] = cell
+          rx += 1
+        end
       end
       ry += 1
     end
@@ -409,6 +598,13 @@ class Buffer
         new_cells[new_idx] = @cells[old_idx]
         x += 1
       end
+      if copy_w > 0 and copy_w < @width
+        edge_idx = (y.to_i64 * w.to_i64 + (copy_w - 1).to_i64).to_usize
+        edge_c = new_cells[edge_idx]
+        if !edge_c.wide_cont and char_display_width(sanitize_cell_cp(edge_c.ch)) == 2
+          new_cells[edge_idx] = cell_blank(edge_c.style)
+        end
+      end
       y += 1
     end
     @width = w
@@ -434,12 +630,14 @@ class Buffer
     tmp: StaticArray[U8, 4] = StaticArray[U8, 4].zero()
     x: I32 = 0
     while x < @width
-      c = @cells[self.cell_index(x, y)].ch
-      n = uni.encode_utf8_lossy(c, &tmp[0], 4)
-      k: Usize = 0
-      while k < n
-        out.write_byte(tmp[k])
-        k += 1
+      cell = @cells[self.cell_index(x, y)]
+      if !cell.wide_cont
+        n = uni.encode_utf8_lossy(cell.ch, &tmp[0], 4)
+        k: Usize = 0
+        while k < n
+          out.write_byte(tmp[k])
+          k += 1
+        end
       end
       x += 1
     end
@@ -586,11 +784,21 @@ def render_diff(prev: Buffer, curr: Buffer) -> String
     x: I32 = 0
     while x < curr.width
       nc = curr.get_cell(x, y)
+      if nc.wide_cont
+        x += 1
+        next
+      end
+      nc_w = char_display_width(sanitize_cell_cp(nc.ch))
       changed = true
       if same_dims
         pc = prev.get_cell(x, y)
         if pc == nc
           changed = false
+          if nc_w == 2 and x + 1 < curr.width
+            if prev.get_cell(x + 1, y) != curr.get_cell(x + 1, y)
+              changed = true
+            end
+          end
         end
       end
       if changed
@@ -608,7 +816,11 @@ def render_diff(prev: Buffer, curr: Buffer) -> String
           active_style = nc.style
         end
         emit_codepoint(out, nc.ch)
-        cur_x = x + 1
+        if nc_w == 2
+          cur_x = x + 2
+        else
+          cur_x = x + 1
+        end
         cur_y = y
       end
       x += 1

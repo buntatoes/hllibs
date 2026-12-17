@@ -693,3 +693,802 @@ def test_future_parallel_map_and_parallel_reduce() -> Void
   defer f_dead.destroy()
   t.assert(f_dead.await_opt() == nil, "Future on shutdown pool returns nil cleanly")
 end
+
+def test_timed_waits_expiry_and_early_wakeup() -> Void
+  # 1. Channel try_recv_timeout_ms & try_send_timeout_ms
+  ch = pool.Channel[I64].new(2)
+  defer ch.destroy()
+
+  t.assert(ch.try_recv_timeout_ms(0) == nil, "empty channel try_recv_timeout_ms(0) returns nil")
+  t0 = time.monotonic_ms()
+  t.assert(ch.try_recv_timeout_ms(20) == nil, "empty channel try_recv_timeout_ms(20) times out")
+  t.assert((time.monotonic_ms() - t0) >= 12, "channel recv timeout waited near 20ms")
+
+  # Early wakeup for try_recv_timeout_ms
+  th_send = thread.spawn(fn() -> Void do
+      time.sleep_ms(10)
+      _ = ch.send(777)
+    end)
+  t1 = time.monotonic_ms()
+  got = ch.try_recv_timeout_ms(500)
+  t.assert((got ?? -1) == 777, "try_recv_timeout_ms woke early with value 777")
+  t.assert((time.monotonic_ms() - t1) < 350, "try_recv_timeout_ms woke well before 500ms")
+  t.assert(th_send.join(), "sender thread joined")
+
+  # Fill channel to capacity (2) and test try_send_timeout_ms expiry & early wakeup
+  t.assert(ch.try_send(1), "fill slot 1")
+  t.assert(ch.try_send(2), "fill slot 2")
+  t.assert(!ch.try_send_timeout_ms(3, 0), "full channel try_send_timeout_ms(0) fails immediately")
+  t2 = time.monotonic_ms()
+  t.assert(!ch.try_send_timeout_ms(3, 20), "full channel try_send_timeout_ms(20) times out")
+  t.assert((time.monotonic_ms() - t2) >= 12, "channel send timeout waited near 20ms")
+
+  th_recv = thread.spawn(fn() -> Void do
+      time.sleep_ms(10)
+      _ = ch.recv()
+    end)
+  t3 = time.monotonic_ms()
+  t.assert(ch.try_send_timeout_ms(3, 500), "try_send_timeout_ms woke early when slot freed")
+  t.assert((time.monotonic_ms() - t3) < 350, "try_send_timeout_ms woke well before 500ms")
+  t.assert(th_recv.join(), "receiver thread joined")
+  t.assert((ch.try_recv() ?? -1) == 2, "FIFO preserved after timed send")
+  t.assert((ch.try_recv() ?? -1) == 3, "timed-sent element received")
+
+  # Channel close wakes timed receiver early instead of waiting full timeout
+  th_close = thread.spawn(fn() -> Void do
+      time.sleep_ms(10)
+      ch.close()
+    end)
+  t_cl = time.monotonic_ms()
+  t.assert(ch.try_recv_timeout_ms(500) == nil, "closed channel timed recv returns nil")
+  t.assert((time.monotonic_ms() - t_cl) < 350, "channel close woke timed recv early")
+  t.assert(!ch.try_send_timeout_ms(99, 500), "closed channel timed send returns false immediately")
+  t.assert(th_close.join(), "channel closer joined")
+
+  # 2. Future await_timeout_ms
+  fut = pool.Future[I64].new()
+  defer fut.destroy()
+  t.assert(fut.await_timeout_ms(0) == nil, "pending future await_timeout_ms(0) nil")
+  t4 = time.monotonic_ms()
+  t.assert(fut.await_timeout_ms(20) == nil, "pending future await_timeout_ms(20) times out")
+  t.assert((time.monotonic_ms() - t4) >= 12, "future await timeout waited near 20ms")
+
+  th_fut = thread.spawn(fn() -> Void do
+      time.sleep_ms(10)
+      fut.complete(1234)
+    end)
+  t5 = time.monotonic_ms()
+  fv = fut.await_timeout_ms(500)
+  t.assert((fv ?? -1) == 1234, "future await_timeout_ms woke early with 1234")
+  t.assert((time.monotonic_ms() - t5) < 350, "future await_timeout_ms woke well before 500ms")
+  t.assert(th_fut.join(), "future completer joined")
+  t.assert((fut.await_timeout_ms(0) ?? -1) == 1234, "completed future await_timeout_ms(0) immediate")
+
+  # 3. Semaphore try_acquire_timeout_ms & try_acquire_many_timeout_ms
+  sem = pool.Semaphore.new(0)
+  defer sem.destroy()
+  t.assert(!sem.try_acquire_timeout_ms(0), "empty semaphore try_acquire_timeout_ms(0) false")
+  t6 = time.monotonic_ms()
+  t.assert(!sem.try_acquire_timeout_ms(20), "empty semaphore try_acquire_timeout_ms(20) times out")
+  t.assert((time.monotonic_ms() - t6) >= 12, "semaphore acquire timeout waited near 20ms")
+
+  th_sem = thread.spawn(fn() -> Void do
+      time.sleep_ms(10)
+      sem.release_many(3)
+    end)
+  t7 = time.monotonic_ms()
+  t.assert(sem.try_acquire_many_timeout_ms(2, 500), "semaphore try_acquire_many_timeout_ms woke early")
+  t.assert((time.monotonic_ms() - t7) < 350, "semaphore acquire woke well before 500ms")
+  t.assert(sem.try_acquire_timeout_ms(0), "remaining 1 permit acquired immediately")
+  t.assert_eq_i64(sem.available().to_i64, 0, "all 3 permits consumed")
+  t.assert(th_sem.join(), "semaphore releaser joined")
+
+  # Semaphore close wakes timed acquire early
+  th_sclose = thread.spawn(fn() -> Void do
+      time.sleep_ms(10)
+      sem.close()
+    end)
+  t_sc = time.monotonic_ms()
+  t.assert(!sem.try_acquire_timeout_ms(500), "closed semaphore timed acquire returns false")
+  t.assert((time.monotonic_ms() - t_sc) < 350, "semaphore close woke timed acquire early")
+  t.assert(th_sclose.join(), "semaphore closer joined")
+
+  # 4. WaitGroup wait_timeout_ms
+  wg = pool.WaitGroup.new()
+  defer wg.destroy()
+  t.assert(wg.wait_timeout_ms(0), "zero WaitGroup wait_timeout_ms(0) immediate true")
+  t.assert(wg.add(1), "WaitGroup add(1)")
+  t.assert(!wg.wait_timeout_ms(0), "non-zero WaitGroup wait_timeout_ms(0) false")
+  t8 = time.monotonic_ms()
+  t.assert(!wg.wait_timeout_ms(20), "WaitGroup wait_timeout_ms(20) times out")
+  t.assert((time.monotonic_ms() - t8) >= 12, "WaitGroup wait timeout waited near 20ms")
+
+  th_wg = thread.spawn(fn() -> Void do
+      time.sleep_ms(10)
+      _ = wg.done()
+    end)
+  t9 = time.monotonic_ms()
+  t.assert(wg.wait_timeout_ms(500), "WaitGroup wait_timeout_ms woke early")
+  t.assert((time.monotonic_ms() - t9) < 350, "WaitGroup woke well before 500ms")
+  t.assert(th_wg.join(), "WaitGroup done thread joined")
+
+  # 5. Latch wait_timeout_ms
+  latch = pool.Latch.new(2)
+  defer latch.destroy()
+  t.assert(!latch.wait_timeout_ms(0), "pending Latch wait_timeout_ms(0) false")
+  t10 = time.monotonic_ms()
+  t.assert(!latch.wait_timeout_ms(20), "pending Latch wait_timeout_ms(20) times out")
+  t.assert((time.monotonic_ms() - t10) >= 12, "Latch wait timeout waited near 20ms")
+
+  th_latch = thread.spawn(fn() -> Void do
+      time.sleep_ms(10)
+      latch.count_down_n(2)
+    end)
+  t11 = time.monotonic_ms()
+  t.assert(latch.wait_timeout_ms(500), "Latch wait_timeout_ms woke early")
+  t.assert((time.monotonic_ms() - t11) < 350, "Latch woke well before 500ms")
+  t.assert(latch.wait_timeout_ms(0), "completed Latch wait_timeout_ms(0) immediate true")
+  t.assert(th_latch.join(), "Latch thread joined")
+end
+
+def test_cancel_token_deadlines_and_propagation() -> Void
+  # Standalone monotonic-deadline CancelToken (zero background threads)
+  imm = pool.cancel_token_with_timeout_ms(0)
+  t.assert(imm.is_cancelled(), "cancel_token_with_timeout_ms(0) immediately cancelled")
+  t.assert_eq_i64(imm.remaining_ms(), 0, "immediately cancelled token remaining_ms == 0")
+
+  tok = pool.cancel_token_with_timeout_ms(30)
+  t.assert(tok.has_deadline(), "timed CancelToken reports has_deadline true")
+  t.assert(!tok.is_cancelled(), "timed CancelToken not yet cancelled")
+  t.assert(tok.remaining_ms() >= 0, "timed CancelToken remaining_ms >= 0")
+  time.sleep_ms(40)
+  t.assert(tok.is_cancelled(), "timed CancelToken expires automatically via monotonic clock")
+  t.assert_eq_i64(tok.remaining_ms(), 0, "expired CancelToken remaining_ms == 0")
+  tok.reset()
+  t.assert(!tok.is_cancelled(), "reset clears deadline and cancellation")
+  t.assert(!tok.has_deadline(), "reset clears has_deadline")
+
+  # cancel_after_ms tightens deadline without extending an earlier one
+  tok2 = pool.CancelToken.new()
+  t.assert_eq_i64(tok2.remaining_ms(), -1, "non-deadline token remaining_ms == -1")
+  tok2.cancel_after_ms(500)
+  tok2.cancel_after_ms(25)
+  tok2.cancel_after_ms(900)
+  t.assert(!tok2.is_cancelled(), "tightened token not immediately cancelled")
+  time.sleep_ms(35)
+  t.assert(tok2.is_cancelled(), "tightened 25ms deadline fired on schedule")
+
+  # Derived child token via parent.with_timeout_ms: parent cancel propagates to child
+  parent = pool.CancelToken.new()
+  child1 = parent.with_timeout_ms(500)
+  t.assert(!child1.is_cancelled(), "child1 initially not cancelled")
+  parent.cancel()
+  t.assert(child1.is_cancelled(), "parent.cancel() propagates to derived child token")
+
+  # Child timeout expires independently without cancelling parent
+  parent2 = pool.CancelToken.new()
+  child2 = parent2.with_timeout_ms(25)
+  t.assert(!parent2.is_cancelled() and !child2.is_cancelled(), "parent2 and child2 initially active")
+  time.sleep_ms(35)
+  t.assert(child2.is_cancelled(), "child2 expired after 25ms")
+  t.assert(!parent2.is_cancelled(), "child2 timeout did not cancel parent2")
+end
+
+def test_bounded_pool_backpressure_and_try_submit() -> Void
+  def_cfg = pool.default_pool_config()
+  t.assert_eq_i64(def_cfg.workers.to_i64, 0, "default_pool_config workers == 0")
+  t.assert_eq_i64(def_cfg.max_queue.to_i64, 0, "default_pool_config max_queue == 0")
+
+  cfg = pool.ThreadPoolConfig.new(1, 2)
+  tp = pool.pool_with_config(cfg)
+  t.assert_eq_i64(tp.worker_count().to_i64, 1, "bounded pool has 1 worker")
+  t.assert_eq_i64(tp.max_queue_size().to_i64, 2, "bounded pool max_queue == 2")
+
+  started = pool.Latch.new(1)
+  defer started.destroy()
+  gate = pool.Latch.new(1)
+  defer gate.destroy()
+  ran = AtomicI64.new(0)
+  ran_p = &ran
+
+  # Task 1 occupies the single worker and waits on gate
+  t.assert(tp.try_submit(fn() -> Void do
+        started.count_down()
+        gate.wait()
+        _ = ran_p.fetch_add(1)
+      end), "submit blocking task 1")
+  t.assert(started.wait_timeout_ms(500), "worker started task 1")
+
+  # Tasks 2 and 3 fill the bounded queue (capacity 2)
+  t.assert(tp.try_submit(fn() -> Void do
+        _ = ran_p.fetch_add(10)
+      end), "try_submit fills queue slot 1")
+  t.assert(tp.try_submit(fn() -> Void do
+        _ = ran_p.fetch_add(100)
+      end), "try_submit fills queue slot 2")
+  t.assert_eq_i64(tp.queued_count().to_i64, 2, "queued_count == 2 when full")
+
+  # Queue is now full: try_submit and timed try_submit reject cleanly
+  t.assert(!tp.try_submit(fn() -> Void do
+        _ = ran_p.fetch_add(9999)
+      end), "try_submit returns false when bounded queue is full")
+  t.assert(!tp.try_submit_timeout_ms(fn() -> Void do
+        _ = ran_p.fetch_add(9999)
+      end, 15), "try_submit_timeout_ms returns false while full")
+
+  # Blocking submit() blocks until gate opens and a slot frees up
+  submit_done = AtomicI32.new(0)
+  sd_p = &submit_done
+  producer = thread.spawn(fn() -> Void do
+      ok = tp.submit(fn() -> Void do
+          _ = ran_p.fetch_add(1000)
+        end)
+      if ok
+        sd_p.store(1)
+      else
+        sd_p.store(2)
+      end
+    end)
+
+  time.sleep_ms(15)
+  t.assert_eq_i64(submit_done.load().to_i64, 0, "blocking submit waits while queue is full")
+
+  gate.count_down()
+  t.assert(producer.join(), "blocked producer unblocked and joined")
+  t.assert_eq_i64(submit_done.load().to_i64, 1, "blocked submit returned true once space opened")
+
+  tp.wait_idle()
+  t.assert_eq_i64(ran.load(), 1111, "all 4 tasks executed (1 + 10 + 100 + 1000)")
+  tp.shutdown()
+
+  # Shutdown unblocks a producer stuck in submit() without deadlocking
+  tp2 = pool.ThreadPoolConfig.new(1, 1).build()
+  s2 = pool.Latch.new(1)
+  defer s2.destroy()
+  g2 = pool.Latch.new(1)
+  defer g2.destroy()
+  t.assert(tp2.try_submit(fn() -> Void do
+        s2.count_down()
+        g2.wait()
+      end), "tp2 worker task")
+  t.assert(s2.wait_timeout_ms(500), "tp2 worker active")
+  t.assert(tp2.try_submit(fn() -> Void do
+      end), "tp2 queue filled")
+
+  blocked_res = AtomicI32.new(-1)
+  br_p = &blocked_res
+  p2 = thread.spawn(fn() -> Void do
+      ok = tp2.submit(fn() -> Void do
+        end)
+      if ok
+        br_p.store(1)
+      else
+        br_p.store(0)
+      end
+    end)
+  time.sleep_ms(10)
+  # Release worker shortly after initiating shutdown so shutdown drains cleanly
+  releaser = thread.spawn(fn() -> Void do
+      time.sleep_ms(10)
+      g2.count_down()
+    end)
+  tp2.shutdown()
+  t.assert(releaser.join(), "releaser joined")
+  t.assert(p2.join(), "blocked submitter woke cleanly on shutdown")
+  t.assert_eq_i64(blocked_res.load().to_i64, 0, "blocked submit returned false on shutdown")
+
+  # Worker self-submitting to its own full bounded pool executes inline without deadlock
+  tp3 = pool.pool_with_config(pool.ThreadPoolConfig.new(1, 1))
+  outer_done = pool.Latch.new(1)
+  defer outer_done.destroy()
+  self_sub_sum = AtomicI64.new(0)
+  ss_p = &self_sub_sum
+  t.assert(tp3.submit(fn() -> Void do
+        _ = tp3.submit(fn() -> Void do
+            _ = ss_p.fetch_add(10)
+          end)
+        _ = tp3.submit(fn() -> Void do
+            _ = ss_p.fetch_add(20)
+          end)
+        _ = tp3.submit(fn() -> Void do
+            _ = ss_p.fetch_add(30)
+          end)
+        outer_done.count_down()
+      end), "outer task submitted to 1-worker 1-queue pool")
+  t.assert(outer_done.wait_timeout_ms(500), "outer task completed nested submits without deadlock")
+  tp3.wait_idle()
+  tp3.shutdown()
+  t.assert_eq_i64(self_sub_sum.load(), 60, "nested self-submits on full bounded pool completed without deadlock")
+end
+
+def test_combinators_submit_result_map_reduce_and_futures() -> Void
+  tp = pool.ThreadPool.new(4)
+  defer tp.shutdown()
+
+  # 1. submit_result
+  rf1 = pool.submit_result[I64](tp, fn() -> I64 do
+      21 * 2
+    end)
+  defer rf1.destroy()
+  rf2 = pool.submit_result[String](tp, fn() -> String do
+      "result-ok"
+    end)
+  defer rf2.destroy()
+  t.assert_eq_i64(rf1.await_or(-1), 42, "submit_result[I64] == 42")
+  t.assert_eq_str(rf2.await_or(""), "result-ok", "submit_result[String] == result-ok")
+
+  # 2. parallel_map_array preserves exact input order even with non-uniform work
+  items = Array[I64].new()
+  i: I64 = 1
+  while i <= 40
+    items.push(i)
+    i += 1
+  end
+  mapped = pool.parallel_map_array[I64, I64](tp, items, fn(x: I64) -> I64 do
+      if (x % 7) == 0
+        time.sleep_ms(1)
+      end
+      x * 3 + 1
+    end)
+  t.assert_eq_i64(mapped.len.to_i64, 40, "parallel_map_array len == 40")
+  order_ok = true
+  mi: Usize = 0
+  while mi < 40
+    expected = (mi.to_i64 + 1) * 3 + 1
+    if mapped[mi] != expected
+      order_ok = false
+      break
+    end
+    mi += 1
+  end
+  t.assert(order_ok, "parallel_map_array preserved exact order for all 40 items")
+
+  # 3. parallel_reduce_array with zero and non-zero init + empty array
+  sum0 = pool.parallel_reduce_array[I64](tp, items, 0, fn(a: I64, b: I64) -> I64 do
+      a + b
+    end)
+  # Sum 1..40 = 40 * 41 / 2 = 820
+  t.assert_eq_i64(sum0, 820, "parallel_reduce_array sum 1..40 == 820")
+
+  sum_init = pool.parallel_reduce_array[I64](tp, items, 1000, fn(a: I64, b: I64) -> I64 do
+      a + b
+    end, 5)
+  t.assert_eq_i64(sum_init, 1820, "parallel_reduce_array applies non-zero init exactly once")
+
+  sum_slice = pool.parallel_reduce_slice[I64](tp, items.as_slice, 50, fn(a: I64, b: I64) -> I64 do
+      a + b
+    end, 8)
+  t.assert_eq_i64(sum_slice, 870, "parallel_reduce_slice exact with non-zero init")
+
+  empty_arr = Array[I64].new()
+  t.assert_eq_i64(pool.parallel_reduce_array[I64](tp, empty_arr, 77, fn(a: I64, b: I64) -> I64 do
+        a + b
+      end), 77, "parallel_reduce_array on empty returns init")
+
+  # parallel_filter_array & parallel_filter preserve exact order
+  evens = pool.parallel_filter_array[I64](tp, items, fn(x: I64) -> Bool do
+      (x % 2) == 0
+    end)
+  t.assert_eq_i64(evens.len.to_i64, 20, "parallel_filter_array kept 20 evens")
+  t.assert_eq_i64(evens[0], 2, "parallel_filter_array[0] == 2")
+  t.assert_eq_i64(evens[19], 40, "parallel_filter_array[19] == 40")
+
+  mult10 = pool.parallel_filter[I64](tp, items.as_slice, fn(x: I64) -> Bool do
+      (x % 10) == 0
+    end, 4)
+  t.assert_eq_i64(mult10.len.to_i64, 4, "parallel_filter kept 4 multiples of 10")
+  t.assert_eq_i64(mult10[0], 10, "parallel_filter[0] == 10")
+  t.assert_eq_i64(mult10[3], 40, "parallel_filter[3] == 40")
+
+  # 4. future_all preserves order across staggered completions + cancelled slot
+  futs = Array[pool.Future[I64]].new()
+  fi: I64 = 0
+  while fi < 5
+    idx = fi
+    delay = (5 - idx) * 3
+    futs.push(pool.submit_result[I64](tp, fn() -> I64 do
+          time.sleep_ms(delay)
+          (idx + 1) * 10
+        end))
+    fi += 1
+  end
+  f_cancelled = pool.Future[I64].new()
+  f_cancelled.cancel()
+  futs.push(f_cancelled)
+
+  all_res = pool.future_all[I64](futs)
+  t.assert_eq_i64(all_res.len.to_i64, 6, "future_all returned 6 slots")
+  t.assert((all_res[0] ?? -1) == 10, "future_all[0] == 10")
+  t.assert((all_res[1] ?? -1) == 20, "future_all[1] == 20")
+  t.assert((all_res[2] ?? -1) == 30, "future_all[2] == 30")
+  t.assert((all_res[3] ?? -1) == 40, "future_all[3] == 40")
+  t.assert((all_res[4] ?? -1) == 50, "future_all[4] == 50")
+  t.assert(all_res[5] == nil, "future_all[5] cancelled slot is nil")
+
+  dj: Usize = 0
+  while dj < futs.len
+    futs[dj].destroy()
+    dj += 1
+  end
+
+  # future_all_timeout_ms collects completed futures and yields nil for slow ones
+  fat_futs = Array[pool.Future[I64]].new()
+  fat_fast = pool.submit_result[I64](tp, fn() -> I64 do
+      time.sleep_ms(5)
+      11
+    end)
+  fat_slow = pool.submit_result[I64](tp, fn() -> I64 do
+      time.sleep_ms(100)
+      22
+    end)
+  fat_futs.push(fat_fast)
+  fat_futs.push(fat_slow)
+  fat_res = pool.future_all_timeout_ms[I64](fat_futs, 25)
+  t.assert_eq_i64(fat_res.len.to_i64, 2, "future_all_timeout_ms len == 2")
+  t.assert((fat_res[0] ?? -1) == 11, "future_all_timeout_ms fast slot == 11")
+  t.assert(fat_res[1] == nil, "future_all_timeout_ms slow slot timed out to nil")
+  tp.wait_idle()
+  fat_fast.destroy()
+  fat_slow.destroy()
+
+  # 5. future_any: empty, early winner, timeout expiry, and all-cancelled termination
+  empty_futs = Array[pool.Future[I64]].new()
+  t.assert(pool.future_any[I64](empty_futs) == nil, "future_any on empty returns nil")
+
+  any_futs = Array[pool.Future[I64]].new()
+  fa_slow1 = pool.submit_result[I64](tp, fn() -> I64 do
+      time.sleep_ms(80)
+      100
+    end)
+  fa_fast = pool.submit_result[I64](tp, fn() -> I64 do
+      time.sleep_ms(10)
+      777
+    end)
+  fa_slow2 = pool.submit_result[I64](tp, fn() -> I64 do
+      time.sleep_ms(80)
+      200
+    end)
+  any_futs.push(fa_slow1)
+  any_futs.push(fa_fast)
+  any_futs.push(fa_slow2)
+
+  t_any = time.monotonic_ms()
+  winner = pool.future_any[I64](any_futs, 500)
+  t.assert((winner ?? -1) == 777, "future_any returned fast winner 777")
+  t.assert((time.monotonic_ms() - t_any) < 350, "future_any returned promptly without waiting for slow futures")
+
+  # Wait for slow futures to finish on pool before destroying
+  tp.wait_idle()
+  fa_slow1.destroy()
+  fa_fast.destroy()
+  fa_slow2.destroy()
+
+  # future_any timeout expiry
+  to_futs = Array[pool.Future[I64]].new()
+  fto = pool.submit_result[I64](tp, fn() -> I64 do
+      time.sleep_ms(80)
+      999
+    end)
+  to_futs.push(fto)
+  t_to = time.monotonic_ms()
+  t.assert(pool.future_any[I64](to_futs, 20) == nil, "future_any timed out at 20ms")
+  t.assert((time.monotonic_ms() - t_to) >= 12, "future_any waited near 20ms")
+  tp.wait_idle()
+  fto.destroy()
+
+  # future_any when all futures are cancelled returns nil without hanging even with timeout_ms = -1
+  c1 = pool.Future[I64].new()
+  c2 = pool.Future[I64].new()
+  c1.cancel()
+  c2.cancel()
+  cfuts = Array[pool.Future[I64]].new()
+  cfuts.push(c1)
+  cfuts.push(c2)
+  t.assert(pool.future_any[I64](cfuts) == nil, "future_any with all cancelled returns nil cleanly")
+  c1.destroy()
+  c2.destroy()
+end
+
+def test_scheduled_executor_delayed_periodic_cancel_and_shutdown() -> Void
+  sched = pool.ScheduledExecutor.new()
+  t.assert(!sched.is_shutdown(), "ScheduledExecutor starts active")
+  t.assert_eq_i64(sched.pending_count().to_i64, 0, "initial pending_count == 0")
+
+  # 1. Delayed tasks scheduled out-of-order execute in deadline order (10ms -> 25ms -> 45ms)
+  order_mtx = Mutex.new()
+  defer order_mtx.destroy()
+  order_log = Array[I64].new()
+  order_done = pool.Latch.new(3)
+  defer order_done.destroy()
+
+  id_late = sched.schedule_after_ms(50, fn() -> Void do
+      order_mtx.lock()
+      order_log.push(3)
+      order_mtx.unlock()
+      order_done.count_down()
+    end)
+  id_early = sched.schedule_after_ms(10, fn() -> Void do
+      order_mtx.lock()
+      order_log.push(1)
+      order_mtx.unlock()
+      order_done.count_down()
+    end)
+  id_mid = sched.schedule_after_ms(30, fn() -> Void do
+      order_mtx.lock()
+      order_log.push(2)
+      order_mtx.unlock()
+      order_done.count_down()
+    end)
+  t.assert(id_late > 0 and id_early > 0 and id_mid > 0, "delayed tasks returned non-zero IDs")
+
+  # Schedule a task to cancel immediately before it fires
+  cancelled_ran = AtomicI32.new(0)
+  cr_p = &cancelled_ran
+  id_cancel = sched.schedule_after_ms(60, fn() -> Void do
+      cr_p.store(1)
+    end)
+  t.assert(id_cancel > 0, "cancellable task ID > 0")
+  t.assert(sched.cancel_task(id_cancel), "cancel_task returned true")
+  t.assert(!sched.cancel_task(id_cancel), "second cancel_task on same ID returns false")
+  t.assert(!sched.cancel_task(0), "cancel_task(0) returns false")
+
+  t.assert(order_done.wait_timeout_ms(1000), "all 3 delayed tasks fired")
+  t.assert_eq_i64(order_log.len.to_i64, 3, "3 delayed tasks logged")
+  t.assert_eq_i64(order_log[0], 1, "earliest task ran first")
+  t.assert_eq_i64(order_log[1], 2, "middle task ran second")
+  t.assert_eq_i64(order_log[2], 3, "latest task ran third")
+
+  # 2. Bounded periodic task (max_runs = 4, interval = 8ms)
+  bounded_runs = AtomicI64.new(0)
+  br_p = &bounded_runs
+  bounded_done = pool.Latch.new(4)
+  defer bounded_done.destroy()
+  id_bp = sched.schedule_periodic_ms(8, 4, fn() -> Void do
+      _ = br_p.fetch_add(1)
+      bounded_done.count_down()
+    end)
+  t.assert(id_bp > 0, "bounded periodic ID > 0")
+  t.assert(bounded_done.wait_timeout_ms(1000), "bounded periodic reached 4 runs")
+  time.sleep_ms(30)
+  t.assert_eq_i64(bounded_runs.load(), 4, "bounded periodic stopped at exact 4 runs")
+  t.assert_eq_i64(cancelled_ran.load().to_i64, 0, "cancelled delayed task never executed")
+
+  # 3. Unbounded periodic task cancelled externally after >= 2 runs
+  unbounded_runs = AtomicI64.new(0)
+  ur_p = &unbounded_runs
+  ub_ready = pool.Latch.new(2)
+  defer ub_ready.destroy()
+  id_ub = sched.schedule_periodic_ms(8, -1, fn() -> Void do
+      _ = ur_p.fetch_add(1)
+      ub_ready.count_down()
+    end)
+  t.assert(id_ub > 0, "unbounded periodic ID > 0")
+  t.assert(ub_ready.wait_timeout_ms(1000), "unbounded periodic ran at least 2 times")
+  t.assert(sched.cancel_task(id_ub), "cancelled unbounded periodic task")
+  snap = unbounded_runs.load()
+  time.sleep_ms(30)
+  # At most 1 in-flight run could finish right as cancel occurred; after settling, no further runs
+  snap2 = unbounded_runs.load()
+  time.sleep_ms(25)
+  t.assert_eq_i64(unbounded_runs.load(), snap2, "cancelled periodic task stopped firing")
+  t.assert(snap >= 2, "unbounded periodic executed >= 2 times before cancel")
+
+  # 4. Self-cancelling periodic task cancels itself from inside its callback
+  self_runs = AtomicI64.new(0)
+  sr_p = &self_runs
+  self_id = AtomicU64.new(0)
+  sid_p = &self_id
+  self_done = pool.Latch.new(2)
+  defer self_done.destroy()
+  id_self = sched.schedule_periodic_ms(8, -1, fn() -> Void do
+      n = sr_p.fetch_add(1) + 1
+      if n >= 2
+        _ = sched.cancel_task(sid_p.load())
+      end
+      self_done.count_down()
+    end)
+  self_id.store(id_self)
+  t.assert(self_done.wait_timeout_ms(1000), "self-cancelling periodic reached 2 runs")
+  time.sleep_ms(30)
+  t.assert_eq_i64(self_runs.load(), 2, "self-cancelling periodic stopped at exact 2 runs")
+
+  # Scheduling a follow-up task from inside a callback works without deadlock
+  chain_done = pool.Latch.new(1)
+  defer chain_done.destroy()
+  _ = sched.schedule_after_ms(5, fn() -> Void do
+      _ = sched.schedule_after_ms(5, fn() -> Void do
+          chain_done.count_down()
+        end)
+    end)
+  t.assert(chain_done.wait_timeout_ms(500), "nested schedule_after_ms inside callback fired")
+
+  # 5. Shutdown with far-future pending task completes promptly without hanging
+  id_far = sched.schedule_after_ms(60000, fn() -> Void do
+    end)
+  t.assert(id_far > 0, "far-future task scheduled")
+  t.assert_eq_i64(sched.pending_count().to_i64, 1, "pending_count == 1 with far-future task")
+
+  t_sd = time.monotonic_ms()
+  sched.shutdown()
+  t.assert((time.monotonic_ms() - t_sd) < 250, "shutdown joined promptly despite 60s pending task")
+  t.assert(sched.is_shutdown(), "ScheduledExecutor is_shutdown true")
+  t.assert_eq_i64(sched.pending_count().to_i64, 0, "pending_count == 0 after shutdown")
+  t.assert_eq_i64(sched.schedule_after_ms(10, fn() -> Void do
+      end).to_i64, 0, "schedule_after_ms after shutdown returns 0")
+  t.assert_eq_i64(sched.schedule_periodic_ms(10, 2, fn() -> Void do
+      end).to_i64, 0, "schedule_periodic_ms after shutdown returns 0")
+  sched.shutdown()
+end
+
+@[nogc]
+def nogc_concurrency_probe(flag: Ptr[pool.AtomicFlag], once: pool.Once, tok: pool.CancelToken) -> I32
+  score: I32 = 0
+  if !flag.is_set()
+    score += 1
+  end
+  if !flag.test_and_set()
+    score += 10
+  end
+  if flag.test_and_set()
+    score += 100
+  end
+  if flag.is_set()
+    score += 1000
+  end
+  flag.clear()
+  if !flag.is_set()
+    score += 10000
+  end
+  flag.set()
+  if once.is_done()
+    score += 2
+  end
+  if tok.is_cancelled()
+    score += 4
+  end
+  score
+end
+
+def test_nogc_atomic_flag_and_interop() -> Void
+  flag = pool.atomic_flag_new()
+  once = pool.Once.new()
+  defer once.destroy()
+  tok = pool.CancelToken.new()
+
+  # Verify @[nogc] probe before Once/CancelToken triggered
+  s1 = nogc_concurrency_probe(&flag, once, tok)
+  t.assert_eq_i64(s1.to_i64, 11111, "nogc probe before once/cancel returned 11111")
+  t.assert(flag.is_set(), "AtomicFlag set inside @[nogc] probe")
+  flag.clear()
+  t.assert(!flag.is_set(), "AtomicFlag cleared")
+
+  once.call(fn() -> Void do
+    end)
+  tok.cancel()
+  s2 = nogc_concurrency_probe(&flag, once, tok)
+  t.assert_eq_i64(s2.to_i64, 11117, "nogc probe observed Once.is_done() and CancelToken.is_cancelled()")
+
+  # Timed CancelToken deadline expiry checked inside @[nogc] probe
+  dtok = pool.cancel_token_with_timeout_ms(20)
+  flag.clear()
+  s3 = nogc_concurrency_probe(&flag, once, dtok)
+  t.assert_eq_i64(s3.to_i64, 11113, "nogc probe saw timed CancelToken not yet expired")
+  time.sleep_ms(30)
+  flag.clear()
+  s4 = nogc_concurrency_probe(&flag, once, dtok)
+  t.assert_eq_i64(s4.to_i64, 11117, "nogc probe observed expired timed CancelToken")
+
+  # Contention stress: 8 threads race on AtomicFlag.test_and_set(); exactly 1 wins
+  race_flag = pool.AtomicFlag.zero()
+  rf_p = &race_flag
+  winners = AtomicI64.new(0)
+  win_p = &winners
+  gate = pool.Barrier.new(8)
+  defer gate.destroy()
+
+  ths = Array[Thread].new()
+  ti: I64 = 0
+  while ti < 8
+    ths.push(thread.spawn(fn() -> Void do
+          _ = gate.wait()
+          if !rf_p.test_and_set()
+            _ = win_p.fetch_add(1)
+          end
+        end))
+    ti += 1
+  end
+  ji: Usize = 0
+  while ji < ths.len
+    t.assert(ths[ji].join(), "AtomicFlag race worker joined")
+    ji += 1
+  end
+  t.assert(race_flag.is_set(), "race_flag is set after contention")
+  t.assert_eq_i64(winners.load(), 1, "exactly one thread won AtomicFlag.test_and_set()")
+end
+
+def test_overflow_boundaries_huge_chunks_semaphore_and_scheduler() -> Void
+  # 1. ScheduledExecutor with I64::MAX periodic interval does not wrap negative or busy-loop
+  sched = pool.ScheduledExecutor.new()
+  huge_hits = AtomicI64.new(0)
+  hh_p = &huge_hits
+  huge_ms: I64 = 9223372036854775807
+  hid = sched.schedule_periodic_ms(huge_ms, 5, fn() -> Void do
+      _ = hh_p.fetch_add(1)
+    end)
+  t.assert(hid > 0, "huge periodic task scheduled")
+  time.sleep_ms(20)
+  t.assert_eq_i64(huge_hits.load(), 0, "huge periodic interval did not wrap negative and fire immediately")
+  t_sd = time.monotonic_ms()
+  sched.shutdown()
+  t.assert((time.monotonic_ms() - t_sd) < 250, "ScheduledExecutor shut down promptly with I64::MAX periodic task")
+
+  # 2. parallel_for, parallel_map_array, parallel_reduce_array, parallel_filter_array with Usize::MAX chunk_size & 1-elem
+  tp = pool.ThreadPool.new(2)
+  defer tp.shutdown()
+
+  z: Usize = 0
+  umax = ~z
+
+  sum_huge = AtomicI64.new(0)
+  sh_p = &sum_huge
+  tp.parallel_for(5, umax, fn(s: Usize, e: Usize) -> Void do
+      i = s
+      while i < e
+        _ = sh_p.fetch_add(i.to_i64 + 1)
+        i += 1
+      end
+    end)
+  t.assert_eq_i64(sum_huge.load(), 15, "parallel_for with Usize::MAX chunk_size summed 1..5 == 15")
+
+  one_arr: Array[I64] = [42]
+  red_huge = pool.parallel_reduce_array[I64](tp, one_arr, 10, fn(a: I64, b: I64) -> I64 do
+      a + b
+    end, umax)
+  t.assert_eq_i64(red_huge, 52, "parallel_reduce_array with Usize::MAX chunk_size on 1-elem == 52")
+
+  five_arr: Array[I64] = [1, 2, 3, 4, 5]
+  red5 = pool.parallel_reduce_array[I64](tp, five_arr, 0, fn(a: I64, b: I64) -> I64 do
+      a + b
+    end, umax)
+  t.assert_eq_i64(red5, 15, "parallel_reduce_array with Usize::MAX chunk_size on 5-elem == 15")
+
+  empty_arr = Array[I64].new()
+  mapped_empty = pool.parallel_map_array[I64, I64](tp, empty_arr, fn(x: I64) -> I64 do
+      x * 2
+    end, umax)
+  t.assert_eq_i64(mapped_empty.len.to_i64, 0, "parallel_map_array empty returns empty")
+
+  mapped_one = pool.parallel_map_array[I64, I64](tp, one_arr, fn(x: I64) -> I64 do
+      x * 2
+    end, umax)
+  t.assert_eq_i64(mapped_one.len.to_i64, 1, "parallel_map_array 1-elem len == 1")
+  t.assert_eq_i64(mapped_one[0], 84, "parallel_map_array 1-elem == 84")
+
+  filt_empty = pool.parallel_filter_array[I64](tp, empty_arr, fn(x: I64) -> Bool do
+      x > 0
+    end, umax)
+  t.assert_eq_i64(filt_empty.len.to_i64, 0, "parallel_filter_array empty returns empty")
+
+  filt_one = pool.parallel_filter_array[I64](tp, one_arr, fn(x: I64) -> Bool do
+      x == 42
+    end, umax)
+  t.assert_eq_i64(filt_one.len.to_i64, 1, "parallel_filter_array 1-elem kept")
+
+  # 3. future_all_timeout_ms with I64::MAX timeout
+  f_max = pool.submit_result[I64](tp, fn() -> I64 do
+      99
+    end)
+  futs_max = Array[pool.Future[I64]].new()
+  futs_max.push(f_max)
+  res_max = pool.future_all_timeout_ms[I64](futs_max, huge_ms)
+  t.assert_eq_i64(res_max.len.to_i64, 1, "future_all_timeout_ms(I64::MAX) returned 1 slot")
+  t.assert((res_max[0] ?? -1) == 99, "future_all_timeout_ms(I64::MAX) collected value 99")
+  f_max.destroy()
+
+  # 4. Semaphore.release_many saturates instead of wrapping Usize
+  sem = pool.Semaphore.new(10)
+  defer sem.destroy()
+  sem.release_many(umax)
+  t.assert(sem.available() == umax, "Semaphore.release_many saturated at Usize::MAX instead of wrapping")
+  t.assert(sem.try_acquire(), "saturated semaphore still acquires permit")
+end

@@ -6,6 +6,10 @@
 import "std/test" as t
 import "std/result" as result
 import "std/fs" as fs
+import "std/str" as str
+import "std/sync" as sync
+import "std/thread" as thread
+import "std/time" as time
 import "lib" as sqlite
 
 def test_sqlite_memory_crud_types_and_blobs() -> Void
@@ -880,6 +884,948 @@ def test_sqlite_journal_mode_user_version_bounds_and_commit_rollback() -> Void
     end)
     t.assert(result.is_err(r2), "with_transaction fails on deferred FK commit error")
     t.assert(db.autocommit(), "with_transaction rolls back on commit error (autocommit restored)")
+  when .err(e)
+    t.fail("open_memory err: #{e}")
+  end
+end
+
+def test_sqlite_incremental_blob_streaming_reopen_and_bounds() -> Void
+  match sqlite.open_memory()
+  when .ok(db)
+    defer db.close()
+    t.assert(result.is_ok(db.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB);")), "create blobs table")
+    t.assert(result.is_ok(db.exec("INSERT INTO blobs (id, data) VALUES (1, zeroblob(65536));")), "insert 64 KiB zeroblob")
+    t.assert(result.is_ok(db.exec("INSERT INTO blobs (id, data) VALUES (2, zeroblob(4096));")), "insert 4 KiB zeroblob")
+
+    # Validation guards on open_blob
+    t.assert(result.is_err(db.open_blob("main", "", "data", 1)), "open_blob rejects empty table")
+    t.assert(result.is_err(db.open_blob("main", "blobs", "", 1)), "open_blob rejects empty column")
+    t.assert(result.is_err(db.open_blob("main", "blobs", "data", 999)), "open_blob rejects missing rowid")
+
+    match db.open_blob("main", "blobs", "data", 1, true)
+    when .ok(blob)
+      defer blob.close()
+      t.assert(blob.is_open(), "blob is_open() == true")
+      t.assert_eq(blob.bytes(), 65536, "row 1 blob size == 65536")
+
+      # Stream-write 64 KiB in 16 x 4096-byte chunks
+      chunk_sz: Usize = 4096
+      chunk_idx: I64 = 0
+      while chunk_idx < 16
+        off = chunk_idx * 4096
+        wbuf = Array[U8].new()
+        j: Usize = 0
+        while j < chunk_sz
+          pos = off + j.to_i64
+          wbuf.push(((pos * 7 + 13) % 251).to_u8)
+          j += 1
+        end
+        wr = blob.write_at(off, wbuf.as_slice)
+        t.assert(result.is_ok(wr), "write_at chunk #{chunk_idx}")
+        chunk_idx += 1
+      end
+
+      # Stream-read back 64 KiB in 64 x 1024-byte chunks via read_at
+      all_matched = true
+      rchunk: I64 = 0
+      while rchunk < 64
+        roff = rchunk * 1024
+        match blob.read_at(roff, 1024)
+        when .ok(got)
+          if got.len != 1024
+            all_matched = false
+          else
+            k: Usize = 0
+            while k < 1024
+              pos = roff + k.to_i64
+              expected = ((pos * 7 + 13) % 251).to_u8
+              if got[k] != expected
+                all_matched = false
+                break
+              end
+              k += 1
+            end
+          end
+        when .err(e)
+          t.fail("read_at err at #{roff}: #{e}")
+          all_matched = false
+        end
+        rchunk += 1
+      end
+      t.assert(all_matched, "all 65536 bytes matched via streaming read_at")
+
+      # Cross-boundary read_into
+      dst = Array[U8].new()
+      di: Usize = 0
+      while di < 32
+        dst.push(0)
+        di += 1
+      end
+      t.assert(result.is_ok(blob.read_into(4090, dst.as_slice)), "read_into across 4 KiB boundary")
+      boundary_ok = true
+      bi: Usize = 0
+      while bi < 32
+        pos = 4090 + bi.to_i64
+        if dst[bi] != ((pos * 7 + 13) % 251).to_u8
+          boundary_ok = false
+        end
+        bi += 1
+      end
+      t.assert(boundary_ok, "read_into cross-boundary bytes matched")
+
+      # Zero-length boundary reads/writes succeed
+      empty = Array[U8].new()
+      match blob.read_at(0, 0)
+      when .ok(z0)
+        t.assert_eq(z0.len.to_i64, 0, "read_at(0, 0) empty")
+      when .err(e)
+        t.fail("read_at(0, 0) err: #{e}")
+      end
+      t.assert(result.is_ok(blob.read_at(65536, 0)), "read_at(65536, 0) ok")
+      t.assert(result.is_ok(blob.read_into(65536, empty.as_slice)), "read_into(65536, empty) ok")
+      t.assert(result.is_ok(blob.write_at(65536, empty.as_slice)), "write_at(65536, empty) ok")
+
+      # Strict bounds and overflow checks
+      two: Array[U8] = [0x11, 0x22]
+      t.assert(result.is_err(blob.read_at(-1, 4)), "read_at negative offset rejected")
+      t.assert(result.is_err(blob.read_at(65536, 1)), "read_at past end rejected")
+      t.assert(result.is_err(blob.read_at(65530, 10)), "read_at spanning end rejected")
+      t.assert(result.is_err(blob.read_at(65537, 0)), "read_at offset > size rejected")
+      t.assert(result.is_err(blob.read_at(0, 65537)), "read_at len > size rejected")
+      t.assert(result.is_err(blob.read_at(0, 2147483648)), "read_at len > i32 max rejected")
+      t.assert(result.is_err(blob.read_at(2147483648, 1)), "read_at offset > i32 max rejected")
+      t.assert(result.is_err(blob.read_at(9223372036854775807, 1)), "read_at i64 max offset rejected")
+      t.assert(result.is_err(blob.read_into(-1, dst.as_slice)), "read_into negative offset rejected")
+      t.assert(result.is_err(blob.read_into(65530, dst.as_slice)), "read_into past end rejected")
+      t.assert(result.is_err(blob.write_at(-1, two.as_slice)), "write_at negative offset rejected")
+      t.assert(result.is_err(blob.write_at(65535, two.as_slice)), "write_at spanning end rejected")
+
+      # Reopen same handle onto row 2
+      t.assert(result.is_ok(blob.reopen(2)), "reopen(2) succeeded")
+      t.assert_eq(blob.bytes(), 4096, "row 2 blob size == 4096 after reopen")
+      tag: Array[U8] = [0xCA, 0xFE, 0xBA, 0xBE]
+      t.assert(result.is_ok(blob.write_at(100, tag.as_slice)), "write_at row 2 offset 100")
+      match blob.read_at(100, 4)
+      when .ok(r2)
+        t.assert_eq(r2.len.to_i64, 4, "row 2 read len == 4")
+        t.assert_eq(r2[0].to_i64, 0xCA, "row 2 byte 0 == 0xCA")
+        t.assert_eq(r2[1].to_i64, 0xFE, "row 2 byte 1 == 0xFE")
+        t.assert_eq(r2[2].to_i64, 0xBA, "row 2 byte 2 == 0xBA")
+        t.assert_eq(r2[3].to_i64, 0xBE, "row 2 byte 3 == 0xBE")
+      when .err(e)
+        t.fail("row 2 read_at err: #{e}")
+      end
+
+      t.assert(result.is_err(blob.reopen(999)), "reopen missing rowid returns err")
+
+      blob.close()
+      blob.close()
+      t.assert(!blob.is_open(), "blob closed")
+      t.assert_eq(blob.bytes(), 0, "closed blob bytes() == 0")
+      t.assert(result.is_err(blob.read_at(0, 1)), "read_at on closed blob returns err")
+      t.assert(result.is_err(blob.read_into(0, dst.as_slice)), "read_into on closed blob returns err")
+      t.assert(result.is_err(blob.write_at(0, two.as_slice)), "write_at on closed blob returns err")
+      t.assert(result.is_err(blob.reopen(1)), "reopen on closed blob returns err")
+    when .err(e)
+      t.fail("open_blob rw err: #{e}")
+    end
+
+    # Read-only blob handle verifies row 1 intact and rejects writes
+    match db.open_blob("main", "blobs", "data", 1)
+    when .ok(ro_blob)
+      defer ro_blob.close()
+      t.assert_eq(ro_blob.bytes(), 65536, "ro_blob size == 65536")
+      match ro_blob.read_at(0, 8)
+      when .ok(head)
+        t.assert_eq(head[0].to_i64, 13, "row 1 byte 0 intact")
+        t.assert_eq(head[1].to_i64, 20, "row 1 byte 1 intact")
+      when .err(e)
+        t.fail("ro_blob read err: #{e}")
+      end
+      one: Array[U8] = [0x01]
+      t.assert(result.is_err(ro_blob.write_at(0, one.as_slice)), "read-only blob rejects write_at")
+    when .err(e)
+      t.fail("open_blob ro err: #{e}")
+    end
+  when .err(e)
+    t.fail("open_memory err: #{e}")
+  end
+end
+
+@[repr(C)]
+struct SumSqState
+  sum: I64
+  count: I64
+end
+
+@[nogc]
+def sql_agg_sum_sq_step(ctx_ptr: Ptr[Void], argc: I32, argv: Ptr[Ptr[Void]?]?) -> Void
+  args = sqlite.SqlArgs.new(argc, argv)
+  v = args.get(0)
+  if v == nil or v.is_null()
+    return
+  end
+  raw = sqlite.aggregate_context(ctx_ptr, 16)
+  if raw == nil
+    return
+  end
+  st = raw.as_ptr[SumSqState]()
+  x = v.as_i64()
+  st.sum = st.sum + x * x
+  st.count = st.count + 1
+end
+
+@[nogc]
+def sql_agg_sum_sq_final(ctx_ptr: Ptr[Void]) -> Void
+  ctx = sqlite.SqlContext.new(ctx_ptr)
+  raw = sqlite.aggregate_context(ctx_ptr, 0)
+  if raw == nil
+    ctx.result_null()
+    return
+  end
+  st = raw.as_ptr[SumSqState]()
+  if st.count == 0
+    ctx.result_null()
+    return
+  end
+  ctx.result_i64(st.sum)
+end
+
+@[nogc]
+def sql_agg_sum_sq_scaled_step(ctx_ptr: Ptr[Void], argc: I32, argv: Ptr[Ptr[Void]?]?) -> Void
+  ctx = sqlite.SqlContext.new(ctx_ptr)
+  args = sqlite.SqlArgs.new(argc, argv)
+  v = args.get(0)
+  if v == nil or v.is_null()
+    return
+  end
+  raw = ctx.aggregate_context(16)
+  if raw == nil
+    return
+  end
+  st = raw.as_ptr[SumSqState]()
+  x = v.as_i64()
+  st.sum = st.sum + x * x
+  st.count = st.count + 1
+end
+
+@[nogc]
+def sql_agg_sum_sq_scaled_final(ctx_ptr: Ptr[Void]) -> Void
+  ctx = sqlite.SqlContext.new(ctx_ptr)
+  raw = ctx.aggregate_context(0)
+  if raw == nil
+    ctx.result_null()
+    return
+  end
+  st = raw.as_ptr[SumSqState]()
+  if st.count == 0
+    ctx.result_null()
+    return
+  end
+  scale: I64 = 1
+  ud = ctx.user_data()
+  if ud != nil
+    scale = ud.as_ptr[I64]().*
+  end
+  ctx.result_i64(st.sum * scale)
+end
+
+def test_sqlite_custom_aggregate_sum_sq_and_user_data() -> Void
+  match sqlite.open_memory()
+  when .ok(db)
+    defer db.close()
+    t.assert(result.is_ok(db.exec("CREATE TABLE vals (grp TEXT, v INTEGER);")), "create vals")
+
+    t.assert(result.is_err(db.register_aggregate_fn("", 1, nil, &sql_agg_sum_sq_step, &sql_agg_sum_sq_final)), "empty agg name rejected")
+    t.assert(result.is_ok(db.register_aggregate_fn("sum_sq", 1, nil, &sql_agg_sum_sq_step, &sql_agg_sum_sq_final, true)), "register sum_sq")
+
+    scale_val: I64 = 10
+    t.assert(
+      result.is_ok(db.register_aggregate_fn("sum_sq_scaled", 1, bitcast[Ptr[Void]?](&scale_val), &sql_agg_sum_sq_scaled_step, &sql_agg_sum_sq_scaled_final)),
+      "register sum_sq_scaled with user_data"
+    )
+
+    # Empty table returns NULL
+    match db.query_i64("SELECT sum_sq(v) FROM vals;")
+    when .ok(v)
+      t.assert(v == nil, "sum_sq on empty table returns NULL")
+    when .err(e)
+      t.fail("empty sum_sq err: #{e}")
+    end
+
+    t.assert(result.is_ok(db.exec("INSERT INTO vals (grp, v) VALUES ('a', 2), ('a', 3), ('a', NULL), ('a', -4), ('b', 5), ('b', 10), ('c', NULL);")), "seed vals")
+
+    match db.query_i64("SELECT sum_sq(v) FROM vals;")
+    when .ok(total)
+      t.assert(total != nil and total == 154, "sum_sq over all rows == 154")
+    when .err(e)
+      t.fail("sum_sq all err: #{e}")
+    end
+
+    match db.query_rows("SELECT grp, sum_sq(v) FROM vals GROUP BY grp ORDER BY grp ASC;", Array[sqlite.SqlVal].new())
+    when .ok(rows)
+      t.assert_eq(rows.len.to_i64, 3, "3 grouped rows")
+      match rows[0][1]
+      when .int_val(va)
+        t.assert_eq(va, 29, "group a sum_sq == 29")
+      else
+        t.fail("group a expected int_val")
+      end
+      match rows[1][1]
+      when .int_val(vb)
+        t.assert_eq(vb, 125, "group b sum_sq == 125")
+      else
+        t.fail("group b expected int_val")
+      end
+      match rows[2][1]
+      when .null_val
+        t.assert(true, "group c (all NULL) sum_sq is NULL")
+      else
+        t.fail("group c expected null_val")
+      end
+    when .err(e)
+      t.fail("grouped sum_sq err: #{e}")
+    end
+
+    match db.query_i64("SELECT sum_sq_scaled(v) FROM vals WHERE grp = 'a';")
+    when .ok(scaled)
+      t.assert(scaled != nil and scaled == 290, "sum_sq_scaled with user_data == 290")
+    when .err(e)
+      t.fail("sum_sq_scaled err: #{e}")
+    end
+
+    t.assert(result.is_ok(db.unregister_fn("sum_sq", 1)), "unregister sum_sq")
+    t.assert(result.is_err(db.query_i64("SELECT sum_sq(v) FROM vals;")), "unregistered sum_sq fails")
+  when .err(e)
+    t.fail("open_memory err: #{e}")
+  end
+end
+
+struct ProductRec
+  id: I64
+  sku: String
+  price: F64
+  qty: I64
+end
+
+def test_sqlite_query_one_row_query_map_and_batch_insert() -> Void
+  match sqlite.open_memory()
+  when .ok(db)
+    defer db.close()
+    t.assert(result.is_ok(db.exec("CREATE TABLE products (id INTEGER PRIMARY KEY, sku TEXT UNIQUE NOT NULL, price REAL, qty INTEGER);")), "create products")
+
+    # Empty batch_insert succeeds with 0; bad SQL still rejected
+    empty_rows = Array[Array[sqlite.SqlVal]].new()
+    match db.batch_insert("INSERT INTO products (id, sku, price, qty) VALUES (?1, ?2, ?3, ?4);", empty_rows)
+    when .ok(n)
+      t.assert_eq(n, 0, "empty batch_insert returns 0")
+    when .err(e)
+      t.fail("empty batch_insert err: #{e}")
+    end
+    t.assert(result.is_err(db.batch_insert("INSERT INTO no_such_tbl VALUES (?1);", empty_rows)), "batch_insert invalid SQL rejected even when empty")
+
+    # Successful batch_insert of 5 rows
+    batch1 = Array[Array[sqlite.SqlVal]].new()
+    r1: Array[sqlite.SqlVal] = [sqlite.SqlVal.int_val(1), sqlite.SqlVal.text_val("SKU-1"), sqlite.SqlVal.float_val(9.5), sqlite.SqlVal.int_val(10)]
+    r2: Array[sqlite.SqlVal] = [sqlite.SqlVal.int_val(2), sqlite.SqlVal.text_val("SKU-2"), sqlite.SqlVal.float_val(19.0), sqlite.SqlVal.int_val(5)]
+    r3: Array[sqlite.SqlVal] = [sqlite.SqlVal.int_val(3), sqlite.SqlVal.text_val("SKU-3"), sqlite.SqlVal.float_val(4.25), sqlite.SqlVal.int_val(25)]
+    r4: Array[sqlite.SqlVal] = [sqlite.SqlVal.int_val(4), sqlite.SqlVal.text_val("SKU-4"), sqlite.SqlVal.float_val(100.0), sqlite.SqlVal.int_val(2)]
+    r5: Array[sqlite.SqlVal] = [sqlite.SqlVal.int_val(5), sqlite.SqlVal.text_val("SKU-5"), sqlite.SqlVal.float_val(15.75), sqlite.SqlVal.int_val(12)]
+    batch1.push(r1)
+    batch1.push(r2)
+    batch1.push(r3)
+    batch1.push(r4)
+    batch1.push(r5)
+
+    match db.batch_insert("INSERT INTO products (id, sku, price, qty) VALUES (?1, ?2, ?3, ?4);", batch1)
+    when .ok(inserted)
+      t.assert_eq(inserted, 5, "batch_insert inserted 5 rows")
+    when .err(e)
+      t.fail("batch_insert 5 rows err: #{e}")
+    end
+    t.assert(db.autocommit(), "autocommit true after standalone batch_insert")
+
+    # Failing batch_insert rolls back atomically (row 3 violates UNIQUE sku)
+    bad_batch = Array[Array[sqlite.SqlVal]].new()
+    b1: Array[sqlite.SqlVal] = [sqlite.SqlVal.int_val(6), sqlite.SqlVal.text_val("SKU-6"), sqlite.SqlVal.float_val(1.0), sqlite.SqlVal.int_val(1)]
+    b2: Array[sqlite.SqlVal] = [sqlite.SqlVal.int_val(7), sqlite.SqlVal.text_val("SKU-7"), sqlite.SqlVal.float_val(2.0), sqlite.SqlVal.int_val(2)]
+    b3: Array[sqlite.SqlVal] = [sqlite.SqlVal.int_val(8), sqlite.SqlVal.text_val("SKU-2"), sqlite.SqlVal.float_val(3.0), sqlite.SqlVal.int_val(3)]
+    bad_batch.push(b1)
+    bad_batch.push(b2)
+    bad_batch.push(b3)
+
+    t.assert(
+      result.is_err(db.batch_insert("INSERT INTO products (id, sku, price, qty) VALUES (?1, ?2, ?3, ?4);", bad_batch)),
+      "batch_insert constraint violation returns err"
+    )
+    t.assert(db.autocommit(), "autocommit restored after rolled-back batch_insert")
+    match db.query_i64("SELECT COUNT(*) FROM products;")
+    when .ok(cnt)
+      t.assert(cnt != nil and cnt == 5, "failed batch_insert rolled back all rows (count still 5)")
+    when .err(e)
+      t.fail("count after rollback err: #{e}")
+    end
+
+    # Failing batch_insert nested inside outer transaction rolls back only the batch
+    t.assert(result.is_ok(db.begin()), "begin outer tx")
+    t.assert(result.is_ok(db.exec("INSERT INTO products (id, sku, price, qty) VALUES (100, 'SKU-100', 50.0, 1);")), "insert outer row 100")
+    t.assert(
+      result.is_err(db.batch_insert("INSERT INTO products (id, sku, price, qty) VALUES (?1, ?2, ?3, ?4);", bad_batch)),
+      "nested failing batch_insert returns err"
+    )
+    t.assert(!db.autocommit(), "outer tx stays active after nested batch rollback")
+    t.assert(result.is_ok(db.commit()), "commit outer tx")
+    match db.query_i64("SELECT COUNT(*) FROM products;")
+    when .ok(cnt2)
+      t.assert(cnt2 != nil and cnt2 == 6, "outer row persisted while nested batch rolled back (count == 6)")
+    when .err(e)
+      t.fail("count2 err: #{e}")
+    end
+
+    # query_one_row: 0 rows -> nil, matching row -> row
+    missing_params: Array[sqlite.SqlVal] = [sqlite.SqlVal.text_val("NO-SUCH")]
+    match db.query_one_row("SELECT id, sku, price FROM products WHERE sku = ?1;", missing_params)
+    when .ok(row_opt)
+      t.assert(row_opt == nil, "query_one_row returns nil when 0 rows")
+    when .err(e)
+      t.fail("query_one_row missing err: #{e}")
+    end
+
+    found_params: Array[sqlite.SqlVal] = [sqlite.SqlVal.text_val("SKU-3")]
+    match db.query_one_row("SELECT id, sku, price, qty FROM products WHERE sku = ?1;", found_params)
+    when .ok(row_opt)
+      t.assert(row_opt != nil, "query_one_row found SKU-3")
+      if row_opt != nil
+        t.assert_eq(row_opt.len.to_i64, 4, "query_one_row has 4 cols")
+        match row_opt[0]
+        when .int_val(idv)
+          t.assert_eq(idv, 3, "query_one_row id == 3")
+        else
+          t.fail("expected int_val for id")
+        end
+        match row_opt[1]
+        when .text_val(skuv)
+          t.assert_eq_str(skuv, "SKU-3", "query_one_row sku == SKU-3")
+        else
+          t.fail("expected text_val for sku")
+        end
+      end
+    when .err(e)
+      t.fail("query_one_row found err: #{e}")
+    end
+
+    # query_map[ProductRec]: typed streaming projection without SqlVal allocation
+    map_params: Array[sqlite.SqlVal] = [sqlite.SqlVal.int_val(10)]
+    match sqlite.query_map[ProductRec](
+      db,
+      "SELECT id, sku, price, qty FROM products WHERE qty >= ?1 ORDER BY id ASC;",
+      map_params,
+      fn(st: sqlite.SqliteStmt) -> ProductRec do
+        ProductRec {
+          id: st.col_i64(0),
+          sku: st.col_text(1),
+          price: st.col_f64(2),
+          qty: st.col_i64(3)
+        }
+      end
+    )
+    when .ok(recs)
+      t.assert_eq(recs.len.to_i64, 3, "query_map returned 3 products with qty >= 10")
+      t.assert_eq(recs[0].id, 1, "recs[0].id == 1")
+      t.assert_eq_str(recs[0].sku, "SKU-1", "recs[0].sku == SKU-1")
+      t.assert((recs[1].price - 4.25).fabs() < 0.0001, "recs[1].price == 4.25")
+      t.assert_eq(recs[2].id, 5, "recs[2].id == 5")
+      t.assert_eq(recs[2].qty, 12, "recs[2].qty == 12")
+    when .err(e)
+      t.fail("query_map err: #{e}")
+    end
+  when .err(e)
+    t.fail("open_memory err: #{e}")
+  end
+end
+
+def test_sqlite_pragmas_fts5_integrity_vacuum_and_explain_plan() -> Void
+  match sqlite.open_memory()
+  when .ok(db)
+    defer db.close()
+
+    # PRAGMA helpers
+    t.assert(result.is_ok(db.set_user_version(42)), "set_user_version(42)")
+    t.assert(result.is_ok(db.enable_foreign_keys(true)), "enable_foreign_keys(true)")
+
+    match db.pragma_i64("user_version")
+    when .ok(uv)
+      t.assert_eq(uv, 42, "pragma_i64('user_version') == 42")
+    when .err(e)
+      t.fail("pragma_i64 user_version err: #{e}")
+    end
+
+    match db.pragma_i64("main.user_version")
+    when .ok(uv2)
+      t.assert_eq(uv2, 42, "pragma_i64('main.user_version') == 42")
+    when .err(e)
+      t.fail("pragma_i64 main.user_version err: #{e}")
+    end
+
+    match db.pragma_i64("foreign_keys")
+    when .ok(fk)
+      t.assert_eq(fk, 1, "pragma_i64('foreign_keys') == 1")
+    when .err(e)
+      t.fail("pragma_i64 foreign_keys err: #{e}")
+    end
+
+    match db.pragma_i64("page_size")
+    when .ok(ps)
+      t.assert(ps >= 512, "pragma_i64('page_size') >= 512")
+    when .err(e)
+      t.fail("pragma_i64 page_size err: #{e}")
+    end
+
+    match db.pragma_str("journal_mode")
+    when .ok(jm)
+      t.assert_eq_str(jm, "memory", "pragma_str('journal_mode') == 'memory'")
+    when .err(e)
+      t.fail("pragma_str journal_mode err: #{e}")
+    end
+
+    match db.pragma_str("encoding")
+    when .ok(enc)
+      t.assert(enc.len > 0, "pragma_str('encoding') non-empty")
+    when .err(e)
+      t.fail("pragma_str encoding err: #{e}")
+    end
+
+    # PRAGMA name validation blocks injection and malformed identifiers
+    t.assert(result.is_err(db.pragma_i64("")), "pragma_i64 empty rejected")
+    t.assert(result.is_err(db.pragma_i64("user_version; DROP TABLE x")), "pragma_i64 injection rejected")
+    t.assert(result.is_err(db.pragma_str("1invalid")), "pragma_str leading digit rejected")
+    t.assert(result.is_err(db.pragma_str("a.b.c")), "pragma_str multiple dots rejected")
+    t.assert(result.is_err(db.pragma_str(".page_size")), "pragma_str leading dot rejected")
+    t.assert(result.is_err(db.pragma_str("main.")), "pragma_str trailing dot rejected")
+
+    # FTS5 availability check
+    has_fts5 = db.fts5_available()
+    if has_fts5
+      t.assert(result.is_ok(db.exec("CREATE VIRTUAL TABLE docs USING fts5(title, body);")), "create fts5 table")
+      t.assert(result.is_ok(db.exec("INSERT INTO docs (title, body) VALUES ('sqlite', 'fast embedded engine');")), "insert fts5 doc")
+      match db.query_i64("SELECT COUNT(*) FROM docs WHERE docs MATCH 'embedded';")
+      when .ok(mc)
+        t.assert(mc != nil and mc == 1, "fts5 MATCH found 1 document")
+      when .err(e)
+        t.fail("fts5 MATCH err: #{e}")
+      end
+    else
+      t.assert(result.is_err(db.exec("CREATE VIRTUAL TABLE docs USING fts5(title);")), "fts5 unavailable consistent with CREATE VIRTUAL TABLE")
+    end
+
+    # Integrity check & VACUUM
+    t.assert(result.is_ok(db.exec("CREATE TABLE events (id INTEGER PRIMARY KEY, kind TEXT, ts INTEGER);")), "create events")
+    t.assert(result.is_ok(db.exec("CREATE INDEX idx_events_kind ON events(kind);")), "create idx_events_kind")
+    ev_i: I64 = 1
+    while ev_i <= 40
+      _ = db.exec("INSERT INTO events (id, kind, ts) VALUES (#{ev_i}, 'click', #{ev_i * 10});")
+      ev_i += 1
+    end
+    t.assert(result.is_ok(db.exec("DELETE FROM events WHERE id > 10;")), "delete 30 events")
+    t.assert(result.is_ok(db.vacuum()), "vacuum() succeeded")
+
+    match db.integrity_check()
+    when .ok(ok_flag)
+      t.assert(ok_flag, "integrity_check() returned true after vacuum")
+    when .err(e)
+      t.fail("integrity_check err: #{e}")
+    end
+
+    match db.query_i64("SELECT COUNT(*) FROM events;")
+    when .ok(rem)
+      t.assert(rem != nil and rem == 10, "10 events intact after vacuum")
+    when .err(e)
+      t.fail("count events err: #{e}")
+    end
+
+    # EXPLAIN QUERY PLAN
+    t.assert(result.is_err(db.explain_query_plan("")), "explain_query_plan empty SQL rejected")
+    t.assert(result.is_err(db.explain_query_plan("SELECT * FROM no_such_table;")), "explain_query_plan bad SQL rejected")
+    match db.explain_query_plan("SELECT id, ts FROM events WHERE kind = 'click';")
+    when .ok(plan)
+      t.assert(plan.len > 0, "explain_query_plan returned >= 1 row")
+      saw_idx = false
+      pi: Usize = 0
+      while pi < plan.len
+        row = plan[pi]
+        t.assert(row.detail.len > 0, "plan row detail non-empty")
+        if str.contains(row.detail, "idx_events_kind")
+          saw_idx = true
+        end
+        pi += 1
+      end
+      t.assert(saw_idx, "query plan uses idx_events_kind")
+    when .err(e)
+      t.fail("explain_query_plan err: #{e}")
+    end
+
+    # Closed DB guards for new helpers
+    db.close()
+    t.assert(!db.fts5_available(), "fts5_available() false on closed db")
+    t.assert(result.is_err(db.pragma_i64("page_size")), "pragma_i64 on closed db returns err")
+    t.assert(result.is_err(db.pragma_str("journal_mode")), "pragma_str on closed db returns err")
+    t.assert(result.is_err(db.integrity_check()), "integrity_check on closed db returns err")
+    t.assert(result.is_err(db.vacuum()), "vacuum on closed db returns err")
+    t.assert(result.is_err(db.explain_query_plan("SELECT 1;")), "explain_query_plan on closed db returns err")
+    t.assert(result.is_err(db.open_blob("main", "events", "kind", 1)), "open_blob on closed db returns err")
+    t.assert(result.is_err(db.batch_insert("INSERT INTO events VALUES (1, 'a', 1);", Array[Array[sqlite.SqlVal]].new())), "batch_insert on closed db returns err")
+    t.assert(result.is_err(db.register_aggregate_fn("sum_sq", 1, nil, &sql_agg_sum_sq_step, &sql_agg_sum_sq_final)), "register_aggregate_fn on closed db returns err")
+  when .err(e)
+    t.fail("open_memory err: #{e}")
+  end
+end
+
+class PoolStressState
+  writes_ok: sync.AtomicI64
+  write_errs: sync.AtomicI64
+  reads_ok: sync.AtomicI64
+  read_errs: sync.AtomicI64
+  max_open_seen: sync.AtomicI64
+  waiter_got_err: sync.AtomicI32
+
+  def initialize()
+    @writes_ok = sync.AtomicI64.zero()
+    @write_errs = sync.AtomicI64.zero()
+    @reads_ok = sync.AtomicI64.zero()
+    @read_errs = sync.AtomicI64.zero()
+    @max_open_seen = sync.AtomicI64.zero()
+    @waiter_got_err = sync.AtomicI32.zero()
+  end
+
+  def record_open(cur: Usize) -> Void
+    v = cur.to_i64
+    while true
+      prev = @max_open_seen.load()
+      if v <= prev
+        return
+      end
+      if @max_open_seen.cas(prev, v)
+        return
+      end
+    end
+  end
+end
+
+def test_sqlite_wal_pool_concurrent_readers_writer_and_lifecycle() -> Void
+  db_path = "/tmp/hl_sqlite_wal_pool_test.db"
+  _ = fs.remove(db_path)
+  _ = fs.remove("#{db_path}-wal")
+  _ = fs.remove("#{db_path}-shm")
+  defer fs.remove(db_path)
+  defer fs.remove("#{db_path}-wal")
+  defer fs.remove("#{db_path}-shm")
+
+  # Config validation checks
+  t.assert(result.is_err(sqlite.open_pool(sqlite.pool_config_default(""))), "open_pool rejects empty path")
+  t.assert(result.is_err(sqlite.open_pool(sqlite.pool_config_default(":memory:"))), "open_pool rejects :memory:")
+  bad_zero_cfg = sqlite.pool_config_default(db_path)
+  bad_zero_cfg.max_readers = 0
+  t.assert(result.is_err(sqlite.open_pool(bad_zero_cfg)), "open_pool rejects max_readers == 0")
+  bad_neg_cfg = sqlite.pool_config_default(db_path)
+  bad_neg_cfg.busy_timeout_ms = -1
+  t.assert(result.is_err(sqlite.open_pool(bad_neg_cfg)), "open_pool rejects negative busy_timeout_ms")
+
+  cfg = sqlite.pool_config_default(db_path)
+  cfg.max_readers = 3
+  cfg.busy_timeout_ms = 5000
+  cfg.enable_foreign_keys = true
+
+  match sqlite.open_pool(cfg)
+  when .ok(pool)
+    defer pool.close()
+    t.assert(!pool.is_closed(), "pool initially open")
+    t.assert_eq(pool.max_readers().to_i64, 3, "pool max_readers == 3")
+    t.assert_eq(pool.idle_readers().to_i64, 0, "pool idle_readers initially 0")
+
+    # Initialize schema & verify WAL + foreign_keys via pool_with_write
+    init_res = sqlite.pool_with_write[Bool](pool, fn(w: sqlite.SqliteDb) -> Result[Bool, String] do
+      jm = w.pragma_str("journal_mode")?
+      if jm != "wal"
+        return Result[Bool, String].err("expected wal journal_mode, got #{jm}")
+      end
+      fk = w.pragma_i64("foreign_keys")?
+      if fk != 1
+        return Result[Bool, String].err("expected foreign_keys=1")
+      end
+      _ = w.exec("CREATE TABLE metrics (id INTEGER PRIMARY KEY, val INTEGER NOT NULL);")?
+      Result[Bool, String].ok(true)
+    end)
+    t.assert(result.is_ok(init_res), "pool_with_write initialized WAL table")
+
+    # pool_with_write_tx commit and rollback paths
+    seed_res = sqlite.pool_with_write_tx[I64](pool, fn(w: sqlite.SqliteDb) -> Result[I64, String] do
+      _ = w.exec("INSERT INTO metrics (id, val) VALUES (1, 10), (2, 20), (3, 30);")?
+      Result[I64, String].ok(3)
+    end)
+    t.assert(result.is_ok(seed_res), "pool_with_write_tx seeded 3 rows")
+
+    rb_tx = sqlite.pool_with_write_tx[I64](pool, fn(w: sqlite.SqliteDb) -> Result[I64, String] do
+      _ = w.exec("INSERT INTO metrics (id, val) VALUES (999, 999);")?
+      Result[I64, String].err("intentional rollback")
+    end)
+    t.assert(result.is_err(rb_tx), "pool_with_write_tx err rolled back")
+
+    # pool_with_write unlocks mutex and rolls back dangling tx even on error
+    err_wr = sqlite.pool_with_write[Bool](pool, fn(w: sqlite.SqliteDb) -> Result[Bool, String] do
+      _ = w.begin()?
+      _ = w.exec("INSERT INTO metrics (id, val) VALUES (998, 998);")?
+      Result[Bool, String].err("abort open tx")
+    end)
+    t.assert(result.is_err(err_wr), "pool_with_write error propagated")
+
+    # Verify reader is read-only and idle count updates cleanly
+    match pool.acquire_reader()
+    when .ok(r0)
+      t.assert(r0.is_readonly(), "acquired reader is readonly")
+      t.assert(result.is_err(r0.exec("INSERT INTO metrics (id, val) VALUES (500, 1);")), "reader rejects writes")
+      match r0.query_i64("SELECT COUNT(*) FROM metrics;")
+      when .ok(c0)
+        t.assert(c0 != nil and c0 == 3, "reader sees exactly 3 committed rows after rollbacks")
+      when .err(e)
+        t.fail("reader seed count err: #{e}")
+      end
+      pool.release_reader(r0)
+      pool.release_reader(r0)
+      t.assert_eq(pool.idle_readers().to_i64, 1, "idle_readers == 1 after release (double release ignored)")
+    when .err(e)
+      t.fail("acquire_reader err: #{e}")
+    end
+
+    # pool_with_read releases reader cleanly even when callback returns Err
+    err_rd = sqlite.pool_with_read[I64](pool, fn(r: sqlite.SqliteDb) -> Result[I64, String] do
+      _ = r.begin()?
+      Result[I64, String].err("reader error")
+    end)
+    t.assert(result.is_err(err_rd), "pool_with_read error propagated")
+    t.assert_eq(pool.idle_readers().to_i64, 1, "pool_with_read released reader back to idle after err")
+
+    # Concurrent 4 reader threads + 1 writer thread over max_readers == 3
+    st = PoolStressState.new()
+    writer_th = thread.spawn(fn() -> Void do
+      wi: I64 = 1
+      while wi <= 40
+        row_id = 100 + wi
+        wr = sqlite.pool_with_write_tx[I64](pool, fn(w: sqlite.SqliteDb) -> Result[I64, String] do
+          params: Array[sqlite.SqlVal] = [sqlite.SqlVal.int_val(row_id), sqlite.SqlVal.int_val(wi)]
+          _ = w.exec_params("INSERT INTO metrics (id, val) VALUES (?1, ?2);", params)?
+          Result[I64, String].ok(row_id)
+        end)
+        if result.is_ok(wr)
+          _ = st.writes_ok.fetch_add(1)
+        else
+          _ = st.write_errs.fetch_add(1)
+        end
+        wi += 1
+      end
+    end)
+
+    reader_threads = Array[thread.Thread].new()
+    ti: I64 = 0
+    while ti < 4
+      th = thread.spawn(fn() -> Void do
+        iter: I64 = 0
+        while iter < 30
+          rr = sqlite.pool_with_read[I64](pool, fn(r: sqlite.SqliteDb) -> Result[I64, String] do
+            st.record_open(pool.open_readers())
+            c_opt = r.query_i64("SELECT COUNT(*) FROM metrics;")?
+            if c_opt == nil or c_opt < 3
+              return Result[I64, String].err("unexpected row count")
+            end
+            Result[I64, String].ok(c_opt)
+          end)
+          if result.is_ok(rr)
+            _ = st.reads_ok.fetch_add(1)
+          else
+            _ = st.read_errs.fetch_add(1)
+          end
+          iter += 1
+        end
+      end)
+      reader_threads.push(th)
+      ti += 1
+    end
+
+    _ = writer_th.join()
+    ji: Usize = 0
+    while ji < reader_threads.len
+      _ = reader_threads[ji].join()
+      ji += 1
+    end
+
+    t.assert_eq(st.writes_ok.load(), 40, "all 40 concurrent pooled writes succeeded")
+    t.assert_eq(st.write_errs.load(), 0, "0 pooled write errors")
+    t.assert_eq(st.reads_ok.load(), 120, "all 120 concurrent pooled reads succeeded")
+    t.assert_eq(st.read_errs.load(), 0, "0 pooled read errors")
+    t.assert(st.max_open_seen.load() <= 3, "open readers never exceeded max_readers == 3")
+    t.assert(pool.idle_readers() >= 1 and pool.idle_readers() <= 3, "idle_readers within 1..3 after workload")
+
+    # Verify final row count and sum via pool_with_read
+    final_res = sqlite.pool_with_read[I64](pool, fn(r: sqlite.SqliteDb) -> Result[I64, String] do
+      c = r.query_i64("SELECT COUNT(*) FROM metrics;")?
+      if c == nil
+        return Result[I64, String].ok(0)
+      end
+      Result[I64, String].ok(c)
+    end)
+    match final_res
+    when .ok(total_rows)
+      t.assert_eq(total_rows, 43, "final row count == 3 seeded + 40 written == 43")
+    when .err(e)
+      t.fail("final count err: #{e}")
+    end
+
+    pool.close()
+    t.assert(pool.is_closed(), "pool.is_closed() == true")
+    t.assert_eq(pool.idle_readers().to_i64, 0, "close drained idle_readers to 0")
+    t.assert_eq(pool.open_readers().to_i64, 0, "close drained open_readers to 0")
+    t.assert(result.is_err(pool.acquire_reader()), "acquire_reader on closed pool fails")
+    t.assert(
+      result.is_err(sqlite.pool_with_write[Bool](pool, fn(w: sqlite.SqliteDb) -> Result[Bool, String] do
+        w.exec("SELECT 1;")
+      end)),
+      "pool_with_write on closed pool fails"
+    )
+    t.assert(
+      result.is_err(sqlite.pool_with_write_tx[Bool](pool, fn(w: sqlite.SqliteDb) -> Result[Bool, String] do
+        w.exec("SELECT 1;")
+      end)),
+      "pool_with_write_tx on closed pool fails"
+    )
+  when .err(e)
+    t.fail("open_pool err: #{e}")
+  end
+
+  # Verify close() wakes a thread blocked waiting for a reader at max_readers == 1
+  cfg2 = sqlite.pool_config_default(db_path)
+  cfg2.max_readers = 1
+  match sqlite.open_pool(cfg2)
+  when .ok(pool2)
+    st2 = PoolStressState.new()
+    match pool2.acquire_reader()
+    when .ok(held)
+      waiter = thread.spawn(fn() -> Void do
+        wr = pool2.acquire_reader()
+        if result.is_err(wr)
+          st2.waiter_got_err.store_release(1)
+        end
+      end)
+      time.sleep_ms(30)
+      pool2.close()
+      _ = waiter.join()
+      t.assert_eq(st2.waiter_got_err.load_acquire().to_i64, 1, "close() woke blocked acquire_reader waiter with Err")
+      pool2.release_reader(held)
+      t.assert_eq(pool2.open_readers().to_i64, 0, "releasing held reader after close drops open_readers to 0")
+    when .err(e)
+      pool2.close()
+      t.fail("pool2 acquire_reader err: #{e}")
+    end
+  when .err(e)
+    t.fail("open_pool pool2 err: #{e}")
+  end
+end
+
+def test_sqlite_pool_release_ownership_and_query_one_row_multi() -> Void
+  # 1. release_reader must not roll back or steal unrelated or foreign-pool connections
+  path_a = "/tmp/hl_sqlite_pool_owner_a.db"
+  path_b = "/tmp/hl_sqlite_pool_owner_b.db"
+  _ = fs.remove(path_a)
+  _ = fs.remove(path_a + "-wal")
+  _ = fs.remove(path_a + "-shm")
+  _ = fs.remove(path_b)
+  _ = fs.remove(path_b + "-wal")
+  _ = fs.remove(path_b + "-shm")
+
+  cfg_a = sqlite.pool_config_default(path_a)
+  cfg_a.max_readers = 2
+  cfg_b = sqlite.pool_config_default(path_b)
+  cfg_b.max_readers = 2
+
+  match sqlite.open_pool(cfg_a)
+  when .ok(pool_a)
+    defer pool_a.close()
+    match sqlite.open_pool(cfg_b)
+    when .ok(pool_b)
+      defer pool_b.close()
+      # Unrelated standalone connection with active transaction
+      match sqlite.open_memory()
+      when .ok(ext_db)
+        defer ext_db.close()
+        _ = ext_db.exec("CREATE TABLE t(v INTEGER);")
+        _ = ext_db.begin()
+        _ = ext_db.exec("INSERT INTO t VALUES (77);")
+        t.assert(!ext_db.autocommit(), "standalone db is in active transaction")
+        pool_a.release_reader(ext_db)
+        t.assert(!ext_db.autocommit(), "pool.release_reader does not roll back unrelated db transaction")
+        t.assert_eq(pool_a.idle_readers().to_i64, 0, "unrelated db not inserted into pool idle_list")
+        _ = ext_db.commit()
+        match ext_db.query_i64("SELECT v FROM t;")
+        when .ok(v)
+          t.assert_eq(v ?? 0, 77, "unrelated db transaction committed intact")
+        when .err(e)
+          t.fail("ext_db select err: #{e}")
+        end
+      when .err(e)
+        t.fail("open_memory err: #{e}")
+      end
+
+      # Cross-pool release_reader must be ignored and leave ownership with pool_a
+      match pool_a.acquire_reader()
+      when .ok(ra)
+        _ = ra.begin()
+        t.assert(!ra.autocommit(), "pool_a reader entered read transaction")
+        pool_b.release_reader(ra)
+        t.assert(!ra.autocommit(), "pool_b.release_reader does not roll back pool_a reader")
+        t.assert_eq(pool_b.idle_readers().to_i64, 0, "pool_b did not accept pool_a reader")
+        t.assert_eq(pool_a.open_readers().to_i64, 1, "pool_a open_readers unchanged")
+        pool_a.release_reader(ra)
+        t.assert(ra.autocommit(), "pool_a.release_reader rolled back dangling reader transaction")
+        t.assert_eq(pool_a.idle_readers().to_i64, 1, "pool_a idle_readers == 1 after legitimate release")
+        # Double release is idempotent
+        pool_a.release_reader(ra)
+        t.assert_eq(pool_a.idle_readers().to_i64, 1, "double release_reader keeps idle_readers == 1")
+      when .err(e)
+        t.fail("pool_a acquire_reader err: #{e}")
+      end
+    when .err(e)
+      t.fail("open_pool B err: #{e}")
+    end
+  when .err(e)
+    t.fail("open_pool A err: #{e}")
+  end
+
+  _ = fs.remove(path_a)
+  _ = fs.remove(path_a + "-wal")
+  _ = fs.remove(path_a + "-shm")
+  _ = fs.remove(path_b)
+  _ = fs.remove(path_b + "-wal")
+  _ = fs.remove(path_b + "-shm")
+
+  # 2. query_one_row with >1 matching rows returns the first row and finalizes cleanly
+  match sqlite.open_memory()
+  when .ok(db)
+    defer db.close()
+    _ = db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT);")
+    _ = db.exec("INSERT INTO items VALUES (1, 'first'), (2, 'second'), (3, 'third');")
+    match db.query_one_row("SELECT id, name FROM items ORDER BY id ASC;", Array[SqlVal].new())
+    when .ok(row_opt)
+      t.assert(row_opt != nil, "query_one_row returns first row when multiple rows match")
+      if row_opt != nil
+        match row_opt[0]
+        when .int_val(idv)
+          t.assert_eq(idv, 1, "query_one_row first row id == 1")
+        else
+          t.fail("expected int_val for id")
+        end
+      end
+    when .err(e)
+      t.fail("query_one_row multi err: #{e}")
+    end
+    t.assert(result.is_ok(db.exec("DROP TABLE items;")), "table unlocked after query_one_row with >1 rows")
   when .err(e)
     t.fail("open_memory err: #{e}")
   end

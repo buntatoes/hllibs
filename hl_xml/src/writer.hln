@@ -1,0 +1,698 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Forward-only streaming XML 1.0 writer and attribute representation for H.
+
+import "std/result" as result
+
+priv const writer_xml_ns_uri: String = "http://www.w3.org/XML/1998/namespace"
+priv const writer_xmlns_ns_uri: String = "http://www.w3.org/2000/xmlns/"
+priv const writer_max_depth: Usize = 512
+
+class XmlAttr
+  name: String
+  value: String
+  prefix: String
+  local_name: String
+  namespace_uri: String
+
+  def initialize(
+      @name: String,
+      @value: String,
+      @prefix: String = "",
+      @local_name: String = "",
+      @namespace_uri: String = ""
+    )
+    if @local_name.len == 0 and @prefix.len == 0 and @name.len > 0
+      @local_name = @name
+    end
+  end
+end
+
+priv struct WriterUtf8Step
+  cp: U32
+  len: Usize
+  valid: Bool
+end
+
+priv struct WriterNsBinding
+  prefix: String
+  uri: String
+end
+
+priv class WriterFrame
+  name: String
+  has_block_child: Bool
+  has_inline: Bool
+  ns_decls: Array[WriterNsBinding]
+
+  def initialize(
+      @name: String,
+      @has_block_child: Bool,
+      @has_inline: Bool,
+      @ns_decls: Array[WriterNsBinding]
+    )
+  end
+end
+
+priv def writer_push_str(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+priv def writer_push_spaces(out: Array[U8], count: I64) -> Void
+  i: I64 = 0
+  while i < count
+    out.push(' ')
+    i += 1
+  end
+end
+
+priv def writer_clamp_indent(indent_size: I32) -> I32
+  if indent_size < 0
+    return 0
+  end
+  if indent_size > 256
+    return 256
+  end
+  indent_size
+end
+
+priv def writer_is_ascii_alpha(c: U8) -> Bool
+  (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+end
+
+priv def writer_is_ascii_digit(c: U8) -> Bool
+  c >= '0' and c <= '9'
+end
+
+priv def writer_valid_version(v: String) -> Bool
+  if v.len < 3 or v[0] != '1' or v[1] != '.'
+    return false
+  end
+  i: Usize = 2
+  while i < v.len
+    if !writer_is_ascii_digit(v[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def writer_valid_encoding(enc: String) -> Bool
+  if enc.len == 0 or !writer_is_ascii_alpha(enc[0])
+    return false
+  end
+  i: Usize = 1
+  while i < enc.len
+    c = enc[i]
+    if !writer_is_ascii_alpha(c) and !writer_is_ascii_digit(c) and c != '.' and c != '_' and c != '-'
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def writer_decode_utf8_at(s: String, pos: Usize) -> WriterUtf8Step
+  if pos >= s.len
+    return WriterUtf8Step.new(0, 0, false)
+  end
+  b0 = s[pos]
+  if b0 < 0x80
+    return WriterUtf8Step.new(b0.to_u32, 1, true)
+  end
+  if b0 >= 0xC2 and b0 <= 0xDF
+    if pos + 1 >= s.len
+      return WriterUtf8Step.new(0, 1, false)
+    end
+    b1 = s[pos + 1]
+    if (b1 & 0xC0) != 0x80
+      return WriterUtf8Step.new(0, 1, false)
+    end
+    cp = ((b0.to_u32 & 0x1F) << 6) | (b1.to_u32 & 0x3F)
+    return WriterUtf8Step.new(cp, 2, true)
+  end
+  if b0 >= 0xE0 and b0 <= 0xEF
+    if pos + 2 >= s.len
+      return WriterUtf8Step.new(0, 1, false)
+    end
+    b1 = s[pos + 1]
+    b2 = s[pos + 2]
+    if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80
+      return WriterUtf8Step.new(0, 1, false)
+    end
+    if b0 == 0xE0 and b1 < 0xA0
+      return WriterUtf8Step.new(0, 1, false)
+    end
+    if b0 == 0xED and b1 > 0x9F
+      return WriterUtf8Step.new(0, 1, false)
+    end
+    cp = ((b0.to_u32 & 0x0F) << 12) | ((b1.to_u32 & 0x3F) << 6) | (b2.to_u32 & 0x3F)
+    return WriterUtf8Step.new(cp, 3, true)
+  end
+  if b0 >= 0xF0 and b0 <= 0xF4
+    if pos + 3 >= s.len
+      return WriterUtf8Step.new(0, 1, false)
+    end
+    b1 = s[pos + 1]
+    b2 = s[pos + 2]
+    b3 = s[pos + 3]
+    if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80
+      return WriterUtf8Step.new(0, 1, false)
+    end
+    if b0 == 0xF0 and b1 < 0x90
+      return WriterUtf8Step.new(0, 1, false)
+    end
+    if b0 == 0xF4 and b1 > 0x8F
+      return WriterUtf8Step.new(0, 1, false)
+    end
+    cp = ((b0.to_u32 & 0x07) << 18) | ((b1.to_u32 & 0x3F) << 12) | ((b2.to_u32 & 0x3F) << 6) | (b3.to_u32 & 0x3F)
+    return WriterUtf8Step.new(cp, 4, true)
+  end
+  WriterUtf8Step.new(0, 1, false)
+end
+
+priv def writer_is_name_start(cp: U32, allow_colon: Bool) -> Bool
+  if cp == ':'
+    return allow_colon
+  end
+  if cp == '_'
+    return true
+  end
+  if cp >= 'A'.to_u32 and cp <= 'Z'.to_u32
+    return true
+  end
+  if cp >= 'a'.to_u32 and cp <= 'z'.to_u32
+    return true
+  end
+  if (cp >= 0xC0 and cp <= 0xD6) or (cp >= 0xD8 and cp <= 0xF6) or (cp >= 0xF8 and cp <= 0x2FF)
+    return true
+  end
+  if (cp >= 0x370 and cp <= 0x37D) or (cp >= 0x37F and cp <= 0x1FFF)
+    return true
+  end
+  if cp == 0x200C or cp == 0x200D or (cp >= 0x2070 and cp <= 0x218F)
+    return true
+  end
+  if (cp >= 0x2C00 and cp <= 0x2FEF) or (cp >= 0x3001 and cp <= 0xD7FF)
+    return true
+  end
+  if (cp >= 0xF900 and cp <= 0xFDCF) or (cp >= 0xFDF0 and cp <= 0xFFFD)
+    return true
+  end
+  cp >= 0x10000 and cp <= 0xEFFFF
+end
+
+priv def writer_is_name_char(cp: U32, allow_colon: Bool) -> Bool
+  if writer_is_name_start(cp, allow_colon)
+    return true
+  end
+  if cp == '-' or cp == '.' or (cp >= '0'.to_u32 and cp <= '9'.to_u32)
+    return true
+  end
+  if cp == 0xB7 or (cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x203F and cp <= 0x2040)
+    return true
+  end
+  false
+end
+
+priv def writer_is_valid_name(s: String, allow_colon: Bool) -> Bool
+  if s.len == 0
+    return false
+  end
+  first = writer_decode_utf8_at(s, 0)
+  if !first.valid or !writer_is_name_start(first.cp, allow_colon)
+    return false
+  end
+  pos = first.len
+  while pos < s.len
+    step = writer_decode_utf8_at(s, pos)
+    if !step.valid or !writer_is_name_char(step.cp, allow_colon)
+      return false
+    end
+    pos += step.len
+  end
+  true
+end
+
+priv def writer_is_ci_xml(s: String) -> Bool
+  if s.len != 3
+    return false
+  end
+  (s[0] == 'x' or s[0] == 'X') and (s[1] == 'm' or s[1] == 'M') and (s[2] == 'l' or s[2] == 'L')
+end
+
+priv def writer_has_bad_comment(s: String) -> Bool
+  if s.len > 0 and s[s.len - 1] == '-'
+    return true
+  end
+  i: Usize = 0
+  while i + 1 < s.len
+    if s[i] == '-' and s[i + 1] == '-'
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+priv def writer_has_pi_close(s: String) -> Bool
+  i: Usize = 0
+  while i + 1 < s.len
+    if s[i] == '?' and s[i + 1] == '>'
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+priv def writer_encode_text_into(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '&'
+      writer_push_str(out, "&amp;")
+    elsif c == '<'
+      writer_push_str(out, "&lt;")
+    elsif c == '>'
+      writer_push_str(out, "&gt;")
+    elsif c == '\r'
+      writer_push_str(out, "&#13;")
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+end
+
+priv def writer_encode_attr_into(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '&'
+      writer_push_str(out, "&amp;")
+    elsif c == '<'
+      writer_push_str(out, "&lt;")
+    elsif c == '>'
+      writer_push_str(out, "&gt;")
+    elsif c == '"'
+      writer_push_str(out, "&quot;")
+    elsif c == '\n'
+      writer_push_str(out, "&#10;")
+    elsif c == '\r'
+      writer_push_str(out, "&#13;")
+    elsif c == '\t'
+      writer_push_str(out, "&#9;")
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+end
+
+class XmlWriter
+  priv pretty_mode: Bool
+  priv indent_size: I32
+  priv out: Array[U8]
+  priv stack: Array[WriterFrame]
+  priv open_attrs: Array[String]
+  priv tag_open: Bool
+  priv wrote_decl: Bool
+  priv wrote_any: Bool
+  priv root_closed: Bool
+
+  def initialize(pretty_mode: Bool = false, indent_size: I32 = 2)
+    @pretty_mode = pretty_mode
+    @indent_size = writer_clamp_indent(indent_size)
+    @out = Array[U8].new()
+    @stack = Array[WriterFrame].new()
+    @open_attrs = Array[String].new()
+    @tag_open = false
+    @wrote_decl = false
+    @wrote_any = false
+    @root_closed = false
+  end
+
+  def depth() -> Usize
+    @stack.len
+  end
+
+  def is_tag_open() -> Bool
+    @tag_open
+  end
+
+  priv def close_start_tag() -> Void
+    if @tag_open
+      @out.push('>')
+      @tag_open = false
+      @open_attrs = Array[String].new()
+    end
+  end
+
+  priv def lookup_ns(prefix: String) -> String?
+    i = @stack.len
+    while i > 0
+      i -= 1
+      decls = @stack[i].ns_decls
+      j = decls.len
+      while j > 0
+        j -= 1
+        if decls[j].prefix == prefix
+          return decls[j].uri
+        end
+      end
+    end
+    if prefix == "xml"
+      return writer_xml_ns_uri
+    end
+    nil
+  end
+
+  priv def prepare_block_item() -> Void
+    self.close_start_tag()
+    if @pretty_mode
+      if @stack.len > 0
+        parent = @stack[@stack.len - 1]
+        if !parent.has_inline
+          @out.push('\n')
+          writer_push_spaces(@out, @stack.len.to_i64 * @indent_size.to_i64)
+          parent.has_block_child = true
+        end
+      elsif @out.len > 0
+        @out.push('\n')
+      end
+    end
+  end
+
+  def write_decl(version: String = "1.0", encoding: String = "UTF-8", standalone: String = "") -> Result[Bool, String]
+    if @wrote_decl or @wrote_any or @stack.len > 0
+      return Result[Bool, String].err("xml writer: XML declaration must appear at start of document")
+    end
+    if !writer_valid_version(version)
+      return Result[Bool, String].err("xml writer: invalid XML version '#{version}'")
+    end
+    if encoding.len > 0 and !writer_valid_encoding(encoding)
+      return Result[Bool, String].err("xml writer: invalid XML encoding '#{encoding}'")
+    end
+    if standalone.len > 0 and standalone != "yes" and standalone != "no"
+      return Result[Bool, String].err("xml writer: standalone must be 'yes', 'no', or empty")
+    end
+
+    writer_push_str(@out, "<?xml version=\"")
+    writer_encode_attr_into(@out, version)
+    @out.push('"')
+    if encoding.len > 0
+      writer_push_str(@out, " encoding=\"")
+      writer_encode_attr_into(@out, encoding)
+      @out.push('"')
+    end
+    if standalone.len > 0
+      writer_push_str(@out, " standalone=\"")
+      writer_encode_attr_into(@out, standalone)
+      @out.push('"')
+    end
+    writer_push_str(@out, "?>")
+    @wrote_decl = true
+    @wrote_any = true
+    Result[Bool, String].ok(true)
+  end
+
+  def start_elem(name: String) -> Result[Bool, String]
+    if !writer_is_valid_name(name, true)
+      return Result[Bool, String].err("xml writer: invalid element name '#{name}'")
+    end
+    if @stack.len == 0 and @root_closed
+      return Result[Bool, String].err("xml writer: cannot write second root element <#{name}>")
+    end
+    if @stack.len >= writer_max_depth
+      return Result[Bool, String].err("xml writer: maximum nesting depth (#{writer_max_depth}) exceeded")
+    end
+    self.prepare_block_item()
+    parent_inline = false
+    if @stack.len > 0
+      parent_inline = @stack[@stack.len - 1].has_inline
+    end
+    @out.push('<')
+    writer_push_str(@out, name)
+    @stack.push(WriterFrame.new(name, false, parent_inline, Array[WriterNsBinding].new()))
+    @open_attrs = Array[String].new()
+    @tag_open = true
+    @wrote_any = true
+    Result[Bool, String].ok(true)
+  end
+
+  def start_elem_ns(prefix: String, local: String, uri: String) -> Result[Bool, String]
+    if !writer_is_valid_name(local, false)
+      return Result[Bool, String].err("xml writer: invalid local element name '#{local}'")
+    end
+    if prefix.len > 0
+      if !writer_is_valid_name(prefix, false)
+        return Result[Bool, String].err("xml writer: invalid namespace prefix '#{prefix}'")
+      end
+      if prefix == "xmlns"
+        return Result[Bool, String].err("xml writer: reserved prefix 'xmlns' cannot be used on element")
+      end
+      if prefix == "xml" and uri != writer_xml_ns_uri
+        return Result[Bool, String].err("xml writer: prefix 'xml' can only be bound to '#{writer_xml_ns_uri}'")
+      end
+      if prefix != "xml" and uri == writer_xml_ns_uri
+        return Result[Bool, String].err("xml writer: only prefix 'xml' may be bound to '#{writer_xml_ns_uri}'")
+      end
+      if uri == writer_xmlns_ns_uri
+        return Result[Bool, String].err("xml writer: cannot bind prefix '#{prefix}' to '#{writer_xmlns_ns_uri}'")
+      end
+      if uri.len == 0
+        return Result[Bool, String].err("xml writer: prefixed element '#{prefix}:#{local}' requires a non-empty namespace URI")
+      end
+    else
+      if uri == writer_xml_ns_uri or uri == writer_xmlns_ns_uri
+        return Result[Bool, String].err("xml writer: cannot bind default namespace to reserved URI '#{uri}'")
+      end
+    end
+
+    need_decl = false
+    if prefix != "xml"
+      cur = self.lookup_ns(prefix)
+      if prefix.len == 0
+        if cur == nil
+          need_decl = uri.len > 0
+        else
+          need_decl = cur != uri
+        end
+      else
+        need_decl = (cur == nil) or (cur != uri)
+      end
+    end
+
+    qname = local
+    if prefix.len > 0
+      qname = "#{prefix}:#{local}"
+    end
+    _ = self.start_elem(qname)?
+    if need_decl
+      if prefix.len == 0
+        _ = self.attr("xmlns", uri)?
+      else
+        _ = self.attr("xmlns:#{prefix}", uri)?
+      end
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def attr(name: String, val: String) -> Result[Bool, String]
+    if !@tag_open
+      return Result[Bool, String].err("xml writer: cannot write attribute '#{name}' without an open start tag")
+    end
+    if !writer_is_valid_name(name, true)
+      return Result[Bool, String].err("xml writer: invalid attribute name '#{name}'")
+    end
+    i: Usize = 0
+    while i < @open_attrs.len
+      if @open_attrs[i] == name
+        return Result[Bool, String].err("xml writer: duplicate attribute '#{name}' on open element")
+      end
+      i += 1
+    end
+    @out.push(' ')
+    writer_push_str(@out, name)
+    writer_push_str(@out, "=\"")
+    writer_encode_attr_into(@out, val)
+    @out.push('"')
+    @open_attrs.push(name)
+    if @stack.len > 0
+      if name == "xmlns"
+        @stack[@stack.len - 1].ns_decls.push(WriterNsBinding.new("", val))
+      elsif name.len > 6 and name.slice(0, 6).to_string == "xmlns:"
+        pfx = name.slice(6, name.len).to_string
+        @stack[@stack.len - 1].ns_decls.push(WriterNsBinding.new(pfx, val))
+      end
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def text(s: String) -> Result[Bool, String]
+    if @stack.len == 0
+      return Result[Bool, String].err("xml writer: cannot write text outside root element")
+    end
+    self.close_start_tag()
+    @stack[@stack.len - 1].has_inline = true
+    writer_encode_text_into(@out, s)
+    @wrote_any = true
+    Result[Bool, String].ok(true)
+  end
+
+  def cdata(s: String) -> Result[Bool, String]
+    if @stack.len == 0
+      return Result[Bool, String].err("xml writer: cannot write CDATA outside root element")
+    end
+    self.close_start_tag()
+    @stack[@stack.len - 1].has_inline = true
+    writer_push_str(@out, "<![CDATA[")
+    i: Usize = 0
+    while i < s.len
+      if i + 2 < s.len and s[i] == ']' and s[i + 1] == ']' and s[i + 2] == '>'
+        writer_push_str(@out, "]]]]><![CDATA[>")
+        i += 3
+      else
+        @out.push(s[i])
+        i += 1
+      end
+    end
+    writer_push_str(@out, "]]>")
+    @wrote_any = true
+    Result[Bool, String].ok(true)
+  end
+
+  def comment(s: String) -> Result[Bool, String]
+    if writer_has_bad_comment(s)
+      return Result[Bool, String].err("xml writer: comment must not contain '--' or end with '-'")
+    end
+    self.prepare_block_item()
+    writer_push_str(@out, "<!--")
+    writer_push_str(@out, s)
+    writer_push_str(@out, "-->")
+    @wrote_any = true
+    Result[Bool, String].ok(true)
+  end
+
+  def pi(target: String, data: String = "") -> Result[Bool, String]
+    if !writer_is_valid_name(target, true)
+      return Result[Bool, String].err("xml writer: invalid processing instruction target '#{target}'")
+    end
+    if writer_is_ci_xml(target)
+      return Result[Bool, String].err("xml writer: reserved processing instruction target '#{target}'")
+    end
+    if writer_has_pi_close(data)
+      return Result[Bool, String].err("xml writer: processing instruction data must not contain '?>'")
+    end
+    self.prepare_block_item()
+    writer_push_str(@out, "<?")
+    writer_push_str(@out, target)
+    if data.len > 0
+      @out.push(' ')
+      writer_push_str(@out, data)
+    end
+    writer_push_str(@out, "?>")
+    @wrote_any = true
+    Result[Bool, String].ok(true)
+  end
+
+  def empty_elem(name: String) -> Result[Bool, String]
+    _ = self.start_elem(name)?
+    self.end_elem()
+  end
+
+  def empty_elem_attrs(name: String, attrs: Array[XmlAttr]) -> Result[Bool, String]
+    if !writer_is_valid_name(name, true)
+      return Result[Bool, String].err("xml writer: invalid element name '#{name}'")
+    end
+    if @stack.len == 0 and @root_closed
+      return Result[Bool, String].err("xml writer: cannot write second root element <#{name}>")
+    end
+    i: Usize = 0
+    while i < attrs.len
+      if !writer_is_valid_name(attrs[i].name, true)
+        return Result[Bool, String].err("xml writer: invalid attribute name '#{attrs[i].name}'")
+      end
+      j: Usize = 0
+      while j < i
+        if attrs[j].name == attrs[i].name
+          return Result[Bool, String].err("xml writer: duplicate attribute '#{attrs[i].name}' on <#{name}>")
+        end
+        j += 1
+      end
+      i += 1
+    end
+    _ = self.start_elem(name)?
+    i = 0
+    while i < attrs.len
+      _ = self.attr(attrs[i].name, attrs[i].value)?
+      i += 1
+    end
+    self.end_elem()
+  end
+
+  def end_elem() -> Result[Bool, String]
+    if @stack.len == 0
+      return Result[Bool, String].err("xml writer: end_elem() called with no open element")
+    end
+    top = @stack[@stack.len - 1]
+    if @tag_open
+      writer_push_str(@out, "/>")
+      @tag_open = false
+      @open_attrs = Array[String].new()
+    else
+      if @pretty_mode and top.has_block_child and !top.has_inline
+        @out.push('\n')
+        writer_push_spaces(@out, (@stack.len - 1).to_i64 * @indent_size.to_i64)
+      end
+      writer_push_str(@out, "</")
+      writer_push_str(@out, top.name)
+      @out.push('>')
+    end
+    _ = @stack.pop()
+    if @stack.len == 0
+      @root_closed = true
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def end_all() -> Void
+    while @stack.len > 0
+      _ = self.end_elem()
+    end
+  end
+
+  def finish() -> Result[String, String]
+    if @stack.len > 0
+      top = @stack[@stack.len - 1]
+      return Result[String, String].err("xml writer: unclosed element <#{top.name}> (#{@stack.len} open)")
+    end
+    if @pretty_mode and @out.len > 0 and @out[@out.len - 1] != '\n'
+      @out.push('\n')
+    end
+    Result[String, String].ok(@out.as_slice.to_string)
+  end
+end
+
+def compact() -> XmlWriter
+  XmlWriter.new(false, 0)
+end
+
+def pretty(indent_size: I32 = 2) -> XmlWriter
+  XmlWriter.new(true, indent_size)
+end
+
+def writer_compact() -> XmlWriter
+  XmlWriter.new(false, 0)
+end
+
+def writer_pretty(indent_size: I32 = 2) -> XmlWriter
+  XmlWriter.new(true, indent_size)
+end

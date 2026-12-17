@@ -10,6 +10,54 @@ import "std/fs" as fs
 import "std/path" as path
 import "std/net" as net
 import "std/http" as http
+import "std/json" as json
+import "middleware" as mw
+import "server" as srv
+
+# ---------------------------------------------------------------------------
+# Re-Exported Middleware & Server Types / Helpers
+# ---------------------------------------------------------------------------
+
+type SameSite = mw.SameSite
+type CookiePair = mw.CookiePair
+type Cookie = mw.Cookie
+type GzipConfig = mw.GzipConfig
+type BasicAuthCreds = mw.BasicAuthCreds
+type RateLimitConfig = mw.RateLimitConfig
+type RateLimiter = mw.RateLimiter
+type ServerConfig = srv.ServerConfig
+type ServerHandle = srv.ServerHandle
+type WireRequest = srv.WireRequest
+type WireReadResult = srv.WireReadResult
+type JsonValue = json.JsonValue
+
+def default_cookie(name: String, value: String) -> Cookie
+  mw.default_cookie(name, value)
+end
+
+def format_set_cookie(c: Cookie) -> String
+  mw.format_set_cookie(c)
+end
+
+def parse_cookies(hdr: String) -> Array[CookiePair]
+  mw.parse_cookies(hdr)
+end
+
+def default_gzip_config() -> GzipConfig
+  mw.default_gzip_config()
+end
+
+def accepts_gzip(accept_encoding: String) -> Bool
+  mw.accepts_gzip(accept_encoding)
+end
+
+def default_rate_limit_config() -> RateLimitConfig
+  mw.default_rate_limit_config()
+end
+
+def default_server_config() -> ServerConfig
+  srv.default_server_config()
+end
 
 # ---------------------------------------------------------------------------
 # Status Codes & Header Helpers
@@ -24,6 +72,8 @@ def status_reason(code: I32) -> String
     return "Accepted"
   elsif code == 204
     return "No Content"
+  elsif code == 206
+    return "Partial Content"
   elsif code == 301
     return "Moved Permanently"
   elsif code == 302
@@ -52,10 +102,14 @@ def status_reason(code: I32) -> String
     return "Payload Too Large"
   elsif code == 415
     return "Unsupported Media Type"
+  elsif code == 416
+    return "Range Not Satisfiable"
   elsif code == 422
     return "Unprocessable Entity"
   elsif code == 429
     return "Too Many Requests"
+  elsif code == 431
+    return "Request Header Fields Too Large"
   elsif code == 500
     return "Internal Server Error"
   elsif code == 502
@@ -544,6 +598,22 @@ class WebRequest
     ctype = self.header("content-type") ?? ""
     parse_multipart(ctype, @body)
   end
+
+  def cookies() -> Array[CookiePair]
+    mw.parse_cookies(self.header("cookie") ?? "")
+  end
+
+  def cookie(name: String) -> String?
+    pairs = self.cookies()
+    i: Usize = 0
+    while i < pairs.len
+      if pairs[i].name == name
+        return pairs[i].value
+      end
+      i += 1
+    end
+    nil
+  end
 end
 
 def make_request(
@@ -666,6 +736,14 @@ class WebResponse
     end
     self.add_header("Set-Cookie", v)
   end
+
+  def set_cookie_obj(c: Cookie) -> WebResponse
+    formatted = mw.format_set_cookie(c)
+    if formatted.len == 0
+      return self
+    end
+    self.add_header("Set-Cookie", formatted)
+  end
 end
 
 def response(status: I32, content_type: String, body: String) -> WebResponse
@@ -704,9 +782,11 @@ end
 class Context
   req: WebRequest
   locals: map.StrMap
+  error_msg: String?
 
   def initialize(@req: WebRequest)
     @locals = map.StrMap.new()
+    @error_msg = nil
   end
 
   def method() -> String
@@ -733,6 +813,18 @@ class Context
     @req.query(name)
   end
 
+  def cookie(name: String) -> String?
+    @req.cookie(name)
+  end
+
+  def cookies() -> Array[CookiePair]
+    @req.cookies()
+  end
+
+  def json_body() -> Result[json.JsonValue, String]
+    json.parse(@req.body)
+  end
+
   def set_local(key: String, val: String) -> Void
     @locals.set(key, val)
   end
@@ -740,11 +832,20 @@ class Context
   def get_local(key: String) -> String?
     @locals.get(key)
   end
+
+  def set_error(msg: String) -> Void
+    @error_msg = msg
+  end
+
+  def error() -> String?
+    @error_msg
+  end
 end
 
 type Handler = Fn(Context) -> WebResponse
 type Next = Fn(Context) -> WebResponse
 type Middleware = Fn(Context, Next) -> WebResponse
+type ErrorHandler = Fn(Context, String) -> WebResponse
 
 # ---------------------------------------------------------------------------
 # Server-Sent Events (SSE)
@@ -914,7 +1015,170 @@ priv def normalize_prefix(p: String) -> String
   out
 end
 
-def static_dir(prefix: String, root_dir: String) -> Handler
+struct StaticConfig
+  index_file: String
+  cache_control: String
+  enable_etag: Bool
+  enable_ranges: Bool
+end
+
+def default_static_config() -> StaticConfig
+  StaticConfig {
+    index_file: "index.html",
+    cache_control: "",
+    enable_etag: true,
+    enable_ranges: true,
+  }
+end
+
+priv def fnv1a_64_bytes(s: String) -> U64
+  h: U64 = 14695981039346656037
+  i: Usize = 0
+  while i < s.len
+    h = (h ^ s[i].to_u64) * 1099511628211
+    i += 1
+  end
+  h
+end
+
+priv def hex_char_lower(n: U8) -> U8
+  if n < 10
+    return '0' + n
+  end
+  'a' + (n - 10)
+end
+
+priv def u64_to_hex_lower(v: U64) -> String
+  out = Array[U8].new()
+  shift: I32 = 60
+  while shift >= 0
+    nib = ((v >> shift.to_u64) & 0x0F).to_u8
+    out.push(hex_char_lower(nib))
+    shift -= 4
+  end
+  out.as_slice.to_string
+end
+
+priv def compute_weak_etag(content: String) -> String
+  h = u64_to_hex_lower(fnv1a_64_bytes(content))
+  "W/\"#{content.len}-#{h}\""
+end
+
+priv def strip_weak_etag_prefix(tag: String) -> String
+  if tag.len >= 2 and (tag[0] == 'W' or tag[0] == 'w') and tag[1] == '/'
+    return tag.slice(2, tag.len).to_string
+  end
+  tag
+end
+
+priv def etag_matches_if_none_match(inm: String, current_etag: String) -> Bool
+  trimmed = str.trim(inm)
+  if trimmed.len == 0
+    return false
+  end
+  if trimmed == "*"
+    return true
+  end
+  cur_opaque = strip_weak_etag_prefix(str.trim(current_etag))
+  parts = str.split(trimmed, ',')
+  i: Usize = 0
+  while i < parts.len
+    item = str.trim(parts[i])
+    if item == "*"
+      return true
+    end
+    if item.len > 0 and strip_weak_etag_prefix(item) == cur_opaque
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+priv def parse_strict_digits_u64(s: String) -> U64?
+  if s.len == 0
+    return nil
+  end
+  acc: U64 = 0
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c < '0' or c > '9'
+      return nil
+    end
+    d = (c - '0').to_u64
+    if acc > (0xFFFFFFFFFFFFFFFF - d) / 10
+      return nil
+    end
+    acc = acc * 10 + d
+    i += 1
+  end
+  acc
+end
+
+priv enum ByteRangeParse
+  none
+  valid(Usize, Usize)
+  unsatisfiable
+end
+
+priv def parse_byte_range(range_hdr: String, total: Usize) -> ByteRangeParse
+  trimmed = str.trim(range_hdr)
+  if trimmed.len < 6
+    return ByteRangeParse.none
+  end
+  if str.to_lower(trimmed.slice(0, 6).to_string) != "bytes="
+    return ByteRangeParse.none
+  end
+  spec = str.trim(trimmed.slice(6, trimmed.len).to_string)
+  if spec.len == 0
+    return ByteRangeParse.unsatisfiable
+  end
+  if str.contains(spec, ",")
+    return ByteRangeParse.none
+  end
+  dash = str.index_of(spec, "-")
+  if dash == nil
+    return ByteRangeParse.unsatisfiable
+  end
+  left = str.trim(spec.slice(0, dash).to_string)
+  right = str.trim(spec.slice(dash + 1, spec.len).to_string)
+  if total == 0
+    return ByteRangeParse.unsatisfiable
+  end
+  if left.len == 0 and right.len == 0
+    return ByteRangeParse.unsatisfiable
+  end
+  if left.len == 0
+    suf = parse_strict_digits_u64(right)
+    if suf == nil or suf == 0
+      return ByteRangeParse.unsatisfiable
+    end
+    if suf >= total.to_u64
+      return ByteRangeParse.valid(0, total - 1)
+    end
+    return ByteRangeParse.valid(total - suf.to_usize, total - 1)
+  end
+  if right.len == 0
+    st = parse_strict_digits_u64(left)
+    if st == nil or st >= total.to_u64
+      return ByteRangeParse.unsatisfiable
+    end
+    return ByteRangeParse.valid(st.to_usize, total - 1)
+  end
+  st = parse_strict_digits_u64(left)
+  en = parse_strict_digits_u64(right)
+  if st == nil or en == nil or st > en or st >= total.to_u64
+    return ByteRangeParse.unsatisfiable
+  end
+  end_inc = total - 1
+  if en < total.to_u64
+    end_inc = en.to_usize
+  end
+  ByteRangeParse.valid(st.to_usize, end_inc)
+end
+
+def static_dir(prefix: String, root_dir: String, cfg: StaticConfig = default_static_config()) -> Handler
   norm_prefix = normalize_prefix(prefix)
   root = root_dir
   fn(ctx: Context) -> WebResponse do
@@ -946,7 +1210,10 @@ def static_dir(prefix: String, root_dir: String) -> Handler
       target = path.join(root, safe_rel)
     end
     if fs.is_dir(target)
-      target = path.join(target, "index.html")
+      if cfg.index_file.len == 0
+        return text("not found", 404)
+      end
+      target = path.join(target, cfg.index_file)
     end
     if !fs.is_file(target)
       return text("not found", 404)
@@ -981,8 +1248,64 @@ def static_dir(prefix: String, root_dir: String) -> Handler
     if content == nil
       return text("not found", 404)
     end
-    response(200, mime_type_for_path(resolved_target), content)
+
+    etag = ""
+    if cfg.enable_etag
+      etag = compute_weak_etag(content)
+      inm = ctx.header("if-none-match")
+      if inm != nil and etag_matches_if_none_match(inm, etag)
+        r304 = WebResponse.new(304, "")
+        _ = r304.set_header("ETag", etag)
+        if cfg.cache_control.len > 0
+          _ = r304.set_header("Cache-Control", strip_crlf_nul(cfg.cache_control))
+        end
+        return r304
+      end
+    end
+
+    if cfg.enable_ranges
+      rhdr = ctx.header("range")
+      if rhdr != nil
+        rp = parse_byte_range(rhdr, content.len)
+        match rp
+        when .unsatisfiable
+          r416 = WebResponse.new(416, "")
+          _ = r416.set_header("Content-Range", "bytes */#{content.len}")
+          _ = r416.set_header("Accept-Ranges", "bytes")
+          return r416
+        when .valid(r_start, r_end)
+          part = content.slice(r_start, r_end + 1).to_string
+          r206 = response(206, mime_type_for_path(resolved_target), part)
+          _ = r206.set_header("Accept-Ranges", "bytes")
+          _ = r206.set_header("Content-Range", "bytes #{r_start}-#{r_end}/#{content.len}")
+          if cfg.enable_etag
+            _ = r206.set_header("ETag", etag)
+          end
+          if cfg.cache_control.len > 0
+            _ = r206.set_header("Cache-Control", strip_crlf_nul(cfg.cache_control))
+          end
+          return r206
+        when .none
+        end
+      end
+    end
+
+    resp = response(200, mime_type_for_path(resolved_target), content)
+    if cfg.enable_ranges
+      _ = resp.set_header("Accept-Ranges", "bytes")
+    end
+    if cfg.enable_etag
+      _ = resp.set_header("ETag", etag)
+    end
+    if cfg.cache_control.len > 0
+      _ = resp.set_header("Cache-Control", strip_crlf_nul(cfg.cache_control))
+    end
+    resp
   end
+end
+
+def static_dir_with_config(prefix: String, root_dir: String, cfg: StaticConfig) -> Handler
+  static_dir(prefix, root_dir, cfg)
 end
 
 # ---------------------------------------------------------------------------
@@ -1058,6 +1381,97 @@ def security_headers_middleware() -> Middleware
     end
     resp
   end
+end
+
+def accepts(req: WebRequest, media_type: String) -> Bool
+  mw.accepts_media_type(req.header("accept"), media_type)
+end
+
+def gzip_middleware(cfg: GzipConfig = default_gzip_config()) -> Middleware
+  fn(ctx: Context, call_next: Next) -> WebResponse do
+    resp = call_next(ctx)
+    if ctx.req.method == "HEAD"
+      return resp
+    end
+    if resp.status == 204 or resp.status == 304 or (resp.status >= 100 and resp.status < 200)
+      return resp
+    end
+    if resp.body.len == 0 or resp.body.len < cfg.min_bytes
+      return resp
+    end
+    if resp.header("Content-Encoding") != nil
+      return resp
+    end
+    ctype = resp.header("Content-Type") ?? ""
+    if ctype.len > 0 and !mw.is_compressible_mime(ctype)
+      return resp
+    end
+    ae = ctx.header("Accept-Encoding") ?? ""
+    if !mw.accepts_gzip(ae)
+      return resp
+    end
+    compressed = mw.gzip_compress_bytes(resp.body.slice(0, resp.body.len))
+    if compressed.len >= resp.body.len
+      return resp
+    end
+    resp.body = compressed.as_slice.to_string
+    _ = resp.set_header("Content-Encoding", "gzip")
+    _ = resp.set_header("Vary", mw.append_vary_token(resp.header("Vary"), "Accept-Encoding"))
+    resp
+  end
+end
+
+def basic_auth_middleware(realm: String, verify: Fn(String, String) -> Bool) -> Middleware
+  challenge = mw.format_basic_challenge(realm)
+  fn(ctx: Context, call_next: Next) -> WebResponse do
+    auth_hdr = ctx.header("authorization") ?? ""
+    creds = mw.parse_basic_auth(auth_hdr)
+    if creds == nil or !verify(creds.username, creds.password)
+      resp = text("unauthorized", 401)
+      return resp.set_header("WWW-Authenticate", challenge)
+    end
+    ctx.set_local("auth_user", creds.username)
+    call_next(ctx)
+  end
+end
+
+def bearer_auth_middleware(verify: Fn(String) -> Bool) -> Middleware
+  fn(ctx: Context, call_next: Next) -> WebResponse do
+    auth_hdr = ctx.header("authorization") ?? ""
+    tok = mw.parse_bearer_token(auth_hdr)
+    if tok == nil or !verify(tok)
+      resp = text("unauthorized", 401)
+      return resp.set_header("WWW-Authenticate", "Bearer")
+    end
+    ctx.set_local("auth_token", tok)
+    call_next(ctx)
+  end
+end
+
+def body_limit_middleware(max_bytes: Usize) -> Middleware
+  fn(ctx: Context, call_next: Next) -> WebResponse do
+    if ctx.req.body.len > max_bytes
+      return text("payload too large", 413)
+    end
+    call_next(ctx)
+  end
+end
+
+def rate_limit_middleware_with_limiter(limiter: RateLimiter, key_fn: Fn(Context) -> String) -> Middleware
+  fn(ctx: Context, call_next: Next) -> WebResponse do
+    key = key_fn(ctx)
+    retry_after = limiter.check_retry_after(key)
+    if retry_after > 0
+      resp = text("too many requests", 429)
+      return resp.set_header("Retry-After", "#{retry_after}")
+    end
+    call_next(ctx)
+  end
+end
+
+def rate_limit_middleware(cfg: RateLimitConfig, key_fn: Fn(Context) -> String) -> Middleware
+  limiter = mw.RateLimiter.new(cfg)
+  rate_limit_middleware_with_limiter(limiter, key_fn)
 end
 
 # ---------------------------------------------------------------------------
@@ -1421,14 +1835,40 @@ end
 class App
   routes: Array[Route]
   middlewares: Array[Middleware]
+  not_found_handler: Handler?
+  method_not_allowed_handler: Handler?
+  error_handler: ErrorHandler?
 
   def initialize()
     @routes = Array[Route].new()
     @middlewares = Array[Middleware].new()
+    @not_found_handler = nil
+    @method_not_allowed_handler = nil
+    @error_handler = nil
   end
 
-  def use(mw: Middleware) -> Void
-    @middlewares.push(mw)
+  def use(mw_fn: Middleware) -> Void
+    @middlewares.push(mw_fn)
+  end
+
+  def on_not_found(h: Handler) -> Void
+    @not_found_handler = h
+  end
+
+  def on_method_not_allowed(h: Handler) -> Void
+    @method_not_allowed_handler = h
+  end
+
+  def on_error(h: ErrorHandler) -> Void
+    @error_handler = h
+  end
+
+  def handle_error(ctx: Context, err_msg: String) -> WebResponse
+    eh = @error_handler
+    if eh != nil
+      return eh(ctx, err_msg)
+    end
+    text("internal server error", 500)
   end
 
   def route(method: String, pattern: String, handler: Handler) -> Void
@@ -1470,16 +1910,24 @@ class App
     configure(g)
   end
 
-  def mount_static(prefix: String, root_dir: String) -> Void
-    h = static_dir(prefix, root_dir)
+  def mount_static(prefix: String, root_dir: String, cfg: StaticConfig = default_static_config()) -> Void
+    h = static_dir(prefix, root_dir, cfg)
     norm = normalize_prefix(prefix)
     if norm.len == 0
       self.get("/", h)
       self.get("/*path", h)
+      self.head("/", h)
+      self.head("/*path", h)
     else
       self.get(norm, h)
       self.get(norm + "/*path", h)
+      self.head(norm, h)
+      self.head(norm + "/*path", h)
     end
+  end
+
+  def mount_static_with_config(prefix: String, root_dir: String, cfg: StaticConfig) -> Void
+    self.mount_static(prefix, root_dir, cfg)
   end
 
   priv def dispatch_route(ctx: Context) -> WebResponse
@@ -1501,8 +1949,22 @@ class App
       i += 1
     end
     if allowed.len > 0
+      allow_val = str.join(allowed, ", ")
+      ctx.set_local("allow", allow_val)
+      mh = @method_not_allowed_handler
+      if mh != nil
+        resp = mh(ctx)
+        if resp.header("Allow") == nil
+          _ = resp.set_header("Allow", allow_val)
+        end
+        return resp
+      end
       resp = text("method not allowed", 405)
-      return resp.set_header("Allow", str.join(allowed, ", "))
+      return resp.set_header("Allow", allow_val)
+    end
+    nf = @not_found_handler
+    if nf != nil
+      return nf(ctx)
     end
     text("not found", 404)
   end
@@ -1511,16 +1973,21 @@ class App
     if idx >= @middlewares.len
       return self.dispatch_route(ctx)
     end
-    mw = @middlewares[idx]
+    mw_fn = @middlewares[idx]
     next_fn = fn(next_ctx: Context) -> WebResponse do
       self.run_middleware_at(idx + 1, next_ctx)
     end
-    mw(ctx, next_fn)
+    mw_fn(ctx, next_fn)
   end
 
   def handle_request(req: WebRequest) -> WebResponse
     ctx = Context.new(req)
-    self.run_middleware_at(0, ctx)
+    resp = self.run_middleware_at(0, ctx)
+    err = ctx.error()
+    if err != nil
+      return self.handle_error(ctx, err)
+    end
+    resp
   end
 
   def serve_conn(
@@ -1603,4 +2070,98 @@ class App
     defer ln.close()
     self.serve_listener(ln)
   end
+
+  def serve_conn_with_config(
+      stream: net.TcpStream,
+      cfg: ServerConfig = default_server_config(),
+      handle: ServerHandle? = nil
+    ) -> Result[Usize, String]
+    serve_conn_with_config(self, stream, cfg, handle)
+  end
+
+  def serve_listener_threaded(
+      listener: net.TcpListener,
+      cfg: ServerConfig = default_server_config(),
+      handle: ServerHandle? = nil
+    ) -> Result[Bool, String]
+    serve_listener_threaded(self, listener, cfg, handle)
+  end
+
+  def serve_threaded(
+      host: String,
+      port: U16,
+      cfg: ServerConfig = default_server_config(),
+      handle: ServerHandle? = nil
+    ) -> Result[Bool, String]
+    serve_threaded(self, host, port, cfg, handle)
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Configured HTTP/1.1 Reader & Concurrent Worker-Pool Server Functions
+# ---------------------------------------------------------------------------
+
+def read_request_with_config(
+    stream: net.TcpStream,
+    cfg: ServerConfig = default_server_config()
+  ) -> Result[WebRequest, String]
+  rr = srv.read_wire_request_with_config(stream, cfg)
+  match rr
+  when .ok(wr)
+    Result[WebRequest, String].ok(WebRequest.new(wr.method, wr.path, wr.query, wr.headers, wr.body))
+  when .eof
+    Result[WebRequest, String].err("empty HTTP request")
+  when .http_err(code, msg)
+    Result[WebRequest, String].err("#{code}: #{msg}")
+  when .io_err(msg)
+    Result[WebRequest, String].err(msg)
+  end
+end
+
+def serve_conn_with_config(
+    app: App,
+    stream: net.TcpStream,
+    cfg: ServerConfig = default_server_config(),
+    handle: ServerHandle? = nil
+  ) -> Result[Usize, String]
+  srv.serve_conn_dispatch(stream, cfg, handle, fn(wr: srv.WireRequest, req_keep_alive: Bool) -> srv.WireReply do
+    wreq = WebRequest.new(wr.method, wr.path, wr.query, wr.headers, wr.body)
+    wresp = app.handle_request(wreq)
+    final_ka = req_keep_alive
+    resp_conns = wresp.headers_all("connection")
+    rci: Usize = 0
+    while rci < resp_conns.len
+      if header_has_token(resp_conns[rci], "close")
+        final_ka = false
+        break
+      end
+      rci += 1
+    end
+    is_head = wreq.method == "HEAD"
+    wire = format_web_response(wresp, final_ka, is_head)
+    srv.WireReply { wire_bytes: wire, keep_alive: final_ka }
+  end)
+end
+
+def serve_listener_threaded(
+    app: App,
+    listener: net.TcpListener,
+    cfg: ServerConfig = default_server_config(),
+    handle: ServerHandle? = nil
+  ) -> Result[Bool, String]
+  srv.serve_listener_pool(listener, cfg, handle, "127.0.0.1", fn(conn: net.TcpStream) -> Void do
+    _ = serve_conn_with_config(app, conn, cfg, handle)
+  end)
+end
+
+def serve_threaded(
+    app: App,
+    host: String,
+    port: U16,
+    cfg: ServerConfig = default_server_config(),
+    handle: ServerHandle? = nil
+  ) -> Result[Bool, String]
+  srv.serve_host_pool(host, port, cfg, handle, fn(conn: net.TcpStream) -> Void do
+    _ = serve_conn_with_config(app, conn, cfg, handle)
+  end)
 end

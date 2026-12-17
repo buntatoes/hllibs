@@ -91,6 +91,48 @@ def as_i64(v: RespValue) -> I64?
   end
 end
 
+def as_f64(v: RespValue) -> F64?
+  match v
+  when .double_val(d)
+    return d
+  when .integer(n)
+    return n.to_f64
+  when .bulk_str(b)
+    match parse_resp_double(bytes_to_string(b))
+    when .ok(d)
+      return d
+    when .err(_)
+      return nil
+    end
+  when .simple_str(s)
+    match parse_resp_double(s)
+    when .ok(d)
+      return d
+    when .err(_)
+      return nil
+    end
+  else
+    return nil
+  end
+end
+
+def as_bool(v: RespValue) -> Bool?
+  match v
+  when .boolean(b)
+    return b
+  else
+    return nil
+  end
+end
+
+def format_double(d: F64) -> String
+  format_resp_double(d)
+end
+
+def parse_double(s: String) -> Result[F64, String]
+  parse_resp_double(s)
+end
+
 def is_null(v: RespValue) -> Bool
   match v
   when .null_val
@@ -455,13 +497,15 @@ priv def parse_resp_double(s: String) -> Result[F64, String]
     end
     exp_val: I64 = 0
     while i < s.len and s[i] >= '0' and s[i] <= '9'
-      if exp_val <= 308
+      if exp_val <= 1024
         exp_val = exp_val * 10 + (s[i] - '0').to_i64
       end
       i += 1
     end
-    if exp_val > 308
-      if val == 0.0 or exp_neg
+    if val == 0.0
+      val = 0.0
+    elsif exp_val > 1024
+      if exp_neg
         val = 0.0
       else
         inf_bits: U64 = 0x7FF0000000000000
@@ -472,8 +516,14 @@ priv def parse_resp_double(s: String) -> Result[F64, String]
       while e < exp_val
         if exp_neg
           val = val / 10.0
+          if val == 0.0
+            break
+          end
         else
           val = val * 10.0
+          if ((bitcast[U64](val) >> 52) & 0x7FF) == 0x7FF
+            break
+          end
         end
         e += 1
       end

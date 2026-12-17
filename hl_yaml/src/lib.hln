@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 buntatoes
 #
-# YAML subset parser, typed value model, accessors, and emitter for H.
+# YAML 1.2 Core Schema parser, typed value model, accessors, JSON interop, and emitter for H.
 
+import "std/base64" as base64
 import "std/hex" as hex
+import "std/json" as json
 import "std/map" as map
 import "std/math" as math
 import "std/result" as result
@@ -15,8 +17,10 @@ enum YamlValue
   yint(I64)
   yfloat(F64)
   ystr(String)
+  ybinary(Array[U8])
   yseq(Array[YamlValue])
   ymap(Array[YamlEntry])
+  ytagged(YamlTagged)
 end
 
 class YamlEntry
@@ -25,6 +29,45 @@ class YamlEntry
 
   def initialize(@key: String, @val: YamlValue)
   end
+end
+
+class YamlTagged
+  tag: String
+  val: YamlValue
+
+  def initialize(@tag: String, @val: YamlValue)
+  end
+end
+
+class YamlParseOptions
+  max_depth: I64
+  max_alias_expansions: I64
+
+  def initialize(@max_depth: I64 = 64, @max_alias_expansions: I64 = 10000)
+  end
+end
+
+def default_parse_options() -> YamlParseOptions
+  YamlParseOptions.new(64, 10000)
+end
+
+class YamlEmitOptions
+  indent: I32
+  sort_keys: Bool
+  flow_threshold: I32
+  quote_all_strings: Bool
+
+  def initialize(
+      @indent: I32 = 2,
+      @sort_keys: Bool = false,
+      @flow_threshold: I32 = 0,
+      @quote_all_strings: Bool = false
+    )
+  end
+end
+
+def default_emit_options() -> YamlEmitOptions
+  YamlEmitOptions.new(2, false, 0, false)
 end
 
 def y_null() -> YamlValue
@@ -47,12 +90,20 @@ def y_str(s: String) -> YamlValue
   YamlValue.ystr(s)
 end
 
+def y_binary(bytes: Array[U8]) -> YamlValue
+  YamlValue.ybinary(bytes)
+end
+
 def y_seq(items: Array[YamlValue]) -> YamlValue
   YamlValue.yseq(items)
 end
 
 def y_map(entries: Array[YamlEntry]) -> YamlValue
   YamlValue.ymap(entries)
+end
+
+def y_tagged(tag: String, inner: YamlValue) -> YamlValue
+  YamlValue.ytagged(YamlTagged.new(tag, inner))
 end
 
 def is_null(v: YamlValue) -> Bool
@@ -102,6 +153,15 @@ def as_str(v: YamlValue) -> String?
   end
 end
 
+def as_binary(v: YamlValue) -> Array[U8]?
+  match v
+  when .ybinary(bs)
+    bs
+  else
+    nil
+  end
+end
+
 def as_seq(v: YamlValue) -> Array[YamlValue]?
   match v
   when .yseq(xs)
@@ -117,6 +177,33 @@ def as_map(v: YamlValue) -> Array[YamlEntry]?
     es
   else
     nil
+  end
+end
+
+def as_tagged(v: YamlValue) -> YamlTagged?
+  match v
+  when .ytagged(t)
+    t
+  else
+    nil
+  end
+end
+
+def tag_of(v: YamlValue) -> String?
+  match v
+  when .ytagged(t)
+    t.tag
+  else
+    nil
+  end
+end
+
+def unwrap_tag(v: YamlValue) -> YamlValue
+  match v
+  when .ytagged(t)
+    t.val
+  else
+    v
   end
 end
 
@@ -181,6 +268,14 @@ def map_get_map(v: YamlValue, key: String) -> Array[YamlEntry]?
     return nil
   end
   as_map(val)
+end
+
+def map_get_binary(v: YamlValue, key: String) -> Array[U8]?
+  val = map_get(v, key)
+  if val == nil
+    return nil
+  end
+  as_binary(val)
 end
 
 def seq_len(v: YamlValue) -> Usize
@@ -327,6 +422,430 @@ def get_path_bool(root: YamlValue, path: String) -> Bool?
     return nil
   end
   as_bool(v)
+end
+
+# --- Deep Clone, Deep Merge, Path Mutation, and JSON Interop ---
+
+def clone_value_depth(v: YamlValue, depth: I32) -> YamlValue
+  if depth > 256
+    return v
+  end
+  match v
+  when .ynull
+    YamlValue.ynull
+  when .ybool(b)
+    YamlValue.ybool(b)
+  when .yint(n)
+    YamlValue.yint(n)
+  when .yfloat(f)
+    YamlValue.yfloat(f)
+  when .ystr(s)
+    YamlValue.ystr(s)
+  when .ybinary(bs)
+    copy_bs = Array[U8].new()
+    i: Usize = 0
+    while i < bs.len
+      copy_bs.push(bs[i])
+      i += 1
+    end
+    YamlValue.ybinary(copy_bs)
+  when .yseq(xs)
+    copy_xs = Array[YamlValue].new()
+    i: Usize = 0
+    while i < xs.len
+      copy_xs.push(clone_value_depth(xs[i], depth + 1))
+      i += 1
+    end
+    YamlValue.yseq(copy_xs)
+  when .ymap(es)
+    copy_es = Array[YamlEntry].new()
+    i: Usize = 0
+    while i < es.len
+      copy_es.push(YamlEntry.new(es[i].key, clone_value_depth(es[i].val, depth + 1)))
+      i += 1
+    end
+    YamlValue.ymap(copy_es)
+  when .ytagged(t)
+    YamlValue.ytagged(YamlTagged.new(t.tag, clone_value_depth(t.val, depth + 1)))
+  end
+end
+
+def dedup_map_entries(es: Array[YamlEntry]) -> Array[YamlEntry]
+  last_idx = StrKeyMap[Usize].new()
+  i: Usize = 0
+  while i < es.len
+    last_idx.set(es[i].key, i)
+    i += 1
+  end
+  out = Array[YamlEntry].new()
+  seen = StrKeyMap[Bool].new()
+  i = 0
+  while i < es.len
+    k = es[i].key
+    if !seen.has(k)
+      seen.set(k, true)
+      win = last_idx.get(k) ?? i
+      out.push(es[win])
+    end
+    i += 1
+  end
+  out
+end
+
+def deep_merge_depth(base: YamlValue, overlay: YamlValue, depth: I32) -> YamlValue
+  if depth > 256
+    return clone_value_depth(overlay, depth)
+  end
+  base_es = as_map(base)
+  over_es = as_map(overlay)
+  if base_es == nil or over_es == nil
+    return clone_value_depth(overlay, depth)
+  end
+  b_dedup = dedup_map_entries(base_es)
+  o_dedup = dedup_map_entries(over_es)
+
+  o_index = StrKeyMap[Usize].new()
+  oi: Usize = 0
+  while oi < o_dedup.len
+    o_index.set(o_dedup[oi].key, oi)
+    oi += 1
+  end
+
+  out = Array[YamlEntry].new()
+  seen_base = StrKeyMap[Bool].new()
+  bi: Usize = 0
+  while bi < b_dedup.len
+    k = b_dedup[bi].key
+    seen_base.set(k, true)
+    oidx = o_index.get(k)
+    if oidx != nil
+      merged = deep_merge_depth(b_dedup[bi].val, o_dedup[oidx].val, depth + 1)
+      out.push(YamlEntry.new(k, merged))
+    else
+      out.push(YamlEntry.new(k, clone_value_depth(b_dedup[bi].val, depth + 1)))
+    end
+    bi += 1
+  end
+
+  oi = 0
+  while oi < o_dedup.len
+    k = o_dedup[oi].key
+    if !seen_base.has(k)
+      out.push(YamlEntry.new(k, clone_value_depth(o_dedup[oi].val, depth + 1)))
+    end
+    oi += 1
+  end
+  YamlValue.ymap(out)
+end
+
+def deep_merge(base: YamlValue, overlay: YamlValue) -> YamlValue
+  deep_merge_depth(base, overlay, 0)
+end
+
+enum YamlPathSeg
+  p_key(String)
+  p_idx(Usize)
+end
+
+def parse_path_segments(path: String) -> Result[Array[YamlPathSeg], String]
+  if path.len == 0
+    return Result[Array[YamlPathSeg], String].err("yaml: path cannot be empty")
+  end
+  segs = Array[YamlPathSeg].new()
+  i: Usize = 0
+  while i < path.len
+    if path[i] == '.'
+      if segs.len == 0
+        return Result[Array[YamlPathSeg], String].err("yaml: path cannot start with '.'")
+      end
+      i += 1
+      if i >= path.len
+        return Result[Array[YamlPathSeg], String].err("yaml: path cannot end with '.'")
+      end
+      if path[i] == '.'
+        return Result[Array[YamlPathSeg], String].err("yaml: empty segment in path")
+      end
+    end
+    if path[i] == '['
+      i += 1
+      idx_start = i
+      while i < path.len and path[i] != ']'
+        i += 1
+      end
+      if i >= path.len
+        return Result[Array[YamlPathSeg], String].err("yaml: unterminated '[' in path")
+      end
+      idx_str = path.slice(idx_start, i).to_string
+      idx_opt = str.parse_u64(idx_str)
+      if idx_opt == nil
+        return Result[Array[YamlPathSeg], String].err("yaml: invalid sequence index '#{idx_str}' in path")
+      end
+      i += 1
+      segs.push(YamlPathSeg.p_idx(idx_opt.to_usize))
+      next
+    end
+    kstart = i
+    while i < path.len and path[i] != '.' and path[i] != '['
+      i += 1
+    end
+    seg = path.slice(kstart, i).to_string
+    if seg.len == 0
+      return Result[Array[YamlPathSeg], String].err("yaml: empty segment in path")
+    end
+    segs.push(YamlPathSeg.p_key(seg))
+  end
+  if segs.len == 0
+    return Result[Array[YamlPathSeg], String].err("yaml: path cannot be empty")
+  end
+  Result[Array[YamlPathSeg], String].ok(segs)
+end
+
+def set_path_at(cur: YamlValue, segs: Array[YamlPathSeg], pos: Usize, val: YamlValue) -> Result[YamlValue, String]
+  if pos >= segs.len
+    return Result[YamlValue, String].ok(val)
+  end
+  match segs[pos]
+  when .p_key(k)
+    base_map = cur
+    match cur
+    when .ymap(_)
+    when .ynull
+      base_map = YamlValue.ymap(Array[YamlEntry].new())
+    else
+      return Result[YamlValue, String].err("yaml: cannot set key '#{k}' on non-mapping value")
+    end
+    if pos + 1 == segs.len
+      return Result[YamlValue, String].ok(map_set(base_map, k, val))
+    end
+    existing = map_get(base_map, k) ?? YamlValue.ynull
+    updated_child = set_path_at(existing, segs, pos + 1, val)?
+    Result[YamlValue, String].ok(map_set(base_map, k, updated_child))
+  when .p_idx(idx)
+    match cur
+    when .yseq(xs)
+      if idx >= xs.len
+        return Result[YamlValue, String].err("yaml: sequence index #{idx} out of bounds (len #{xs.len})")
+      end
+      updated_child = set_path_at(xs[idx], segs, pos + 1, val)?
+      out = Array[YamlValue].new()
+      i: Usize = 0
+      while i < xs.len
+        if i == idx
+          out.push(updated_child)
+        else
+          out.push(xs[i])
+        end
+        i += 1
+      end
+      Result[YamlValue, String].ok(YamlValue.yseq(out))
+    else
+      Result[YamlValue, String].err("yaml: cannot index non-sequence value at [#{idx}]")
+    end
+  end
+end
+
+def set_path(root: YamlValue, dot_path: String, val: YamlValue) -> Result[YamlValue, String]
+  segs = parse_path_segments(dot_path)?
+  set_path_at(root, segs, 0, val)
+end
+
+def delete_path(root: YamlValue, dot_path: String) -> Bool
+  segs_res = parse_path_segments(dot_path)
+  segs = Array[YamlPathSeg].new()
+  match segs_res
+  when .ok(parsed)
+    segs = parsed
+  when .err(_)
+    return false
+  end
+  cur = root
+  i: Usize = 0
+  while i + 1 < segs.len
+    match segs[i]
+    when .p_key(k)
+      nxt = map_get(cur, k)
+      if nxt == nil
+        return false
+      end
+      cur = nxt
+    when .p_idx(idx)
+      nxt = seq_get(cur, idx)
+      if nxt == nil
+        return false
+      end
+      cur = nxt
+    end
+    i += 1
+  end
+  match segs[segs.len - 1]
+  when .p_key(k)
+    match cur
+    when .ymap(es)
+      removed = false
+      w: Usize = 0
+      r: Usize = 0
+      while r < es.len
+        if es[r].key == k
+          removed = true
+        else
+          if w != r
+            es[w] = es[r]
+          end
+          w += 1
+        end
+        r += 1
+      end
+      while es.len > w
+        _ = es.pop
+      end
+      removed
+    else
+      false
+    end
+  when .p_idx(idx)
+    match cur
+    when .yseq(xs)
+      if idx >= xs.len
+        return false
+      end
+      j = idx
+      while j + 1 < xs.len
+        xs[j] = xs[j + 1]
+        j += 1
+      end
+      _ = xs.pop
+      true
+    else
+      false
+    end
+  end
+end
+
+def push_str_bytes_yaml(buf: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    buf.push(s[i])
+    i += 1
+  end
+end
+
+def to_json_into(v: YamlValue, buf: Array[U8], depth: I32) -> Result[Bool, String]
+  if depth > 256
+    return Result[Bool, String].err("yaml: maximum JSON conversion depth (256) exceeded")
+  end
+  match v
+  when .ynull
+    push_str_bytes_yaml(buf, "null")
+    Result[Bool, String].ok(true)
+  when .ybool(b)
+    if b
+      push_str_bytes_yaml(buf, "true")
+    else
+      push_str_bytes_yaml(buf, "false")
+    end
+    Result[Bool, String].ok(true)
+  when .yint(n)
+    push_str_bytes_yaml(buf, "#{n}")
+    Result[Bool, String].ok(true)
+  when .yfloat(f)
+    if math.is_nan_f64(f)
+      return Result[Bool, String].err("yaml: cannot represent NaN in JSON")
+    end
+    if math.is_inf_f64(f)
+      return Result[Bool, String].err("yaml: cannot represent Infinity in JSON")
+    end
+    push_str_bytes_yaml(buf, "#{f}")
+    Result[Bool, String].ok(true)
+  when .ystr(s)
+    push_str_bytes_yaml(buf, json.escape_json_str(s))
+    Result[Bool, String].ok(true)
+  when .ybinary(bs)
+    b64 = base64.encode(bs.as_slice)
+    push_str_bytes_yaml(buf, json.escape_json_str(b64))
+    Result[Bool, String].ok(true)
+  when .yseq(xs)
+    buf.push('[')
+    i: Usize = 0
+    while i < xs.len
+      if i > 0
+        buf.push(',')
+      end
+      _ = to_json_into(xs[i], buf, depth + 1)?
+      i += 1
+    end
+    buf.push(']')
+    Result[Bool, String].ok(true)
+  when .ymap(es)
+    dedup = dedup_map_entries(es)
+    buf.push(123)
+    i: Usize = 0
+    while i < dedup.len
+      if i > 0
+        buf.push(',')
+      end
+      push_str_bytes_yaml(buf, json.escape_json_str(dedup[i].key))
+      buf.push(':')
+      _ = to_json_into(dedup[i].val, buf, depth + 1)?
+      i += 1
+    end
+    buf.push(125)
+    Result[Bool, String].ok(true)
+  when .ytagged(t)
+    to_json_into(t.val, buf, depth + 1)
+  end
+end
+
+def to_json(val: YamlValue) -> Result[String, String]
+  buf = Array[U8].new()
+  _ = to_json_into(val, buf, 0)?
+  Result[String, String].ok(buf.as_slice.to_string)
+end
+
+def json_value_to_yaml(jv: JsonValue, depth: I32) -> Result[YamlValue, String]
+  if depth > 256
+    return Result[YamlValue, String].err("yaml: maximum JSON nesting depth (256) exceeded")
+  end
+  match jv
+  when .jnull
+    Result[YamlValue, String].ok(YamlValue.ynull)
+  when .jbool(b)
+    Result[YamlValue, String].ok(YamlValue.ybool(b))
+  when .jnum(n)
+    if math.is_finite_f64(n)
+      is_neg_zero = (n == 0.0) and ((bitcast[U64](n) >> 63) != 0)
+      if !is_neg_zero and n > -9007199254740992.0 and n < 9007199254740992.0
+        ni = n.to_i64
+        if ni.to_f64 == n
+          return Result[YamlValue, String].ok(YamlValue.yint(ni))
+        end
+      end
+    end
+    Result[YamlValue, String].ok(YamlValue.yfloat(n))
+  when .jstr(s)
+    Result[YamlValue, String].ok(YamlValue.ystr(s))
+  when .jarr(xs)
+    out = Array[YamlValue].new()
+    i: Usize = 0
+    while i < xs.len
+      out.push(json_value_to_yaml(xs[i], depth + 1)?)
+      i += 1
+    end
+    Result[YamlValue, String].ok(YamlValue.yseq(out))
+  when .jobj(fs)
+    out = Array[YamlEntry].new()
+    i: Usize = 0
+    while i < fs.len
+      yv = json_value_to_yaml(fs[i].val, depth + 1)?
+      out.push(YamlEntry.new(fs[i].key, yv))
+      i += 1
+    end
+    Result[YamlValue, String].ok(YamlValue.ymap(out))
+  end
+end
+
+def from_json(json_src: String) -> Result[YamlValue, String]
+  jv = json.parse(json_src)?
+  json_value_to_yaml(jv, 0)
 end
 
 # --- Scalar resolution (YAML 1.2 Core Schema subset) ---
@@ -496,6 +1015,65 @@ def parse_yaml_float(s: String) -> F64?
   val
 end
 
+def parse_yaml_float_tagged(s: String) -> F64?
+  fv = parse_yaml_float(s)
+  if fv != nil
+    return fv
+  end
+  # YAML 1.2 Core Schema !!float also accepts decimal integers such as "42" or "-7".
+  iv = str.parse_i64(s)
+  if iv != nil
+    return iv.to_f64
+  end
+  nil
+end
+
+def canonical_core_tag(tag: String) -> String?
+  if tag == "!!str" or tag == "!<tag:yaml.org,2002:str>"
+    return "!!str"
+  elsif tag == "!!int" or tag == "!<tag:yaml.org,2002:int>"
+    return "!!int"
+  elsif tag == "!!float" or tag == "!<tag:yaml.org,2002:float>"
+    return "!!float"
+  elsif tag == "!!bool" or tag == "!<tag:yaml.org,2002:bool>"
+    return "!!bool"
+  elsif tag == "!!null" or tag == "!<tag:yaml.org,2002:null>"
+    return "!!null"
+  elsif tag == "!!seq" or tag == "!<tag:yaml.org,2002:seq>"
+    return "!!seq"
+  elsif tag == "!!map" or tag == "!<tag:yaml.org,2002:map>"
+    return "!!map"
+  elsif tag == "!!binary" or tag == "!<tag:yaml.org,2002:binary>"
+    return "!!binary"
+  end
+  nil
+end
+
+def strip_ascii_ws(s: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c != ' ' and c != '\t' and c != '\r' and c != '\n'
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def sat_add_i64(a: I64, b: I64) -> I64
+  cap: I64 = 1000000000000
+  if a >= cap or b >= cap
+    return cap
+  end
+  s = a + b
+  if s > cap
+    return cap
+  end
+  s
+end
+
 def resolve_plain_scalar(raw: String) -> YamlValue
   if raw.len == 0 or raw == "null" or raw == "Null" or raw == "NULL" or raw == "~"
     return YamlValue.ynull
@@ -541,16 +1119,42 @@ end
 
 # --- Parser ---
 
+class NodeProps
+  anchor: String?
+  tag: String?
+  line: I64
+
+  def initialize(@anchor: String?, @tag: String?, @line: I64)
+  end
+end
+
 class YamlParser
   src: String
   pos: Usize
-  depth: I32
+  depth: I64
+  max_depth: I64
+  max_alias_expansions: I64
+  alias_expansions: I64
+  last_weight: I64
+  last_depth: I64
   anchors: StrKeyMap[YamlValue]
+  anchor_weights: StrKeyMap[I64]
+  anchor_depths: StrKeyMap[I64]
 
-  def initialize(@src: String)
+  def initialize(@src: String, opts: YamlParseOptions)
     @pos = 0
     @depth = 0
+    @max_depth = opts.max_depth
+    @max_alias_expansions = opts.max_alias_expansions
+    if @max_alias_expansions < 0
+      @max_alias_expansions = 0
+    end
+    @alias_expansions = 0
+    @last_weight = 1
+    @last_depth = 0
     @anchors = StrKeyMap[YamlValue].new()
+    @anchor_weights = StrKeyMap[I64].new()
+    @anchor_depths = StrKeyMap[I64].new()
   end
 
   def is_anchor_stop_char(c: U8) -> Bool
@@ -572,12 +1176,205 @@ class YamlParser
     Result[String, String].ok(@src.slice(start, @pos).to_string)
   end
 
+  def parse_tag() -> Result[String, String]
+    ln = self.line_at(@pos)
+    if @pos >= @src.len or @src[@pos] != '!'
+      return Result[String, String].err("yaml: expected '!' tag on line #{ln}")
+    end
+    start = @pos
+    if @pos + 1 < @src.len and @src[@pos + 1] == '<'
+      @pos += 2
+      body_start = @pos
+      while @pos < @src.len and @src[@pos] != '>'
+        ch = @src[@pos]
+        if ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n' or ch < 0x20
+          return Result[String, String].err("yaml: invalid character in verbatim tag on line #{ln}")
+        end
+        @pos += 1
+      end
+      if @pos >= @src.len or @src[@pos] != '>'
+        return Result[String, String].err("yaml: unterminated verbatim tag on line #{ln}")
+      end
+      if @pos == body_start
+        return Result[String, String].err("yaml: empty verbatim tag '!<>' on line #{ln}")
+      end
+      @pos += 1
+      return Result[String, String].ok(@src.slice(start, @pos).to_string)
+    end
+    @pos += 1
+    while @pos < @src.len and !self.is_anchor_stop_char(@src[@pos])
+      @pos += 1
+    end
+    tag = @src.slice(start, @pos).to_string
+    if tag == "!!"
+      return Result[String, String].err("yaml: empty secondary tag '!!' on line #{ln}")
+    end
+    Result[String, String].ok(tag)
+  end
+
+  def parse_node_props(in_flow: Bool) -> Result[NodeProps, String]
+    ln = self.line_at(@pos)
+    anchor: String? = nil
+    tag: String? = nil
+    while @pos < @src.len
+      c = @src[@pos]
+      if c == '&'
+        if anchor != nil
+          return Result[NodeProps, String].err("yaml: duplicate anchor on line #{self.line_at(@pos)}")
+        end
+        anchor = self.parse_sigil_name('&', "anchor")?
+        if in_flow
+          _ = self.skip_flow_ws()?
+        else
+          self.skip_horiz_spaces()
+        end
+      elsif c == '!'
+        if tag != nil
+          return Result[NodeProps, String].err("yaml: duplicate tag on line #{self.line_at(@pos)}")
+        end
+        tag = self.parse_tag()?
+        if in_flow
+          _ = self.skip_flow_ws()?
+        else
+          self.skip_horiz_spaces()
+        end
+      else
+        break
+      end
+    end
+    Result[NodeProps, String].ok(NodeProps.new(anchor, tag, ln))
+  end
+
+  def register_anchor(name: String, val: YamlValue, weight: I64) -> Void
+    @anchors.set(name, val)
+    w = weight
+    if w < 1
+      w = 1
+    end
+    @anchor_weights.set(name, w)
+    d = @last_depth
+    if d < 0
+      d = 0
+    end
+    @anchor_depths.set(name, d)
+  end
+
+  def register_opt_anchor(name: String?, val: YamlValue, weight: I64) -> Void
+    if name != nil
+      self.register_anchor(name, val, weight)
+    end
+  end
+
   def resolve_alias(name: String, line: I64) -> Result[YamlValue, String]
     v = @anchors.get(name)
     if v == nil
       return Result[YamlValue, String].err("yaml: undefined alias '*#{name}' on line #{line}")
     end
-    Result[YamlValue, String].ok(v)
+    d = @anchor_depths.get(name) ?? 0
+    if @depth + d > @max_depth
+      return Result[YamlValue, String].err("yaml: maximum nesting depth (#{@max_depth}) exceeded on line #{line}")
+    end
+    w = @anchor_weights.get(name) ?? 1
+    if w < 1
+      w = 1
+    end
+    if w > @max_alias_expansions - @alias_expansions
+      return Result[YamlValue, String].err("yaml: maximum alias expansions (#{@max_alias_expansions}) exceeded on line #{line}")
+    end
+    @alias_expansions += w
+    @last_weight = w
+    @last_depth = d
+    Result[YamlValue, String].ok(clone_value_depth(v, 0))
+  end
+
+  def apply_tag_to_scalar(tag: String?, raw: String, is_quoted: Bool, line: I64) -> Result[YamlValue, String]
+    @last_weight = 1
+    @last_depth = 0
+    if tag == nil
+      if is_quoted
+        return Result[YamlValue, String].ok(YamlValue.ystr(raw))
+      end
+      return Result[YamlValue, String].ok(resolve_plain_scalar(raw))
+    end
+    if tag == "!"
+      return Result[YamlValue, String].ok(YamlValue.ystr(raw))
+    end
+    core = canonical_core_tag(tag)
+    if core != nil
+      if core == "!!str"
+        return Result[YamlValue, String].ok(YamlValue.ystr(raw))
+      elsif core == "!!int"
+        iv = parse_yaml_int(raw)
+        if iv == nil
+          return Result[YamlValue, String].err("yaml: invalid !!int scalar '#{raw}' on line #{line}")
+        end
+        return Result[YamlValue, String].ok(YamlValue.yint(iv))
+      elsif core == "!!float"
+        fv = parse_yaml_float_tagged(raw)
+        if fv == nil
+          return Result[YamlValue, String].err("yaml: invalid !!float scalar '#{raw}' on line #{line}")
+        end
+        return Result[YamlValue, String].ok(YamlValue.yfloat(fv))
+      elsif core == "!!bool"
+        if raw == "true" or raw == "True" or raw == "TRUE"
+          return Result[YamlValue, String].ok(YamlValue.ybool(true))
+        elsif raw == "false" or raw == "False" or raw == "FALSE"
+          return Result[YamlValue, String].ok(YamlValue.ybool(false))
+        end
+        return Result[YamlValue, String].err("yaml: invalid !!bool scalar '#{raw}' on line #{line}")
+      elsif core == "!!null"
+        if raw.len == 0 or raw == "null" or raw == "Null" or raw == "NULL" or raw == "~"
+          return Result[YamlValue, String].ok(YamlValue.ynull)
+        end
+        return Result[YamlValue, String].err("yaml: invalid !!null scalar '#{raw}' on line #{line}")
+      elsif core == "!!binary"
+        cleaned = strip_ascii_ws(raw)
+        match base64.decode(cleaned)
+        when .ok(bs)
+          return Result[YamlValue, String].ok(YamlValue.ybinary(bs))
+        when .err(be)
+          return Result[YamlValue, String].err("yaml: invalid !!binary base64 on line #{line}: #{be}")
+        end
+      else
+        return Result[YamlValue, String].err("yaml: tag '#{core}' requires a collection on line #{line}")
+      end
+    end
+    inner = YamlValue.ynull
+    if is_quoted
+      inner = YamlValue.ystr(raw)
+    else
+      inner = resolve_plain_scalar(raw)
+    end
+    @last_weight = 2
+    Result[YamlValue, String].ok(y_tagged(tag, inner))
+  end
+
+  def apply_tag_to_collection(tag: String?, col: YamlValue, line: I64) -> Result[YamlValue, String]
+    if tag == nil or tag == "!"
+      return Result[YamlValue, String].ok(col)
+    end
+    core = canonical_core_tag(tag)
+    if core != nil
+      if core == "!!seq"
+        match col
+        when .yseq(_)
+          return Result[YamlValue, String].ok(col)
+        else
+          return Result[YamlValue, String].err("yaml: !!seq tag requires a sequence on line #{line}")
+        end
+      elsif core == "!!map"
+        match col
+        when .ymap(_)
+          return Result[YamlValue, String].ok(col)
+        else
+          return Result[YamlValue, String].err("yaml: !!map tag requires a mapping on line #{line}")
+        end
+      else
+        return Result[YamlValue, String].err("yaml: tag '#{core}' requires a scalar value on line #{line}")
+      end
+    end
+    @last_weight = sat_add_i64(@last_weight, 1)
+    Result[YamlValue, String].ok(y_tagged(tag, col))
   end
 
   def apply_merges(
@@ -980,7 +1777,7 @@ class YamlParser
         when .err(_)
           res = false
         end
-      elsif c != '[' and c != '{' and c != '|' and c != '>' and !self.is_seq_dash_at(@pos)
+      elsif c != '[' and c != '{' and c != '|' and c != '>' and c != '!' and c != '&' and c != '*' and !self.is_seq_dash_at(@pos)
         p = @pos
         while p < @src.len and @src[p] != '\r' and @src[p] != '\n'
           if @src[p] == '#' and (p == @pos or self.is_horiz_space(@src[p - 1]))
@@ -1046,7 +1843,7 @@ class YamlParser
     raw
   end
 
-  def parse_block_scalar(parent_indent: I64) -> Result[YamlValue, String]
+  def parse_block_scalar_raw(parent_indent: I64) -> Result[String, String]
     folded = (@src[@pos] == '>')
     @pos += 1
     chomp: I32 = 0 # 0 = clip, -1 = strip, 1 = keep
@@ -1070,7 +1867,7 @@ class YamlParser
         seen_indent = true
         @pos += 1
       else
-        return Result[YamlValue, String].err("yaml: invalid block scalar header on line #{self.line_at(@pos)}")
+        return Result[String, String].err("yaml: invalid block scalar header on line #{self.line_at(@pos)}")
       end
     end
     _ = self.consume_eol_or_comment()?
@@ -1101,7 +1898,7 @@ class YamlParser
       end
       blank_here = (p >= @src.len or @src[p] == '\r' or @src[p] == '\n')
       if !blank_here and @src[p] == '\t' and (!have_indent or spaces < block_indent)
-        return Result[YamlValue, String].err("yaml: tab character is not allowed in indentation on line #{self.line_at(p)}")
+        return Result[String, String].err("yaml: tab character is not allowed in indentation on line #{self.line_at(p)}")
       end
 
       if !have_indent
@@ -1119,7 +1916,7 @@ class YamlParser
           break
         end
         if max_leading_blank_spaces > spaces
-          return Result[YamlValue, String].err("yaml: leading blank line more indented than block scalar on line #{self.line_at(line_start)}")
+          return Result[String, String].err("yaml: leading blank line more indented than block scalar on line #{self.line_at(line_start)}")
         end
         block_indent = spaces
         have_indent = true
@@ -1173,9 +1970,9 @@ class YamlParser
           kept = kept + "\n"
           ki += 1
         end
-        return Result[YamlValue, String].ok(YamlValue.ystr(kept))
+        return Result[String, String].ok(kept)
       end
-      return Result[YamlValue, String].ok(YamlValue.ystr(""))
+      return Result[String, String].ok("")
     end
 
     # Find last non-blank line
@@ -1196,9 +1993,9 @@ class YamlParser
           kept = kept + "\n"
           ki += 1
         end
-        return Result[YamlValue, String].ok(YamlValue.ystr(kept))
+        return Result[String, String].ok(kept)
       end
-      return Result[YamlValue, String].ok(YamlValue.ystr(""))
+      return Result[String, String].ok("")
     end
 
     out = Array[U8].new()
@@ -1267,7 +2064,13 @@ class YamlParser
         ti += 1
       end
     end
-    Result[YamlValue, String].ok(YamlValue.ystr(out.as_slice.to_string))
+    Result[String, String].ok(out.as_slice.to_string)
+  end
+
+  def parse_block_scalar(parent_indent: I64) -> Result[YamlValue, String]
+    s = self.parse_block_scalar_raw(parent_indent)?
+    @last_weight = 1
+    Result[YamlValue, String].ok(YamlValue.ystr(s))
   end
 
   def skip_flow_ws() -> Result[Bool, String]
@@ -1307,53 +2110,62 @@ class YamlParser
   end
 
   def parse_flow_value() -> Result[YamlValue, String]
-    if @depth >= 256
-      return Result[YamlValue, String].err("yaml: maximum nesting depth (256) exceeded")
-    end
     _ = self.skip_flow_ws()?
     if @pos >= @src.len
       return Result[YamlValue, String].err("yaml: unexpected end of flow collection")
     end
+    props = self.parse_node_props(true)?
+    if @pos >= @src.len or @src[@pos] == ',' or @src[@pos] == ']' or @src[@pos] == 125
+      val = self.apply_tag_to_scalar(props.tag, "", false, props.line)?
+      self.register_opt_anchor(props.anchor, val, @last_weight)
+      return Result[YamlValue, String].ok(val)
+    end
     c = @src[@pos]
-    if c == '&'
-      aname = self.parse_sigil_name('&', "anchor")?
-      _ = self.skip_flow_ws()?
-      @depth += 1
-      v = YamlValue.ynull
-      if @pos < @src.len and @src[@pos] != ',' and @src[@pos] != ']' and @src[@pos] != 125
-        v = self.parse_flow_value()?
+    if c == '*'
+      if props.anchor != nil or props.tag != nil
+        return Result[YamlValue, String].err("yaml: alias cannot have anchor or tag on line #{self.line_at(@pos)}")
       end
-      @depth -= 1
-      @anchors.set(aname, v)
-      return Result[YamlValue, String].ok(v)
-    elsif c == '*'
       ln = self.line_at(@pos)
       alname = self.parse_sigil_name('*', "alias")?
       return self.resolve_alias(alname, ln)
-    elsif c == '['
-      return self.parse_flow_seq()
+    end
+    val = YamlValue.ynull
+    if c == '['
+      col = self.parse_flow_seq()?
+      val = self.apply_tag_to_collection(props.tag, col, props.line)?
     elsif c == 123
-      return self.parse_flow_map()
+      col = self.parse_flow_map()?
+      val = self.apply_tag_to_collection(props.tag, col, props.line)?
     elsif c == '"'
       s = self.parse_double_quoted()?
-      return Result[YamlValue, String].ok(YamlValue.ystr(s))
+      val = self.apply_tag_to_scalar(props.tag, s, true, props.line)?
     elsif c == '\''
       s = self.parse_single_quoted()?
-      return Result[YamlValue, String].ok(YamlValue.ystr(s))
+      val = self.apply_tag_to_scalar(props.tag, s, true, props.line)?
+    else
+      raw = self.parse_flow_plain_scalar(false)
+      val = self.apply_tag_to_scalar(props.tag, raw, false, props.line)?
     end
-    raw = self.parse_flow_plain_scalar(false)
-    Result[YamlValue, String].ok(resolve_plain_scalar(raw))
+    self.register_opt_anchor(props.anchor, val, @last_weight)
+    Result[YamlValue, String].ok(val)
   end
 
   def parse_flow_seq() -> Result[YamlValue, String]
+    if @depth >= @max_depth
+      return Result[YamlValue, String].err("yaml: maximum nesting depth (#{@max_depth}) exceeded")
+    end
     start_ln = self.line_at(@pos)
     @pos += 1
     @depth += 1
     items = Array[YamlValue].new()
+    seq_weight: I64 = 1
+    seq_depth: I64 = 1
     _ = self.skip_flow_ws()?
     if @pos < @src.len and @src[@pos] == ']'
       @pos += 1
       @depth -= 1
+      @last_weight = seq_weight
+      @last_depth = seq_depth
       return Result[YamlValue, String].ok(YamlValue.yseq(items))
     end
     while @pos < @src.len
@@ -1361,13 +2173,20 @@ class YamlParser
       if @pos < @src.len and @src[@pos] == ']'
         @pos += 1
         @depth -= 1
+        @last_weight = seq_weight
+        @last_depth = seq_depth
         return Result[YamlValue, String].ok(YamlValue.yseq(items))
       end
       if @pos < @src.len and @src[@pos] == ','
         @depth -= 1
         return Result[YamlValue, String].err("yaml: unexpected ',' in flow sequence on line #{self.line_at(@pos)}")
       end
+      @last_depth = 0
       val = self.parse_flow_value()?
+      seq_weight = sat_add_i64(seq_weight, @last_weight)
+      if 1 + @last_depth > seq_depth
+        seq_depth = 1 + @last_depth
+      end
       items.push(val)
       _ = self.skip_flow_ws()?
       if @pos < @src.len and @src[@pos] == ','
@@ -1375,6 +2194,8 @@ class YamlParser
       elsif @pos < @src.len and @src[@pos] == ']'
         @pos += 1
         @depth -= 1
+        @last_weight = seq_weight
+        @last_depth = seq_depth
         return Result[YamlValue, String].ok(YamlValue.yseq(items))
       else
         @depth -= 1
@@ -1386,16 +2207,23 @@ class YamlParser
   end
 
   def parse_flow_map() -> Result[YamlValue, String]
+    if @depth >= @max_depth
+      return Result[YamlValue, String].err("yaml: maximum nesting depth (#{@max_depth}) exceeded")
+    end
     start_ln = self.line_at(@pos)
     @pos += 1
     @depth += 1
     entries = Array[YamlEntry].new()
     explicit_keys = StrKeyMap[Bool].new()
     merge_vals = Array[YamlValue].new()
+    map_weight: I64 = 1
+    map_depth: I64 = 1
     _ = self.skip_flow_ws()?
     if @pos < @src.len and @src[@pos] == 125
       @pos += 1
       @depth -= 1
+      @last_weight = map_weight
+      @last_depth = map_depth
       return Result[YamlValue, String].ok(YamlValue.ymap(entries))
     end
     while @pos < @src.len
@@ -1404,6 +2232,8 @@ class YamlParser
         @pos += 1
         @depth -= 1
         out_m = self.apply_merges(entries, explicit_keys, merge_vals, start_ln)?
+        @last_weight = map_weight
+        @last_depth = map_depth
         return Result[YamlValue, String].ok(YamlValue.ymap(out_m))
       end
       if @pos >= @src.len
@@ -1432,12 +2262,29 @@ class YamlParser
       @pos += 1
       _ = self.skip_flow_ws()?
       val = YamlValue.ynull
+      @last_weight = 1
+      @last_depth = 0
       if @pos < @src.len and @src[@pos] != ',' and @src[@pos] != 125
         val = self.parse_flow_value()?
       end
+      map_weight = sat_add_i64(map_weight, @last_weight)
       if !is_quoted_key and key == "<<"
+        match val
+        when .ymap(_)
+          if @last_depth > map_depth
+            map_depth = @last_depth
+          end
+        when .yseq(_)
+          if @last_depth > 1 and @last_depth - 1 > map_depth
+            map_depth = @last_depth - 1
+          end
+        else
+        end
         merge_vals.push(val)
       else
+        if 1 + @last_depth > map_depth
+          map_depth = 1 + @last_depth
+        end
         explicit_keys.set(key, true)
         entries.push(YamlEntry.new(key, val))
       end
@@ -1448,6 +2295,8 @@ class YamlParser
         @pos += 1
         @depth -= 1
         out_m = self.apply_merges(entries, explicit_keys, merge_vals, start_ln)?
+        @last_weight = map_weight
+        @last_depth = map_depth
         return Result[YamlValue, String].ok(YamlValue.ymap(out_m))
       else
         @depth -= 1
@@ -1458,55 +2307,78 @@ class YamlParser
     Result[YamlValue, String].err("yaml: unterminated flow mapping starting on line #{start_ln}")
   end
 
-  def parse_inline_value(parent_indent: I64) -> Result[YamlValue, String]
+  def parse_inline_value_with_props(parent_indent: I64, props: NodeProps) -> Result[YamlValue, String]
     self.skip_horiz_spaces()
-    if @pos >= @src.len
-      return Result[YamlValue, String].ok(YamlValue.ynull)
+    eff_anchor = props.anchor
+    eff_tag = props.tag
+    eff_line = props.line
+    if @pos < @src.len and (@src[@pos] == '&' or @src[@pos] == '!')
+      more = self.parse_node_props(false)?
+      if more.anchor != nil
+        if eff_anchor != nil
+          return Result[YamlValue, String].err("yaml: duplicate anchor on line #{more.line}")
+        end
+        eff_anchor = more.anchor
+      end
+      if more.tag != nil
+        if eff_tag != nil
+          return Result[YamlValue, String].err("yaml: duplicate tag on line #{more.line}")
+        end
+        eff_tag = more.tag
+        eff_line = more.line
+      end
+    end
+    if @pos >= @src.len or @src[@pos] == '#' or self.is_eol_at(@pos)
+      _ = self.consume_eol_or_comment()?
+      val = self.apply_tag_to_scalar(eff_tag, "", false, eff_line)?
+      if eff_anchor != nil
+        self.register_anchor(eff_anchor, val, @last_weight)
+      end
+      return Result[YamlValue, String].ok(val)
     end
     c = @src[@pos]
-    if c == '&'
-      aname = self.parse_sigil_name('&', "anchor")?
-      self.skip_horiz_spaces()
-      if @pos >= @src.len or @src[@pos] == '#' or self.is_eol_at(@pos)
-        _ = self.consume_eol_or_comment()?
-        @anchors.set(aname, YamlValue.ynull)
-        return Result[YamlValue, String].ok(YamlValue.ynull)
+    if c == '*'
+      if eff_anchor != nil or eff_tag != nil
+        return Result[YamlValue, String].err("yaml: alias cannot have anchor or tag on line #{self.line_at(@pos)}")
       end
-      if @depth >= 256
-        return Result[YamlValue, String].err("yaml: maximum nesting depth (256) exceeded")
-      end
-      @depth += 1
-      v = self.parse_inline_value(parent_indent)?
-      @depth -= 1
-      @anchors.set(aname, v)
-      return Result[YamlValue, String].ok(v)
-    elsif c == '*'
       ln = self.line_at(@pos)
       alname = self.parse_sigil_name('*', "alias")?
       _ = self.consume_eol_or_comment()?
       return self.resolve_alias(alname, ln)
-    elsif c == '|' or c == '>'
-      return self.parse_block_scalar(parent_indent)
+    end
+    val = YamlValue.ynull
+    if c == '|' or c == '>'
+      raw_s = self.parse_block_scalar_raw(parent_indent)?
+      val = self.apply_tag_to_scalar(eff_tag, raw_s, true, eff_line)?
     elsif c == '['
-      v = self.parse_flow_seq()?
+      col = self.parse_flow_seq()?
       _ = self.consume_eol_or_comment()?
-      return Result[YamlValue, String].ok(v)
+      val = self.apply_tag_to_collection(eff_tag, col, eff_line)?
     elsif c == 123
-      v = self.parse_flow_map()?
+      col = self.parse_flow_map()?
       _ = self.consume_eol_or_comment()?
-      return Result[YamlValue, String].ok(v)
+      val = self.apply_tag_to_collection(eff_tag, col, eff_line)?
     elsif c == '"'
       s = self.parse_double_quoted()?
       _ = self.consume_eol_or_comment()?
-      return Result[YamlValue, String].ok(YamlValue.ystr(s))
+      val = self.apply_tag_to_scalar(eff_tag, s, true, eff_line)?
     elsif c == '\''
       s = self.parse_single_quoted()?
       _ = self.consume_eol_or_comment()?
-      return Result[YamlValue, String].ok(YamlValue.ystr(s))
+      val = self.apply_tag_to_scalar(eff_tag, s, true, eff_line)?
+    else
+      raw = self.parse_plain_block_scalar()
+      _ = self.consume_eol_or_comment()?
+      val = self.apply_tag_to_scalar(eff_tag, raw, false, eff_line)?
     end
-    raw = self.parse_plain_block_scalar()
-    _ = self.consume_eol_or_comment()?
-    Result[YamlValue, String].ok(resolve_plain_scalar(raw))
+    if eff_anchor != nil
+      self.register_anchor(eff_anchor, val, @last_weight)
+    end
+    Result[YamlValue, String].ok(val)
+  end
+
+  def parse_inline_value(parent_indent: I64) -> Result[YamlValue, String]
+    self.parse_inline_value_with_props(parent_indent, NodeProps.new(nil, nil, self.line_at(@pos)))
   end
 
   def is_doc_boundary() -> Bool
@@ -1514,14 +2386,16 @@ class YamlParser
   end
 
   def parse_block_map(map_indent: I64) -> Result[YamlValue, String]
-    if @depth >= 256
-      return Result[YamlValue, String].err("yaml: maximum nesting depth (256) exceeded")
+    if @depth >= @max_depth
+      return Result[YamlValue, String].err("yaml: maximum nesting depth (#{@max_depth}) exceeded")
     end
     @depth += 1
     start_ln = self.line_at(@pos)
     entries = Array[YamlEntry].new()
     explicit_keys = StrKeyMap[Bool].new()
     merge_vals = Array[YamlValue].new()
+    map_weight: I64 = 1
+    map_depth: I64 = 1
     first = true
     while true
       if !first
@@ -1546,47 +2420,68 @@ class YamlParser
 
       is_quoted_key = @pos < @src.len and (@src[@pos] == '"' or @src[@pos] == '\'')
       key = self.parse_block_map_key()?
-      anchor_name: String? = nil
-      if @pos < @src.len and @src[@pos] == '&'
-        anchor_name = self.parse_sigil_name('&', "anchor")?
-        self.skip_horiz_spaces()
-      end
+      props = self.parse_node_props(false)?
       val = YamlValue.ynull
+      @last_depth = 0
       if @pos >= @src.len or @src[@pos] == '#' or self.is_eol_at(@pos)
         _ = self.consume_eol_or_comment()?
         _ = self.skip_empty_and_comment_lines()?
+        has_nested = false
         if @pos < @src.len and !self.is_doc_boundary()
           next_col = self.current_col()
           if next_col > map_indent
-            val = self.parse_block_value(next_col)?
+            val = self.parse_block_value_with_tag(next_col, props.tag, props.line)?
+            has_nested = true
           elsif next_col == map_indent and self.is_seq_dash_at(@pos)
-            val = self.parse_block_seq(next_col)?
+            col_seq = self.parse_block_seq(next_col)?
+            val = self.apply_tag_to_collection(props.tag, col_seq, props.line)?
+            has_nested = true
           end
         end
+        if !has_nested
+          val = self.apply_tag_to_scalar(props.tag, "", false, props.line)?
+        end
+        self.register_opt_anchor(props.anchor, val, @last_weight)
       else
-        val = self.parse_inline_value(map_indent)?
+        val = self.parse_inline_value_with_props(map_indent, props)?
       end
-      if anchor_name != nil
-        @anchors.set(anchor_name, val)
-      end
+      map_weight = sat_add_i64(map_weight, @last_weight)
       if !is_quoted_key and key == "<<"
+        match val
+        when .ymap(_)
+          if @last_depth > map_depth
+            map_depth = @last_depth
+          end
+        when .yseq(_)
+          if @last_depth > 1 and @last_depth - 1 > map_depth
+            map_depth = @last_depth - 1
+          end
+        else
+        end
         merge_vals.push(val)
       else
+        if 1 + @last_depth > map_depth
+          map_depth = 1 + @last_depth
+        end
         explicit_keys.set(key, true)
         entries.push(YamlEntry.new(key, val))
       end
     end
     @depth -= 1
     out_entries = self.apply_merges(entries, explicit_keys, merge_vals, start_ln)?
+    @last_weight = map_weight
+    @last_depth = map_depth
     Result[YamlValue, String].ok(YamlValue.ymap(out_entries))
   end
 
   def parse_block_seq(seq_indent: I64) -> Result[YamlValue, String]
-    if @depth >= 256
-      return Result[YamlValue, String].err("yaml: maximum nesting depth (256) exceeded")
+    if @depth >= @max_depth
+      return Result[YamlValue, String].err("yaml: maximum nesting depth (#{@max_depth}) exceeded")
     end
     @depth += 1
     items = Array[YamlValue].new()
+    seq_weight: I64 = 1
+    seq_depth: I64 = 1
     first = true
     while true
       if !first
@@ -1610,57 +2505,126 @@ class YamlParser
 
       @pos += 1
       self.skip_horiz_spaces()
-      anchor_name: String? = nil
-      if @pos < @src.len and @src[@pos] == '&'
-        anchor_name = self.parse_sigil_name('&', "anchor")?
-        self.skip_horiz_spaces()
-      end
+      props = self.parse_node_props(false)?
 
       item = YamlValue.ynull
+      @last_depth = 0
       if @pos >= @src.len or @src[@pos] == '#' or self.is_eol_at(@pos)
         _ = self.consume_eol_or_comment()?
         _ = self.skip_empty_and_comment_lines()?
+        has_nested = false
         if @pos < @src.len and !self.is_doc_boundary()
           next_col = self.current_col()
           if next_col > seq_indent
-            item = self.parse_block_value(next_col)?
+            item = self.parse_block_value_with_tag(next_col, props.tag, props.line)?
+            has_nested = true
           end
         end
+        if !has_nested
+          item = self.apply_tag_to_scalar(props.tag, "", false, props.line)?
+        end
+        self.register_opt_anchor(props.anchor, item, @last_weight)
       elsif self.is_seq_dash_at(@pos)
         item_col = self.current_col()
-        item = self.parse_block_seq(item_col)?
+        sub_seq = self.parse_block_seq(item_col)?
+        item = self.apply_tag_to_collection(props.tag, sub_seq, props.line)?
+        self.register_opt_anchor(props.anchor, item, @last_weight)
       elsif self.looks_like_block_map_entry()
         item_col = self.current_col()
-        item = self.parse_block_map(item_col)?
+        sub_map = self.parse_block_map(item_col)?
+        item = self.apply_tag_to_collection(props.tag, sub_map, props.line)?
+        self.register_opt_anchor(props.anchor, item, @last_weight)
       else
-        item = self.parse_inline_value(seq_indent)?
+        item = self.parse_inline_value_with_props(seq_indent, props)?
       end
-      if anchor_name != nil
-        @anchors.set(anchor_name, item)
+      seq_weight = sat_add_i64(seq_weight, @last_weight)
+      if 1 + @last_depth > seq_depth
+        seq_depth = 1 + @last_depth
       end
       items.push(item)
     end
     @depth -= 1
+    @last_weight = seq_weight
+    @last_depth = seq_depth
     Result[YamlValue, String].ok(YamlValue.yseq(items))
   end
 
-  def parse_block_value(col: I64) -> Result[YamlValue, String]
+  def parse_block_value_with_tag(col: I64, outer_tag: String?, outer_line: I64) -> Result[YamlValue, String]
+    if @pos < @src.len and (@src[@pos] == '&' or @src[@pos] == '!')
+      props = self.parse_node_props(false)?
+      eff_tag = outer_tag
+      eff_line = outer_line
+      if props.tag != nil
+        if eff_tag != nil
+          return Result[YamlValue, String].err("yaml: duplicate tag on line #{props.line}")
+        end
+        eff_tag = props.tag
+        eff_line = props.line
+      end
+      val = YamlValue.ynull
+      if @pos >= @src.len or @src[@pos] == '#' or self.is_eol_at(@pos)
+        _ = self.consume_eol_or_comment()?
+        _ = self.skip_empty_and_comment_lines()?
+        if @pos < @src.len and !self.is_doc_boundary() and self.current_col() >= col
+          if @depth >= @max_depth
+            return Result[YamlValue, String].err("yaml: maximum nesting depth (#{@max_depth}) exceeded")
+          end
+          @depth += 1
+          val = self.parse_block_value_with_tag(self.current_col(), eff_tag, eff_line)?
+          @depth -= 1
+        else
+          val = self.apply_tag_to_scalar(eff_tag, "", false, eff_line)?
+        end
+      elsif self.is_seq_dash_at(@pos)
+        sub_seq = self.parse_block_seq(self.current_col())?
+        val = self.apply_tag_to_collection(eff_tag, sub_seq, eff_line)?
+      elsif self.looks_like_block_map_entry()
+        sub_map = self.parse_block_map(self.current_col())?
+        val = self.apply_tag_to_collection(eff_tag, sub_map, eff_line)?
+      else
+        val = self.parse_inline_value_with_props(col - 1, NodeProps.new(nil, eff_tag, eff_line))?
+      end
+      self.register_opt_anchor(props.anchor, val, @last_weight)
+      return Result[YamlValue, String].ok(val)
+    end
     if self.is_seq_dash_at(@pos)
-      return self.parse_block_seq(col)
+      sub_seq = self.parse_block_seq(col)?
+      return self.apply_tag_to_collection(outer_tag, sub_seq, outer_line)
     end
     if self.looks_like_block_map_entry()
-      return self.parse_block_map(col)
+      sub_map = self.parse_block_map(col)?
+      return self.apply_tag_to_collection(outer_tag, sub_map, outer_line)
     end
-    self.parse_inline_value(col - 1)
+    self.parse_inline_value_with_props(col - 1, NodeProps.new(nil, outer_tag, outer_line))
+  end
+
+  def parse_block_value(col: I64) -> Result[YamlValue, String]
+    self.parse_block_value_with_tag(col, nil, self.line_at(@pos))
   end
 
   def parse_one_stream_doc() -> Result[YamlValue, String]
     @anchors = StrKeyMap[YamlValue].new()
+    @anchor_weights = StrKeyMap[I64].new()
+    @anchor_depths = StrKeyMap[I64].new()
+    @last_depth = 0
     if self.is_doc_marker_at(@pos, '-')
       @pos += 3
       self.skip_horiz_spaces()
       if @pos < @src.len and @src[@pos] != '#' and !self.is_eol_at(@pos)
-        v = self.parse_inline_value(-1)?
+        props = self.parse_node_props(false)?
+        v = YamlValue.ynull
+        if @pos >= @src.len or @src[@pos] == '#' or self.is_eol_at(@pos)
+          _ = self.consume_eol_or_comment()?
+          _ = self.skip_empty_and_comment_lines()?
+          if @pos < @src.len and !self.is_doc_boundary()
+            v = self.parse_block_value_with_tag(self.current_col(), props.tag, props.line)?
+          else
+            v = self.apply_tag_to_scalar(props.tag, "", false, props.line)?
+          end
+          self.register_opt_anchor(props.anchor, v, @last_weight)
+        else
+          v = self.parse_inline_value_with_props(-1, props)?
+        end
         _ = self.skip_empty_and_comment_lines()?
         if @pos < @src.len and self.is_doc_marker_at(@pos, '.')
           @pos += 3
@@ -1722,7 +2686,20 @@ class YamlParser
       @pos += 3
       self.skip_horiz_spaces()
       if @pos < @src.len and @src[@pos] != '#' and !self.is_eol_at(@pos)
-        v = self.parse_inline_value(-1)?
+        props = self.parse_node_props(false)?
+        v = YamlValue.ynull
+        if @pos >= @src.len or @src[@pos] == '#' or self.is_eol_at(@pos)
+          _ = self.consume_eol_or_comment()?
+          _ = self.skip_empty_and_comment_lines()?
+          if @pos < @src.len and !self.is_doc_boundary()
+            v = self.parse_block_value_with_tag(self.current_col(), props.tag, props.line)?
+          else
+            v = self.apply_tag_to_scalar(props.tag, "", false, props.line)?
+          end
+          self.register_opt_anchor(props.anchor, v, @last_weight)
+        else
+          v = self.parse_inline_value_with_props(-1, props)?
+        end
         _ = self.skip_empty_and_comment_lines()?
         if @pos < @src.len and self.is_doc_marker_at(@pos, '.')
           @pos += 3
@@ -1760,14 +2737,22 @@ class YamlParser
   end
 end
 
-def parse(src: String) -> Result[YamlValue, String]
-  p = YamlParser.new(src)
+def parse_with_options(src: String, opts: YamlParseOptions) -> Result[YamlValue, String]
+  p = YamlParser.new(src, opts)
   p.parse_document()
 end
 
-def parse_all(src: String) -> Result[Array[YamlValue], String]
-  p = YamlParser.new(src)
+def parse_all_with_options(src: String, opts: YamlParseOptions) -> Result[Array[YamlValue], String]
+  p = YamlParser.new(src, opts)
   p.parse_all_documents()
+end
+
+def parse(src: String) -> Result[YamlValue, String]
+  parse_with_options(src, default_parse_options())
+end
+
+def parse_all(src: String) -> Result[Array[YamlValue], String]
+  parse_all_with_options(src, default_parse_options())
 end
 
 # --- YAML Emitter ---
@@ -1797,6 +2782,9 @@ end
 
 def needs_quotes(s: String, is_key: Bool) -> Bool
   if s.len == 0
+    return true
+  end
+  if is_key and s == "<<"
     return true
   end
   if s[0] == ' ' or s[0] == '\t' or s[s.len - 1] == ' ' or s[s.len - 1] == '\t'
@@ -1841,6 +2829,26 @@ def needs_quotes(s: String, is_key: Bool) -> Bool
   false
 end
 
+def needs_quotes_in_flow(s: String, is_key: Bool) -> Bool
+  if needs_quotes(s, is_key)
+    return true
+  end
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == ',' or c == '[' or c == ']' or c == 123 or c == 125
+      return true
+    end
+    if c == ':'
+      if is_key or i + 1 >= s.len or s[i + 1] == ' ' or s[i + 1] == '\t' or s[i + 1] == ',' or s[i + 1] == ']' or s[i + 1] == 125
+        return true
+      end
+    end
+    i += 1
+  end
+  false
+end
+
 def emit_double_quoted(buf: Array[U8], s: String) -> Void
   buf.push('"')
   i: Usize = 0
@@ -1872,12 +2880,24 @@ def emit_double_quoted(buf: Array[U8], s: String) -> Void
   buf.push('"')
 end
 
-def emit_scalar_str(buf: Array[U8], s: String, is_key: Bool) -> Void
-  if needs_quotes(s, is_key)
+def emit_scalar_str_opts(buf: Array[U8], s: String, is_key: Bool, in_flow: Bool, quote_all: Bool) -> Void
+  must_quote = false
+  if quote_all and !is_key
+    must_quote = true
+  elsif in_flow
+    must_quote = needs_quotes_in_flow(s, is_key)
+  else
+    must_quote = needs_quotes(s, is_key)
+  end
+  if must_quote
     emit_double_quoted(buf, s)
   else
     push_str(buf, s)
   end
+end
+
+def emit_scalar_str(buf: Array[U8], s: String, is_key: Bool) -> Void
+  emit_scalar_str_opts(buf, s, is_key, false, false)
 end
 
 def emit_float(buf: Array[U8], f: F64) -> Void
@@ -1909,18 +2929,154 @@ def emit_float(buf: Array[U8], f: F64) -> Void
   end
 end
 
-def is_inline_yaml_val(v: YamlValue) -> Bool
+def emit_binary(buf: Array[U8], bs: Array[U8]) -> Void
+  b64 = base64.encode(bs.as_slice)
+  if b64.len == 0
+    push_str(buf, "!!binary \"\"")
+  else
+    push_str(buf, "!!binary ")
+    push_str(buf, b64)
+  end
+end
+
+def emit_tag_prefix(buf: Array[U8], tag: String) -> Void
+  if tag.len == 0
+    buf.push('!')
+  elsif tag[0] == '!'
+    push_str(buf, tag)
+  else
+    buf.push('!')
+    push_str(buf, tag)
+  end
+end
+
+def str_lt(a: String, b: String) -> Bool
+  n = a.len
+  if b.len < n
+    n = b.len
+  end
+  i: Usize = 0
+  while i < n
+    if a[i] != b[i]
+      return a[i] < b[i]
+    end
+    i += 1
+  end
+  a.len < b.len
+end
+
+def sort_entries_slice(es: Array[YamlEntry], lo: Usize, hi: Usize) -> Array[YamlEntry]
+  count = hi - lo
+  out = Array[YamlEntry].new()
+  if count == 0
+    return out
+  end
+  if count == 1
+    out.push(es[lo])
+    return out
+  end
+  mid = lo + count / 2
+  left = sort_entries_slice(es, lo, mid)
+  right = sort_entries_slice(es, mid, hi)
+  li: Usize = 0
+  ri: Usize = 0
+  while li < left.len and ri < right.len
+    if str_lt(right[ri].key, left[li].key)
+      out.push(right[ri])
+      ri += 1
+    else
+      out.push(left[li])
+      li += 1
+    end
+  end
+  while li < left.len
+    out.push(left[li])
+    li += 1
+  end
+  while ri < right.len
+    out.push(right[ri])
+    ri += 1
+  end
+  out
+end
+
+def sort_entries_by_key(es: Array[YamlEntry]) -> Array[YamlEntry]
+  sort_entries_slice(es, 0, es.len)
+end
+
+def is_flow_scalar(v: YamlValue) -> Bool
   match v
+  when .ynull
+    true
+  when .ybool(_)
+    true
+  when .yint(_)
+    true
+  when .yfloat(_)
+    true
+  when .ystr(s)
+    !str.contains(s, "\n") and !str.contains(s, "\r")
+  when .ybinary(_)
+    true
   when .yseq(xs)
     xs.len == 0
   when .ymap(es)
     es.len == 0
+  when .ytagged(t)
+    is_flow_scalar(t.val)
+  end
+end
+
+def should_emit_flow_seq(xs: Array[YamlValue], opts: YamlEmitOptions) -> Bool
+  if xs.len == 0
+    return true
+  end
+  if opts.flow_threshold <= 0 or xs.len.to_i32 > opts.flow_threshold
+    return false
+  end
+  i: Usize = 0
+  while i < xs.len
+    if !is_flow_scalar(xs[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def should_emit_flow_map(es: Array[YamlEntry], opts: YamlEmitOptions) -> Bool
+  if es.len == 0
+    return true
+  end
+  if opts.flow_threshold <= 0 or es.len.to_i32 > opts.flow_threshold
+    return false
+  end
+  i: Usize = 0
+  while i < es.len
+    if !is_flow_scalar(es[i].val)
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def is_inline_yaml_val_opts(v: YamlValue, opts: YamlEmitOptions) -> Bool
+  match v
+  when .yseq(xs)
+    should_emit_flow_seq(xs, opts)
+  when .ymap(es)
+    should_emit_flow_map(es, opts)
   else
     true
   end
 end
 
-def emit_value(buf: Array[U8], v: YamlValue, indent: I32, depth: I32) -> Void
+def is_inline_yaml_val(v: YamlValue) -> Bool
+  is_inline_yaml_val_opts(v, default_emit_options())
+end
+
+def emit_flow_value(buf: Array[U8], v: YamlValue, depth: I32, opts: YamlEmitOptions) -> Void
   if depth > 256
     push_str(buf, "null")
     return
@@ -1939,10 +3095,91 @@ def emit_value(buf: Array[U8], v: YamlValue, indent: I32, depth: I32) -> Void
   when .yfloat(f)
     emit_float(buf, f)
   when .ystr(s)
-    emit_scalar_str(buf, s, false)
+    emit_scalar_str_opts(buf, s, false, true, opts.quote_all_strings)
+  when .ybinary(bs)
+    emit_binary(buf, bs)
   when .yseq(xs)
-    if xs.len == 0
-      push_str(buf, "[]")
+    emit_flow_seq(buf, xs, depth + 1, opts)
+  when .ymap(es)
+    emit_flow_map(buf, es, depth + 1, opts)
+  when .ytagged(t)
+    emit_tag_prefix(buf, t.tag)
+    buf.push(' ')
+    emit_flow_value(buf, t.val, depth + 1, opts)
+  end
+end
+
+def emit_flow_seq(buf: Array[U8], xs: Array[YamlValue], depth: I32, opts: YamlEmitOptions) -> Void
+  buf.push('[')
+  i: Usize = 0
+  while i < xs.len
+    if i > 0
+      push_str(buf, ", ")
+    end
+    emit_flow_value(buf, xs[i], depth + 1, opts)
+    i += 1
+  end
+  buf.push(']')
+end
+
+def emit_flow_map(buf: Array[U8], es: Array[YamlEntry], depth: I32, opts: YamlEmitOptions) -> Void
+  ordered = es
+  if opts.sort_keys and es.len > 1
+    ordered = sort_entries_by_key(es)
+  end
+  buf.push(123)
+  i: Usize = 0
+  while i < ordered.len
+    if i > 0
+      push_str(buf, ", ")
+    end
+    emit_scalar_str_opts(buf, ordered[i].key, true, true, false)
+    push_str(buf, ": ")
+    emit_flow_value(buf, ordered[i].val, depth + 1, opts)
+    i += 1
+  end
+  buf.push(125)
+end
+
+def emit_value_opts(buf: Array[U8], v: YamlValue, indent: I32, depth: I32, opts: YamlEmitOptions) -> Void
+  if depth > 256
+    push_str(buf, "null")
+    return
+  end
+  step = opts.indent
+  if step < 1
+    step = 2
+  end
+  match v
+  when .ynull
+    push_str(buf, "null")
+  when .ybool(b)
+    if b
+      push_str(buf, "true")
+    else
+      push_str(buf, "false")
+    end
+  when .yint(n)
+    push_str(buf, "#{n}")
+  when .yfloat(f)
+    emit_float(buf, f)
+  when .ystr(s)
+    emit_scalar_str_opts(buf, s, false, false, opts.quote_all_strings)
+  when .ybinary(bs)
+    emit_binary(buf, bs)
+  when .ytagged(t)
+    emit_tag_prefix(buf, t.tag)
+    if is_inline_yaml_val_opts(t.val, opts)
+      buf.push(' ')
+      emit_value_opts(buf, t.val, indent, depth + 1, opts)
+    else
+      buf.push('\n')
+      push_indent(buf, indent)
+      emit_value_opts(buf, t.val, indent, depth + 1, opts)
+    end
+  when .yseq(xs)
+    if should_emit_flow_seq(xs, opts)
+      emit_flow_seq(buf, xs, depth, opts)
       return
     end
     i: Usize = 0
@@ -1954,65 +3191,83 @@ def emit_value(buf: Array[U8], v: YamlValue, indent: I32, depth: I32) -> Void
       elem = xs[i]
       match elem
       when .ymap(es)
-        if es.len == 0
-          push_str(buf, "- {}")
+        if should_emit_flow_map(es, opts)
+          push_str(buf, "- ")
+          emit_flow_map(buf, es, depth + 1, opts)
         else
           push_str(buf, "- ")
-          emit_value(buf, elem, indent + 2, depth + 1)
+          emit_value_opts(buf, elem, indent + 2, depth + 1, opts)
         end
       when .yseq(sub_xs)
-        if sub_xs.len == 0
-          push_str(buf, "- []")
+        if should_emit_flow_seq(sub_xs, opts)
+          push_str(buf, "- ")
+          emit_flow_seq(buf, sub_xs, depth + 1, opts)
         else
           buf.push('-')
           buf.push('\n')
-          push_indent(buf, indent + 2)
-          emit_value(buf, elem, indent + 2, depth + 1)
+          push_indent(buf, indent + step)
+          emit_value_opts(buf, elem, indent + step, depth + 1, opts)
         end
       else
         push_str(buf, "- ")
-        emit_value(buf, elem, indent + 2, depth + 1)
+        emit_value_opts(buf, elem, indent + step, depth + 1, opts)
       end
       i += 1
     end
   when .ymap(es)
-    if es.len == 0
-      push_str(buf, "{}")
+    if should_emit_flow_map(es, opts)
+      emit_flow_map(buf, es, depth, opts)
       return
     end
+    ordered = es
+    if opts.sort_keys and es.len > 1
+      ordered = sort_entries_by_key(es)
+    end
     i: Usize = 0
-    while i < es.len
+    while i < ordered.len
       if i > 0
         buf.push('\n')
         push_indent(buf, indent)
       end
-      emit_scalar_str(buf, es[i].key, true)
-      if is_inline_yaml_val(es[i].val)
+      emit_scalar_str_opts(buf, ordered[i].key, true, false, false)
+      if is_inline_yaml_val_opts(ordered[i].val, opts)
         push_str(buf, ": ")
-        emit_value(buf, es[i].val, indent + 2, depth + 1)
+        emit_value_opts(buf, ordered[i].val, indent + step, depth + 1, opts)
       else
         buf.push(':')
         buf.push('\n')
-        push_indent(buf, indent + 2)
-        emit_value(buf, es[i].val, indent + 2, depth + 1)
+        push_indent(buf, indent + step)
+        emit_value_opts(buf, ordered[i].val, indent + step, depth + 1, opts)
       end
       i += 1
     end
   end
 end
 
-def stringify(val: YamlValue) -> String
+def emit_value(buf: Array[U8], v: YamlValue, indent: I32, depth: I32) -> Void
+  emit_value_opts(buf, v, indent, depth, default_emit_options())
+end
+
+def stringify_pretty(val: YamlValue, opts: YamlEmitOptions) -> String
   buf = Array[U8].new()
-  emit_value(buf, val, 0, 0)
+  emit_value_opts(buf, val, 0, 0, opts)
   buf.as_slice.to_string
 end
 
-def stringify_all(docs: Array[YamlValue]) -> String
+def stringify(val: YamlValue) -> String
+  stringify_pretty(val, default_emit_options())
+end
+
+def stringify_all_pretty(docs: Array[YamlValue], opts: YamlEmitOptions) -> String
   out = ""
   i: Usize = 0
   while i < docs.len
-    out = out + "---\n" + stringify(docs[i]) + "\n"
+    out = out + "---\n" + stringify_pretty(docs[i], opts) + "\n"
     i += 1
   end
   out
+end
+
+def stringify_all(docs: Array[YamlValue]) -> String
+  stringify_all_pretty(docs, default_emit_options())
 end

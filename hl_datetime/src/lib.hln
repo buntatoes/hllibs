@@ -1,10 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 buntatoes
 #
-# Proleptic Gregorian Date, TimeOfDay, DateTime, Duration, RFC 3339, and HTTP-date.
+# Proleptic Gregorian Date, TimeOfDay, DateTime, Duration, ranges, RFC 3339,
+# HTTP-date, RFC 2822, custom pattern formatting, and RFC 8536 TZif timezones.
 
 import "std/result" as result
 import "std/time" as std_time
+import "tzif" as tzif
+import "format" as fmt_mod
+
+type TzType = tzif.TzType
+type TzTransition = tzif.TzTransition
+type PosixTzDateKind = tzif.PosixTzDateKind
+type PosixTzDate = tzif.PosixTzDate
+type PosixTzRule = tzif.PosixTzRule
+type TimeZone = tzif.TimeZone
 
 @[repr(I32)]
 enum Weekday
@@ -128,6 +138,36 @@ struct Date
   @[nogc]
   def end_of_month() -> Date
     Date.new(@year, @month, days_in_month(@year, @month))
+  end
+
+  @[nogc]
+  def start_of_week(week_start: Weekday = Weekday.monday) -> Date
+    start_of_week(self, week_start)
+  end
+
+  @[nogc]
+  def end_of_week(week_start: Weekday = Weekday.monday) -> Date
+    end_of_week(self, week_start)
+  end
+
+  @[nogc]
+  def start_of_year() -> Date
+    start_of_year(self)
+  end
+
+  @[nogc]
+  def end_of_year() -> Date
+    end_of_year(self)
+  end
+
+  @[nogc]
+  def add_business_days(delta: I64) -> Date
+    add_business_days(self, delta)
+  end
+
+  @[nogc]
+  def business_days_between(other: Date) -> I64
+    business_days_between(self, other)
   end
 
   @[nogc]
@@ -331,6 +371,10 @@ struct Duration
   def format_iso() -> String
     format_iso_duration(self)
   end
+
+  def format_human() -> String
+    format_human_duration(self)
+  end
 end
 
 @[nogc]
@@ -391,6 +435,11 @@ struct DateTime
   end
 
   @[nogc]
+  def to_unix_ns() -> I64
+    to_unix_ns(self)
+  end
+
+  @[nogc]
   def to_utc() -> DateTime
     to_utc(self)
   end
@@ -444,6 +493,18 @@ struct DateTime
 
   def to_http_date() -> String
     format_http_date(self)
+  end
+
+  def to_rfc2822() -> String
+    format_rfc2822(self)
+  end
+
+  def format_pattern(pattern: String) -> String
+    format_pattern(self, pattern)
+  end
+
+  def to_timezone(tz: TimeZone) -> DateTime
+    to_timezone(self, tz)
   end
 end
 
@@ -1128,6 +1189,9 @@ def parse_iso_duration(s: String) -> Result[Duration, String]
           return Result[Duration, String].err("duration overflow")
         end
         add = num * 1000 + frac_ms
+        if add > 9223372036854775807.to_u64
+          return Result[Duration, String].err("duration overflow")
+        end
         if total_ms > 9223372036854775807.to_u64 - add
           return Result[Duration, String].err("duration overflow")
         end
@@ -1372,4 +1436,385 @@ def parse_http_date(s: String) -> Result[DateTime, String]
   end
 
   Result[DateTime, String].err("invalid HTTP-date")
+end
+
+# ----------------------------------------------------------------------------
+# @[nogc] Nanosecond, Calendar, Business Day, and Range Helpers
+# ----------------------------------------------------------------------------
+
+@[nogc]
+def from_unix_ns(ns: I64, offset_sec: I32 = 0) -> DateTime
+  ms = ns / 1000000
+  rem = ns % 1000000
+  if rem < 0
+    ms -= 1
+  end
+  from_unix_ms(ms, offset_sec)
+end
+
+@[nogc]
+def to_unix_ns(dt: DateTime) -> I64
+  to_unix_ms(dt) * 1000000
+end
+
+def from_iso_week(iso_year: I32, week: I32, weekday_iso_1_to_7: I32) -> Result[Date, String]
+  if weekday_iso_1_to_7 < 1 or weekday_iso_1_to_7 > 7
+    return Result[Date, String].err("ISO weekday must be in 1..7, got #{weekday_iso_1_to_7}")
+  end
+  if week < 1 or week > 53
+    return Result[Date, String].err("ISO week must be in 1..53, got #{week}")
+  end
+  jan4_days = days_from_civil(iso_year, 1, 4)
+  jan4_wd = weekday_from_days(jan4_days).to_i32
+  jan4_iso: I64 = jan4_wd.to_i64
+  if jan4_iso == 0
+    jan4_iso = 7
+  end
+  week1_mon = jan4_days - (jan4_iso - 1)
+  target_days = week1_mon + (week - 1).to_i64 * 7 + (weekday_iso_1_to_7 - 1).to_i64
+  d = civil_from_days(target_days)
+  check = iso_week(d)
+  if check.year != iso_year or check.week != week
+    return Result[Date, String].err("ISO year #{iso_year} does not contain week #{week}")
+  end
+  Result[Date, String].ok(d)
+end
+
+@[nogc]
+def nth_weekday_of_month(year: I32, month: U8, wd: Weekday, n: I32) -> Date?
+  m = month.to_i32
+  if m < 1 or m > 12 or n < 1 or n > 5
+    return nil
+  end
+  first_wd = weekday(Date.new(year, m, 1)).to_i32
+  target_wd = wd.to_i32
+  delta = (target_wd - first_wd + 7) % 7
+  day = 1 + delta + (n - 1) * 7
+  if day > days_in_month(year, m)
+    return nil
+  end
+  Date.new(year, m, day)
+end
+
+@[nogc]
+def last_weekday_of_month(year: I32, month: U8, wd: Weekday) -> Date?
+  m = month.to_i32
+  if m < 1 or m > 12
+    return nil
+  end
+  dim = days_in_month(year, m)
+  last_wd = weekday(Date.new(year, m, dim)).to_i32
+  target_wd = wd.to_i32
+  back = (last_wd - target_wd + 7) % 7
+  Date.new(year, m, dim - back)
+end
+
+@[nogc]
+def add_business_days(d: Date, delta: I64) -> Date
+  if delta == 0
+    return d
+  end
+  days = days_from_civil(d.year, d.month, d.day)
+  wd = weekday_from_days(days).to_i32
+  if delta > 0
+    dow0: I64 = 0
+    if wd == 6
+      days -= 1
+      dow0 = 4
+    elsif wd == 0
+      days -= 2
+      dow0 = 4
+    else
+      dow0 = (wd - 1).to_i64
+    end
+    total = dow0 + delta
+    full_weeks = total / 5
+    rem_dow = total % 5
+    return civil_from_days(days + full_weeks * 7 + rem_dow - dow0)
+  end
+
+  steps = -delta
+  dow0_b: I64 = 0
+  if wd == 6
+    days += 2
+    dow0_b = 0
+  elsif wd == 0
+    days += 1
+    dow0_b = 0
+  else
+    dow0_b = (wd - 1).to_i64
+  end
+  rev = 4 - dow0_b
+  total_b = rev + steps
+  full_weeks_b = total_b / 5
+  rem_rev = total_b % 5
+  cal_back = full_weeks_b * 7 + rem_rev - rev
+  civil_from_days(days - cal_back)
+end
+
+@[nogc]
+def biz_days_before_civil_day(days: I64) -> I64
+  # 1969-12-29 (days == -3) was Monday.
+  rel = days + 3
+  weeks = rel / 7
+  rem = rel % 7
+  if rem < 0
+    rem += 7
+    weeks -= 1
+  end
+  in_week = rem
+  if in_week > 5
+    in_week = 5
+  end
+  weeks * 5 + in_week
+end
+
+@[nogc]
+def business_days_between(a: Date, b: Date) -> I64
+  da = days_from_civil(a.year, a.month, a.day)
+  db = days_from_civil(b.year, b.month, b.day)
+  biz_days_before_civil_day(db) - biz_days_before_civil_day(da)
+end
+
+@[nogc]
+def start_of_week(d: Date, week_start: Weekday = Weekday.monday) -> Date
+  cur = weekday(d).to_i32
+  ws = week_start.to_i32
+  back = (cur - ws + 7) % 7
+  add_days_date(d, -back.to_i64)
+end
+
+@[nogc]
+def end_of_week(d: Date, week_start: Weekday = Weekday.monday) -> Date
+  add_days_date(start_of_week(d, week_start), 6)
+end
+
+@[nogc]
+def start_of_year(d: Date) -> Date
+  Date.new(d.year, 1, 1)
+end
+
+@[nogc]
+def end_of_year(d: Date) -> Date
+  Date.new(d.year, 12, 31)
+end
+
+struct DateRange
+  start: Date
+  end_date: Date
+
+  @[nogc]
+  def ==(other: DateRange) -> Bool
+    @start == other.start and @end_date == other.end_date
+  end
+
+  @[nogc]
+  def is_valid() -> Bool
+    @start <= @end_date
+  end
+
+  @[nogc]
+  def contains(d: Date) -> Bool
+    self.is_valid() and d >= @start and d <= @end_date
+  end
+
+  @[nogc]
+  def overlaps(other: DateRange) -> Bool
+    self.is_valid() and other.is_valid() and @start <= other.end_date and other.start <= @end_date
+  end
+
+  @[nogc]
+  def intersect(other: DateRange) -> DateRange?
+    if !self.overlaps(other)
+      return nil
+    end
+    lo = @start
+    if other.start > lo
+      lo = other.start
+    end
+    hi = @end_date
+    if other.end_date < hi
+      hi = other.end_date
+    end
+    DateRange.new(lo, hi)
+  end
+
+  @[nogc]
+  def days_count() -> I64
+    if !self.is_valid()
+      return 0
+    end
+    @start.days_between(@end_date) + 1
+  end
+end
+
+struct DateTimeRange
+  start: DateTime
+  end_dt: DateTime
+
+  @[nogc]
+  def ==(other: DateTimeRange) -> Bool
+    @start == other.start and @end_dt == other.end_dt
+  end
+
+  @[nogc]
+  def is_valid() -> Bool
+    @start <= @end_dt
+  end
+
+  @[nogc]
+  def contains(dt: DateTime) -> Bool
+    self.is_valid() and dt >= @start and dt <= @end_dt
+  end
+
+  @[nogc]
+  def overlaps(other: DateTimeRange) -> Bool
+    self.is_valid() and other.is_valid() and @start <= other.end_dt and other.start <= @end_dt
+  end
+
+  @[nogc]
+  def intersect(other: DateTimeRange) -> DateTimeRange?
+    if !self.overlaps(other)
+      return nil
+    end
+    lo = @start
+    if other.start > lo
+      lo = other.start
+    end
+    hi = @end_dt
+    if other.end_dt < hi
+      hi = other.end_dt
+    end
+    DateTimeRange.new(lo, hi)
+  end
+
+  @[nogc]
+  def duration() -> Duration
+    if !self.is_valid()
+      return Duration.new(0)
+    end
+    diff(@end_dt, @start)
+  end
+end
+
+# ----------------------------------------------------------------------------
+# Custom Pattern Formatting/Parsing, RFC 2822 & Human Durations
+# ----------------------------------------------------------------------------
+
+def dt_to_fmt_parts(dt: DateTime) -> fmt_mod.FmtDateTimeParts
+  fmt_mod.FmtDateTimeParts.new(
+    dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.ms, dt.offset_sec
+  )
+end
+
+def format_pattern(dt: DateTime, fmt: String) -> String
+  fmt_mod.format_pattern_parts(dt_to_fmt_parts(dt), fmt)
+end
+
+def parse_pattern(input: String, fmt: String) -> Result[DateTime, String]
+  p = fmt_mod.parse_pattern_parts(input, fmt)?
+  make_datetime(p.year, p.month, p.day, p.hour, p.minute, p.second, p.ms, p.offset_sec)
+end
+
+def format_rfc2822(dt: DateTime) -> String
+  fmt_mod.format_rfc2822_parts(dt_to_fmt_parts(dt))
+end
+
+def parse_rfc2822(s: String) -> Result[DateTime, String]
+  p = fmt_mod.parse_rfc2822_parts(s)?
+  make_datetime(p.year, p.month, p.day, p.hour, p.minute, p.second, p.ms, p.offset_sec)
+end
+
+def format_human_duration(d: Duration) -> String
+  fmt_mod.format_human_duration_ms(d.total_ms)
+end
+
+# ----------------------------------------------------------------------------
+# RFC 8536 TZif, POSIX TZ Rules & Built-in IANA Timezone Database
+# ----------------------------------------------------------------------------
+
+def parse_tzif(bytes: Slice[U8], name: String) -> Result[TimeZone, String]
+  tzif.parse_tzif(bytes, name)
+end
+
+def parse_posix_tz(spec: String) -> Result[PosixTzRule, String]
+  tzif.parse_posix_tz(spec)
+end
+
+def builtin_timezone(name: String) -> TimeZone?
+  tzif.builtin_timezone(name)
+end
+
+def builtin_timezone_names() -> Array[String]
+  tzif.builtin_timezone_names()
+end
+
+def load_timezone(name: String) -> Result[TimeZone, String]
+  tzif.load_timezone(name)
+end
+
+def offset_at(tz: TimeZone, unix_sec: I64) -> I32
+  tzif.offset_at(tz, unix_sec)
+end
+
+def is_dst_at(tz: TimeZone, unix_sec: I64) -> Bool
+  tzif.is_dst_at(tz, unix_sec)
+end
+
+def abbr_at(tz: TimeZone, unix_sec: I64) -> String
+  tzif.abbr_at(tz, unix_sec)
+end
+
+def to_timezone(dt: DateTime, tz: TimeZone) -> DateTime
+  unix_ms = to_unix_ms(dt)
+  unix_sec = unix_ms / 1000
+  if unix_ms % 1000 < 0
+    unix_sec -= 1
+  end
+  off = tzif.offset_at(tz, unix_sec)
+  from_unix_ms(unix_ms, off)
+end
+
+def from_local_in_timezone(d: Date, t: TimeOfDay, tz: TimeZone) -> DateTime
+  days = days_from_civil(d.year, d.month, d.day)
+  wall_sec = days * 86400 + t.hour.to_i64 * 3600 + t.minute.to_i64 * 60 + t.second.to_i64
+
+  # Iterative fixed-point resolution of local wall clock -> UTC offset.
+  off1 = tzif.offset_at(tz, wall_sec)
+  cand1 = wall_sec - off1.to_i64
+  off2 = tzif.offset_at(tz, cand1)
+  if off2 == off1
+    # Check for fall-back fold (ambiguous local time) and pick earliest occurrence (fold 0).
+    probe_off = tzif.offset_at(tz, cand1 - 7200)
+    if probe_off > off2
+      cand_early = wall_sec - probe_off.to_i64
+      if tzif.offset_at(tz, cand_early) == probe_off
+        return DateTime.new(d.year, d.month, d.day, t.hour, t.minute, t.second, t.ms, probe_off)
+      end
+    end
+    return DateTime.new(d.year, d.month, d.day, t.hour, t.minute, t.second, t.ms, off2)
+  end
+
+  cand2 = wall_sec - off2.to_i64
+  off3 = tzif.offset_at(tz, cand2)
+  if off3 == off2
+    probe_off = tzif.offset_at(tz, cand2 - 7200)
+    if probe_off > off3
+      cand_early = wall_sec - probe_off.to_i64
+      if tzif.offset_at(tz, cand_early) == probe_off
+        return DateTime.new(d.year, d.month, d.day, t.hour, t.minute, t.second, t.ms, probe_off)
+      end
+    end
+    return DateTime.new(d.year, d.month, d.day, t.hour, t.minute, t.second, t.ms, off3)
+  end
+
+  # Spring-forward gap (non-existent wall time): shift forward into the post-transition offset.
+  off_pre = off2
+  off_post = off3
+  if off3 < off2
+    off_pre = off3
+    off_post = off2
+  end
+  utc_shifted = wall_sec - off_pre.to_i64
+  from_unix_ms(utc_shifted * 1000 + t.ms.to_i64, off_post)
 end

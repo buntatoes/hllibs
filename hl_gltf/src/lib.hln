@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 buntatoes
 #
-# Pure-H glTF 2.0 and GLB binary asset loader built on std/json, std/base64,
-# hl_linalg, and hl_image.
+# Pure-H glTF 2.0 and GLB binary asset loader, animation/skinning evaluator,
+# and exporter built on std/json, std/base64, hl_linalg, and hl_image.
 
 import "std/base64" as base64
 import "std/binary" as binary
 import "std/fs" as fs
 import "std/json" as json
+import "std/map" as map
+import "std/math" as math
 import "std/path" as path
 import "std/result"
 import "std/str" as str
@@ -15,6 +17,11 @@ import "hl_linalg" as la
 import "hl_image" as img
 import "hl_image/image"
 import "glb"
+import "skin_anim" as skin_anim
+import "export" as gltf_export
+
+type NodePose = skin_anim.NodePose
+type GltfBuilder = gltf_export.GltfBuilder
 
 # glTF 2.0 accessor componentType constants
 const comp_i8: U32 = 5120
@@ -62,6 +69,11 @@ enum AnimInterpolation
   cubicspline
 end
 
+enum CameraKind
+  perspective
+  orthographic
+end
+
 class GltfAsset
   version: String
   generator: String
@@ -92,6 +104,25 @@ class GltfBufferView
   end
 end
 
+class GltfAccessorSparse
+  count: Usize
+  indices_buffer_view: Usize
+  indices_byte_offset: Usize
+  indices_component_type: U32
+  values_buffer_view: Usize
+  values_byte_offset: Usize
+
+  def initialize(
+    @count: Usize,
+    @indices_buffer_view: Usize,
+    @indices_byte_offset: Usize,
+    @indices_component_type: U32,
+    @values_buffer_view: Usize,
+    @values_byte_offset: Usize
+  )
+  end
+end
+
 class GltfAccessor
   buffer_view: I64
   byte_offset: Usize
@@ -101,6 +132,7 @@ class GltfAccessor
   accessor_type: AccessorType
   min: Array[F64]
   max: Array[F64]
+  sparse: GltfAccessorSparse?
 
   def initialize(
     @buffer_view: I64,
@@ -110,8 +142,40 @@ class GltfAccessor
     @count: Usize,
     @accessor_type: AccessorType,
     @min: Array[F64],
-    @max: Array[F64]
+    @max: Array[F64],
+    @sparse: GltfAccessorSparse? = nil
   )
+  end
+end
+
+class GltfMorphTarget
+  attributes: map.Map[String, Usize]
+
+  def initialize(@attributes: map.Map[String, Usize])
+  end
+
+  def position() -> I64
+    p = @attributes.get("POSITION")
+    if p == nil
+      return -1
+    end
+    p.to_i64
+  end
+
+  def normal() -> I64
+    n = @attributes.get("NORMAL")
+    if n == nil
+      return -1
+    end
+    n.to_i64
+  end
+
+  def tangent() -> I64
+    t = @attributes.get("TANGENT")
+    if t == nil
+      return -1
+    end
+    t.to_i64
   end
 end
 
@@ -127,6 +191,7 @@ class GltfPrimitive
   indices: I64
   material: I64
   mode: U32
+  targets: Array[GltfMorphTarget]
 
   def initialize(
     @position: I64,
@@ -139,16 +204,20 @@ class GltfPrimitive
     @weights_0: I64,
     @indices: I64,
     @material: I64,
-    @mode: U32
+    @mode: U32,
+    targets_opt: Array[GltfMorphTarget]? = nil
   )
+    @targets = targets_opt ?? Array[GltfMorphTarget].new()
   end
 end
 
 class GltfMesh
   name: String
   primitives: Array[GltfPrimitive]
+  weights: Array[F32]
 
-  def initialize(@name: String, @primitives: Array[GltfPrimitive])
+  def initialize(@name: String, @primitives: Array[GltfPrimitive], weights_opt: Array[F32]? = nil)
+    @weights = weights_opt ?? Array[F32].new()
   end
 end
 
@@ -233,6 +302,48 @@ class GltfImage
   end
 end
 
+class GltfCamera
+  name: String
+  kind: CameraKind
+  yfov: F32
+  aspect_ratio: F32
+  xmag: F32
+  ymag: F32
+  znear: F32
+  zfar: F32
+
+  def initialize(
+    @name: String,
+    @kind: CameraKind,
+    @yfov: F32,
+    @aspect_ratio: F32,
+    @xmag: F32,
+    @ymag: F32,
+    @znear: F32,
+    @zfar: F32
+  )
+  end
+end
+
+class GltfSkin
+  name: String
+  has_inverse_bind_matrices: Bool
+  inverse_bind_matrices: Usize
+  has_skeleton: Bool
+  skeleton: Usize
+  joints: Array[Usize]
+
+  def initialize(
+    @name: String,
+    @has_inverse_bind_matrices: Bool,
+    @inverse_bind_matrices: Usize,
+    @has_skeleton: Bool,
+    @skeleton: Usize,
+    @joints: Array[Usize]
+  )
+  end
+end
+
 class GltfNode
   name: String
   mesh: I64
@@ -242,6 +353,11 @@ class GltfNode
   translation: la.Vec3
   rotation: la.Quat
   scale: la.Vec3
+  has_skin: Bool
+  skin: Usize
+  has_camera: Bool
+  camera: Usize
+  weights: Array[F32]
 
   def initialize(
     @name: String,
@@ -251,8 +367,14 @@ class GltfNode
     @matrix: la.Mat4,
     @translation: la.Vec3,
     @rotation: la.Quat,
-    @scale: la.Vec3
+    @scale: la.Vec3,
+    @has_skin: Bool = false,
+    @skin: Usize = 0,
+    @has_camera: Bool = false,
+    @camera: Usize = 0,
+    weights_opt: Array[F32]? = nil
   )
+    @weights = weights_opt ?? Array[F32].new()
   end
 
   def local_transform() -> la.Mat4
@@ -322,6 +444,8 @@ class GltfDocument
   buffer_views: Array[GltfBufferView]
   buffers: Array[GltfBuffer]
   animations: Array[GltfAnimation]
+  cameras: Array[GltfCamera]
+  skins: Array[GltfSkin]
 
   def initialize(
     @asset: GltfAsset,
@@ -337,18 +461,26 @@ class GltfDocument
     @accessors: Array[GltfAccessor],
     @buffer_views: Array[GltfBufferView],
     @buffers: Array[GltfBuffer],
-    @animations: Array[GltfAnimation]
+    @animations: Array[GltfAnimation],
+    cameras_opt: Array[GltfCamera]? = nil,
+    skins_opt: Array[GltfSkin]? = nil
   )
+    @cameras = cameras_opt ?? Array[GltfCamera].new()
+    @skins = skins_opt ?? Array[GltfSkin].new()
   end
 end
 
-# Re-export GLB helpers
+# Re-export GLB & builder helpers
 def parse_glb(data: Slice[U8]) -> Result[glb.GlbContainer, String]
   glb.parse_glb(data)
 end
 
 def glb_pack(json_str: String, bin_bytes: Slice[U8]) -> Array[U8]
   glb.glb_pack(json_str, bin_bytes)
+end
+
+def new_gltf_builder(generator: String = "hl_gltf") -> GltfBuilder
+  gltf_export.GltfBuilder.new(generator)
 end
 
 # --- Internal JSON & URI helpers ---
@@ -363,6 +495,18 @@ priv def json_f32(v: json.JsonValue, key: String, fallback: F32) -> F32
     return fallback
   end
   n.to_f32
+end
+
+priv def json_req_f32(v: json.JsonValue, key: String) -> Result[F32, String]
+  item = json.obj_get(v, key)
+  if item == nil
+    return Result[F32, String].err("missing required field '#{key}'")
+  end
+  n = json.as_f64(item)
+  if n == nil
+    return Result[F32, String].err("invalid number for '#{key}'")
+  end
+  Result[F32, String].ok(n.to_f32)
 end
 
 priv def json_nonneg_usize(v: json.JsonValue, key: String, fallback: Usize) -> Result[Usize, String]
@@ -387,6 +531,30 @@ priv def json_req_usize(v: json.JsonValue, key: String) -> Result[Usize, String]
     return Result[Usize, String].err("invalid non-negative integer for '#{key}'")
   end
   Result[Usize, String].ok(n.to_usize)
+end
+
+priv def json_nonneg_u32(v: json.JsonValue, key: String, fallback: U32) -> Result[U32, String]
+  item = json.obj_get(v, key)
+  if item == nil
+    return Result[U32, String].ok(fallback)
+  end
+  n = json.as_i64(item)
+  if n == nil or n < 0 or n > 4294967295
+    return Result[U32, String].err("invalid 32-bit unsigned integer for '#{key}'")
+  end
+  Result[U32, String].ok(n.to_u32)
+end
+
+priv def json_req_u32(v: json.JsonValue, key: String) -> Result[U32, String]
+  item = json.obj_get(v, key)
+  if item == nil
+    return Result[U32, String].err("missing required field '#{key}'")
+  end
+  n = json.as_i64(item)
+  if n == nil or n < 0 or n > 4294967295
+    return Result[U32, String].err("invalid 32-bit unsigned integer for '#{key}'")
+  end
+  Result[U32, String].ok(n.to_u32)
 end
 
 priv def json_opt_index(v: json.JsonValue, key: String) -> I64
@@ -414,6 +582,17 @@ priv def parse_f64_array(v: json.JsonValue) -> Array[F64]
   out
 end
 
+priv def parse_f32_array(v: json.JsonValue) -> Array[F32]
+  fa = parse_f64_array(v)
+  out = Array[F32].new()
+  i: Usize = 0
+  while i < fa.len
+    out.push(fa[i].to_f32)
+    i += 1
+  end
+  out
+end
+
 priv def parse_usize_array(v: json.JsonValue) -> Result[Array[Usize], String]
   out = Array[Usize].new()
   arr = json.as_arr(v)
@@ -433,11 +612,14 @@ priv def parse_usize_array(v: json.JsonValue) -> Result[Array[Usize], String]
 end
 
 priv def decode_data_uri(uri: String) -> Result[Array[U8], String]
-  marker = str.index_of(uri, ";base64,")
-  if marker == nil
+  if !str.starts_with(uri, "data:")
+    return Result[Array[U8], String].err("unsupported data URI (expected data: prefix)")
+  end
+  comma = str.index_of(uri, ",")
+  if comma == nil or comma < 12 or uri.slice(comma - 7, comma + 1).to_string != ";base64,"
     return Result[Array[U8], String].err("unsupported data URI (expected ;base64,)")
   end
-  payload = uri.slice(marker + 8, uri.len).to_string
+  payload = uri.slice(comma + 1, uri.len).to_string
   base64.decode(payload)
 end
 
@@ -452,7 +634,7 @@ priv def hex_val(ch: U8) -> I32
   -1
 end
 
-priv def percent_decode_uri(uri: String) -> Result[String, String]
+def percent_decode_uri(uri: String) -> Result[String, String]
   out = Array[U8].new()
   i: Usize = 0
   while i < uri.len
@@ -729,7 +911,7 @@ priv def parse_gltf_internal(json_str: String, base_dir: String, external_bin: S
       boff = json_nonneg_usize(bv, "byteOffset", 0)?
       blen = json_req_usize(bv, "byteLength")?
       bstride = json_nonneg_usize(bv, "byteStride", 0)?
-      targ = json_nonneg_usize(bv, "target", 0)?.to_u32
+      targ = json_nonneg_u32(bv, "target", 0)?
       buffer_views.push(GltfBufferView.new(buf_idx, boff, blen, bstride, targ))
       i += 1
     end
@@ -746,9 +928,12 @@ priv def parse_gltf_internal(json_str: String, base_dir: String, external_bin: S
     i: Usize = 0
     while i < aarr.len
       ac = aarr[i]
-      bv_idx = json_opt_index(ac, "bufferView")
+      bv_idx: I64 = -1
+      if json.obj_get(ac, "bufferView") != nil
+        bv_idx = json_req_usize(ac, "bufferView")?.to_i64
+      end
       boff = json_nonneg_usize(ac, "byteOffset", 0)?
-      ctype = json_req_usize(ac, "componentType")?.to_u32
+      ctype = json_req_u32(ac, "componentType")?
       if component_byte_size(ctype) == 0
         return Result[GltfDocument, String].err("unsupported accessor componentType #{ctype}")
       end
@@ -766,7 +951,35 @@ priv def parse_gltf_internal(json_str: String, base_dir: String, external_bin: S
       if max_v != nil
         max_arr = parse_f64_array(max_v)
       end
-      accessors.push(GltfAccessor.new(bv_idx, boff, ctype, norm, cnt, atype, min_arr, max_arr))
+      sparse_opt: GltfAccessorSparse? = nil
+      sp_val = json.obj_get(ac, "sparse")
+      if sp_val != nil
+        if json.as_obj(sp_val) == nil
+          return Result[GltfDocument, String].err("accessor 'sparse' must be a JSON object")
+        end
+        scnt = json_req_usize(sp_val, "count")?
+        if scnt > cnt
+          return Result[GltfDocument, String].err("accessor sparse count (#{scnt}) exceeds accessor count (#{cnt})")
+        end
+        ind_v = json.obj_get(sp_val, "indices")
+        if ind_v == nil or json.as_obj(ind_v) == nil
+          return Result[GltfDocument, String].err("accessor sparse missing 'indices' object")
+        end
+        ind_bv = json_req_usize(ind_v, "bufferView")?
+        ind_off = json_nonneg_usize(ind_v, "byteOffset", 0)?
+        ind_ct = json_req_u32(ind_v, "componentType")?
+        if ind_ct != comp_u8 and ind_ct != comp_u16 and ind_ct != comp_u32
+          return Result[GltfDocument, String].err("accessor sparse indices componentType must be U8, U16, or U32")
+        end
+        val_v = json.obj_get(sp_val, "values")
+        if val_v == nil or json.as_obj(val_v) == nil
+          return Result[GltfDocument, String].err("accessor sparse missing 'values' object")
+        end
+        val_bv = json_req_usize(val_v, "bufferView")?
+        val_off = json_nonneg_usize(val_v, "byteOffset", 0)?
+        sparse_opt = GltfAccessorSparse.new(scnt, ind_bv, ind_off, ind_ct, val_bv, val_off)
+      end
+      accessors.push(GltfAccessor.new(bv_idx, boff, ctype, norm, cnt, atype, min_arr, max_arr, sparse_opt))
       i += 1
     end
   end
@@ -814,15 +1027,47 @@ priv def parse_gltf_internal(json_str: String, base_dir: String, external_bin: S
           end
           ind_idx = json_opt_index(pobj, "indices")
           mat_idx = json_opt_index(pobj, "material")
-          mode_u = json_nonneg_usize(pobj, "mode", mode_triangles.to_usize)?.to_u32
+          mode_u = json_nonneg_u32(pobj, "mode", mode_triangles)?
+          targets = Array[GltfMorphTarget].new()
+          tgs_val = json.obj_get(pobj, "targets")
+          if tgs_val != nil
+            tg_arr = json.as_arr(tgs_val)
+            if tg_arr == nil
+              return Result[GltfDocument, String].err("primitive 'targets' must be a JSON array")
+            end
+            ti: Usize = 0
+            while ti < tg_arr.len
+              tfields = json.as_obj(tg_arr[ti])
+              if tfields == nil
+                return Result[GltfDocument, String].err("morph target entry must be a JSON object")
+              end
+              tmap = map.Map[String, Usize].new()
+              fi: Usize = 0
+              while fi < tfields.len
+                tacc = json.as_i64(tfields[fi].val)
+                if tacc == nil or tacc < 0
+                  return Result[GltfDocument, String].err("invalid accessor index in morph target '#{tfields[fi].key}'")
+                end
+                tmap.set(tfields[fi].key, tacc.to_usize)
+                fi += 1
+              end
+              targets.push(GltfMorphTarget.new(tmap))
+              ti += 1
+            end
+          end
           prims.push(GltfPrimitive.new(
             pos_idx, norm_idx, uv0_idx, uv1_idx, tan_idx, col0_idx, j0_idx, w0_idx,
-            ind_idx, mat_idx, mode_u
+            ind_idx, mat_idx, mode_u, targets
           ))
           pi += 1
         end
       end
-      meshes.push(GltfMesh.new(mname, prims))
+      mweights = Array[F32].new()
+      mw_val = json.obj_get(mobj, "weights")
+      if mw_val != nil
+        mweights = parse_f32_array(mw_val)
+      end
+      meshes.push(GltfMesh.new(mname, prims, mweights))
       mi += 1
     end
   end
@@ -898,8 +1143,8 @@ priv def parse_gltf_internal(json_str: String, base_dir: String, external_bin: S
       sobj = sarr[i]
       mag = json_opt_index(sobj, "magFilter")
       minf = json_opt_index(sobj, "minFilter")
-      ws = json_nonneg_usize(sobj, "wrapS", wrap_repeat.to_usize)?.to_u32
-      wt = json_nonneg_usize(sobj, "wrapT", wrap_repeat.to_usize)?.to_u32
+      ws = json_nonneg_u32(sobj, "wrapS", wrap_repeat)?
+      wt = json_nonneg_u32(sobj, "wrapT", wrap_repeat)?
       samplers.push(GltfSampler.new(mag, minf, ws, wt))
       i += 1
     end
@@ -1009,7 +1254,30 @@ priv def parse_gltf_internal(json_str: String, base_dir: String, external_bin: S
         end
       end
 
-      nodes.push(GltfNode.new(nname, nmesh, children, has_mat, mat, trans, rot, scl))
+      has_skin = false
+      skin_idx: Usize = 0
+      if json.obj_get(nobj, "skin") != nil
+        skin_idx = json_req_usize(nobj, "skin")?
+        has_skin = true
+      end
+
+      has_cam = false
+      cam_idx: Usize = 0
+      if json.obj_get(nobj, "camera") != nil
+        cam_idx = json_req_usize(nobj, "camera")?
+        has_cam = true
+      end
+
+      nweights = Array[F32].new()
+      nw_val = json.obj_get(nobj, "weights")
+      if nw_val != nil
+        nweights = parse_f32_array(nw_val)
+      end
+
+      nodes.push(GltfNode.new(
+        nname, nmesh, children, has_mat, mat, trans, rot, scl,
+        has_skin, skin_idx, has_cam, cam_idx, nweights
+      ))
       i += 1
     end
   end
@@ -1096,9 +1364,88 @@ priv def parse_gltf_internal(json_str: String, base_dir: String, external_bin: S
     end
   end
 
+  # cameras
+  cameras = Array[GltfCamera].new()
+  cams_val = json.obj_get(root, "cameras")
+  if cams_val != nil
+    carr = json.as_arr(cams_val)
+    if carr == nil
+      return Result[GltfDocument, String].err("'cameras' must be a JSON array")
+    end
+    ci: Usize = 0
+    while ci < carr.len
+      cobj = carr[ci]
+      cname = json.obj_get_str(cobj, "name") ?? ""
+      ctype = json.obj_get_str(cobj, "type") ?? ""
+      if ctype == "perspective"
+        pobj = json.obj_get(cobj, "perspective")
+        if pobj == nil or json.as_obj(pobj) == nil
+          return Result[GltfDocument, String].err("perspective camera missing 'perspective' object")
+        end
+        yfov = json_req_f32(pobj, "yfov")?
+        znear = json_req_f32(pobj, "znear")?
+        aspect = json_f32(pobj, "aspectRatio", 0.0.to_f32)
+        zfar = json_f32(pobj, "zfar", 0.0.to_f32)
+        cameras.push(GltfCamera.new(
+          cname, CameraKind.perspective, yfov, aspect, 0.0.to_f32, 0.0.to_f32, znear, zfar
+        ))
+      elsif ctype == "orthographic"
+        oobj = json.obj_get(cobj, "orthographic")
+        if oobj == nil or json.as_obj(oobj) == nil
+          return Result[GltfDocument, String].err("orthographic camera missing 'orthographic' object")
+        end
+        xmag = json_req_f32(oobj, "xmag")?
+        ymag = json_req_f32(oobj, "ymag")?
+        znear = json_req_f32(oobj, "znear")?
+        zfar = json_req_f32(oobj, "zfar")?
+        cameras.push(GltfCamera.new(
+          cname, CameraKind.orthographic, 0.0.to_f32, 0.0.to_f32, xmag, ymag, znear, zfar
+        ))
+      else
+        return Result[GltfDocument, String].err("unsupported camera type '#{ctype}'")
+      end
+      ci += 1
+    end
+  end
+
+  # skins
+  skins = Array[GltfSkin].new()
+  skins_val = json.obj_get(root, "skins")
+  if skins_val != nil
+    sk_arr = json.as_arr(skins_val)
+    if sk_arr == nil
+      return Result[GltfDocument, String].err("'skins' must be a JSON array")
+    end
+    si: Usize = 0
+    while si < sk_arr.len
+      sobj = sk_arr[si]
+      sname = json.obj_get_str(sobj, "name") ?? ""
+      has_ibm = false
+      ibm_idx: Usize = 0
+      if json.obj_get(sobj, "inverseBindMatrices") != nil
+        ibm_idx = json_req_usize(sobj, "inverseBindMatrices")?
+        has_ibm = true
+      end
+      has_skel = false
+      skel_idx: Usize = 0
+      if json.obj_get(sobj, "skeleton") != nil
+        skel_idx = json_req_usize(sobj, "skeleton")?
+        has_skel = true
+      end
+      j_val = json.obj_get(sobj, "joints")
+      if j_val == nil
+        return Result[GltfDocument, String].err("skin missing required 'joints' array")
+      end
+      joints = parse_usize_array(j_val)?
+      skins.push(GltfSkin.new(sname, has_ibm, ibm_idx, has_skel, skel_idx, joints))
+      si += 1
+    end
+  end
+
   Result[GltfDocument, String].ok(GltfDocument.new(
     asset, base_dir, default_scene, scenes, nodes, meshes,
-    materials, textures, samplers, images, accessors, buffer_views, buffers, animations
+    materials, textures, samplers, images, accessors, buffer_views, buffers, animations,
+    cameras, skins
   ))
 end
 
@@ -1137,9 +1484,91 @@ def load_glb_file(file_path: String) -> Result[GltfDocument, String]
   load_glb(raw.slice(0, raw.len))
 end
 
-# --- Accessor bounds & typed readers ---
+# --- Camera projection matrices ---
 
-priv struct AccessorView
+def camera_projection_matrix(cam: GltfCamera, viewport_aspect: F32 = 1.0.to_f32) -> la.Mat4
+  match cam.kind
+  when .perspective
+    if cam.yfov <= 0.0.to_f32 or cam.znear <= 0.0.to_f32
+      return la.mat4_identity()
+    end
+    aspect = cam.aspect_ratio
+    if aspect <= 0.0.to_f32
+      aspect = viewport_aspect
+    end
+    if aspect <= 0.0.to_f32
+      aspect = 1.0.to_f32
+    end
+    if cam.zfar > cam.znear
+      return la.mat4_perspective(cam.yfov, aspect, cam.znear, cam.zfar)
+    end
+    # glTF 2.0 infinite perspective projection (OpenGL Z in [-1, 1], Y-up)
+    f = (1.0 / math.tan_f64(cam.yfov.to_f64 * 0.5)).to_f32
+    r = la.Mat4.zero()
+    r.m[0] = f / aspect
+    r.m[5] = f
+    r.m[10] = 0.0.to_f32 - 1.0.to_f32
+    r.m[11] = 0.0.to_f32 - 1.0.to_f32
+    r.m[14] = (0.0.to_f32 - 2.0.to_f32) * cam.znear
+    r
+  when .orthographic
+    if cam.xmag == 0.0.to_f32 or cam.ymag == 0.0.to_f32 or cam.zfar == cam.znear
+      return la.mat4_identity()
+    end
+    la.mat4_ortho(
+      0.0.to_f32 - cam.xmag,
+      cam.xmag,
+      0.0.to_f32 - cam.ymag,
+      cam.ymag,
+      cam.znear,
+      cam.zfar
+    )
+  end
+end
+
+def camera_projection_matrix_vk(cam: GltfCamera, viewport_aspect: F32 = 1.0.to_f32) -> la.Mat4
+  match cam.kind
+  when .perspective
+    if cam.yfov <= 0.0.to_f32 or cam.znear <= 0.0.to_f32
+      return la.mat4_identity()
+    end
+    aspect = cam.aspect_ratio
+    if aspect <= 0.0.to_f32
+      aspect = viewport_aspect
+    end
+    if aspect <= 0.0.to_f32
+      aspect = 1.0.to_f32
+    end
+    if cam.zfar > cam.znear
+      return la.mat4_perspective_vk(cam.yfov, aspect, cam.znear, cam.zfar)
+    end
+    # glTF 2.0 infinite perspective projection (Vulkan Y-down, Z in [0, 1])
+    f = (1.0 / math.tan_f64(cam.yfov.to_f64 * 0.5)).to_f32
+    r = la.Mat4.zero()
+    r.m[0] = f / aspect
+    r.m[5] = 0.0.to_f32 - f
+    r.m[10] = 0.0.to_f32 - 1.0.to_f32
+    r.m[11] = 0.0.to_f32 - 1.0.to_f32
+    r.m[14] = 0.0.to_f32 - cam.znear
+    r
+  when .orthographic
+    if cam.xmag == 0.0.to_f32 or cam.ymag == 0.0.to_f32 or cam.zfar == cam.znear
+      return la.mat4_identity()
+    end
+    fn_d = cam.zfar - cam.znear
+    r = la.mat4_identity()
+    r.m[0] = 1.0.to_f32 / cam.xmag
+    r.m[5] = (0.0.to_f32 - 1.0.to_f32) / cam.ymag
+    r.m[10] = (0.0.to_f32 - 1.0.to_f32) / fn_d
+    r.m[14] = (0.0.to_f32 - cam.znear) / fn_d
+    r
+  end
+end
+
+# --- Accessor bounds & typed readers (with sparse accessor support) ---
+
+priv struct AccessorBase
+  has_buf: Bool
   buf: Slice[U8]
   base_off: Usize
   stride: Usize
@@ -1147,38 +1576,71 @@ priv struct AccessorView
   comp_type: U32
   comp_size: Usize
   normalized: Bool
+  sparse: GltfAccessorSparse?
 end
 
-priv def resolve_accessor_view(
+priv struct SparseView
+  indices: Array[Usize]
+  val_buf: Slice[U8]
+  val_base_off: Usize
+  val_stride: Usize
+  comp_type: U32
+  comp_size: Usize
+  normalized: Bool
+end
+
+priv def resolve_accessor_base(
   doc: GltfDocument,
   acc_idx: Usize,
   expected_type: AccessorType
-) -> Result[AccessorView, String]
+) -> Result[AccessorBase, String]
   if acc_idx >= doc.accessors.len
-    return Result[AccessorView, String].err("accessor index #{acc_idx} out of bounds")
+    return Result[AccessorBase, String].err("accessor index #{acc_idx} out of bounds")
   end
   acc = doc.accessors[acc_idx]
   if acc.accessor_type != expected_type
-    return Result[AccessorView, String].err("accessor #{acc_idx} type mismatch")
+    return Result[AccessorBase, String].err("accessor #{acc_idx} type mismatch")
   end
-  if acc.buffer_view < 0 or acc.buffer_view.to_usize >= doc.buffer_views.len
-    return Result[AccessorView, String].err("accessor #{acc_idx} bufferView out of bounds")
+  csize = component_byte_size(acc.component_type)
+  if csize == 0
+    return Result[AccessorBase, String].err("unsupported accessor componentType")
+  end
+
+  if acc.buffer_view < 0
+    if acc.byte_offset != 0
+      return Result[AccessorBase, String].err("accessor #{acc_idx} defines byteOffset without bufferView")
+    end
+    return Result[AccessorBase, String].ok(AccessorBase.new(
+      false,
+      "".slice(0, 0),
+      0,
+      0,
+      acc.count,
+      acc.component_type,
+      csize,
+      acc.normalized,
+      acc.sparse
+    ))
+  end
+
+  if acc.buffer_view.to_usize >= doc.buffer_views.len
+    return Result[AccessorBase, String].err("accessor #{acc_idx} bufferView out of bounds")
   end
   bv = doc.buffer_views[acc.buffer_view.to_usize]
   if bv.buffer >= doc.buffers.len
-    return Result[AccessorView, String].err("bufferView buffer index #{bv.buffer} out of bounds")
+    return Result[AccessorBase, String].err("bufferView buffer index #{bv.buffer} out of bounds")
   end
   buf = doc.buffers[bv.buffer]
   buf_slice = buf.data.as_slice
-
-  if bv.byte_offset > buf_slice.len or bv.byte_length > buf_slice.len - bv.byte_offset
-    return Result[AccessorView, String].err("bufferView range out of buffer bounds")
+  buf_limit = buf.byte_length
+  if buf_slice.len < buf_limit
+    buf_limit = buf_slice.len
   end
 
-  csize = component_byte_size(acc.component_type)
-  if csize == 0
-    return Result[AccessorView, String].err("unsupported accessor componentType")
+  if bv.byte_offset > buf_limit or bv.byte_length > buf_limit - bv.byte_offset
+    return Result[AccessorBase, String].err("bufferView range out of buffer bounds")
   end
+
   ncomp = accessor_component_count(acc.accessor_type)
   elem_size = csize * ncomp
   stride = bv.byte_stride
@@ -1186,32 +1648,139 @@ priv def resolve_accessor_view(
     stride = elem_size
   end
   if stride < elem_size
-    return Result[AccessorView, String].err("bufferView byteStride smaller than element size")
+    return Result[AccessorBase, String].err("bufferView byteStride smaller than element size")
   end
 
   if acc.byte_offset > bv.byte_length
-    return Result[AccessorView, String].err("accessor byteOffset exceeds bufferView byteLength")
+    return Result[AccessorBase, String].err("accessor byteOffset exceeds bufferView byteLength")
   end
 
   if acc.count > 0
     avail = bv.byte_length - acc.byte_offset
     if avail < elem_size
-      return Result[AccessorView, String].err("accessor data exceeds bufferView bounds")
+      return Result[AccessorBase, String].err("accessor data exceeds bufferView bounds")
     end
     steps = acc.count - 1
     if steps > (avail - elem_size) / stride
-      return Result[AccessorView, String].err("accessor count exceeds bufferView bounds")
+      return Result[AccessorBase, String].err("accessor count exceeds bufferView bounds")
     end
   end
 
-  Result[AccessorView, String].ok(AccessorView.new(
+  Result[AccessorBase, String].ok(AccessorBase.new(
+    true,
     buf_slice,
     bv.byte_offset + acc.byte_offset,
     stride,
     acc.count,
     acc.component_type,
     csize,
-    acc.normalized
+    acc.normalized,
+    acc.sparse
+  ))
+end
+
+priv def resolve_sparse_view(
+  doc: GltfDocument,
+  base: AccessorBase,
+  expected_type: AccessorType
+) -> Result[SparseView?, String]
+  sp = base.sparse
+  if sp == nil
+    return Result[SparseView?, String].ok(nil)
+  end
+  if sp.count > base.count
+    return Result[SparseView?, String].err("sparse count (#{sp.count}) exceeds accessor count (#{base.count})")
+  end
+  if sp.indices_component_type != comp_u8 and sp.indices_component_type != comp_u16 and sp.indices_component_type != comp_u32
+    return Result[SparseView?, String].err("sparse indices componentType must be U8, U16, or U32")
+  end
+
+  # Validate sparse indices bufferView
+  if sp.indices_buffer_view >= doc.buffer_views.len
+    return Result[SparseView?, String].err("sparse indices bufferView out of bounds")
+  end
+  ibv = doc.buffer_views[sp.indices_buffer_view]
+  if ibv.buffer >= doc.buffers.len
+    return Result[SparseView?, String].err("sparse indices buffer index out of bounds")
+  end
+  if ibv.byte_stride != 0
+    return Result[SparseView?, String].err("sparse indices bufferView must not define byteStride")
+  end
+  ibuf_obj = doc.buffers[ibv.buffer]
+  ibuf = ibuf_obj.data.as_slice
+  ibuf_limit = ibuf_obj.byte_length
+  if ibuf.len < ibuf_limit
+    ibuf_limit = ibuf.len
+  end
+  if ibv.byte_offset > ibuf_limit or ibv.byte_length > ibuf_limit - ibv.byte_offset
+    return Result[SparseView?, String].err("sparse indices bufferView out of buffer bounds")
+  end
+  ind_size = component_byte_size(sp.indices_component_type)
+  if sp.indices_byte_offset > ibv.byte_length
+    return Result[SparseView?, String].err("sparse indices byteOffset exceeds bufferView")
+  end
+  if sp.count > (ibv.byte_length - sp.indices_byte_offset) / ind_size
+    return Result[SparseView?, String].err("sparse indices exceed bufferView bounds")
+  end
+
+  # Validate sparse values bufferView
+  if sp.values_buffer_view >= doc.buffer_views.len
+    return Result[SparseView?, String].err("sparse values bufferView out of bounds")
+  end
+  vbv = doc.buffer_views[sp.values_buffer_view]
+  if vbv.buffer >= doc.buffers.len
+    return Result[SparseView?, String].err("sparse values buffer index out of bounds")
+  end
+  if vbv.byte_stride != 0
+    return Result[SparseView?, String].err("sparse values bufferView must not define byteStride")
+  end
+  vbuf_obj = doc.buffers[vbv.buffer]
+  vbuf = vbuf_obj.data.as_slice
+  vbuf_limit = vbuf_obj.byte_length
+  if vbuf.len < vbuf_limit
+    vbuf_limit = vbuf.len
+  end
+  if vbv.byte_offset > vbuf_limit or vbv.byte_length > vbuf_limit - vbv.byte_offset
+    return Result[SparseView?, String].err("sparse values bufferView out of buffer bounds")
+  end
+  ncomp = accessor_component_count(expected_type)
+  val_elem_size = base.comp_size * ncomp
+  if sp.values_byte_offset > vbv.byte_length
+    return Result[SparseView?, String].err("sparse values byteOffset exceeds bufferView")
+  end
+  if sp.count > (vbv.byte_length - sp.values_byte_offset) / val_elem_size
+    return Result[SparseView?, String].err("sparse values exceed bufferView bounds")
+  end
+
+  # Read and bounds-check sparse indices
+  indices = Array[Usize].new()
+  ind_base = ibv.byte_offset + sp.indices_byte_offset
+  k: Usize = 0
+  while k < sp.count
+    ioff = ind_base + k * ind_size
+    idx_val: Usize = 0
+    if sp.indices_component_type == comp_u8
+      idx_val = ibuf[ioff].to_usize
+    elsif sp.indices_component_type == comp_u16
+      idx_val = binary.get_u16_le(ibuf, ioff).to_usize
+    else
+      idx_val = binary.get_u32_le(ibuf, ioff).to_usize
+    end
+    if idx_val >= base.count
+      return Result[SparseView?, String].err("sparse index #{idx_val} out of bounds for accessor count #{base.count}")
+    end
+    indices.push(idx_val)
+    k += 1
+  end
+
+  Result[SparseView?, String].ok(SparseView.new(
+    indices,
+    vbuf,
+    vbv.byte_offset + sp.values_byte_offset,
+    val_elem_size,
+    base.comp_type,
+    base.comp_size,
+    base.normalized
   ))
 end
 
@@ -1248,43 +1817,124 @@ priv def read_comp_f32(buf: Slice[U8], off: Usize, comp_type: U32, normalized: B
   0.0.to_f32
 end
 
+priv def read_uint_scalar(buf: Slice[U8], off: Usize, comp_type: U32) -> U32
+  if comp_type == comp_u8
+    return buf[off].to_u32
+  elsif comp_type == comp_u16
+    return binary.get_u16_le(buf, off).to_u32
+  end
+  binary.get_u32_le(buf, off)
+end
+
+priv def read_joint_u16(buf: Slice[U8], off: Usize, comp_type: U32) -> U16
+  if comp_type == comp_u8
+    return buf[off].to_u16
+  end
+  binary.get_u16_le(buf, off)
+end
+
+priv def read_weight_comp_f32(buf: Slice[U8], off: Usize, comp_type: U32) -> F32
+  if comp_type == comp_f32
+    return bitcast[F32](binary.get_u32_le(buf, off))
+  elsif comp_type == comp_u8
+    return buf[off].to_f32 / 255.0.to_f32
+  end
+  binary.get_u16_le(buf, off).to_f32 / 65535.0.to_f32
+end
+
+priv def read_mat4_f32(buf: Slice[U8], off: Usize) -> la.Mat4
+  out = la.Mat4.zero()
+  k: Usize = 0
+  while k < 16
+    out.m[k] = bitcast[F32](binary.get_u32_le(buf, off + k * 4))
+    k += 1
+  end
+  out
+end
+
 def read_scalars_f32(doc: GltfDocument, acc_idx: Usize) -> Result[Array[F32], String]
-  v = resolve_accessor_view(doc, acc_idx, AccessorType.scalar)?
+  v = resolve_accessor_base(doc, acc_idx, AccessorType.scalar)?
+  sp = resolve_sparse_view(doc, v, AccessorType.scalar)?
   out = Array[F32].new()
   i: Usize = 0
   while i < v.count
-    off = v.base_off + i * v.stride
-    out.push(read_comp_f32(v.buf, off, v.comp_type, v.normalized))
+    if v.has_buf
+      off = v.base_off + i * v.stride
+      out.push(read_comp_f32(v.buf, off, v.comp_type, v.normalized))
+    else
+      out.push(0.0.to_f32)
+    end
     i += 1
+  end
+  if sp != nil
+    k: Usize = 0
+    while k < sp.indices.len
+      off = sp.val_base_off + k * sp.val_stride
+      out[sp.indices[k]] = read_comp_f32(sp.val_buf, off, sp.comp_type, sp.normalized)
+      k += 1
+    end
   end
   Result[Array[F32], String].ok(out)
 end
 
 def read_uvs(doc: GltfDocument, acc_idx: Usize) -> Result[Array[la.Vec2], String]
-  v = resolve_accessor_view(doc, acc_idx, AccessorType.vec2)?
+  v = resolve_accessor_base(doc, acc_idx, AccessorType.vec2)?
+  sp = resolve_sparse_view(doc, v, AccessorType.vec2)?
   out = Array[la.Vec2].new()
+  z2 = la.vec2(0.0.to_f32, 0.0.to_f32)
   i: Usize = 0
   while i < v.count
-    off = v.base_off + i * v.stride
-    x = read_comp_f32(v.buf, off, v.comp_type, v.normalized)
-    y = read_comp_f32(v.buf, off + v.comp_size, v.comp_type, v.normalized)
-    out.push(la.vec2(x, y))
+    if v.has_buf
+      off = v.base_off + i * v.stride
+      x = read_comp_f32(v.buf, off, v.comp_type, v.normalized)
+      y = read_comp_f32(v.buf, off + v.comp_size, v.comp_type, v.normalized)
+      out.push(la.vec2(x, y))
+    else
+      out.push(z2)
+    end
     i += 1
+  end
+  if sp != nil
+    k: Usize = 0
+    while k < sp.indices.len
+      off = sp.val_base_off + k * sp.val_stride
+      x = read_comp_f32(sp.val_buf, off, sp.comp_type, sp.normalized)
+      y = read_comp_f32(sp.val_buf, off + sp.comp_size, sp.comp_type, sp.normalized)
+      out[sp.indices[k]] = la.vec2(x, y)
+      k += 1
+    end
   end
   Result[Array[la.Vec2], String].ok(out)
 end
 
 def read_positions(doc: GltfDocument, acc_idx: Usize) -> Result[Array[la.Vec3], String]
-  v = resolve_accessor_view(doc, acc_idx, AccessorType.vec3)?
+  v = resolve_accessor_base(doc, acc_idx, AccessorType.vec3)?
+  sp = resolve_sparse_view(doc, v, AccessorType.vec3)?
   out = Array[la.Vec3].new()
+  z3 = la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
   i: Usize = 0
   while i < v.count
-    off = v.base_off + i * v.stride
-    x = read_comp_f32(v.buf, off, v.comp_type, v.normalized)
-    y = read_comp_f32(v.buf, off + v.comp_size, v.comp_type, v.normalized)
-    z = read_comp_f32(v.buf, off + v.comp_size * 2, v.comp_type, v.normalized)
-    out.push(la.vec3(x, y, z))
+    if v.has_buf
+      off = v.base_off + i * v.stride
+      x = read_comp_f32(v.buf, off, v.comp_type, v.normalized)
+      y = read_comp_f32(v.buf, off + v.comp_size, v.comp_type, v.normalized)
+      z = read_comp_f32(v.buf, off + v.comp_size * 2, v.comp_type, v.normalized)
+      out.push(la.vec3(x, y, z))
+    else
+      out.push(z3)
+    end
     i += 1
+  end
+  if sp != nil
+    k: Usize = 0
+    while k < sp.indices.len
+      off = sp.val_base_off + k * sp.val_stride
+      x = read_comp_f32(sp.val_buf, off, sp.comp_type, sp.normalized)
+      y = read_comp_f32(sp.val_buf, off + sp.comp_size, sp.comp_type, sp.normalized)
+      z = read_comp_f32(sp.val_buf, off + sp.comp_size * 2, sp.comp_type, sp.normalized)
+      out[sp.indices[k]] = la.vec3(x, y, z)
+      k += 1
+    end
   end
   Result[Array[la.Vec3], String].ok(out)
 end
@@ -1294,40 +1944,366 @@ def read_normals(doc: GltfDocument, acc_idx: Usize) -> Result[Array[la.Vec3], St
 end
 
 def read_vec4s(doc: GltfDocument, acc_idx: Usize) -> Result[Array[la.Vec4], String]
-  v = resolve_accessor_view(doc, acc_idx, AccessorType.vec4)?
+  v = resolve_accessor_base(doc, acc_idx, AccessorType.vec4)?
+  sp = resolve_sparse_view(doc, v, AccessorType.vec4)?
   out = Array[la.Vec4].new()
+  z4 = la.vec4(0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
   i: Usize = 0
   while i < v.count
-    off = v.base_off + i * v.stride
-    x = read_comp_f32(v.buf, off, v.comp_type, v.normalized)
-    y = read_comp_f32(v.buf, off + v.comp_size, v.comp_type, v.normalized)
-    z = read_comp_f32(v.buf, off + v.comp_size * 2, v.comp_type, v.normalized)
-    w = read_comp_f32(v.buf, off + v.comp_size * 3, v.comp_type, v.normalized)
-    out.push(la.vec4(x, y, z, w))
+    if v.has_buf
+      off = v.base_off + i * v.stride
+      x = read_comp_f32(v.buf, off, v.comp_type, v.normalized)
+      y = read_comp_f32(v.buf, off + v.comp_size, v.comp_type, v.normalized)
+      z = read_comp_f32(v.buf, off + v.comp_size * 2, v.comp_type, v.normalized)
+      w = read_comp_f32(v.buf, off + v.comp_size * 3, v.comp_type, v.normalized)
+      out.push(la.vec4(x, y, z, w))
+    else
+      out.push(z4)
+    end
     i += 1
+  end
+  if sp != nil
+    k: Usize = 0
+    while k < sp.indices.len
+      off = sp.val_base_off + k * sp.val_stride
+      x = read_comp_f32(sp.val_buf, off, sp.comp_type, sp.normalized)
+      y = read_comp_f32(sp.val_buf, off + sp.comp_size, sp.comp_type, sp.normalized)
+      z = read_comp_f32(sp.val_buf, off + sp.comp_size * 2, sp.comp_type, sp.normalized)
+      w = read_comp_f32(sp.val_buf, off + sp.comp_size * 3, sp.comp_type, sp.normalized)
+      out[sp.indices[k]] = la.vec4(x, y, z, w)
+      k += 1
+    end
   end
   Result[Array[la.Vec4], String].ok(out)
 end
 
+def read_tangents(doc: GltfDocument, acc_idx: Usize) -> Result[Array[la.Vec4], String]
+  read_vec4s(doc, acc_idx)
+end
+
 def read_indices(doc: GltfDocument, acc_idx: Usize) -> Result[Array[U32], String]
-  v = resolve_accessor_view(doc, acc_idx, AccessorType.scalar)?
+  v = resolve_accessor_base(doc, acc_idx, AccessorType.scalar)?
   if v.comp_type != comp_u8 and v.comp_type != comp_u16 and v.comp_type != comp_u32
     return Result[Array[U32], String].err("index accessor must use U8, U16, or U32 componentType")
   end
+  sp = resolve_sparse_view(doc, v, AccessorType.scalar)?
   out = Array[U32].new()
   i: Usize = 0
   while i < v.count
-    off = v.base_off + i * v.stride
-    if v.comp_type == comp_u8
-      out.push(v.buf[off].to_u32)
-    elsif v.comp_type == comp_u16
-      out.push(binary.get_u16_le(v.buf, off).to_u32)
+    if v.has_buf
+      off = v.base_off + i * v.stride
+      out.push(read_uint_scalar(v.buf, off, v.comp_type))
     else
-      out.push(binary.get_u32_le(v.buf, off))
+      out.push(0)
     end
     i += 1
   end
+  if sp != nil
+    k: Usize = 0
+    while k < sp.indices.len
+      off = sp.val_base_off + k * sp.val_stride
+      out[sp.indices[k]] = read_uint_scalar(sp.val_buf, off, sp.comp_type)
+      k += 1
+    end
+  end
   Result[Array[U32], String].ok(out)
+end
+
+def read_joints(doc: GltfDocument, acc_idx: Usize) -> Result[Array[U16], String]
+  v = resolve_accessor_base(doc, acc_idx, AccessorType.vec4)?
+  if v.comp_type != comp_u8 and v.comp_type != comp_u16
+    return Result[Array[U16], String].err("joints accessor must use U8 or U16 componentType")
+  end
+  sp = resolve_sparse_view(doc, v, AccessorType.vec4)?
+  out = Array[U16].new()
+  i: Usize = 0
+  while i < v.count
+    if v.has_buf
+      off = v.base_off + i * v.stride
+      out.push(read_joint_u16(v.buf, off, v.comp_type))
+      out.push(read_joint_u16(v.buf, off + v.comp_size, v.comp_type))
+      out.push(read_joint_u16(v.buf, off + v.comp_size * 2, v.comp_type))
+      out.push(read_joint_u16(v.buf, off + v.comp_size * 3, v.comp_type))
+    else
+      out.push(0)
+      out.push(0)
+      out.push(0)
+      out.push(0)
+    end
+    i += 1
+  end
+  if sp != nil
+    k: Usize = 0
+    while k < sp.indices.len
+      off = sp.val_base_off + k * sp.val_stride
+      base_i = sp.indices[k] * 4
+      out[base_i] = read_joint_u16(sp.val_buf, off, sp.comp_type)
+      out[base_i + 1] = read_joint_u16(sp.val_buf, off + sp.comp_size, sp.comp_type)
+      out[base_i + 2] = read_joint_u16(sp.val_buf, off + sp.comp_size * 2, sp.comp_type)
+      out[base_i + 3] = read_joint_u16(sp.val_buf, off + sp.comp_size * 3, sp.comp_type)
+      k += 1
+    end
+  end
+  Result[Array[U16], String].ok(out)
+end
+
+def read_weights(doc: GltfDocument, acc_idx: Usize) -> Result[Array[la.Vec4], String]
+  v = resolve_accessor_base(doc, acc_idx, AccessorType.vec4)?
+  if v.comp_type != comp_f32 and v.comp_type != comp_u8 and v.comp_type != comp_u16
+    return Result[Array[la.Vec4], String].err("weights accessor must use F32, U8, or U16 componentType")
+  end
+  sp = resolve_sparse_view(doc, v, AccessorType.vec4)?
+  out = Array[la.Vec4].new()
+  z4 = la.vec4(0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  i: Usize = 0
+  while i < v.count
+    if v.has_buf
+      off = v.base_off + i * v.stride
+      x = read_weight_comp_f32(v.buf, off, v.comp_type)
+      y = read_weight_comp_f32(v.buf, off + v.comp_size, v.comp_type)
+      z = read_weight_comp_f32(v.buf, off + v.comp_size * 2, v.comp_type)
+      w = read_weight_comp_f32(v.buf, off + v.comp_size * 3, v.comp_type)
+      out.push(la.vec4(x, y, z, w))
+    else
+      out.push(z4)
+    end
+    i += 1
+  end
+  if sp != nil
+    k: Usize = 0
+    while k < sp.indices.len
+      off = sp.val_base_off + k * sp.val_stride
+      x = read_weight_comp_f32(sp.val_buf, off, sp.comp_type)
+      y = read_weight_comp_f32(sp.val_buf, off + sp.comp_size, sp.comp_type)
+      z = read_weight_comp_f32(sp.val_buf, off + sp.comp_size * 2, sp.comp_type)
+      w = read_weight_comp_f32(sp.val_buf, off + sp.comp_size * 3, sp.comp_type)
+      out[sp.indices[k]] = la.vec4(x, y, z, w)
+      k += 1
+    end
+  end
+  Result[Array[la.Vec4], String].ok(out)
+end
+
+def read_inverse_bind_matrices(doc: GltfDocument, acc_idx: Usize) -> Result[Array[la.Mat4], String]
+  v = resolve_accessor_base(doc, acc_idx, AccessorType.mat4)?
+  if v.comp_type != comp_f32
+    return Result[Array[la.Mat4], String].err("inverseBindMatrices accessor must use F32 componentType")
+  end
+  sp = resolve_sparse_view(doc, v, AccessorType.mat4)?
+  out = Array[la.Mat4].new()
+  zm = la.Mat4.zero()
+  i: Usize = 0
+  while i < v.count
+    if v.has_buf
+      off = v.base_off + i * v.stride
+      out.push(read_mat4_f32(v.buf, off))
+    else
+      out.push(zm)
+    end
+    i += 1
+  end
+  if sp != nil
+    k: Usize = 0
+    while k < sp.indices.len
+      off = sp.val_base_off + k * sp.val_stride
+      out[sp.indices[k]] = read_mat4_f32(sp.val_buf, off)
+      k += 1
+    end
+  end
+  Result[Array[la.Mat4], String].ok(out)
+end
+
+# --- Mesh geometry helpers (AABB & normal generation) ---
+
+def compute_primitive_aabb(doc: GltfDocument, prim: GltfPrimitive) -> Result[la.Aabb, String]
+  if prim.position < 0
+    return Result[la.Aabb, String].err("primitive has no POSITION attribute")
+  end
+  positions = read_positions(doc, prim.position.to_usize)?
+  if positions.len == 0
+    return Result[la.Aabb, String].err("primitive POSITION accessor is empty")
+  end
+  mn = positions[0]
+  mx = positions[0]
+  i: Usize = 1
+  while i < positions.len
+    mn = mn.min_comp(positions[i])
+    mx = mx.max_comp(positions[i])
+    i += 1
+  end
+  Result[la.Aabb, String].ok(la.Aabb.new(mn, mx))
+end
+
+def compute_scene_aabb(doc: GltfDocument, scene_idx: Usize) -> Result[la.Aabb, String]
+  if scene_idx >= doc.scenes.len
+    return Result[la.Aabb, String].err("scene index #{scene_idx} out of bounds")
+  end
+  worlds = compute_world_transforms(doc)
+  visited = Array[Bool].new()
+  i: Usize = 0
+  while i < doc.nodes.len
+    visited.push(false)
+    i += 1
+  end
+
+  stack = Array[Usize].new()
+  roots = doc.scenes[scene_idx].nodes
+  ri = roots.len
+  while ri > 0
+    ri -= 1
+    stack.push(roots[ri])
+  end
+
+  has_any = false
+  mn = la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  mx = la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+
+  while stack.len > 0
+    ni_opt = stack.pop()
+    if ni_opt == nil
+      break
+    end
+    ni = ni_opt
+    if ni >= doc.nodes.len or visited[ni]
+      next
+    end
+    visited[ni] = true
+    node = doc.nodes[ni]
+    if node.mesh >= 0
+      mi = node.mesh.to_usize
+      if mi >= doc.meshes.len
+        return Result[la.Aabb, String].err("node #{ni} mesh index #{mi} out of bounds")
+      end
+      mesh = doc.meshes[mi]
+      pi: Usize = 0
+      while pi < mesh.primitives.len
+        prim = mesh.primitives[pi]
+        if prim.position >= 0
+          positions = read_positions(doc, prim.position.to_usize)?
+          k: Usize = 0
+          while k < positions.len
+            wp = worlds[ni].transform_point(positions[k])
+            if !has_any
+              mn = wp
+              mx = wp
+              has_any = true
+            else
+              mn = mn.min_comp(wp)
+              mx = mx.max_comp(wp)
+            end
+            k += 1
+          end
+        end
+        pi += 1
+      end
+    end
+    ci = node.children.len
+    while ci > 0
+      ci -= 1
+      stack.push(node.children[ci])
+    end
+  end
+
+  if !has_any
+    return Result[la.Aabb, String].err("scene #{scene_idx} contains no mesh vertices")
+  end
+  Result[la.Aabb, String].ok(la.Aabb.new(mn, mx))
+end
+
+def generate_flat_normals(positions: Array[la.Vec3], indices: Array[U32]) -> Array[la.Vec3]
+  out = Array[la.Vec3].new()
+  zero = la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  fallback = la.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+  i: Usize = 0
+  while i < positions.len
+    out.push(zero)
+    i += 1
+  end
+
+  if indices.len > 0
+    t: Usize = 0
+    while t + 2 < indices.len
+      i0 = indices[t].to_usize
+      i1 = indices[t + 1].to_usize
+      i2 = indices[t + 2].to_usize
+      if i0 < positions.len and i1 < positions.len and i2 < positions.len
+        fnorm = (positions[i1] - positions[i0]).cross(positions[i2] - positions[i0]).normalize()
+        if fnorm.length_sq() > 0.000000000001.to_f32
+          out[i0] = fnorm
+          out[i1] = fnorm
+          out[i2] = fnorm
+        end
+      end
+      t += 3
+    end
+  else
+    t: Usize = 0
+    while t + 2 < positions.len
+      fnorm = (positions[t + 1] - positions[t]).cross(positions[t + 2] - positions[t]).normalize()
+      if fnorm.length_sq() > 0.000000000001.to_f32
+        out[t] = fnorm
+        out[t + 1] = fnorm
+        out[t + 2] = fnorm
+      end
+      t += 3
+    end
+  end
+
+  i = 0
+  while i < out.len
+    if out[i].length_sq() <= 0.000000000001.to_f32
+      out[i] = fallback
+    end
+    i += 1
+  end
+  out
+end
+
+def generate_smooth_normals(positions: Array[la.Vec3], indices: Array[U32]) -> Array[la.Vec3]
+  accum = Array[la.Vec3].new()
+  zero = la.vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  fallback = la.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+  i: Usize = 0
+  while i < positions.len
+    accum.push(zero)
+    i += 1
+  end
+
+  if indices.len > 0
+    t: Usize = 0
+    while t + 2 < indices.len
+      i0 = indices[t].to_usize
+      i1 = indices[t + 1].to_usize
+      i2 = indices[t + 2].to_usize
+      if i0 < positions.len and i1 < positions.len and i2 < positions.len
+        area_n = (positions[i1] - positions[i0]).cross(positions[i2] - positions[i0])
+        accum[i0] = accum[i0] + area_n
+        accum[i1] = accum[i1] + area_n
+        accum[i2] = accum[i2] + area_n
+      end
+      t += 3
+    end
+  else
+    t: Usize = 0
+    while t + 2 < positions.len
+      area_n = (positions[t + 1] - positions[t]).cross(positions[t + 2] - positions[t])
+      accum[t] = accum[t] + area_n
+      accum[t + 1] = accum[t + 1] + area_n
+      accum[t + 2] = accum[t + 2] + area_n
+      t += 3
+    end
+  end
+
+  i = 0
+  while i < accum.len
+    if accum[i].length_sq() > 0.000000000001.to_f32
+      accum[i] = accum[i].normalize()
+    else
+      accum[i] = fallback
+    end
+    i += 1
+  end
+  accum
 end
 
 # --- Image decoding via hl_image ---
@@ -1348,8 +2324,13 @@ def decode_image(doc: GltfDocument, image_idx: Usize) -> Result[Image, String]
     if bv.buffer >= doc.buffers.len
       return Result[Image, String].err("image buffer #{bv.buffer} out of bounds")
     end
-    bdata = doc.buffers[bv.buffer].data.as_slice
-    if bv.byte_offset > bdata.len or bv.byte_length > bdata.len - bv.byte_offset
+    bobj = doc.buffers[bv.buffer]
+    bdata = bobj.data.as_slice
+    blimit = bobj.byte_length
+    if bdata.len < blimit
+      blimit = bdata.len
+    end
+    if bv.byte_offset > blimit or bv.byte_length > blimit - bv.byte_offset
       return Result[Image, String].err("image bufferView range out of buffer bounds")
     end
     raw_bytes = bytes_from_slice(bdata.slice(bv.byte_offset, bv.byte_offset + bv.byte_length))
@@ -1482,4 +2463,174 @@ def compute_world_transforms(doc: GltfDocument) -> Array[la.Mat4]
   end
 
   world
+end
+
+# --- Animation sampling & skeletal skinning (re-exported from skin_anim) ---
+
+priv def anim_interp_code(interp: AnimInterpolation) -> U8
+  match interp
+  when .linear
+    skin_anim.interp_linear
+  when .step
+    skin_anim.interp_step
+  when .cubicspline
+    skin_anim.interp_cubicspline
+  end
+end
+
+priv def copy_f32_array(src: Array[F32]) -> Array[F32]
+  out = Array[F32].new()
+  i: Usize = 0
+  while i < src.len
+    out.push(src[i])
+    i += 1
+  end
+  out
+end
+
+def sample_animation(
+  doc: GltfDocument,
+  anim_idx: Usize,
+  time_sec: F32,
+  looping: Bool
+) -> Result[Array[NodePose], String]
+  if anim_idx >= doc.animations.len
+    return Result[Array[NodePose], String].err("animation index #{anim_idx} out of bounds")
+  end
+  anim = doc.animations[anim_idx]
+
+  # Initialize rest poses from every node
+  poses = Array[NodePose].new()
+  ni: Usize = 0
+  while ni < doc.nodes.len
+    node = doc.nodes[ni]
+    tr = node.translation
+    ro = node.rotation
+    sc = node.scale
+    if node.has_matrix
+      decomp = la.mat4_decompose(node.matrix)
+      if decomp != nil
+        tr = decomp.translation
+        ro = decomp.rotation
+        sc = decomp.scale
+      end
+    end
+    ws = Array[F32].new()
+    if node.weights.len > 0
+      ws = copy_f32_array(node.weights)
+    elsif node.mesh >= 0 and node.mesh.to_usize < doc.meshes.len
+      m = doc.meshes[node.mesh.to_usize]
+      if m.weights.len > 0
+        ws = copy_f32_array(m.weights)
+      elsif m.primitives.len > 0 and m.primitives[0].targets.len > 0
+        ti: Usize = 0
+        while ti < m.primitives[0].targets.len
+          ws.push(0.0.to_f32)
+          ti += 1
+        end
+      end
+    end
+    poses.push(skin_anim.NodePose.new(tr, ro, sc, ws, node.has_matrix, node.matrix))
+    ni += 1
+  end
+
+  # Pre-read sampler timestamps and determine animation clip duration
+  sampler_times = Array[Array[F32]].new()
+  duration: F32 = 0.0.to_f32
+  si: Usize = 0
+  while si < anim.samplers.len
+    ts = read_scalars_f32(doc, anim.samplers[si].input)?
+    if ts.len == 0
+      return Result[Array[NodePose], String].err("animation sampler #{si} input timestamps are empty")
+    end
+    last_t = ts[ts.len - 1]
+    if last_t > duration
+      duration = last_t
+    end
+    sampler_times.push(ts)
+    si += 1
+  end
+
+  t = skin_anim.wrap_anim_time(time_sec, duration, looping)
+
+  ci: Usize = 0
+  while ci < anim.channels.len
+    ch = anim.channels[ci]
+    if ch.target_node < 0
+      ci += 1
+      next
+    end
+    tn = ch.target_node.to_usize
+    if tn >= doc.nodes.len
+      return Result[Array[NodePose], String].err("animation channel #{ci} target node #{tn} out of bounds")
+    end
+    if ch.sampler >= anim.samplers.len
+      return Result[Array[NodePose], String].err("animation channel #{ci} sampler #{ch.sampler} out of bounds")
+    end
+    samp = anim.samplers[ch.sampler]
+    ts = sampler_times[ch.sampler]
+    icode = anim_interp_code(samp.interpolation)
+    pose = poses[tn]
+
+    if ch.target_path == "translation"
+      vals = read_positions(doc, samp.output)?
+      pose.translation = skin_anim.sample_vec3_track(ts, vals, icode, t)?
+      pose.has_matrix = false
+    elsif ch.target_path == "scale"
+      vals = read_positions(doc, samp.output)?
+      pose.scale = skin_anim.sample_vec3_track(ts, vals, icode, t)?
+      pose.has_matrix = false
+    elsif ch.target_path == "rotation"
+      vals = read_vec4s(doc, samp.output)?
+      pose.rotation = skin_anim.sample_quat_track(ts, vals, icode, t)?
+      pose.has_matrix = false
+    elsif ch.target_path == "weights"
+      vals = read_scalars_f32(doc, samp.output)?
+      pose.weights = skin_anim.sample_weights_track(ts, vals, icode, t)?
+    end
+    ci += 1
+  end
+
+  Result[Array[NodePose], String].ok(poses)
+end
+
+def compute_pose_world_transforms(
+  doc: GltfDocument,
+  poses: Array[NodePose]
+) -> Result[Array[la.Mat4], String]
+  children_lists = Array[Array[Usize]].new()
+  i: Usize = 0
+  while i < doc.nodes.len
+    children_lists.push(doc.nodes[i].children)
+    i += 1
+  end
+  scene_roots_lists = Array[Array[Usize]].new()
+  s: Usize = 0
+  while s < doc.scenes.len
+    scene_roots_lists.push(doc.scenes[s].nodes)
+    s += 1
+  end
+  skin_anim.eval_pose_world_transforms(children_lists, scene_roots_lists, poses)
+end
+
+def compute_joint_matrices(
+  doc: GltfDocument,
+  skin_idx: Usize,
+  world_transforms: Array[la.Mat4],
+  mesh_node_idx_opt: Usize? = nil
+) -> Result[Array[la.Mat4], String]
+  if skin_idx >= doc.skins.len
+    return Result[Array[la.Mat4], String].err("skin index #{skin_idx} out of bounds")
+  end
+  skin = doc.skins[skin_idx]
+  ibms = Array[la.Mat4].new()
+  if skin.has_inverse_bind_matrices
+    ibms = read_inverse_bind_matrices(doc, skin.inverse_bind_matrices)?
+    if ibms.len < skin.joints.len
+      return Result[Array[la.Mat4], String].err(
+        "inverseBindMatrices count (#{ibms.len}) smaller than skin joints count (#{skin.joints.len})"
+      )
+    end
+  end
+  skin_anim.eval_joint_matrices(skin.joints, ibms, world_transforms, mesh_node_idx_opt)
 end

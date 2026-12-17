@@ -1,0 +1,1233 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Custom strftime/strptime pattern formatting & parsing, RFC 2822 / RFC 5322
+# date-time formatting & parsing, and human-readable duration formatting.
+
+import "std/result" as result
+
+struct FmtDateTimeParts
+  year: I32
+  month: I32
+  day: I32
+  hour: I32
+  minute: I32
+  second: I32
+  ms: I32
+  offset_sec: I32
+end
+
+struct FmtNumRes
+  val: I32
+  next_pos: Usize
+end
+
+struct FmtNameRes
+  val: I32
+  next_pos: Usize
+end
+
+@[nogc]
+def fmt_is_leap_year(year: I32) -> Bool
+  (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+end
+
+@[nogc]
+def fmt_days_in_month(year: I32, month: I32) -> I32
+  if month == 1 or month == 3 or month == 5 or month == 7 or month == 8 or month == 10 or month == 12
+    return 31
+  end
+  if month == 4 or month == 6 or month == 9 or month == 11
+    return 30
+  end
+  if month == 2
+    if fmt_is_leap_year(year)
+      return 29
+    end
+    return 28
+  end
+  0
+end
+
+@[nogc]
+def fmt_is_valid_date(year: I32, month: I32, day: I32) -> Bool
+  if month < 1 or month > 12
+    return false
+  end
+  day >= 1 and day <= fmt_days_in_month(year, month)
+end
+
+@[nogc]
+def fmt_is_valid_time(hour: I32, minute: I32, second: I32, ms: I32) -> Bool
+  hour >= 0 and hour <= 23 and minute >= 0 and minute <= 59 and \
+    second >= 0 and second <= 59 and ms >= 0 and ms <= 999
+end
+
+@[nogc]
+def fmt_days_from_civil(year: I32, month: I32, day: I32) -> I64
+  y: I64 = year.to_i64
+  if month <= 2
+    y -= 1
+  end
+  era: I64 = 0
+  if y >= 0
+    era = y / 400
+  else
+    era = (y - 399) / 400
+  end
+  yoe = y - era * 400
+  m_adj: I64 = 0
+  if month > 2
+    m_adj = month.to_i64 - 3
+  else
+    m_adj = month.to_i64 + 9
+  end
+  doy = (153 * m_adj + 2) / 5 + day.to_i64 - 1
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+end
+
+@[nogc]
+def fmt_parts_from_unix_sec(unix_sec: I64, ms: I32, offset_sec: I32) -> FmtDateTimeParts
+  local_sec = unix_sec + offset_sec.to_i64
+  days = local_sec / 86400
+  sec_of_day = local_sec % 86400
+  if sec_of_day < 0
+    sec_of_day += 86400
+    days -= 1
+  end
+  z = days + 719468
+  era: I64 = 0
+  if z >= 0
+    era = z / 146097
+  else
+    era = (z - 146096) / 146097
+  end
+  doe = z - era * 146097
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  y = yoe + era * 400
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  mp = (5 * doy + 2) / 153
+  d = doy - (153 * mp + 2) / 5 + 1
+  m: I64 = 0
+  if mp < 10
+    m = mp + 3
+  else
+    m = mp - 9
+  end
+  if m <= 2
+    y += 1
+  end
+  hour = (sec_of_day / 3600).to_i32
+  minute = ((sec_of_day % 3600) / 60).to_i32
+  second = (sec_of_day % 60).to_i32
+  FmtDateTimeParts.new(y.to_i32, m.to_i32, d.to_i32, hour, minute, second, ms, offset_sec)
+end
+
+@[nogc]
+def fmt_weekday(year: I32, month: I32, day: I32) -> I32
+  days = fmt_days_from_civil(year, month, day)
+  (((days + 4) % 7 + 7) % 7).to_i32
+end
+
+@[nogc]
+def fmt_day_of_year(year: I32, month: I32, day: I32) -> I32
+  acc: I32 = 0
+  m: I32 = 1
+  while m < month
+    acc += fmt_days_in_month(year, m)
+    m += 1
+  end
+  acc + day
+end
+
+@[nogc]
+def fmt_to_lower(c: U8) -> U8
+  if c >= 65 and c <= 90
+    return c + 32
+  end
+  c
+end
+
+@[nogc]
+def fmt_is_digit(c: U8) -> Bool
+  c >= 48 and c <= 57
+end
+
+@[nogc]
+def fmt_is_alpha(c: U8) -> Bool
+  (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+end
+
+def fmt_push_str(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+def fmt_push_u64_padded(out: Array[U8], val: U64, width: Usize, pad_char: U8) -> Void
+  rev = Array[U8].new()
+  v = val
+  if v == 0
+    rev.push(48)
+  else
+    while v > 0
+      rev.push(48 + (v % 10).to_u8)
+      v /= 10
+    end
+  end
+  pad_len: Usize = 0
+  if rev.len < width
+    pad_len = width - rev.len
+  end
+  p: Usize = 0
+  while p < pad_len
+    out.push(pad_char)
+    p += 1
+  end
+  i = rev.len
+  while i > 0
+    i -= 1
+    out.push(rev[i])
+  end
+end
+
+def fmt_push_i64(out: Array[U8], val: I64) -> Void
+  if val < 0
+    out.push(45)
+    if val == (-9223372036854775807 - 1)
+      fmt_push_u64_padded(out, 9223372036854775808.to_u64, 1, 48)
+    else
+      fmt_push_u64_padded(out, (-val).to_u64, 1, 48)
+    end
+  else
+    fmt_push_u64_padded(out, val.to_u64, 1, 48)
+  end
+end
+
+def fmt_push_year4(out: Array[U8], year: I32) -> Void
+  if year < 0
+    out.push(45)
+    fmt_push_u64_padded(out, (-(year.to_i64)).to_u64, 4, 48)
+  else
+    fmt_push_u64_padded(out, year.to_i64.to_u64, 4, 48)
+  end
+end
+
+def fmt_push_offset(out: Array[U8], offset_sec: I32, with_colon: Bool) -> Void
+  abs_sec = offset_sec.to_i64
+  if abs_sec < 0
+    out.push(45)
+    abs_sec = -abs_sec
+  else
+    out.push(43)
+  end
+  total_min = abs_sec / 60
+  oh = (total_min / 60).to_u64
+  om = (total_min % 60).to_u64
+  fmt_push_u64_padded(out, oh, 2, 48)
+  if with_colon
+    out.push(58)
+  end
+  fmt_push_u64_padded(out, om, 2, 48)
+end
+
+def fmt_weekday_short(wd: I32) -> String
+  if wd == 0
+    return "Sun"
+  elsif wd == 1
+    return "Mon"
+  elsif wd == 2
+    return "Tue"
+  elsif wd == 3
+    return "Wed"
+  elsif wd == 4
+    return "Thu"
+  elsif wd == 5
+    return "Fri"
+  elsif wd == 6
+    return "Sat"
+  end
+  "Inv"
+end
+
+def fmt_weekday_long(wd: I32) -> String
+  if wd == 0
+    return "Sunday"
+  elsif wd == 1
+    return "Monday"
+  elsif wd == 2
+    return "Tuesday"
+  elsif wd == 3
+    return "Wednesday"
+  elsif wd == 4
+    return "Thursday"
+  elsif wd == 5
+    return "Friday"
+  elsif wd == 6
+    return "Saturday"
+  end
+  "Invalid"
+end
+
+def fmt_month_short(m: I32) -> String
+  if m == 1
+    return "Jan"
+  elsif m == 2
+    return "Feb"
+  elsif m == 3
+    return "Mar"
+  elsif m == 4
+    return "Apr"
+  elsif m == 5
+    return "May"
+  elsif m == 6
+    return "Jun"
+  elsif m == 7
+    return "Jul"
+  elsif m == 8
+    return "Aug"
+  elsif m == 9
+    return "Sep"
+  elsif m == 10
+    return "Oct"
+  elsif m == 11
+    return "Nov"
+  elsif m == 12
+    return "Dec"
+  end
+  "Inv"
+end
+
+def fmt_month_long(m: I32) -> String
+  if m == 1
+    return "January"
+  elsif m == 2
+    return "February"
+  elsif m == 3
+    return "March"
+  elsif m == 4
+    return "April"
+  elsif m == 5
+    return "May"
+  elsif m == 6
+    return "June"
+  elsif m == 7
+    return "July"
+  elsif m == 8
+    return "August"
+  elsif m == 9
+    return "September"
+  elsif m == 10
+    return "October"
+  elsif m == 11
+    return "November"
+  elsif m == 12
+    return "December"
+  end
+  "Invalid"
+end
+
+def fmt_str_eq_ci_at(s: String, pos: Usize, lit_lower: String) -> Bool
+  if pos + lit_lower.len > s.len
+    return false
+  end
+  i: Usize = 0
+  while i < lit_lower.len
+    if fmt_to_lower(s[pos + i]) != lit_lower[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def fmt_match_weekday_short_ci(s: String, pos: Usize) -> FmtNameRes?
+  if fmt_str_eq_ci_at(s, pos, "sun")
+    return FmtNameRes.new(0, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "mon")
+    return FmtNameRes.new(1, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "tue")
+    return FmtNameRes.new(2, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "wed")
+    return FmtNameRes.new(3, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "thu")
+    return FmtNameRes.new(4, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "fri")
+    return FmtNameRes.new(5, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "sat")
+    return FmtNameRes.new(6, pos + 3)
+  end
+  nil
+end
+
+def fmt_match_weekday_long_ci(s: String, pos: Usize) -> FmtNameRes?
+  if fmt_str_eq_ci_at(s, pos, "sunday")
+    return FmtNameRes.new(0, pos + 6)
+  elsif fmt_str_eq_ci_at(s, pos, "monday")
+    return FmtNameRes.new(1, pos + 6)
+  elsif fmt_str_eq_ci_at(s, pos, "tuesday")
+    return FmtNameRes.new(2, pos + 7)
+  elsif fmt_str_eq_ci_at(s, pos, "wednesday")
+    return FmtNameRes.new(3, pos + 9)
+  elsif fmt_str_eq_ci_at(s, pos, "thursday")
+    return FmtNameRes.new(4, pos + 8)
+  elsif fmt_str_eq_ci_at(s, pos, "friday")
+    return FmtNameRes.new(5, pos + 6)
+  elsif fmt_str_eq_ci_at(s, pos, "saturday")
+    return FmtNameRes.new(6, pos + 8)
+  end
+  nil
+end
+
+def fmt_match_month_short_ci(s: String, pos: Usize) -> FmtNameRes?
+  if fmt_str_eq_ci_at(s, pos, "jan")
+    return FmtNameRes.new(1, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "feb")
+    return FmtNameRes.new(2, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "mar")
+    return FmtNameRes.new(3, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "apr")
+    return FmtNameRes.new(4, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "may")
+    return FmtNameRes.new(5, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "jun")
+    return FmtNameRes.new(6, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "jul")
+    return FmtNameRes.new(7, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "aug")
+    return FmtNameRes.new(8, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "sep")
+    return FmtNameRes.new(9, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "oct")
+    return FmtNameRes.new(10, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "nov")
+    return FmtNameRes.new(11, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "dec")
+    return FmtNameRes.new(12, pos + 3)
+  end
+  nil
+end
+
+def fmt_match_month_long_ci(s: String, pos: Usize) -> FmtNameRes?
+  if fmt_str_eq_ci_at(s, pos, "january")
+    return FmtNameRes.new(1, pos + 7)
+  elsif fmt_str_eq_ci_at(s, pos, "february")
+    return FmtNameRes.new(2, pos + 8)
+  elsif fmt_str_eq_ci_at(s, pos, "march")
+    return FmtNameRes.new(3, pos + 5)
+  elsif fmt_str_eq_ci_at(s, pos, "april")
+    return FmtNameRes.new(4, pos + 5)
+  elsif fmt_str_eq_ci_at(s, pos, "may")
+    return FmtNameRes.new(5, pos + 3)
+  elsif fmt_str_eq_ci_at(s, pos, "june")
+    return FmtNameRes.new(6, pos + 4)
+  elsif fmt_str_eq_ci_at(s, pos, "july")
+    return FmtNameRes.new(7, pos + 4)
+  elsif fmt_str_eq_ci_at(s, pos, "august")
+    return FmtNameRes.new(8, pos + 6)
+  elsif fmt_str_eq_ci_at(s, pos, "september")
+    return FmtNameRes.new(9, pos + 9)
+  elsif fmt_str_eq_ci_at(s, pos, "october")
+    return FmtNameRes.new(10, pos + 7)
+  elsif fmt_str_eq_ci_at(s, pos, "november")
+    return FmtNameRes.new(11, pos + 8)
+  elsif fmt_str_eq_ci_at(s, pos, "december")
+    return FmtNameRes.new(12, pos + 8)
+  end
+  nil
+end
+
+def fmt_parse_digits(s: String, start: Usize, min_d: Usize, max_d: Usize) -> FmtNumRes?
+  pos = start
+  val: I32 = 0
+  cnt: Usize = 0
+  while pos < s.len and cnt < max_d and fmt_is_digit(s[pos])
+    val = val * 10 + (s[pos] - 48).to_i32
+    pos += 1
+    cnt += 1
+  end
+  if cnt < min_d
+    return nil
+  end
+  FmtNumRes.new(val, pos)
+end
+
+def format_pattern_parts(p: FmtDateTimeParts, fmt: String) -> String
+  out = Array[U8].new()
+  wd = fmt_weekday(p.year, p.month, p.day)
+  i: Usize = 0
+  while i < fmt.len
+    if fmt[i] != 37 or i + 1 >= fmt.len
+      out.push(fmt[i])
+      i += 1
+      next
+    end
+    c = fmt[i + 1]
+    if c == 58 and i + 2 < fmt.len and fmt[i + 2] == 122
+      # %:z -> +HH:MM / -HH:MM
+      fmt_push_offset(out, p.offset_sec, true)
+      i += 3
+      next
+    end
+
+    if c == 89
+      # %Y
+      fmt_push_year4(out, p.year)
+    elsif c == 121
+      # %y
+      y2 = ((p.year % 100) + 100) % 100
+      fmt_push_u64_padded(out, y2.to_u64, 2, 48)
+    elsif c == 109
+      # %m
+      fmt_push_u64_padded(out, p.month.to_i64.to_u64, 2, 48)
+    elsif c == 100
+      # %d
+      fmt_push_u64_padded(out, p.day.to_i64.to_u64, 2, 48)
+    elsif c == 101
+      # %e (space-padded day)
+      fmt_push_u64_padded(out, p.day.to_i64.to_u64, 2, 32)
+    elsif c == 72
+      # %H
+      fmt_push_u64_padded(out, p.hour.to_i64.to_u64, 2, 48)
+    elsif c == 77
+      # %M
+      fmt_push_u64_padded(out, p.minute.to_i64.to_u64, 2, 48)
+    elsif c == 83
+      # %S
+      fmt_push_u64_padded(out, p.second.to_i64.to_u64, 2, 48)
+    elsif c == 102
+      # %f (3-digit ms)
+      fmt_push_u64_padded(out, p.ms.to_i64.to_u64, 3, 48)
+    elsif c == 122
+      # %z (+HHMM / -HHMM)
+      fmt_push_offset(out, p.offset_sec, false)
+    elsif c == 97
+      # %a
+      fmt_push_str(out, fmt_weekday_short(wd))
+    elsif c == 65
+      # %A
+      fmt_push_str(out, fmt_weekday_long(wd))
+    elsif c == 98
+      # %b
+      fmt_push_str(out, fmt_month_short(p.month))
+    elsif c == 66
+      # %B
+      fmt_push_str(out, fmt_month_long(p.month))
+    elsif c == 106
+      # %j (001..366)
+      doy = fmt_day_of_year(p.year, p.month, p.day)
+      fmt_push_u64_padded(out, doy.to_i64.to_u64, 3, 48)
+    elsif c == 117
+      # %u (ISO weekday 1=Mon..7=Sun)
+      iso_wd = wd
+      if iso_wd == 0
+        iso_wd = 7
+      end
+      out.push(48 + iso_wd.to_u8)
+    elsif c == 119
+      # %w (weekday 0=Sun..6=Sat)
+      out.push(48 + wd.to_u8)
+    elsif c == 115
+      # %s (Unix seconds)
+      days = fmt_days_from_civil(p.year, p.month, p.day)
+      local_sec = days * 86400 + p.hour.to_i64 * 3600 + p.minute.to_i64 * 60 + p.second.to_i64
+      utc_sec = local_sec - p.offset_sec.to_i64
+      fmt_push_i64(out, utc_sec)
+    elsif c == 37
+      # %%
+      out.push(37)
+    else
+      out.push(37)
+      out.push(c)
+    end
+    i += 2
+  end
+  out.as_slice.to_string
+end
+
+def fmt_parse_tz_offset(input: String, pos: Usize, require_colon: Bool) -> Result[FmtNumRes, String]
+  if pos >= input.len
+    return Result[FmtNumRes, String].err("pattern: missing timezone offset")
+  end
+  c = input[pos]
+  if c == 90 or c == 122
+    return Result[FmtNumRes, String].ok(FmtNumRes.new(0, pos + 1))
+  end
+  if c != 43 and c != 45
+    return Result[FmtNumRes, String].err("pattern: invalid timezone offset sign")
+  end
+  neg = (c == 45)
+  p = pos + 1
+  hr_opt = fmt_parse_digits(input, p, 2, 2)
+  if hr_opt == nil
+    return Result[FmtNumRes, String].err("pattern: invalid timezone offset hours")
+  end
+  hr = hr_opt.val
+  p = hr_opt.next_pos
+  if require_colon
+    if p >= input.len or input[p] != 58
+      return Result[FmtNumRes, String].err("pattern: expected ':' in timezone offset")
+    end
+    p += 1
+  end
+  mn_opt = fmt_parse_digits(input, p, 2, 2)
+  if mn_opt == nil
+    return Result[FmtNumRes, String].err("pattern: invalid timezone offset minutes")
+  end
+  mn = mn_opt.val
+  p = mn_opt.next_pos
+  if hr > 23 or mn > 59
+    return Result[FmtNumRes, String].err("pattern: timezone offset out of range")
+  end
+  off = hr * 3600 + mn * 60
+  if neg
+    off = -off
+  end
+  Result[FmtNumRes, String].ok(FmtNumRes.new(off, p))
+end
+
+def parse_pattern_parts(input: String, fmt: String) -> Result[FmtDateTimeParts, String]
+  year: I32 = 1970
+  month: I32 = 1
+  day: I32 = 1
+  hour: I32 = 0
+  minute: I32 = 0
+  second: I32 = 0
+  ms: I32 = 0
+  offset_sec: I32 = 0
+
+  has_year = false
+  has_month = false
+  has_day = false
+  has_doy = false
+  parsed_doy: I32 = 0
+  has_wd = false
+  parsed_wd: I32 = 0
+  has_unix_sec = false
+  unix_sec: I64 = 0
+
+  fpos: Usize = 0
+  ipos: Usize = 0
+  while fpos < fmt.len
+    if fmt[fpos] != 37
+      if ipos >= input.len or input[ipos] != fmt[fpos]
+        return Result[FmtDateTimeParts, String].err("pattern: literal character mismatch")
+      end
+      fpos += 1
+      ipos += 1
+      next
+    end
+
+    if fpos + 1 >= fmt.len
+      return Result[FmtDateTimeParts, String].err("pattern: dangling '%' at end of format")
+    end
+
+    spec = fmt[fpos + 1]
+    if spec == 58 and fpos + 2 < fmt.len and fmt[fpos + 2] == 122
+      tz_res = fmt_parse_tz_offset(input, ipos, true)?
+      offset_sec = tz_res.val
+      ipos = tz_res.next_pos
+      fpos += 3
+      next
+    end
+
+    if spec == 37
+      if ipos >= input.len or input[ipos] != 37
+        return Result[FmtDateTimeParts, String].err("pattern: expected literal '%'")
+      end
+      ipos += 1
+    elsif spec == 89
+      # %Y
+      neg_yr = false
+      if ipos < input.len and input[ipos] == 45
+        neg_yr = true
+        ipos += 1
+      end
+      yr_opt = fmt_parse_digits(input, ipos, 4, 4)
+      if yr_opt == nil
+        return Result[FmtDateTimeParts, String].err("pattern: invalid %Y year")
+      end
+      year = yr_opt.val
+      if neg_yr
+        year = -year
+      end
+      ipos = yr_opt.next_pos
+      has_year = true
+    elsif spec == 121
+      # %y (00..69 -> 2000..2069, 70..99 -> 1970..1999)
+      y2_opt = fmt_parse_digits(input, ipos, 2, 2)
+      if y2_opt == nil
+        return Result[FmtDateTimeParts, String].err("pattern: invalid %y year")
+      end
+      y2 = y2_opt.val
+      if y2 >= 70
+        year = 1900 + y2
+      else
+        year = 2000 + y2
+      end
+      ipos = y2_opt.next_pos
+      has_year = true
+    elsif spec == 109
+      # %m
+      m_opt = fmt_parse_digits(input, ipos, 1, 2)
+      if m_opt == nil
+        return Result[FmtDateTimeParts, String].err("pattern: invalid %m month")
+      end
+      month = m_opt.val
+      ipos = m_opt.next_pos
+      has_month = true
+    elsif spec == 100
+      # %d
+      d_opt = fmt_parse_digits(input, ipos, 1, 2)
+      if d_opt == nil
+        return Result[FmtDateTimeParts, String].err("pattern: invalid %d day")
+      end
+      day = d_opt.val
+      ipos = d_opt.next_pos
+      has_day = true
+    elsif spec == 101
+      # %e (space-padded or unpadded day)
+      if ipos < input.len and input[ipos] == 32
+        ipos += 1
+        d_opt = fmt_parse_digits(input, ipos, 1, 1)
+        if d_opt == nil
+          return Result[FmtDateTimeParts, String].err("pattern: invalid %e day")
+        end
+        day = d_opt.val
+        ipos = d_opt.next_pos
+      else
+        d_opt = fmt_parse_digits(input, ipos, 1, 2)
+        if d_opt == nil
+          return Result[FmtDateTimeParts, String].err("pattern: invalid %e day")
+        end
+        day = d_opt.val
+        ipos = d_opt.next_pos
+      end
+      has_day = true
+    elsif spec == 72
+      # %H
+      h_opt = fmt_parse_digits(input, ipos, 1, 2)
+      if h_opt == nil
+        return Result[FmtDateTimeParts, String].err("pattern: invalid %H hour")
+      end
+      hour = h_opt.val
+      ipos = h_opt.next_pos
+    elsif spec == 77
+      # %M
+      mi_opt = fmt_parse_digits(input, ipos, 1, 2)
+      if mi_opt == nil
+        return Result[FmtDateTimeParts, String].err("pattern: invalid %M minute")
+      end
+      minute = mi_opt.val
+      ipos = mi_opt.next_pos
+    elsif spec == 83
+      # %S
+      s_opt = fmt_parse_digits(input, ipos, 1, 2)
+      if s_opt == nil
+        return Result[FmtDateTimeParts, String].err("pattern: invalid %S second")
+      end
+      second = s_opt.val
+      ipos = s_opt.next_pos
+    elsif spec == 102
+      # %f (1..3 digits scaled to milliseconds)
+      weights: StaticArray[I32, 3] = [100, 10, 1]
+      fd: Usize = 0
+      ms_acc: I32 = 0
+      while ipos < input.len and fd < 3 and fmt_is_digit(input[ipos])
+        ms_acc += (input[ipos] - 48).to_i32 * weights[fd]
+        fd += 1
+        ipos += 1
+      end
+      if fd == 0
+        return Result[FmtDateTimeParts, String].err("pattern: invalid %f milliseconds")
+      end
+      ms = ms_acc
+    elsif spec == 122
+      # %z
+      tz_res = fmt_parse_tz_offset(input, ipos, false)?
+      offset_sec = tz_res.val
+      ipos = tz_res.next_pos
+    elsif spec == 97
+      # %a
+      wd_opt = fmt_match_weekday_short_ci(input, ipos)
+      if wd_opt == nil
+        return Result[FmtDateTimeParts, String].err("pattern: invalid %a weekday")
+      end
+      parsed_wd = wd_opt.val
+      ipos = wd_opt.next_pos
+      has_wd = true
+    elsif spec == 65
+      # %A
+      wd_opt = fmt_match_weekday_long_ci(input, ipos)
+      if wd_opt == nil
+        return Result[FmtDateTimeParts, String].err("pattern: invalid %A weekday")
+      end
+      parsed_wd = wd_opt.val
+      ipos = wd_opt.next_pos
+      has_wd = true
+    elsif spec == 98
+      # %b
+      mo_opt = fmt_match_month_short_ci(input, ipos)
+      if mo_opt == nil
+        return Result[FmtDateTimeParts, String].err("pattern: invalid %b month")
+      end
+      month = mo_opt.val
+      ipos = mo_opt.next_pos
+      has_month = true
+    elsif spec == 66
+      # %B
+      mo_opt = fmt_match_month_long_ci(input, ipos)
+      if mo_opt == nil
+        return Result[FmtDateTimeParts, String].err("pattern: invalid %B month")
+      end
+      month = mo_opt.val
+      ipos = mo_opt.next_pos
+      has_month = true
+    elsif spec == 106
+      # %j (day of year 001..366)
+      j_opt = fmt_parse_digits(input, ipos, 1, 3)
+      if j_opt == nil
+        return Result[FmtDateTimeParts, String].err("pattern: invalid %j day of year")
+      end
+      parsed_doy = j_opt.val
+      ipos = j_opt.next_pos
+      has_doy = true
+    elsif spec == 117
+      # %u (ISO weekday 1..7)
+      u_opt = fmt_parse_digits(input, ipos, 1, 1)
+      if u_opt == nil or u_opt.val < 1 or u_opt.val > 7
+        return Result[FmtDateTimeParts, String].err("pattern: invalid %u ISO weekday")
+      end
+      parsed_wd = u_opt.val
+      if parsed_wd == 7
+        parsed_wd = 0
+      end
+      ipos = u_opt.next_pos
+      has_wd = true
+    elsif spec == 119
+      # %w (weekday 0..6)
+      w_opt = fmt_parse_digits(input, ipos, 1, 1)
+      if w_opt == nil or w_opt.val < 0 or w_opt.val > 6
+        return Result[FmtDateTimeParts, String].err("pattern: invalid %w weekday")
+      end
+      parsed_wd = w_opt.val
+      ipos = w_opt.next_pos
+      has_wd = true
+    elsif spec == 115
+      # %s (signed Unix seconds)
+      neg_s = false
+      if ipos < input.len and input[ipos] == 45
+        neg_s = true
+        ipos += 1
+      elsif ipos < input.len and input[ipos] == 43
+        ipos += 1
+      end
+      acc_u: U64 = 0
+      scnt: Usize = 0
+      while ipos < input.len and fmt_is_digit(input[ipos])
+        d = (input[ipos] - 48).to_u64
+        if acc_u > (9223372036854775807.to_u64 - d) / 10
+          return Result[FmtDateTimeParts, String].err("pattern: %s Unix timestamp overflow")
+        end
+        acc_u = acc_u * 10 + d
+        ipos += 1
+        scnt += 1
+      end
+      if scnt == 0
+        return Result[FmtDateTimeParts, String].err("pattern: invalid %s Unix seconds")
+      end
+      unix_sec = acc_u.to_i64
+      if neg_s
+        unix_sec = -unix_sec
+      end
+      has_unix_sec = true
+    else
+      return Result[FmtDateTimeParts, String].err("pattern: unknown format specifier")
+    end
+    fpos += 2
+  end
+
+  if ipos != input.len
+    return Result[FmtDateTimeParts, String].err("pattern: trailing unparsed input")
+  end
+
+  if has_unix_sec
+    max_unix_sec: I64 = 9223372036854775
+    if unix_sec > max_unix_sec or unix_sec < -max_unix_sec or (unix_sec == max_unix_sec and ms > 807)
+      return Result[FmtDateTimeParts, String].err("pattern: %s Unix timestamp out of representable range")
+    end
+    parts = fmt_parts_from_unix_sec(unix_sec, ms, offset_sec)
+    if has_wd and fmt_weekday(parts.year, parts.month, parts.day) != parsed_wd
+      return Result[FmtDateTimeParts, String].err("pattern: weekday does not match Unix timestamp")
+    end
+    return Result[FmtDateTimeParts, String].ok(parts)
+  end
+
+  if has_doy
+    max_doy: I32 = 365
+    if fmt_is_leap_year(year)
+      max_doy = 366
+    end
+    if parsed_doy < 1 or parsed_doy > max_doy
+      return Result[FmtDateTimeParts, String].err("pattern: day of year out of range")
+    end
+    if !has_month and !has_day
+      rem = parsed_doy
+      m: I32 = 1
+      while m <= 12
+        dim = fmt_days_in_month(year, m)
+        if rem <= dim
+          month = m
+          day = rem
+          break
+        end
+        rem -= dim
+        m += 1
+      end
+    end
+  end
+
+  if !fmt_is_valid_date(year, month, day)
+    return Result[FmtDateTimeParts, String].err("pattern: invalid calendar date")
+  end
+  if !fmt_is_valid_time(hour, minute, second, ms)
+    return Result[FmtDateTimeParts, String].err("pattern: invalid time of day")
+  end
+  if offset_sec < -86399 or offset_sec > 86399
+    return Result[FmtDateTimeParts, String].err("pattern: timezone offset out of range")
+  end
+  if has_doy and (has_month or has_day)
+    if fmt_day_of_year(year, month, day) != parsed_doy
+      return Result[FmtDateTimeParts, String].err("pattern: day of year does not match month/day")
+    end
+  end
+  if has_wd and (has_year or has_month or has_day or has_doy)
+    if fmt_weekday(year, month, day) != parsed_wd
+      return Result[FmtDateTimeParts, String].err("pattern: weekday does not match calendar date")
+    end
+  end
+
+  Result[FmtDateTimeParts, String].ok(
+    FmtDateTimeParts.new(year, month, day, hour, minute, second, ms, offset_sec)
+  )
+end
+
+def format_rfc2822_parts(p: FmtDateTimeParts) -> String
+  out = Array[U8].new()
+  wd = fmt_weekday(p.year, p.month, p.day)
+  fmt_push_str(out, fmt_weekday_short(wd))
+  fmt_push_str(out, ", ")
+  fmt_push_u64_padded(out, p.day.to_i64.to_u64, 2, 48)
+  out.push(32)
+  fmt_push_str(out, fmt_month_short(p.month))
+  out.push(32)
+  fmt_push_year4(out, p.year)
+  out.push(32)
+  fmt_push_u64_padded(out, p.hour.to_i64.to_u64, 2, 48)
+  out.push(58)
+  fmt_push_u64_padded(out, p.minute.to_i64.to_u64, 2, 48)
+  out.push(58)
+  fmt_push_u64_padded(out, p.second.to_i64.to_u64, 2, 48)
+  out.push(32)
+  fmt_push_offset(out, p.offset_sec, false)
+  out.as_slice.to_string
+end
+
+def rfc2822_skip_cfws(s: String, start: Usize) -> Result[Usize, String]
+  pos = start
+  while pos < s.len
+    c = s[pos]
+    if c == 32 or c == 9 or c == 13 or c == 10
+      pos += 1
+    elsif c == 40
+      # Parenthesized comment with optional nesting and backslash escapes
+      depth: I32 = 1
+      pos += 1
+      while pos < s.len and depth > 0
+        cc = s[pos]
+        if cc == 92
+          pos += 1
+          if pos >= s.len
+            return Result[Usize, String].err("rfc2822: dangling escape in comment")
+          end
+          pos += 1
+        elsif cc == 40
+          depth += 1
+          pos += 1
+        elsif cc == 41
+          depth -= 1
+          pos += 1
+        else
+          pos += 1
+        end
+      end
+      if depth != 0
+        return Result[Usize, String].err("rfc2822: unterminated comment")
+      end
+    else
+      break
+    end
+  end
+  Result[Usize, String].ok(pos)
+end
+
+def rfc2822_parse_zone(s: String, pos: Usize) -> Result[FmtNumRes, String]
+  if pos >= s.len
+    return Result[FmtNumRes, String].err("rfc2822: missing timezone")
+  end
+  c = s[pos]
+  if c == 43 or c == 45
+    neg = (c == 45)
+    p = pos + 1
+    hr_opt = fmt_parse_digits(s, p, 2, 2)
+    if hr_opt == nil
+      return Result[FmtNumRes, String].err("rfc2822: invalid numeric timezone hours")
+    end
+    mn_opt = fmt_parse_digits(s, hr_opt.next_pos, 2, 2)
+    if mn_opt == nil
+      return Result[FmtNumRes, String].err("rfc2822: invalid numeric timezone minutes")
+    end
+    hr = hr_opt.val
+    mn = mn_opt.val
+    if hr > 23 or mn > 59
+      return Result[FmtNumRes, String].err("rfc2822: timezone offset out of range")
+    end
+    off = hr * 3600 + mn * 60
+    if neg
+      off = -off
+    end
+    return Result[FmtNumRes, String].ok(FmtNumRes.new(off, mn_opt.next_pos))
+  end
+
+  # Named legacy obs-zone token
+  end_p = pos
+  while end_p < s.len and fmt_is_alpha(s[end_p])
+    end_p += 1
+  end
+  zlen = end_p - pos
+  if zlen == 0
+    return Result[FmtNumRes, String].err("rfc2822: invalid timezone token")
+  end
+  if zlen == 2 and fmt_str_eq_ci_at(s, pos, "ut")
+    return Result[FmtNumRes, String].ok(FmtNumRes.new(0, end_p))
+  elsif zlen == 1 and fmt_str_eq_ci_at(s, pos, "z")
+    return Result[FmtNumRes, String].ok(FmtNumRes.new(0, end_p))
+  elsif zlen == 3 and (fmt_str_eq_ci_at(s, pos, "gmt") or fmt_str_eq_ci_at(s, pos, "utc"))
+    return Result[FmtNumRes, String].ok(FmtNumRes.new(0, end_p))
+  elsif zlen == 3 and fmt_str_eq_ci_at(s, pos, "est")
+    return Result[FmtNumRes, String].ok(FmtNumRes.new(-18000, end_p))
+  elsif zlen == 3 and fmt_str_eq_ci_at(s, pos, "edt")
+    return Result[FmtNumRes, String].ok(FmtNumRes.new(-14400, end_p))
+  elsif zlen == 3 and fmt_str_eq_ci_at(s, pos, "cst")
+    return Result[FmtNumRes, String].ok(FmtNumRes.new(-21600, end_p))
+  elsif zlen == 3 and fmt_str_eq_ci_at(s, pos, "cdt")
+    return Result[FmtNumRes, String].ok(FmtNumRes.new(-18000, end_p))
+  elsif zlen == 3 and fmt_str_eq_ci_at(s, pos, "mst")
+    return Result[FmtNumRes, String].ok(FmtNumRes.new(-25200, end_p))
+  elsif zlen == 3 and fmt_str_eq_ci_at(s, pos, "mdt")
+    return Result[FmtNumRes, String].ok(FmtNumRes.new(-21600, end_p))
+  elsif zlen == 3 and fmt_str_eq_ci_at(s, pos, "pst")
+    return Result[FmtNumRes, String].ok(FmtNumRes.new(-28800, end_p))
+  elsif zlen == 3 and fmt_str_eq_ci_at(s, pos, "pdt")
+    return Result[FmtNumRes, String].ok(FmtNumRes.new(-25200, end_p))
+  end
+
+  Result[FmtNumRes, String].err("rfc2822: unknown timezone name")
+end
+
+def parse_rfc2822_parts(s: String) -> Result[FmtDateTimeParts, String]
+  pos = rfc2822_skip_cfws(s, 0)?
+  if pos >= s.len
+    return Result[FmtDateTimeParts, String].err("rfc2822: empty input")
+  end
+
+  has_wd = false
+  parsed_wd: I32 = 0
+  if fmt_is_alpha(s[pos])
+    wd_opt = fmt_match_weekday_short_ci(s, pos)
+    if wd_opt == nil
+      return Result[FmtDateTimeParts, String].err("rfc2822: invalid weekday")
+    end
+    parsed_wd = wd_opt.val
+    has_wd = true
+    pos = rfc2822_skip_cfws(s, wd_opt.next_pos)?
+    if pos >= s.len or s[pos] != 44
+      return Result[FmtDateTimeParts, String].err("rfc2822: expected ',' after weekday")
+    end
+    pos = rfc2822_skip_cfws(s, pos + 1)?
+  end
+
+  # Day of month (1 or 2 digits)
+  day_opt = fmt_parse_digits(s, pos, 1, 2)
+  if day_opt == nil
+    return Result[FmtDateTimeParts, String].err("rfc2822: invalid day")
+  end
+  day = day_opt.val
+  after_day = rfc2822_skip_cfws(s, day_opt.next_pos)?
+  if after_day == day_opt.next_pos
+    return Result[FmtDateTimeParts, String].err("rfc2822: expected space after day")
+  end
+  pos = after_day
+
+  # Month (3-letter name)
+  mon_opt = fmt_match_month_short_ci(s, pos)
+  if mon_opt == nil
+    return Result[FmtDateTimeParts, String].err("rfc2822: invalid month")
+  end
+  month = mon_opt.val
+  after_mon = rfc2822_skip_cfws(s, mon_opt.next_pos)?
+  if after_mon == mon_opt.next_pos
+    return Result[FmtDateTimeParts, String].err("rfc2822: expected space after month")
+  end
+  pos = after_mon
+
+  # Year (2, 3, or 4 digits)
+  yr_start = pos
+  yr_opt = fmt_parse_digits(s, pos, 2, 4)
+  if yr_opt == nil
+    return Result[FmtDateTimeParts, String].err("rfc2822: invalid year")
+  end
+  yr_digits = yr_opt.next_pos - yr_start
+  if yr_opt.next_pos < s.len and fmt_is_digit(s[yr_opt.next_pos])
+    return Result[FmtDateTimeParts, String].err("rfc2822: year has too many digits")
+  end
+  year = yr_opt.val
+  if yr_digits == 2
+    if year < 50
+      year += 2000
+    else
+      year += 1900
+    end
+  elsif yr_digits == 3
+    year += 1900
+  end
+  after_yr = rfc2822_skip_cfws(s, yr_opt.next_pos)?
+  if after_yr == yr_opt.next_pos
+    return Result[FmtDateTimeParts, String].err("rfc2822: expected space after year")
+  end
+  pos = after_yr
+
+  # Time: HH:MM[:SS]
+  hr_opt = fmt_parse_digits(s, pos, 1, 2)
+  if hr_opt == nil
+    return Result[FmtDateTimeParts, String].err("rfc2822: invalid hour")
+  end
+  hour = hr_opt.val
+  pos = rfc2822_skip_cfws(s, hr_opt.next_pos)?
+  if pos >= s.len or s[pos] != 58
+    return Result[FmtDateTimeParts, String].err("rfc2822: expected ':' after hour")
+  end
+  pos = rfc2822_skip_cfws(s, pos + 1)?
+
+  min_opt = fmt_parse_digits(s, pos, 2, 2)
+  if min_opt == nil
+    return Result[FmtDateTimeParts, String].err("rfc2822: invalid minute")
+  end
+  minute = min_opt.val
+  pos = rfc2822_skip_cfws(s, min_opt.next_pos)?
+
+  second: I32 = 0
+  if pos < s.len and s[pos] == 58
+    pos = rfc2822_skip_cfws(s, pos + 1)?
+    sec_opt = fmt_parse_digits(s, pos, 2, 2)
+    if sec_opt == nil
+      return Result[FmtDateTimeParts, String].err("rfc2822: invalid second")
+    end
+    second = sec_opt.val
+    pos = rfc2822_skip_cfws(s, sec_opt.next_pos)?
+  end
+
+  tz_res = rfc2822_parse_zone(s, pos)?
+  offset_sec = tz_res.val
+  pos = rfc2822_skip_cfws(s, tz_res.next_pos)?
+  if pos != s.len
+    return Result[FmtDateTimeParts, String].err("rfc2822: trailing characters")
+  end
+
+  if !fmt_is_valid_date(year, month, day)
+    return Result[FmtDateTimeParts, String].err("rfc2822: invalid calendar date")
+  end
+  if !fmt_is_valid_time(hour, minute, second, 0)
+    return Result[FmtDateTimeParts, String].err("rfc2822: invalid time")
+  end
+  if has_wd and fmt_weekday(year, month, day) != parsed_wd
+    return Result[FmtDateTimeParts, String].err("rfc2822: weekday does not match calendar date")
+  end
+
+  Result[FmtDateTimeParts, String].ok(
+    FmtDateTimeParts.new(year, month, day, hour, minute, second, 0, offset_sec)
+  )
+end
+
+def format_human_duration_ms(total_ms: I64) -> String
+  if total_ms == 0
+    return "0s"
+  end
+  neg = total_ms < 0
+  abs_ms: U64 = 0
+  if neg
+    if total_ms == (-9223372036854775807 - 1)
+      abs_ms = 9223372036854775808.to_u64
+    else
+      abs_ms = (-total_ms).to_u64
+    end
+  else
+    abs_ms = total_ms.to_u64
+  end
+
+  days = abs_ms / 86400000
+  rem = abs_ms % 86400000
+  hours = rem / 3600000
+  rem = rem % 3600000
+  mins = rem / 60000
+  rem = rem % 60000
+  secs = rem / 1000
+  ms = rem % 1000
+
+  out = Array[U8].new()
+  if neg
+    out.push(45)
+  end
+  wrote = false
+  if days > 0
+    fmt_push_u64_padded(out, days, 1, 48)
+    out.push(100)
+    wrote = true
+  end
+  if hours > 0
+    if wrote
+      out.push(32)
+    end
+    fmt_push_u64_padded(out, hours, 1, 48)
+    out.push(104)
+    wrote = true
+  end
+  if mins > 0
+    if wrote
+      out.push(32)
+    end
+    fmt_push_u64_padded(out, mins, 1, 48)
+    out.push(109)
+    wrote = true
+  end
+  if secs > 0
+    if wrote
+      out.push(32)
+    end
+    fmt_push_u64_padded(out, secs, 1, 48)
+    out.push(115)
+    wrote = true
+  end
+  if ms > 0
+    if wrote
+      out.push(32)
+    end
+    fmt_push_u64_padded(out, ms, 1, 48)
+    out.push(109)
+    out.push(115)
+  end
+  out.as_slice.to_string
+end
