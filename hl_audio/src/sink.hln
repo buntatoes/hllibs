@@ -488,13 +488,14 @@ def open_alsa(sample_rate: U32 = 48000, channels: U32 = 2, device: String = "def
     return Result[AlsaSink, String].err("snd_pcm_open failed: #{msg}")
   end
 
+  pcm: Ptr[Void] = pcm_ptr
   use_s16 = false
-  rc_set = f_set(pcm_ptr, snd_pcm_format_float_le, snd_pcm_access_rw_interleaved, channels, sample_rate, 1, latency_us)
+  rc_set = f_set(pcm, snd_pcm_format_float_le, snd_pcm_access_rw_interleaved, channels, sample_rate, 1, latency_us)
   if rc_set < 0
-    rc_set = f_set(pcm_ptr, snd_pcm_format_s16_le, snd_pcm_access_rw_interleaved, channels, sample_rate, 1, latency_us)
+    rc_set = f_set(pcm, snd_pcm_format_s16_le, snd_pcm_access_rw_interleaved, channels, sample_rate, 1, latency_us)
     if rc_set < 0
       msg = alsa_err_msg(p_strerror, rc_set)
-      _ = f_close(pcm_ptr)
+      _ = f_close(pcm)
       _ = lib.close()
       return Result[AlsaSink, String].err("snd_pcm_set_params failed: #{msg}")
     end

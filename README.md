@@ -2,7 +2,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Official library collection for the [H programming language](https://github.com/buntatoes/h-lang). It provides 28 packages for desktop graphics, game simulation, networking, cryptography, compression, data formats, concurrency, and tensor inference.
+Official library collection for the [H programming language](https://github.com/buntatoes/h-lang). It provides packages for desktop graphics, GPU compute, game simulation, networking, cryptography, compression, data formats, concurrency, and tensor inference.
 
 > [!NOTE]
 > **Developer's Note:** AI was used throughout development of this project.
@@ -28,11 +28,11 @@ You can also pin the entire collection (`hlpkg pin hllibs`) and import packages 
 
 Browse package guides and API summaries in the [wiki](wiki/Home.md):
 
-- [Desktop and Graphics](wiki/Desktop-and-Graphics.md): `hlwin`, `hlgraphics`, `hlgui`, `hlshaders`, `hl_image`, `hl_gltf`, `hl_tui`
+- [Desktop and Graphics](wiki/Desktop-and-Graphics.md): `hlwin`, `hlgpu`, `hlgraphics`, `hlgui`, `hlshaders`, `hlflock`, `hl_image`, `hl_gltf`, `hl_tui`
 - [Game and Simulation](wiki/Game-and-Simulation.md): `hl_linalg`, `hl_physics`, `hl_ecs`, `hl_audio`, `hl_gamepad`
-- [Networking and Web](wiki/Networking-and-Web.md): `hlev`, `hl_web`, `hl_ws`, `hl_redis`
-- [Data, Crypto, and Compression](wiki/Data-Crypto-and-Compression.md): `hl_crypto`, `hl_zip`, `hl_zbench`, `hl_sqlite`, `hl_wire`, `hl_yaml`, `hl_xml`, `hl_markdown`, `hl_datetime`
-- [Concurrency, CLI, and AI](wiki/Concurrency-CLI-and-AI.md): `hl_pool`, `hl_cli`, `hltensor`
+- [Networking and Web](wiki/Networking-and-Web.md): `hlev`, `hl_web`, `hl_ws`, `hl_redis`, `hl_sqlite`, `hl_nogc_io`
+- [Data, Crypto, and Compression](wiki/Data-Crypto-and-Compression.md): `hl_crypto`, `hl_zip`, `hl_zbench`, `hl_wire`, `hl_yaml`, `hl_xml`, `hl_markdown`
+- [Concurrency, CLI, and AI](wiki/Concurrency-CLI-and-AI.md): `hl_pool`, `hl_cli`, `hl_datetime`, `hltensor`
 
 ## Testing and Building
 
@@ -50,8 +50,9 @@ Several packages also ship CLI binaries and C ABI targets. See [Getting Started]
 
 - [Wiki](wiki/Home.md): package guides and usage examples
 - [CHANGELOG.md](CHANGELOG.md): version history
+- [CONTRIBUTING.md](CONTRIBUTING.md): build, test, and contribution guidelines
 - [GitHub Releases](https://github.com/buntatoes/hllibs/releases): release archives
 
 ## License
 
-Apache License, Version 2.0 (`Copyright (c) 2026 buntatoes`). See [LICENSE](LICENSE).
+Apache License, Version 2.0 (`Copyright (c) 2026 buntatoes`). See [LICENSE](LICENSE). `hlgpu` is licensed under the [BSD 3-Clause License](hlgpu/LICENSE).

@@ -1,12 +1,13 @@
 # Changelog
 
-## [Unreleased]
+## 0.5.0
 
 ### New Packages
 - `hl_nogc_io`: Added `@[nogc]` and `--no-gc` file I/O (`NogcFile`, `read_file_arena`, `read_file_heap`, `SliceLineReader`), cross-platform IPv4 sockets (`NogcTcpListener`, `NogcTcpStream`, `NogcUdpSocket`), and byte/protocol/arena parsers (`ByteScanner`, numeric parsers, zero-copy KV/HTTP/CSV, and `parse_json_arena`) moved out of the core H standard library.
 
 ### CI & Tooling
 - Added `.github/workflows/ci.yml` running `hlcheck`, the full 31-package `make test` suite (with Mesa Vulkan software drivers), `make test-c`, FreeBSD/macOS/Windows MSVC cross-compile checks on `ubuntu-latest`, and native Windows `hlc.exe test` (with `ilammy/msvc-dev-cmd@v1`) on `windows-latest`, and added `.gitattributes` (`* text=auto eol=lf`) so Windows checkouts preserve LF line endings for `hlcheck`.
+- Added `CONTRIBUTING.md` documenting local build/test commands, package conventions, and OSI-permissive contribution guidelines.
 
 ### Libraries Deepened
 - `hl_crypto`: Added pure-H post-quantum cryptography modules: NIST FIPS 203 ML-KEM (`ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024` in `src/ml_kem.hln`) with constant-time field arithmetic, §7.2/§7.3 key validation, and constant-time implicit rejection; IETF X-Wing hybrid KEM (`ML-KEM-768` + `X25519` in `src/xwing.hln`); and NIST FIPS 204 ML-DSA (`ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87` in `src/ml_dsa.hln`) with deterministic and hedged signing, context-string domain separation, and hint verification, re-exported in `src/lib.hln` and cross-verified against OpenSSL 3.5.10 test vectors.
@@ -40,6 +41,7 @@
 - `hl_gamepad`: Guarded `InputMap.update` against `dt_ms == 0` repeat spam and `U32` step wraparound, clamped `NaN` inside `[lo, hi]` in `clamp_unit_f32`, and rejected contradictory half-axes or binding-less `platform:` lines in `gamecontrollerdb.txt`.
 - `hl_tui`: Filtered non-finite `F64` chart inputs, preserved split ANSI/mouse/bracketed-paste sequences across `read_event` reads, normalized orphaned `wide_cont` cells, fixed wide-glyph stepping in progress bars and text inputs, and prevented `I32`/`Usize` overflows in ratio layouts and viewport scrolling.
 - `hlgui`: Guarded `ui_utf8_prev_char` on empty strings, rejected `NaN` in `set_scale`/`split_*`/`number_drag_f32`/charts, clamped deferred tooltips/menus/toasts/table headers inside tiny canvases, added saturating `I64` math in `number_drag_i64`, and added CRLF-aware cursor navigation and editing in `multiline_text_input`.
+- `hl_audio`: Bound the narrowed `pcm_ptr` handle in `AlsaSink` setup (`hl_audio/src/sink.hln`) for `hlc 0.5.0` nested-branch nullable checking.
 
 ## 0.4.2
 
