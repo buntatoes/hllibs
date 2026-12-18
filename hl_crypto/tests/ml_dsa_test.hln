@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# NIST FIPS 204 ML-DSA tests cross-verified against OpenSSL 3.5.10.
+
+import "std/test" as t
+import "std/hash/sha256" as sha256
+import "ml_dsa" as ml_dsa
+
+def make_seed32() -> StaticArray[U8, 32]
+  s = StaticArray[U8, 32].zero()
+  i: Usize = 0
+  while i < 32
+    s[i] = i.to_u8
+    i += 1
+  end
+  s
+end
+
+def verify_dsa_vector(
+  params: ml_dsa.MlDsaParams,
+  label: String,
+  exp_pk_sha: String,
+  exp_sk_sha: String,
+  exp_sig_sha: String
+) -> Void
+  seed = make_seed32()
+  ctx_s = "hl_crypto"
+  ctx = ctx_s.slice(0, ctx_s.len)
+  msg_s = "post-quantum H crypto test vector"
+  msg = msg_s.slice(0, msg_s.len)
+
+  match ml_dsa.ml_dsa_keygen_from_seed_impl(params, seed.as_slice)
+  when .err(e)
+    t.fail(label + " keygen failed: " + e)
+  when .ok(kp)
+    t.assert_eq_u64(kp.public_key.len.to_u64, params.pk_len.to_u64, label + " pk length")
+    t.assert_eq_u64(kp.secret_key.len.to_u64, params.sk_len.to_u64, label + " sk length")
+    t.assert_eq_str(sha256.sum_hex(kp.public_key.as_slice), exp_pk_sha, label + " pk sha256")
+    t.assert_eq_str(sha256.sum_hex(kp.secret_key.as_slice), exp_sk_sha, label + " sk sha256")
+
+    match ml_dsa.ml_dsa_sign_deterministic_impl(params, kp.secret_key.as_slice, msg, ctx)
+    when .err(e)
+      t.fail(label + " sign failed: " + e)
+    when .ok(sig)
+      t.assert_eq_u64(sig.len.to_u64, params.sig_len.to_u64, label + " sig length")
+      t.assert_eq_str(sha256.sum_hex(sig.as_slice), exp_sig_sha, label + " sig sha256")
+
+      t.assert(
+        ml_dsa.ml_dsa_verify_impl(params, kp.public_key.as_slice, msg, sig.as_slice, ctx),
+        label + " verify valid signature",
+      )
+
+      # Wrong context must fail verification
+      bad_ctx_s = "wrong_ctx"
+      bad_ctx = bad_ctx_s.slice(0, bad_ctx_s.len)
+      t.assert(
+        !ml_dsa.ml_dsa_verify_impl(params, kp.public_key.as_slice, msg, sig.as_slice, bad_ctx),
+        label + " reject wrong context",
+      )
+
+      # Tampered message must fail verification
+      bad_msg_s = "post-quantum H crypto test vectoR"
+      bad_msg = bad_msg_s.slice(0, bad_msg_s.len)
+      t.assert(
+        !ml_dsa.ml_dsa_verify_impl(params, kp.public_key.as_slice, bad_msg, sig.as_slice, ctx),
+        label + " reject tampered message",
+      )
+
+      # Tampered signature must fail verification
+      bad_sig = Array[U8].new()
+      i: Usize = 0
+      while i < sig.len
+        bad_sig.push(sig[i])
+        i += 1
+      end
+      bad_sig[0] = bad_sig[0] ^ 0x01
+      t.assert(
+        !ml_dsa.ml_dsa_verify_impl(params, kp.public_key.as_slice, msg, bad_sig.as_slice, ctx),
+        label + " reject tampered signature",
+      )
+    end
+  end
+end
+
+def test_ml_dsa_44_openssl_vector() -> Void
+  verify_dsa_vector(
+    ml_dsa.ml_dsa_44_params(),
+    "ML-DSA-44",
+    "9f107644c1084526af3bc8098680b05499a2325a644e388fb4f970e058d19d46",
+    "04bf6b9f579166a627961dfc5c3bf9717df868db88863856356c4668c8b56b0b",
+    "14760b0a85ca653aa5bfa0a08ef2dcae16b0b871c86f855c80f78d15e50172fe",
+  )
+end
+
+def test_ml_dsa_65_openssl_vector() -> Void
+  verify_dsa_vector(
+    ml_dsa.ml_dsa_65_params(),
+    "ML-DSA-65",
+    "d666806e11cee19a7c989f7445f90dd419cf4d2d51db8c0fdb4c0f0a542238c9",
+    "9f1e24f47795fe50040384e3d6183988047170fa2d866406b70fe0a3f8216063",
+    "ac47040785ba0b0cb127b5a93674046e27c79374bef79a265c5ca9767831703b",
+  )
+end
+
+def test_ml_dsa_87_openssl_vector() -> Void
+  verify_dsa_vector(
+    ml_dsa.ml_dsa_87_params(),
+    "ML-DSA-87",
+    "91dc389cfaa01470b7f66eee45a4ae9026d154817c754dfe22298b3fa241ffcd",
+    "764d3e223ed90c07bc91a0ab6ecd170e5c66ffe39f7039298596039a36005435",
+    "f5e529ebe2561d1342287154a9b4b0b7860420a36ca97e3976603794f876b790",
+  )
+end
+
+def test_ml_dsa_hedged_and_validation() -> Void
+  empty_ctx = "".slice(0, 0)
+  msg_s = "hedged signing roundtrip"
+  msg = msg_s.slice(0, msg_s.len)
+
+  match ml_dsa.ml_dsa_65_keygen()
+  when .err(e)
+    t.fail("ml_dsa_65_keygen failed: " + e)
+  when .ok(kp)
+    match ml_dsa.ml_dsa_65_sign(kp.secret_key.as_slice, msg, empty_ctx)
+    when .err(e)
+      t.fail("ml_dsa_65_sign failed: " + e)
+    when .ok(sig)
+      t.assert(
+        ml_dsa.ml_dsa_65_verify(kp.public_key.as_slice, msg, sig.as_slice, empty_ctx),
+        "hedged ML-DSA-65 verifies",
+      )
+    end
+
+    # Context > 255 bytes must be rejected
+    long_ctx = StaticArray[U8, 256].zero()
+    ctx_err = false
+    match ml_dsa.ml_dsa_65_sign(kp.secret_key.as_slice, msg, long_ctx.as_slice)
+    when .err(_)
+      ctx_err = true
+    when .ok(_)
+      ctx_err = false
+    end
+    t.assert(ctx_err, "reject context > 255 bytes on sign")
+
+    # Wrong key length must be rejected
+    short = StaticArray[U8, 16].zero()
+    sk_err = false
+    match ml_dsa.ml_dsa_44_sign(short.as_slice, msg, empty_ctx)
+    when .err(_)
+      sk_err = true
+    when .ok(_)
+      sk_err = false
+    end
+    t.assert(sk_err, "reject short secret key")
+    t.assert(!ml_dsa.ml_dsa_87_verify(short.as_slice, msg, short.as_slice, empty_ctx), "reject short pk/sig")
+  end
+end

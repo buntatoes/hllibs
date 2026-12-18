@@ -16,6 +16,9 @@ import "x25519" as x25519
 import "ed25519" as ed25519
 import "aes_gcm" as aes_gcm
 import "argon2" as argon2
+import "ml_kem" as ml_kem
+import "xwing" as xwing
+import "ml_dsa" as ml_dsa
 
 def random_bytes(n: Usize) -> Result[Array[U8], String]
   rand.bytes(n)
@@ -257,4 +260,150 @@ def argon2id_hash_with_ad(
   out_len: Usize
 ) -> Result[Array[U8], String]
   argon2.argon2id_hash_with_ad(password, salt, secret, ad, time_cost, mem_kib, parallelism, out_len)
+end
+
+# ---- NIST FIPS 203 ML-KEM ----
+
+def ml_kem_512_keygen() -> Result[ml_kem.MlKemKeypair, String]
+  ml_kem.ml_kem_512_keygen()
+end
+
+def ml_kem_512_keygen_from_seed(d: Slice[U8], z: Slice[U8]) -> Result[ml_kem.MlKemKeypair, String]
+  ml_kem.ml_kem_512_keygen_from_seed(d, z)
+end
+
+def ml_kem_512_encaps(ek: Slice[U8]) -> Result[ml_kem.MlKemEncapsResult, String]
+  ml_kem.ml_kem_512_encaps(ek)
+end
+
+def ml_kem_512_encaps_deterministic(ek: Slice[U8], m: Slice[U8]) -> Result[ml_kem.MlKemEncapsResult, String]
+  ml_kem.ml_kem_512_encaps_deterministic(ek, m)
+end
+
+def ml_kem_512_decaps(dk: Slice[U8], ct: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  ml_kem.ml_kem_512_decaps(dk, ct)
+end
+
+def ml_kem_768_keygen() -> Result[ml_kem.MlKemKeypair, String]
+  ml_kem.ml_kem_768_keygen()
+end
+
+def ml_kem_768_keygen_from_seed(d: Slice[U8], z: Slice[U8]) -> Result[ml_kem.MlKemKeypair, String]
+  ml_kem.ml_kem_768_keygen_from_seed(d, z)
+end
+
+def ml_kem_768_encaps(ek: Slice[U8]) -> Result[ml_kem.MlKemEncapsResult, String]
+  ml_kem.ml_kem_768_encaps(ek)
+end
+
+def ml_kem_768_encaps_deterministic(ek: Slice[U8], m: Slice[U8]) -> Result[ml_kem.MlKemEncapsResult, String]
+  ml_kem.ml_kem_768_encaps_deterministic(ek, m)
+end
+
+def ml_kem_768_decaps(dk: Slice[U8], ct: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  ml_kem.ml_kem_768_decaps(dk, ct)
+end
+
+def ml_kem_1024_keygen() -> Result[ml_kem.MlKemKeypair, String]
+  ml_kem.ml_kem_1024_keygen()
+end
+
+def ml_kem_1024_keygen_from_seed(d: Slice[U8], z: Slice[U8]) -> Result[ml_kem.MlKemKeypair, String]
+  ml_kem.ml_kem_1024_keygen_from_seed(d, z)
+end
+
+def ml_kem_1024_encaps(ek: Slice[U8]) -> Result[ml_kem.MlKemEncapsResult, String]
+  ml_kem.ml_kem_1024_encaps(ek)
+end
+
+def ml_kem_1024_encaps_deterministic(ek: Slice[U8], m: Slice[U8]) -> Result[ml_kem.MlKemEncapsResult, String]
+  ml_kem.ml_kem_1024_encaps_deterministic(ek, m)
+end
+
+def ml_kem_1024_decaps(dk: Slice[U8], ct: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  ml_kem.ml_kem_1024_decaps(dk, ct)
+end
+
+# ---- X-Wing Hybrid KEM (ML-KEM-768 + X25519) ----
+
+def xwing_keygen() -> Result[xwing.XWingKeypair, String]
+  xwing.xwing_keygen()
+end
+
+def xwing_keygen_from_seed(seed: Slice[U8]) -> Result[xwing.XWingKeypair, String]
+  xwing.xwing_keygen_from_seed(seed)
+end
+
+def xwing_encaps(pk: Slice[U8]) -> Result[xwing.XWingEncapsResult, String]
+  xwing.xwing_encaps(pk)
+end
+
+def xwing_encaps_deterministic(pk: Slice[U8], eseed: Slice[U8]) -> Result[xwing.XWingEncapsResult, String]
+  xwing.xwing_encaps_deterministic(pk, eseed)
+end
+
+def xwing_decaps(sk: Slice[U8], ct: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  xwing.xwing_decaps(sk, ct)
+end
+
+# ---- NIST FIPS 204 ML-DSA ----
+
+def ml_dsa_44_keygen() -> Result[ml_dsa.MlDsaKeypair, String]
+  ml_dsa.ml_dsa_44_keygen()
+end
+
+def ml_dsa_44_keygen_from_seed(seed: Slice[U8]) -> Result[ml_dsa.MlDsaKeypair, String]
+  ml_dsa.ml_dsa_44_keygen_from_seed(seed)
+end
+
+def ml_dsa_44_sign(sk: Slice[U8], msg: Slice[U8], ctx: Slice[U8]) -> Result[Array[U8], String]
+  ml_dsa.ml_dsa_44_sign(sk, msg, ctx)
+end
+
+def ml_dsa_44_sign_deterministic(sk: Slice[U8], msg: Slice[U8], ctx: Slice[U8]) -> Result[Array[U8], String]
+  ml_dsa.ml_dsa_44_sign_deterministic(sk, msg, ctx)
+end
+
+def ml_dsa_44_verify(pk: Slice[U8], msg: Slice[U8], sig: Slice[U8], ctx: Slice[U8]) -> Bool
+  ml_dsa.ml_dsa_44_verify(pk, msg, sig, ctx)
+end
+
+def ml_dsa_65_keygen() -> Result[ml_dsa.MlDsaKeypair, String]
+  ml_dsa.ml_dsa_65_keygen()
+end
+
+def ml_dsa_65_keygen_from_seed(seed: Slice[U8]) -> Result[ml_dsa.MlDsaKeypair, String]
+  ml_dsa.ml_dsa_65_keygen_from_seed(seed)
+end
+
+def ml_dsa_65_sign(sk: Slice[U8], msg: Slice[U8], ctx: Slice[U8]) -> Result[Array[U8], String]
+  ml_dsa.ml_dsa_65_sign(sk, msg, ctx)
+end
+
+def ml_dsa_65_sign_deterministic(sk: Slice[U8], msg: Slice[U8], ctx: Slice[U8]) -> Result[Array[U8], String]
+  ml_dsa.ml_dsa_65_sign_deterministic(sk, msg, ctx)
+end
+
+def ml_dsa_65_verify(pk: Slice[U8], msg: Slice[U8], sig: Slice[U8], ctx: Slice[U8]) -> Bool
+  ml_dsa.ml_dsa_65_verify(pk, msg, sig, ctx)
+end
+
+def ml_dsa_87_keygen() -> Result[ml_dsa.MlDsaKeypair, String]
+  ml_dsa.ml_dsa_87_keygen()
+end
+
+def ml_dsa_87_keygen_from_seed(seed: Slice[U8]) -> Result[ml_dsa.MlDsaKeypair, String]
+  ml_dsa.ml_dsa_87_keygen_from_seed(seed)
+end
+
+def ml_dsa_87_sign(sk: Slice[U8], msg: Slice[U8], ctx: Slice[U8]) -> Result[Array[U8], String]
+  ml_dsa.ml_dsa_87_sign(sk, msg, ctx)
+end
+
+def ml_dsa_87_sign_deterministic(sk: Slice[U8], msg: Slice[U8], ctx: Slice[U8]) -> Result[Array[U8], String]
+  ml_dsa.ml_dsa_87_sign_deterministic(sk, msg, ctx)
+end
+
+def ml_dsa_87_verify(pk: Slice[U8], msg: Slice[U8], sig: Slice[U8], ctx: Slice[U8]) -> Bool
+  ml_dsa.ml_dsa_87_verify(pk, msg, sig, ctx)
 end

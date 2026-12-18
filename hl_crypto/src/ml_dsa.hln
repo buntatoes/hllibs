@@ -1,0 +1,1311 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H NIST FIPS 204 ML-DSA (ML-DSA-44, ML-DSA-65, ML-DSA-87).
+
+import "std/rand" as rand
+import "std/result" as result
+import "sha3" as sha3
+import "hmac" as hmac
+
+const ml_dsa_q: I32 = 8380417
+const ml_dsa_q_half: I32 = 4190208
+const ml_dsa_n: Usize = 256
+const ml_dsa_inv256: I32 = 8347681
+const ml_dsa_q_neg_inv: U32 = 4236238847
+const ml_dsa_r2_mod_q: U64 = 2365951
+
+const ml_dsa_ntt_zetas: StaticArray[I32, 256] = [
+  1, 4808194, 3765607, 3761513, 5178923, 5496691, 5234739, 5178987,
+  7778734, 3542485, 2682288, 2129892, 3764867, 7375178, 557458, 7159240,
+  5010068, 4317364, 2663378, 6705802, 4855975, 7946292, 676590, 7044481,
+  5152541, 1714295, 2453983, 1460718, 7737789, 4795319, 2815639, 2283733,
+  3602218, 3182878, 2740543, 4793971, 5269599, 2101410, 3704823, 1159875,
+  394148, 928749, 1095468, 4874037, 2071829, 4361428, 3241972, 2156050,
+  3415069, 1759347, 7562881, 4805951, 3756790, 6444618, 6663429, 4430364,
+  5483103, 3192354, 556856, 3870317, 2917338, 1853806, 3345963, 1858416,
+  3073009, 1277625, 5744944, 3852015, 4183372, 5157610, 5258977, 8106357,
+  2508980, 2028118, 1937570, 4564692, 2811291, 5396636, 7270901, 4158088,
+  1528066, 482649, 1148858, 5418153, 7814814, 169688, 2462444, 5046034,
+  4213992, 4892034, 1987814, 5183169, 1736313, 235407, 5130263, 3258457,
+  5801164, 1787943, 5989328, 6125690, 3482206, 4197502, 7080401, 6018354,
+  7062739, 2461387, 3035980, 621164, 3901472, 7153756, 2925816, 3374250,
+  1356448, 5604662, 2683270, 5601629, 4912752, 2312838, 7727142, 7921254,
+  348812, 8052569, 1011223, 6026202, 4561790, 6458164, 6143691, 1744507,
+  1753, 6444997, 5720892, 6924527, 2660408, 6600190, 8321269, 2772600,
+  1182243, 87208, 636927, 4415111, 4423672, 6084020, 5095502, 4663471,
+  8352605, 822541, 1009365, 5926272, 6400920, 1596822, 4423473, 4620952,
+  6695264, 4969849, 2678278, 4611469, 4829411, 635956, 8129971, 5925040,
+  4234153, 6607829, 2192938, 6653329, 2387513, 4768667, 8111961, 5199961,
+  3747250, 2296099, 1239911, 4541938, 3195676, 2642980, 1254190, 8368000,
+  2998219, 141835, 8291116, 2513018, 7025525, 613238, 7070156, 6161950,
+  7921677, 6458423, 4040196, 4908348, 2039144, 6500539, 7561656, 6201452,
+  6757063, 2105286, 6006015, 6346610, 586241, 7200804, 527981, 5637006,
+  6903432, 1994046, 2491325, 6987258, 507927, 7192532, 7655613, 6545891,
+  5346675, 8041997, 2647994, 3009748, 5767564, 4148469, 749577, 4357667,
+  3980599, 2569011, 6764887, 1723229, 1665318, 2028038, 1163598, 5011144,
+  3994671, 8368538, 7009900, 3020393, 3363542, 214880, 545376, 7609976,
+  3105558, 7277073, 508145, 7826699, 860144, 3430436, 140244, 6866265,
+  6195333, 3123762, 2358373, 6187330, 5365997, 6663603, 2926054, 7987710,
+  8077412, 3531229, 4405932, 4606686, 1900052, 7598542, 1054478, 7648983,
+]
+
+struct MlDsaParams
+  k: Usize
+  l: Usize
+  eta: I32
+  eta_bits: Usize
+  tau: Usize
+  beta: I32
+  gamma1: I32
+  gamma1_bits: Usize
+  gamma2: I32
+  w1_bits: Usize
+  omega: Usize
+  c_tilde_len: Usize
+  pk_len: Usize
+  sk_len: Usize
+  sig_len: Usize
+end
+
+struct MlDsaKeypair
+  public_key: Array[U8]
+  secret_key: Array[U8]
+  seed: StaticArray[U8, 32]
+end
+
+struct MlDsaSplit
+  hi: I32
+  lo: I32
+end
+
+@[nogc]
+def ml_dsa_44_params() -> MlDsaParams
+  MlDsaParams {
+    k: 4,
+    l: 4,
+    eta: 2,
+    eta_bits: 3,
+    tau: 39,
+    beta: 78,
+    gamma1: 131072,
+    gamma1_bits: 18,
+    gamma2: 95232,
+    w1_bits: 6,
+    omega: 80,
+    c_tilde_len: 32,
+    pk_len: 1312,
+    sk_len: 2560,
+    sig_len: 2420,
+  }
+end
+
+@[nogc]
+def ml_dsa_65_params() -> MlDsaParams
+  MlDsaParams {
+    k: 6,
+    l: 5,
+    eta: 4,
+    eta_bits: 4,
+    tau: 49,
+    beta: 196,
+    gamma1: 524288,
+    gamma1_bits: 20,
+    gamma2: 261888,
+    w1_bits: 4,
+    omega: 55,
+    c_tilde_len: 48,
+    pk_len: 1952,
+    sk_len: 4032,
+    sig_len: 3309,
+  }
+end
+
+@[nogc]
+def ml_dsa_87_params() -> MlDsaParams
+  MlDsaParams {
+    k: 8,
+    l: 7,
+    eta: 2,
+    eta_bits: 3,
+    tau: 60,
+    beta: 120,
+    gamma1: 524288,
+    gamma1_bits: 20,
+    gamma2: 261888,
+    w1_bits: 4,
+    omega: 75,
+    c_tilde_len: 64,
+    pk_len: 2592,
+    sk_len: 4896,
+    sig_len: 4627,
+  }
+end
+
+# ---- Constant-Time Field Arithmetic mod q = 8380417 ----
+
+@[nogc]
+def cond_sub_q(a: I32) -> I32
+  v = a - ml_dsa_q
+  mask = v >> 31
+  v + (ml_dsa_q & mask)
+end
+
+@[nogc]
+def add_mod(a: I32, b: I32) -> I32
+  cond_sub_q(a + b)
+end
+
+@[nogc]
+def sub_mod(a: I32, b: I32) -> I32
+  v = a - b
+  mask = v >> 31
+  v + (ml_dsa_q & mask)
+end
+
+@[nogc]
+def mont_reduce(x: U64) -> I32
+  t = (x.to_u32 * ml_dsa_q_neg_inv).to_u64
+  r = ((x + t * ml_dsa_q.to_u64) >> 32).to_i32
+  cond_sub_q(r)
+end
+
+@[nogc]
+def mul_mod(a: I32, b: I32) -> I32
+  t = mont_reduce(a.to_u64 * b.to_u64)
+  mont_reduce(t.to_u64 * ml_dsa_r2_mod_q)
+end
+
+@[nogc]
+def center_q(r: I32) -> I32
+  if r > ml_dsa_q_half
+    r - ml_dsa_q
+  else
+    r
+  end
+end
+
+@[nogc]
+def inf_norm_q(r: I32) -> I32
+  if r > ml_dsa_q_half
+    ml_dsa_q - r
+  else
+    r
+  end
+end
+
+@[nogc]
+def zero_i32(buf: Slice[I32]) -> Void
+  i: Usize = 0
+  while i < buf.len
+    buf[i] = 0
+    i += 1
+  end
+end
+
+@[nogc]
+def zero_u8(buf: Slice[U8]) -> Void
+  i: Usize = 0
+  while i < buf.len
+    buf[i] = 0
+    i += 1
+  end
+end
+
+def slice_to_array(s: Slice[U8]) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out
+end
+
+# ---- FIPS 204 Algorithms 35-40: Rounding & Hints ----
+
+@[nogc]
+def power2round(r: I32) -> MlDsaSplit
+  rem = r & 8191
+  r0 = rem
+  if rem > 4096
+    r0 = rem - 8192
+  end
+  r1 = (r - r0) >> 13
+  MlDsaSplit { hi: r1, lo: r0 }
+end
+
+@[nogc]
+def decompose(r: I32, gamma2: I32) -> MlDsaSplit
+  alpha = 2 * gamma2
+  rem = r % alpha
+  r0 = rem
+  if rem > gamma2
+    r0 = rem - alpha
+  end
+  if (r - r0) == (ml_dsa_q - 1)
+    MlDsaSplit { hi: 0, lo: r0 - 1 }
+  else
+    MlDsaSplit { hi: (r - r0) / alpha, lo: r0 }
+  end
+end
+
+@[nogc]
+def high_bits(r: I32, gamma2: I32) -> I32
+  decompose(r, gamma2).hi
+end
+
+@[nogc]
+def low_bits(r: I32, gamma2: I32) -> I32
+  decompose(r, gamma2).lo
+end
+
+@[nogc]
+def make_hint(z: I32, r: I32, gamma2: I32) -> U8
+  r1 = high_bits(r, gamma2)
+  v1 = high_bits(add_mod(r, z), gamma2)
+  if r1 != v1
+    1
+  else
+    0
+  end
+end
+
+@[nogc]
+def use_hint(h: U8, r: I32, gamma2: I32) -> I32
+  m = (ml_dsa_q - 1) / (2 * gamma2)
+  sp = decompose(r, gamma2)
+  if h == 1
+    if sp.lo > 0
+      if sp.hi + 1 == m
+        0
+      else
+        sp.hi + 1
+      end
+    else
+      if sp.hi == 0
+        m - 1
+      else
+        sp.hi - 1
+      end
+    end
+  else
+    sp.hi
+  end
+end
+
+# ---- FIPS 204 Algorithms 41 & 42: NTT & InvNTT ----
+
+@[nogc]
+def ntt(a: Slice[I32]) -> Void
+  m: Usize = 0
+  step: Usize = 128
+  while step >= 1
+    start: Usize = 0
+    while start < 256
+      m += 1
+      z = ml_dsa_ntt_zetas[m]
+      j = start
+      while j < start + step
+        t = mul_mod(z, a[j + step])
+        a[j + step] = sub_mod(a[j], t)
+        a[j] = add_mod(a[j], t)
+        j += 1
+      end
+      start += 2 * step
+    end
+    step >>= 1
+  end
+end
+
+@[nogc]
+def inv_ntt(a: Slice[I32]) -> Void
+  m: Usize = 256
+  step: Usize = 1
+  while step < 256
+    start: Usize = 0
+    while start < 256
+      m -= 1
+      z = sub_mod(0, ml_dsa_ntt_zetas[m])
+      j = start
+      while j < start + step
+        t = a[j]
+        a[j] = add_mod(t, a[j + step])
+        a[j + step] = mul_mod(z, sub_mod(t, a[j + step]))
+        j += 1
+      end
+      start += 2 * step
+    end
+    step <<= 1
+  end
+  j: Usize = 0
+  while j < 256
+    a[j] = mul_mod(a[j], ml_dsa_inv256)
+    j += 1
+  end
+end
+
+@[nogc]
+def poly_pointwise_mul_acc(dst: Slice[I32], a: Slice[I32], b: Slice[I32]) -> Void
+  i: Usize = 0
+  while i < 256
+    dst[i] = add_mod(dst[i], mul_mod(a[i], b[i]))
+    i += 1
+  end
+end
+
+@[nogc]
+def poly_pointwise_mul(dst: Slice[I32], a: Slice[I32], b: Slice[I32]) -> Void
+  i: Usize = 0
+  while i < 256
+    dst[i] = mul_mod(a[i], b[i])
+    i += 1
+  end
+end
+
+# ---- FIPS 204 Algorithms 16-21: Bit Packing & Hints ----
+
+@[nogc]
+def simple_bit_pack(coeffs: Slice[I32], bits: Usize, out: Slice[U8]) -> Void
+  bit_buf: U64 = 0
+  bit_cnt: Usize = 0
+  out_idx: Usize = 0
+  mask = (1.to_u64 << bits.to_u64) - 1.to_u64
+  i: Usize = 0
+  while i < 256
+    val = coeffs[i].to_u64 & mask
+    bit_buf |= val << bit_cnt.to_u64
+    bit_cnt += bits
+    while bit_cnt >= 8
+      out[out_idx] = (bit_buf & 0xFF).to_u8
+      out_idx += 1
+      bit_buf >>= 8
+      bit_cnt -= 8
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def simple_bit_unpack(bytes: Slice[U8], bits: Usize, out: Slice[I32]) -> Void
+  bit_buf: U64 = 0
+  bit_cnt: Usize = 0
+  in_idx: Usize = 0
+  mask = (1.to_u64 << bits.to_u64) - 1.to_u64
+  i: Usize = 0
+  while i < 256
+    while bit_cnt < bits
+      bit_buf |= bytes[in_idx].to_u64 << bit_cnt.to_u64
+      in_idx += 1
+      bit_cnt += 8
+    end
+    out[i] = (bit_buf & mask).to_i32
+    bit_buf >>= bits.to_u64
+    bit_cnt -= bits
+    i += 1
+  end
+end
+
+@[nogc]
+def bit_pack_signed(coeffs: Slice[I32], b: I32, bits: Usize, out: Slice[U8]) -> Void
+  bit_buf: U64 = 0
+  bit_cnt: Usize = 0
+  out_idx: Usize = 0
+  mask = (1.to_u64 << bits.to_u64) - 1.to_u64
+  i: Usize = 0
+  while i < 256
+    val = (b - center_q(coeffs[i])).to_u64 & mask
+    bit_buf |= val << bit_cnt.to_u64
+    bit_cnt += bits
+    while bit_cnt >= 8
+      out[out_idx] = (bit_buf & 0xFF).to_u8
+      out_idx += 1
+      bit_buf >>= 8
+      bit_cnt -= 8
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def bit_unpack_signed(bytes: Slice[U8], b: I32, bits: Usize, out: Slice[I32]) -> Void
+  bit_buf: U64 = 0
+  bit_cnt: Usize = 0
+  in_idx: Usize = 0
+  mask = (1.to_u64 << bits.to_u64) - 1.to_u64
+  i: Usize = 0
+  while i < 256
+    while bit_cnt < bits
+      bit_buf |= bytes[in_idx].to_u64 << bit_cnt.to_u64
+      in_idx += 1
+      bit_cnt += 8
+    end
+    val = (bit_buf & mask).to_i32
+    out[i] = sub_mod(b, val)
+    bit_buf >>= bits.to_u64
+    bit_cnt -= bits
+    i += 1
+  end
+end
+
+@[nogc]
+def hint_bit_pack(h: Slice[U8], k: Usize, omega: Usize, out: Slice[U8]) -> Void
+  zero_u8(out)
+  index: Usize = 0
+  i: Usize = 0
+  while i < k
+    j: Usize = 0
+    while j < 256
+      if h[i * 256 + j] != 0
+        out[index] = j.to_u8
+        index += 1
+      end
+      j += 1
+    end
+    out[omega + i] = index.to_u8
+    i += 1
+  end
+end
+
+@[nogc]
+def hint_bit_unpack(encoded: Slice[U8], k: Usize, omega: Usize, h: Slice[U8]) -> Bool
+  zero_u8(h)
+  index: Usize = 0
+  i: Usize = 0
+  while i < k
+    limit = encoded[omega + i].to_usize
+    if limit < index or limit > omega
+      return false
+    end
+    first = index
+    while index < limit
+      if index > first and encoded[index - 1] >= encoded[index]
+        return false
+      end
+      h[i * 256 + encoded[index].to_usize] = 1
+      index += 1
+    end
+    i += 1
+  end
+  while index < omega
+    if encoded[index] != 0
+      return false
+    end
+    index += 1
+  end
+  true
+end
+
+# ---- FIPS 204 Algorithms 29-34: Sampling & Expansion ----
+
+@[nogc]
+def rej_ntt_poly(rho: Slice[U8], col_s: U8, row_r: U8, out: Slice[I32]) -> Void
+  st = sha3.new_shake128_state()
+  st.update(rho)
+  dom = StaticArray[U8, 2].zero()
+  dom[0] = col_s
+  dom[1] = row_r
+  st.update(dom.as_slice)
+
+  blk = StaticArray[U8, 168].zero()
+  j: Usize = 0
+  while j < 256
+    st.squeeze(blk.as_slice)
+    pos: Usize = 0
+    while pos < 168 and j < 256
+      b0 = blk[pos].to_i32
+      b1 = blk[pos + 1].to_i32
+      b2 = (blk[pos + 2] & 0x7F).to_i32
+      val = b0 | (b1 << 8) | (b2 << 16)
+      if val < ml_dsa_q
+        out[j] = val
+        j += 1
+      end
+      pos += 3
+    end
+  end
+end
+
+@[nogc]
+def expand_a(params: MlDsaParams, rho: Slice[U8], a_hat: Slice[I32]) -> Void
+  r: Usize = 0
+  while r < params.k
+    s: Usize = 0
+    while s < params.l
+      off = (r * params.l + s) * 256
+      rej_ntt_poly(rho, s.to_u8, r.to_u8, a_hat.slice(off, off + 256))
+      s += 1
+    end
+    r += 1
+  end
+end
+
+@[nogc]
+def rej_bounded_poly(rho_prime: Slice[U8], nonce: U16, eta: I32, out: Slice[I32]) -> Void
+  st = sha3.new_shake256_state()
+  st.update(rho_prime)
+  dom = StaticArray[U8, 2].zero()
+  dom[0] = (nonce & 0xFF).to_u8
+  dom[1] = ((nonce >> 8) & 0xFF).to_u8
+  st.update(dom.as_slice)
+
+  blk = StaticArray[U8, 136].zero()
+  j: Usize = 0
+  while j < 256
+    st.squeeze(blk.as_slice)
+    pos: Usize = 0
+    while pos < 136 and j < 256
+      z = blk[pos].to_i32
+      z0 = z & 0x0F
+      z1 = z >> 4
+      if eta == 2
+        if z0 < 15
+          out[j] = sub_mod(2, z0 % 5)
+          j += 1
+        end
+        if z1 < 15 and j < 256
+          out[j] = sub_mod(2, z1 % 5)
+          j += 1
+        end
+      else
+        if z0 < 9
+          out[j] = sub_mod(4, z0)
+          j += 1
+        end
+        if z1 < 9 and j < 256
+          out[j] = sub_mod(4, z1)
+          j += 1
+        end
+      end
+      pos += 1
+    end
+  end
+end
+
+@[nogc]
+def sample_in_ball(c_tilde: Slice[U8], tau: Usize, out: Slice[I32]) -> Void
+  zero_i32(out)
+  st = sha3.new_shake256_state()
+  st.update(c_tilde)
+
+  sbytes = StaticArray[U8, 8].zero()
+  st.squeeze(sbytes.as_slice)
+  signs: U64 = 0
+  k: Usize = 0
+  while k < 8
+    signs |= sbytes[k].to_u64 << (k * 8).to_u64
+    k += 1
+  end
+
+  b = StaticArray[U8, 1].zero()
+  i: Usize = 256 - tau
+  while i < 256
+    j: Usize = 256
+    while j > i
+      st.squeeze(b.as_slice)
+      j = b[0].to_usize
+    end
+    out[i] = out[j]
+    if (signs & 1) == 1
+      out[j] = ml_dsa_q - 1
+    else
+      out[j] = 1
+    end
+    signs >>= 1
+    i += 1
+  end
+end
+
+def expand_mask(params: MlDsaParams, rho_pp: Slice[U8], kappa: U16, y: Slice[I32]) -> Void
+  poly_bytes = 32 * params.gamma1_bits
+  tmp = Heap.alloc_slice[U8](poly_bytes)
+  defer Heap.free_slice(tmp)
+  r: Usize = 0
+  while r < params.l
+    st = sha3.new_shake256_state()
+    st.update(rho_pp)
+    nonce = kappa + r.to_u16
+    dom = StaticArray[U8, 2].zero()
+    dom[0] = (nonce & 0xFF).to_u8
+    dom[1] = ((nonce >> 8) & 0xFF).to_u8
+    st.update(dom.as_slice)
+    st.squeeze(tmp)
+    bit_unpack_signed(tmp, params.gamma1, params.gamma1_bits, y.slice(r * 256, (r + 1) * 256))
+    r += 1
+  end
+end
+
+@[nogc]
+def vec_inf_norm(v: Slice[I32]) -> I32
+  max_v: I32 = 0
+  i: Usize = 0
+  while i < v.len
+    n = inf_norm_q(v[i])
+    if n > max_v
+      max_v = n
+    end
+    i += 1
+  end
+  max_v
+end
+
+@[nogc]
+def w1_encode(params: MlDsaParams, w1: Slice[I32], out: Slice[U8]) -> Void
+  poly_bytes = 32 * params.w1_bits
+  i: Usize = 0
+  while i < params.k
+    simple_bit_pack(
+      w1.slice(i * 256, (i + 1) * 256),
+      params.w1_bits,
+      out.slice(i * poly_bytes, (i + 1) * poly_bytes),
+    )
+    i += 1
+  end
+end
+
+# ---- FIPS 204 Algorithm 6: ML-DSA.KeyGen_internal ----
+
+def ml_dsa_keygen_from_seed_impl(params: MlDsaParams, seed: Slice[U8]) -> Result[MlDsaKeypair, String]
+  if seed.len != 32
+    return Result[MlDsaKeypair, String].err("ml_dsa: seed must be 32 bytes")
+  end
+
+  # (rho, rho_prime, K) = SHAKE256(seed || k || l, 128)
+  st = sha3.new_shake256_state()
+  st.update(seed)
+  dom = StaticArray[U8, 2].zero()
+  dom[0] = params.k.to_u8
+  dom[1] = params.l.to_u8
+  st.update(dom.as_slice)
+  expanded = StaticArray[U8, 128].zero()
+  st.squeeze(expanded.as_slice)
+
+  rho = expanded.as_slice.slice(0, 32)
+  rho_prime = expanded.as_slice.slice(32, 96)
+  k_key = expanded.as_slice.slice(96, 128)
+
+  a_hat = Heap.alloc_slice[I32](params.k * params.l * 256)
+  defer Heap.free_slice(a_hat)
+  expand_a(params, rho, a_hat)
+
+  s1 = Heap.alloc_slice[I32](params.l * 256)
+  defer Heap.free_slice(s1)
+  s1_hat = Heap.alloc_slice[I32](params.l * 256)
+  defer Heap.free_slice(s1_hat)
+  r: Usize = 0
+  while r < params.l
+    rej_bounded_poly(rho_prime, r.to_u16, params.eta, s1.slice(r * 256, (r + 1) * 256))
+    j: Usize = 0
+    while j < 256
+      s1_hat[r * 256 + j] = s1[r * 256 + j]
+      j += 1
+    end
+    ntt(s1_hat.slice(r * 256, (r + 1) * 256))
+    r += 1
+  end
+
+  s2 = Heap.alloc_slice[I32](params.k * 256)
+  defer Heap.free_slice(s2)
+  r = 0
+  while r < params.k
+    rej_bounded_poly(rho_prime, (params.l + r).to_u16, params.eta, s2.slice(r * 256, (r + 1) * 256))
+    r += 1
+  end
+
+  # t = InvNTT(A_hat * s1_hat) + s2
+  t_vec = Heap.alloc_slice[I32](params.k * 256)
+  defer Heap.free_slice(t_vec)
+  zero_i32(t_vec)
+  r = 0
+  while r < params.k
+    t_poly = t_vec.slice(r * 256, (r + 1) * 256)
+    s: Usize = 0
+    while s < params.l
+      a_off = (r * params.l + s) * 256
+      poly_pointwise_mul_acc(
+        t_poly,
+        a_hat.slice(a_off, a_off + 256),
+        s1_hat.slice(s * 256, (s + 1) * 256),
+      )
+      s += 1
+    end
+    inv_ntt(t_poly)
+    j: Usize = 0
+    while j < 256
+      t_poly[j] = add_mod(t_poly[j], s2[r * 256 + j])
+      j += 1
+    end
+    r += 1
+  end
+
+  t1 = Heap.alloc_slice[I32](params.k * 256)
+  defer Heap.free_slice(t1)
+  t0 = Heap.alloc_slice[I32](params.k * 256)
+  defer Heap.free_slice(t0)
+  idx: Usize = 0
+  while idx < params.k * 256
+    sp = power2round(t_vec[idx])
+    t1[idx] = sp.hi
+    if sp.lo < 0
+      t0[idx] = sp.lo + ml_dsa_q
+    else
+      t0[idx] = sp.lo
+    end
+    idx += 1
+  end
+
+  # pkEncode(rho, t1)
+  pk_buf = Heap.alloc_slice[U8](params.pk_len)
+  defer Heap.free_slice(pk_buf)
+  i: Usize = 0
+  while i < 32
+    pk_buf[i] = rho[i]
+    i += 1
+  end
+  r = 0
+  while r < params.k
+    simple_bit_pack(
+      t1.slice(r * 256, (r + 1) * 256),
+      10,
+      pk_buf.slice(32 + r * 320, 32 + (r + 1) * 320),
+    )
+    r += 1
+  end
+
+  # tr = SHAKE256(pk, 64)
+  tr_st = sha3.new_shake256_state()
+  tr_st.update(pk_buf)
+  tr = StaticArray[U8, 64].zero()
+  tr_st.squeeze(tr.as_slice)
+
+  # skEncode(rho, K, tr, s1, s2, t0)
+  sk_buf = Heap.alloc_slice[U8](params.sk_len)
+  defer Heap.free_slice(sk_buf)
+  i = 0
+  while i < 32
+    sk_buf[i] = rho[i]
+    sk_buf[32 + i] = k_key[i]
+    i += 1
+  end
+  i = 0
+  while i < 64
+    sk_buf[64 + i] = tr[i]
+    i += 1
+  end
+  off: Usize = 128
+  s_poly_bytes = 32 * params.eta_bits
+  r = 0
+  while r < params.l
+    bit_pack_signed(s1.slice(r * 256, (r + 1) * 256), params.eta, params.eta_bits, sk_buf.slice(off, off + s_poly_bytes))
+    off += s_poly_bytes
+    r += 1
+  end
+  r = 0
+  while r < params.k
+    bit_pack_signed(s2.slice(r * 256, (r + 1) * 256), params.eta, params.eta_bits, sk_buf.slice(off, off + s_poly_bytes))
+    off += s_poly_bytes
+    r += 1
+  end
+  r = 0
+  while r < params.k
+    bit_pack_signed(t0.slice(r * 256, (r + 1) * 256), 4096, 13, sk_buf.slice(off, off + 416))
+    off += 416
+    r += 1
+  end
+
+  seed_copy = StaticArray[U8, 32].zero()
+  i = 0
+  while i < 32
+    seed_copy[i] = seed[i]
+    i += 1
+  end
+
+  Result[MlDsaKeypair, String].ok(MlDsaKeypair {
+    public_key: slice_to_array(pk_buf),
+    secret_key: slice_to_array(sk_buf),
+    seed: seed_copy,
+  })
+end
+
+def ml_dsa_keygen_impl(params: MlDsaParams) -> Result[MlDsaKeypair, String]
+  seed = StaticArray[U8, 32].zero()
+  if !rand.fill_bytes(seed.as_slice)
+    return Result[MlDsaKeypair, String].err("ml_dsa: OS CSPRNG failed")
+  end
+  ml_dsa_keygen_from_seed_impl(params, seed.as_slice)
+end
+
+# ---- FIPS 204 Algorithm 7: ML-DSA.Sign_internal ----
+
+def ml_dsa_sign_internal(
+  params: MlDsaParams,
+  sk: Slice[U8],
+  msg: Slice[U8],
+  ctx: Slice[U8],
+  rnd: Slice[U8]
+) -> Result[Array[U8], String]
+  if sk.len != params.sk_len
+    return Result[Array[U8], String].err("ml_dsa: invalid secret key length")
+  end
+  if ctx.len > 255
+    return Result[Array[U8], String].err("ml_dsa: context string exceeds 255 bytes")
+  end
+  if rnd.len != 32
+    return Result[Array[U8], String].err("ml_dsa: randomness must be 32 bytes")
+  end
+
+  rho = sk.slice(0, 32)
+  k_key = sk.slice(32, 64)
+  tr = sk.slice(64, 128)
+
+  s_poly_bytes = 32 * params.eta_bits
+  s1_hat = Heap.alloc_slice[I32](params.l * 256)
+  defer Heap.free_slice(s1_hat)
+  s2_hat = Heap.alloc_slice[I32](params.k * 256)
+  defer Heap.free_slice(s2_hat)
+  t0_hat = Heap.alloc_slice[I32](params.k * 256)
+  defer Heap.free_slice(t0_hat)
+
+  off: Usize = 128
+  r: Usize = 0
+  while r < params.l
+    poly = s1_hat.slice(r * 256, (r + 1) * 256)
+    bit_unpack_signed(sk.slice(off, off + s_poly_bytes), params.eta, params.eta_bits, poly)
+    ntt(poly)
+    off += s_poly_bytes
+    r += 1
+  end
+  r = 0
+  while r < params.k
+    poly = s2_hat.slice(r * 256, (r + 1) * 256)
+    bit_unpack_signed(sk.slice(off, off + s_poly_bytes), params.eta, params.eta_bits, poly)
+    ntt(poly)
+    off += s_poly_bytes
+    r += 1
+  end
+  r = 0
+  while r < params.k
+    poly = t0_hat.slice(r * 256, (r + 1) * 256)
+    bit_unpack_signed(sk.slice(off, off + 416), 4096, 13, poly)
+    ntt(poly)
+    off += 416
+    r += 1
+  end
+
+  a_hat = Heap.alloc_slice[I32](params.k * params.l * 256)
+  defer Heap.free_slice(a_hat)
+  expand_a(params, rho, a_hat)
+
+  # mu = SHAKE256(tr || 0x00 || len(ctx) || ctx || msg, 64)
+  mu_st = sha3.new_shake256_state()
+  mu_st.update(tr)
+  prefix = StaticArray[U8, 2].zero()
+  prefix[0] = 0
+  prefix[1] = ctx.len.to_u8
+  mu_st.update(prefix.as_slice)
+  if ctx.len > 0
+    mu_st.update(ctx)
+  end
+  if msg.len > 0
+    mu_st.update(msg)
+  end
+  mu = StaticArray[U8, 64].zero()
+  mu_st.squeeze(mu.as_slice)
+
+  # rho_pp = SHAKE256(K || rnd || mu, 64)
+  rpp_st = sha3.new_shake256_state()
+  rpp_st.update(k_key)
+  rpp_st.update(rnd)
+  rpp_st.update(mu.as_slice)
+  rho_pp = StaticArray[U8, 64].zero()
+  rpp_st.squeeze(rho_pp.as_slice)
+
+  y = Heap.alloc_slice[I32](params.l * 256)
+  defer Heap.free_slice(y)
+  y_hat = Heap.alloc_slice[I32](params.l * 256)
+  defer Heap.free_slice(y_hat)
+  w = Heap.alloc_slice[I32](params.k * 256)
+  defer Heap.free_slice(w)
+  w1 = Heap.alloc_slice[I32](params.k * 256)
+  defer Heap.free_slice(w1)
+  w1_bytes = Heap.alloc_slice[U8](params.k * 32 * params.w1_bits)
+  defer Heap.free_slice(w1_bytes)
+  c_tilde = Heap.alloc_slice[U8](params.c_tilde_len)
+  defer Heap.free_slice(c_tilde)
+  c_hat = Heap.alloc_slice[I32](256)
+  defer Heap.free_slice(c_hat)
+  z_vec = Heap.alloc_slice[I32](params.l * 256)
+  defer Heap.free_slice(z_vec)
+  cs2 = Heap.alloc_slice[I32](params.k * 256)
+  defer Heap.free_slice(cs2)
+  ct0 = Heap.alloc_slice[I32](params.k * 256)
+  defer Heap.free_slice(ct0)
+  h_vec = Heap.alloc_slice[U8](params.k * 256)
+  defer Heap.free_slice(h_vec)
+  tmp_poly = Heap.alloc_slice[I32](256)
+  defer Heap.free_slice(tmp_poly)
+
+  kappa: U16 = 0
+  max_z = params.gamma1 - params.beta
+  max_r0 = params.gamma2 - params.beta
+
+  while true
+    expand_mask(params, rho_pp.as_slice, kappa, y)
+
+    # y_hat = NTT(y)
+    i: Usize = 0
+    while i < params.l * 256
+      y_hat[i] = y[i]
+      i += 1
+    end
+    r = 0
+    while r < params.l
+      ntt(y_hat.slice(r * 256, (r + 1) * 256))
+      r += 1
+    end
+
+    # w = InvNTT(A_hat * y_hat)
+    zero_i32(w)
+    r = 0
+    while r < params.k
+      w_poly = w.slice(r * 256, (r + 1) * 256)
+      s: Usize = 0
+      while s < params.l
+        a_off = (r * params.l + s) * 256
+        poly_pointwise_mul_acc(
+          w_poly,
+          a_hat.slice(a_off, a_off + 256),
+          y_hat.slice(s * 256, (s + 1) * 256),
+        )
+        s += 1
+      end
+      inv_ntt(w_poly)
+      r += 1
+    end
+
+    i = 0
+    while i < params.k * 256
+      w1[i] = high_bits(w[i], params.gamma2)
+      i += 1
+    end
+    w1_encode(params, w1, w1_bytes)
+
+    # c_tilde = SHAKE256(mu || w1Encode(w1), c_tilde_len)
+    ct_st = sha3.new_shake256_state()
+    ct_st.update(mu.as_slice)
+    ct_st.update(w1_bytes)
+    ct_st.squeeze(c_tilde)
+
+    sample_in_ball(c_tilde, params.tau, c_hat)
+    ntt(c_hat)
+
+    # z = y + InvNTT(c_hat * s1_hat)
+    r = 0
+    while r < params.l
+      poly_pointwise_mul(tmp_poly, c_hat, s1_hat.slice(r * 256, (r + 1) * 256))
+      inv_ntt(tmp_poly)
+      j: Usize = 0
+      while j < 256
+        z_vec[r * 256 + j] = add_mod(y[r * 256 + j], tmp_poly[j])
+        j += 1
+      end
+      r += 1
+    end
+
+    if vec_inf_norm(z_vec) >= max_z
+      kappa = kappa + params.l.to_u16
+      next
+    end
+
+    # cs2 = InvNTT(c_hat * s2_hat), check ||LowBits(w - cs2)||_inf < gamma2 - beta
+    r0_bad = false
+    r = 0
+    while r < params.k
+      cs2_poly = cs2.slice(r * 256, (r + 1) * 256)
+      poly_pointwise_mul(cs2_poly, c_hat, s2_hat.slice(r * 256, (r + 1) * 256))
+      inv_ntt(cs2_poly)
+      j: Usize = 0
+      while j < 256
+        diff = sub_mod(w[r * 256 + j], cs2_poly[j])
+        r0_val = low_bits(diff, params.gamma2)
+        abs_r0 = r0_val
+        if r0_val < 0
+          abs_r0 = 0 - r0_val
+        end
+        if abs_r0 >= max_r0
+          r0_bad = true
+        end
+        j += 1
+      end
+      r += 1
+    end
+    if r0_bad
+      kappa = kappa + params.l.to_u16
+      next
+    end
+
+    # ct0 = InvNTT(c_hat * t0_hat), check ||ct0||_inf < gamma2
+    r = 0
+    while r < params.k
+      ct0_poly = ct0.slice(r * 256, (r + 1) * 256)
+      poly_pointwise_mul(ct0_poly, c_hat, t0_hat.slice(r * 256, (r + 1) * 256))
+      inv_ntt(ct0_poly)
+      r += 1
+    end
+    if vec_inf_norm(ct0) >= params.gamma2
+      kappa = kappa + params.l.to_u16
+      next
+    end
+
+    # h = MakeHint(-ct0, w - cs2 + ct0)
+    weight: Usize = 0
+    i = 0
+    while i < params.k * 256
+      neg_ct0 = sub_mod(0, ct0[i])
+      r_val = add_mod(sub_mod(w[i], cs2[i]), ct0[i])
+      hb = make_hint(neg_ct0, r_val, params.gamma2)
+      h_vec[i] = hb
+      weight += hb.to_usize
+      i += 1
+    end
+    if weight > params.omega
+      kappa = kappa + params.l.to_u16
+      next
+    end
+
+    # sigEncode(c_tilde, z, h)
+    sig_buf = Heap.alloc_slice[U8](params.sig_len)
+    defer Heap.free_slice(sig_buf)
+    i = 0
+    while i < params.c_tilde_len
+      sig_buf[i] = c_tilde[i]
+      i += 1
+    end
+    z_off = params.c_tilde_len
+    z_poly_bytes = 32 * params.gamma1_bits
+    r = 0
+    while r < params.l
+      bit_pack_signed(
+        z_vec.slice(r * 256, (r + 1) * 256),
+        params.gamma1,
+        params.gamma1_bits,
+        sig_buf.slice(z_off, z_off + z_poly_bytes),
+      )
+      z_off += z_poly_bytes
+      r += 1
+    end
+    hint_bit_pack(h_vec, params.k, params.omega, sig_buf.slice(z_off, params.sig_len))
+
+    return Result[Array[U8], String].ok(slice_to_array(sig_buf))
+  end
+
+  Result[Array[U8], String].err("ml_dsa: signing loop terminated unexpectedly")
+end
+
+def ml_dsa_sign_impl(params: MlDsaParams, sk: Slice[U8], msg: Slice[U8], ctx: Slice[U8]) -> Result[Array[U8], String]
+  rnd = StaticArray[U8, 32].zero()
+  if !rand.fill_bytes(rnd.as_slice)
+    return Result[Array[U8], String].err("ml_dsa: OS CSPRNG failed")
+  end
+  ml_dsa_sign_internal(params, sk, msg, ctx, rnd.as_slice)
+end
+
+def ml_dsa_sign_deterministic_impl(params: MlDsaParams, sk: Slice[U8], msg: Slice[U8], ctx: Slice[U8]) -> Result[Array[U8], String]
+  rnd = StaticArray[U8, 32].zero()
+  ml_dsa_sign_internal(params, sk, msg, ctx, rnd.as_slice)
+end
+
+# ---- FIPS 204 Algorithm 8: ML-DSA.Verify_internal ----
+
+def ml_dsa_verify_impl(params: MlDsaParams, pk: Slice[U8], msg: Slice[U8], sig: Slice[U8], ctx: Slice[U8]) -> Bool
+  if pk.len != params.pk_len or sig.len != params.sig_len or ctx.len > 255
+    return false
+  end
+
+  rho = pk.slice(0, 32)
+  t1_hat = Heap.alloc_slice[I32](params.k * 256)
+  defer Heap.free_slice(t1_hat)
+  r: Usize = 0
+  while r < params.k
+    poly = t1_hat.slice(r * 256, (r + 1) * 256)
+    simple_bit_unpack(pk.slice(32 + r * 320, 32 + (r + 1) * 320), 10, poly)
+    j: Usize = 0
+    while j < 256
+      poly[j] = poly[j] << 13
+      j += 1
+    end
+    ntt(poly)
+    r += 1
+  end
+
+  c_tilde = sig.slice(0, params.c_tilde_len)
+  z_poly_bytes = 32 * params.gamma1_bits
+  z_hat = Heap.alloc_slice[I32](params.l * 256)
+  defer Heap.free_slice(z_hat)
+  off = params.c_tilde_len
+  r = 0
+  while r < params.l
+    poly = z_hat.slice(r * 256, (r + 1) * 256)
+    bit_unpack_signed(sig.slice(off, off + z_poly_bytes), params.gamma1, params.gamma1_bits, poly)
+    off += z_poly_bytes
+    r += 1
+  end
+
+  if vec_inf_norm(z_hat) >= params.gamma1 - params.beta
+    return false
+  end
+
+  h_vec = Heap.alloc_slice[U8](params.k * 256)
+  defer Heap.free_slice(h_vec)
+  if !hint_bit_unpack(sig.slice(off, params.sig_len), params.k, params.omega, h_vec)
+    return false
+  end
+
+  r = 0
+  while r < params.l
+    ntt(z_hat.slice(r * 256, (r + 1) * 256))
+    r += 1
+  end
+
+  a_hat = Heap.alloc_slice[I32](params.k * params.l * 256)
+  defer Heap.free_slice(a_hat)
+  expand_a(params, rho, a_hat)
+
+  # tr = SHAKE256(pk, 64)
+  tr_st = sha3.new_shake256_state()
+  tr_st.update(pk)
+  tr = StaticArray[U8, 64].zero()
+  tr_st.squeeze(tr.as_slice)
+
+  # mu = SHAKE256(tr || 0x00 || len(ctx) || ctx || msg, 64)
+  mu_st = sha3.new_shake256_state()
+  mu_st.update(tr.as_slice)
+  prefix = StaticArray[U8, 2].zero()
+  prefix[0] = 0
+  prefix[1] = ctx.len.to_u8
+  mu_st.update(prefix.as_slice)
+  if ctx.len > 0
+    mu_st.update(ctx)
+  end
+  if msg.len > 0
+    mu_st.update(msg)
+  end
+  mu = StaticArray[U8, 64].zero()
+  mu_st.squeeze(mu.as_slice)
+
+  c_hat = Heap.alloc_slice[I32](256)
+  defer Heap.free_slice(c_hat)
+  sample_in_ball(c_tilde, params.tau, c_hat)
+  ntt(c_hat)
+
+  w_approx = Heap.alloc_slice[I32](params.k * 256)
+  defer Heap.free_slice(w_approx)
+  zero_i32(w_approx)
+  w1_prime = Heap.alloc_slice[I32](params.k * 256)
+  defer Heap.free_slice(w1_prime)
+  ct1_poly = Heap.alloc_slice[I32](256)
+  defer Heap.free_slice(ct1_poly)
+
+  r = 0
+  while r < params.k
+    w_poly = w_approx.slice(r * 256, (r + 1) * 256)
+    s: Usize = 0
+    while s < params.l
+      a_off = (r * params.l + s) * 256
+      poly_pointwise_mul_acc(
+        w_poly,
+        a_hat.slice(a_off, a_off + 256),
+        z_hat.slice(s * 256, (s + 1) * 256),
+      )
+      s += 1
+    end
+    poly_pointwise_mul(ct1_poly, c_hat, t1_hat.slice(r * 256, (r + 1) * 256))
+    j: Usize = 0
+    while j < 256
+      w_poly[j] = sub_mod(w_poly[j], ct1_poly[j])
+      j += 1
+    end
+    inv_ntt(w_poly)
+    j = 0
+    while j < 256
+      w1_prime[r * 256 + j] = use_hint(h_vec[r * 256 + j], w_poly[j], params.gamma2)
+      j += 1
+    end
+    r += 1
+  end
+
+  w1_bytes = Heap.alloc_slice[U8](params.k * 32 * params.w1_bits)
+  defer Heap.free_slice(w1_bytes)
+  w1_encode(params, w1_prime, w1_bytes)
+
+  ct_st = sha3.new_shake256_state()
+  ct_st.update(mu.as_slice)
+  ct_st.update(w1_bytes)
+  c_tilde_prime = Heap.alloc_slice[U8](params.c_tilde_len)
+  defer Heap.free_slice(c_tilde_prime)
+  ct_st.squeeze(c_tilde_prime)
+
+  hmac.constant_time_eq(c_tilde, c_tilde_prime)
+end
+
+# ---- Public Parameter-Set API ----
+
+def ml_dsa_44_keygen() -> Result[MlDsaKeypair, String]
+  ml_dsa_keygen_impl(ml_dsa_44_params())
+end
+
+def ml_dsa_44_keygen_from_seed(seed: Slice[U8]) -> Result[MlDsaKeypair, String]
+  ml_dsa_keygen_from_seed_impl(ml_dsa_44_params(), seed)
+end
+
+def ml_dsa_44_sign(sk: Slice[U8], msg: Slice[U8], ctx: Slice[U8]) -> Result[Array[U8], String]
+  ml_dsa_sign_impl(ml_dsa_44_params(), sk, msg, ctx)
+end
+
+def ml_dsa_44_sign_deterministic(sk: Slice[U8], msg: Slice[U8], ctx: Slice[U8]) -> Result[Array[U8], String]
+  ml_dsa_sign_deterministic_impl(ml_dsa_44_params(), sk, msg, ctx)
+end
+
+def ml_dsa_44_verify(pk: Slice[U8], msg: Slice[U8], sig: Slice[U8], ctx: Slice[U8]) -> Bool
+  ml_dsa_verify_impl(ml_dsa_44_params(), pk, msg, sig, ctx)
+end
+
+def ml_dsa_65_keygen() -> Result[MlDsaKeypair, String]
+  ml_dsa_keygen_impl(ml_dsa_65_params())
+end
+
+def ml_dsa_65_keygen_from_seed(seed: Slice[U8]) -> Result[MlDsaKeypair, String]
+  ml_dsa_keygen_from_seed_impl(ml_dsa_65_params(), seed)
+end
+
+def ml_dsa_65_sign(sk: Slice[U8], msg: Slice[U8], ctx: Slice[U8]) -> Result[Array[U8], String]
+  ml_dsa_sign_impl(ml_dsa_65_params(), sk, msg, ctx)
+end
+
+def ml_dsa_65_sign_deterministic(sk: Slice[U8], msg: Slice[U8], ctx: Slice[U8]) -> Result[Array[U8], String]
+  ml_dsa_sign_deterministic_impl(ml_dsa_65_params(), sk, msg, ctx)
+end
+
+def ml_dsa_65_verify(pk: Slice[U8], msg: Slice[U8], sig: Slice[U8], ctx: Slice[U8]) -> Bool
+  ml_dsa_verify_impl(ml_dsa_65_params(), pk, msg, sig, ctx)
+end
+
+def ml_dsa_87_keygen() -> Result[MlDsaKeypair, String]
+  ml_dsa_keygen_impl(ml_dsa_87_params())
+end
+
+def ml_dsa_87_keygen_from_seed(seed: Slice[U8]) -> Result[MlDsaKeypair, String]
+  ml_dsa_keygen_from_seed_impl(ml_dsa_87_params(), seed)
+end
+
+def ml_dsa_87_sign(sk: Slice[U8], msg: Slice[U8], ctx: Slice[U8]) -> Result[Array[U8], String]
+  ml_dsa_sign_impl(ml_dsa_87_params(), sk, msg, ctx)
+end
+
+def ml_dsa_87_sign_deterministic(sk: Slice[U8], msg: Slice[U8], ctx: Slice[U8]) -> Result[Array[U8], String]
+  ml_dsa_sign_deterministic_impl(ml_dsa_87_params(), sk, msg, ctx)
+end
+
+def ml_dsa_87_verify(pk: Slice[U8], msg: Slice[U8], sig: Slice[U8], ctx: Slice[U8]) -> Bool
+  ml_dsa_verify_impl(ml_dsa_87_params(), pk, msg, sig, ctx)
+end

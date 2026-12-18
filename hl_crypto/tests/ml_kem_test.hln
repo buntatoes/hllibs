@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# NIST FIPS 203 ML-KEM tests cross-verified against OpenSSL 3.5.10.
+
+import "std/test" as t
+import "std/hex" as hex
+import "std/hash/sha256" as sha256
+import "ml_kem" as ml_kem
+
+def make_seed64() -> StaticArray[U8, 64]
+  s = StaticArray[U8, 64].zero()
+  i: Usize = 0
+  while i < 64
+    s[i] = i.to_u8
+    i += 1
+  end
+  s
+end
+
+def make_m32() -> StaticArray[U8, 32]
+  m = StaticArray[U8, 32].zero()
+  i: Usize = 0
+  while i < 32
+    m[i] = (0xA0 + i).to_u8
+    i += 1
+  end
+  m
+end
+
+def verify_kem_vector(
+  params: ml_kem.MlKemParams,
+  label: String,
+  exp_ek_sha: String,
+  exp_dk_sha: String,
+  exp_ct_sha: String,
+  exp_ss: String,
+  exp_rej_ss: String
+) -> Void
+  seed = make_seed64()
+  m = make_m32()
+  match ml_kem.ml_kem_keygen_from_seed(params, seed.as_slice.slice(0, 32), seed.as_slice.slice(32, 64))
+  when .err(e)
+    t.fail(e)
+  when .ok(kp)
+    t.assert_eq_u64(kp.encaps_key.len.to_u64, params.ek_len.to_u64, label)
+    t.assert_eq_u64(kp.decaps_key.len.to_u64, params.dk_len.to_u64, label)
+    t.assert_eq_str(sha256.sum_hex(kp.encaps_key.as_slice), exp_ek_sha, "ek sha256")
+    t.assert_eq_str(sha256.sum_hex(kp.decaps_key.as_slice), exp_dk_sha, "dk sha256")
+
+    match ml_kem.ml_kem_encaps_deterministic(params, kp.encaps_key.as_slice, m.as_slice)
+    when .err(e)
+      t.fail(e)
+    when .ok(enc)
+      t.assert_eq_u64(enc.ciphertext.len.to_u64, params.ct_len.to_u64, "ct len")
+      t.assert_eq_str(sha256.sum_hex(enc.ciphertext.as_slice), exp_ct_sha, "ct sha256")
+      ss_enc = enc.shared_secret
+      t.assert_eq_str(hex.encode(ss_enc.as_slice), exp_ss, "shared secret")
+
+      match ml_kem.ml_kem_decaps_impl(params, kp.decaps_key.as_slice, enc.ciphertext.as_slice)
+      when .err(e)
+        t.fail(e)
+      when .ok(dec)
+        dec_ss = dec
+        t.assert_eq_str(hex.encode(dec_ss.as_slice), exp_ss, "decaps matches encaps")
+      end
+
+      tampered = Array[U8].new()
+      i: Usize = 0
+      while i < enc.ciphertext.len
+        tampered.push(enc.ciphertext[i])
+        i += 1
+      end
+      tampered[0] = tampered[0] ^ 0x01
+      match ml_kem.ml_kem_decaps_impl(params, kp.decaps_key.as_slice, tampered.as_slice)
+      when .err(e)
+        t.fail(e)
+      when .ok(rej)
+        rej_ss = rej
+        t.assert_eq_str(hex.encode(rej_ss.as_slice), exp_rej_ss, "implicit rejection ss")
+      end
+    end
+  end
+end
+
+def test_ml_kem_512_openssl_vector() -> Void
+  verify_kem_vector(
+    ml_kem.ml_kem_512_params(),
+    "ML-KEM-512",
+    "3ae268dccc5456ac0d0f9b39257dc48fe081383b97c400512d712b739762daee",
+    "17fb29b8c4baf74fb81eea15ffd583b3e37f5a5b8dcf6db96c72c3b3751d6f17",
+    "d14fbc77cadd30366c7a00c93cc8a2294f4ede91ea09dd62016754760c14d819",
+    "ee5f8f90fb6f15a5934504e1f65c23ad2d60964104bf42463876363a799dee4f",
+    "0a4799c9100aef007ad604d0700bb840d13e9b55408a42fb7cf59deee45809f9"
+  )
+end
+
+def test_ml_kem_768_openssl_vector() -> Void
+  verify_kem_vector(
+    ml_kem.ml_kem_768_params(),
+    "ML-KEM-768",
+    "0b7934c83125c788995e2ba6bd761e33046b3e40571be53e023309a29f398cc9",
+    "dac268bde6a8dd238e9887117d6b664e7a7a9350ad6b7c08a948e504809572a5",
+    "a86a10e3529994dd5ebd846b42716c8bc35f71edbbb72b43a0f6c7e1870777bc",
+    "d4ab9572cd7c68df84854e27a7ddbfc54f89c74cd96d93fa1db660275420153b",
+    "7146a38f2b0631a5ddc8b1730d8f8600a968637d36e98ada7fadda07639afee4"
+  )
+end
+
+def test_ml_kem_1024_openssl_vector() -> Void
+  verify_kem_vector(
+    ml_kem.ml_kem_1024_params(),
+    "ML-KEM-1024",
+    "c7b8fa0aa471d5ae18922d6ccad5b31e1d84f92ae723abfd13747018740a8530",
+    "3a2a676c5a242ee683cb6097c8f3e64fbef4d90267f9250ec2beab8f99621fad",
+    "7b4d6eabbbec6f192274f1a378c412982d6b909f8815c70e5daeb097445abe1d",
+    "eeaeab917518e0187011bc7bd691534c3dbc309c8a0748417cd30caaa579c7cd",
+    "19dd7c3ebae93edf0306a4dbf17a1d7731f61883c8191196941d33679b205720"
+  )
+end
+
+def test_ml_kem_random_and_validation() -> Void
+  match ml_kem.ml_kem_768_keygen()
+  when .err(e)
+    t.fail(e)
+  when .ok(kp)
+    match ml_kem.ml_kem_768_encaps(kp.encaps_key.as_slice)
+    when .err(e)
+      t.fail(e)
+    when .ok(enc)
+      match ml_kem.ml_kem_768_decaps(kp.decaps_key.as_slice, enc.ciphertext.as_slice)
+      when .err(e)
+        t.fail(e)
+      when .ok(dec)
+        dec_ss = dec
+        enc_ss = enc.shared_secret
+        t.assert_eq_str(hex.encode(dec_ss.as_slice), hex.encode(enc_ss.as_slice), "randomized ML-KEM-768 roundtrip")
+      end
+
+      # Corrupted H(ek) inside dk must be rejected
+      bad_dk = Array[U8].new()
+      i: Usize = 0
+      while i < kp.decaps_key.len
+        bad_dk.push(kp.decaps_key[i])
+        i += 1
+      end
+      bad_dk[2350] = bad_dk[2350] ^ 0xFF
+      dk_rejected = false
+      match ml_kem.ml_kem_768_decaps(bad_dk.as_slice, enc.ciphertext.as_slice)
+      when .err(_)
+        dk_rejected = true
+      when .ok(_)
+        dk_rejected = false
+      end
+      t.assert(dk_rejected, "reject dk with invalid H(ek)")
+    end
+  end
+
+  # Non-canonical ek coefficient >= 3329 (0xFFF in first 12 bits) must be rejected
+  bad_ek = Array[U8].new()
+  j: Usize = 0
+  while j < 1184
+    bad_ek.push(0xFF)
+    j += 1
+  end
+  ek_rejected = false
+  match ml_kem.ml_kem_768_encaps(bad_ek.as_slice)
+  when .err(_)
+    ek_rejected = true
+  when .ok(_)
+    ek_rejected = false
+  end
+  t.assert(ek_rejected, "reject non-canonical ek >= q")
+
+  short = StaticArray[U8, 16].zero()
+  short_ek_err = false
+  match ml_kem.ml_kem_512_encaps(short.as_slice)
+  when .err(_)
+    short_ek_err = true
+  when .ok(_)
+    short_ek_err = false
+  end
+  t.assert(short_ek_err, "reject short ek")
+
+  short_dk_err = false
+  match ml_kem.ml_kem_1024_decaps(short.as_slice, short.as_slice)
+  when .err(_)
+    short_dk_err = true
+  when .ok(_)
+    short_dk_err = false
+  end
+  t.assert(short_dk_err, "reject short dk/ct")
+end

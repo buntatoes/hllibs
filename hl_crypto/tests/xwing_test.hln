@@ -1,0 +1,210 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# X-Wing Hybrid KEM tests cross-verified against OpenSSL 3.5.10 + RFC 7748.
+
+import "std/test" as t
+import "std/hex" as hex
+import "std/hash/sha256" as sha256
+import "lib" as crypto
+import "xwing" as xwing
+
+def test_xwing_golden_vector() -> Void
+  sk = StaticArray[U8, 32].zero()
+  i: Usize = 0
+  while i < 32
+    sk[i] = i.to_u8
+    i += 1
+  end
+
+  eseed = StaticArray[U8, 64].zero()
+  i = 0
+  while i < 64
+    eseed[i] = (0x40 + i).to_u8
+    i += 1
+  end
+
+  match xwing.xwing_keygen_from_seed(sk.as_slice)
+  when .err(e)
+    t.fail("xwing_keygen_from_seed failed: " + e)
+  when .ok(kp)
+    t.assert_eq_u64(kp.public_key.len.to_u64, 1216, "xwing pk length")
+    t.assert_eq_str(
+      sha256.sum_hex(kp.public_key.as_slice),
+      "c9a3565ffde4f72b51661be391ee13e46378d7f06dd5c8bf5af9d2cfb5b8336b",
+      "xwing pk sha256",
+    )
+
+    match xwing.xwing_encaps_deterministic(kp.public_key.as_slice, eseed.as_slice)
+    when .err(e)
+      t.fail("xwing_encaps_deterministic failed: " + e)
+    when .ok(enc)
+      t.assert_eq_u64(enc.ciphertext.len.to_u64, 1120, "xwing ct length")
+      t.assert_eq_str(
+        sha256.sum_hex(enc.ciphertext.as_slice),
+        "f3b200eccc1a9572dd3d9065284528440844361fea61fb1bd4a85628d4c0f3f0",
+        "xwing ct sha256",
+      )
+
+      enc_ss = enc.shared_secret
+      enc_hex = hex.encode(enc_ss.as_slice)
+      t.assert_eq_str(
+        enc_hex,
+        "f285b028f4de617b6adf9eccbd811327848dd44ac7078c15390b16682576ad8c",
+        "xwing shared secret",
+      )
+
+      kp_sk = kp.secret_key
+      match xwing.xwing_decaps(kp_sk.as_slice, enc.ciphertext.as_slice)
+      when .err(e)
+        t.fail("xwing_decaps failed: " + e)
+      when .ok(dec)
+        dec_ss = dec
+        t.assert_eq_str(hex.encode(dec_ss.as_slice), enc_hex, "xwing decaps match")
+      end
+
+      # Tampering with ML-KEM ciphertext component produces a distinct shared secret
+      tampered_m = Array[U8].new()
+      i = 0
+      while i < enc.ciphertext.len
+        tampered_m.push(enc.ciphertext[i])
+        i += 1
+      end
+      tampered_m[0] = tampered_m[0] ^ 0x01
+      match xwing.xwing_decaps(kp_sk.as_slice, tampered_m.as_slice)
+      when .err(e)
+        t.fail("xwing_decaps tampered ML-KEM ct failed: " + e)
+      when .ok(dec_tm)
+        dec_tm_ss = dec_tm
+        t.assert(hex.encode(dec_tm_ss.as_slice) != enc_hex, "xwing tampered ML-KEM ct diverges")
+      end
+
+      # Tampering with X25519 ciphertext component also produces a distinct shared secret
+      tampered_x = Array[U8].new()
+      i = 0
+      while i < enc.ciphertext.len
+        tampered_x.push(enc.ciphertext[i])
+        i += 1
+      end
+      tampered_x[1088] = tampered_x[1088] ^ 0x01
+      match xwing.xwing_decaps(kp_sk.as_slice, tampered_x.as_slice)
+      when .err(e)
+        t.fail("xwing_decaps tampered X25519 ct failed: " + e)
+      when .ok(dec_tx)
+        dec_tx_ss = dec_tx
+        t.assert(hex.encode(dec_tx_ss.as_slice) != enc_hex, "xwing tampered X25519 ct diverges")
+      end
+    end
+  end
+end
+
+def test_xwing_randomized_and_validation() -> Void
+  match xwing.xwing_keygen()
+  when .err(e)
+    t.fail("xwing_keygen failed: " + e)
+  when .ok(kp)
+    match xwing.xwing_encaps(kp.public_key.as_slice)
+    when .err(e)
+      t.fail("xwing_encaps failed: " + e)
+    when .ok(enc)
+      sk = kp.secret_key
+      match xwing.xwing_decaps(sk.as_slice, enc.ciphertext.as_slice)
+      when .err(e)
+        t.fail("xwing_decaps failed: " + e)
+      when .ok(dec)
+        enc_ss = enc.shared_secret
+        dec_ss = dec
+        t.assert_eq_str(hex.encode(enc_ss.as_slice), hex.encode(dec_ss.as_slice), "xwing random roundtrip")
+      end
+
+      bad_buf = StaticArray[U8, 16].zero()
+      bad_enc = false
+      match xwing.xwing_encaps(bad_buf.as_slice)
+      when .err(_)
+        bad_enc = true
+      when .ok(_)
+        bad_enc = false
+      end
+      t.assert(bad_enc, "xwing reject short pk")
+
+      bad_dec = false
+      match xwing.xwing_decaps(sk.as_slice, bad_buf.as_slice)
+      when .err(_)
+        bad_dec = true
+      when .ok(_)
+        bad_dec = false
+      end
+      t.assert(bad_dec, "xwing reject short ct")
+
+      bad_sk = false
+      match xwing.xwing_decaps(bad_buf.as_slice, enc.ciphertext.as_slice)
+      when .err(_)
+        bad_sk = true
+      when .ok(_)
+        bad_sk = false
+      end
+      t.assert(bad_sk, "xwing reject short sk")
+    end
+  end
+end
+
+def test_pqc_lib_facade_roundtrip() -> Void
+  # Verify top-level lib.hln re-exports for ML-KEM, X-Wing, and ML-DSA
+  match crypto.ml_kem_512_keygen()
+  when .err(e)
+    t.fail("crypto.ml_kem_512_keygen failed: " + e)
+  when .ok(kp)
+    match crypto.ml_kem_512_encaps(kp.encaps_key.as_slice)
+    when .err(e)
+      t.fail("crypto.ml_kem_512_encaps failed: " + e)
+    when .ok(enc)
+      match crypto.ml_kem_512_decaps(kp.decaps_key.as_slice, enc.ciphertext.as_slice)
+      when .err(e)
+        t.fail("crypto.ml_kem_512_decaps failed: " + e)
+      when .ok(dec)
+        a = enc.shared_secret
+        b = dec
+        t.assert_eq_str(hex.encode(a.as_slice), hex.encode(b.as_slice), "lib ml_kem_512 roundtrip")
+      end
+    end
+  end
+
+  match crypto.xwing_keygen()
+  when .err(e)
+    t.fail("crypto.xwing_keygen failed: " + e)
+  when .ok(xkp)
+    match crypto.xwing_encaps(xkp.public_key.as_slice)
+    when .err(e)
+      t.fail("crypto.xwing_encaps failed: " + e)
+    when .ok(xenc)
+      xsk = xkp.secret_key
+      match crypto.xwing_decaps(xsk.as_slice, xenc.ciphertext.as_slice)
+      when .err(e)
+        t.fail("crypto.xwing_decaps failed: " + e)
+      when .ok(xdec)
+        xa = xenc.shared_secret
+        xb = xdec
+        t.assert_eq_str(hex.encode(xa.as_slice), hex.encode(xb.as_slice), "lib xwing roundtrip")
+      end
+    end
+  end
+
+  match crypto.ml_dsa_44_keygen()
+  when .err(e)
+    t.fail("crypto.ml_dsa_44_keygen failed: " + e)
+  when .ok(dkp)
+    msg_s = "facade smoke test"
+    ctx_s = "hl_crypto"
+    msg = msg_s.slice(0, msg_s.len)
+    ctx = ctx_s.slice(0, ctx_s.len)
+    match crypto.ml_dsa_44_sign(dkp.secret_key.as_slice, msg, ctx)
+    when .err(e)
+      t.fail("crypto.ml_dsa_44_sign failed: " + e)
+    when .ok(sig)
+      t.assert(
+        crypto.ml_dsa_44_verify(dkp.public_key.as_slice, msg, sig.as_slice, ctx),
+        "lib ml_dsa_44 roundtrip",
+      )
+    end
+  end
+end

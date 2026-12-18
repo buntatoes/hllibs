@@ -1,0 +1,764 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H NIST FIPS 203 ML-KEM (ML-KEM-512, ML-KEM-768, ML-KEM-1024).
+
+import "std/rand" as rand
+import "std/result" as result
+import "sha3" as sha3
+import "hmac" as hmac
+
+const ml_kem_q: I32 = 3329
+const ml_kem_n: Usize = 256
+const ml_kem_inv128: I32 = 3303
+const ml_kem_barrett_mul: U64 = 10321340
+
+const ml_kem_ntt_zetas: StaticArray[I32, 128] = [
+  1, 1729, 2580, 3289, 2642, 630, 1897, 848,
+  1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+  296, 2447, 1339, 1476, 3046, 56, 2240, 1333,
+  1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+  289, 331, 3253, 1756, 1197, 2304, 2277, 2055,
+  650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+  2319, 1435, 807, 452, 1438, 2868, 1534, 2402,
+  2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+  17, 2761, 583, 2649, 1637, 723, 2288, 1100,
+  1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+  1703, 1651, 2789, 1789, 1847, 952, 1461, 2687,
+  939, 2308, 2437, 2388, 733, 2337, 268, 641,
+  1584, 2298, 2037, 3220, 375, 2549, 2090, 1645,
+  1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+  2804, 1092, 403, 1026, 1143, 2150, 2775, 886,
+  1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+]
+
+const ml_kem_base_gammas: StaticArray[I32, 128] = [
+  17, 3312, 2761, 568, 583, 2746, 2649, 680,
+  1637, 1692, 723, 2606, 2288, 1041, 1100, 2229,
+  1409, 1920, 2662, 667, 3281, 48, 233, 3096,
+  756, 2573, 2156, 1173, 3015, 314, 3050, 279,
+  1703, 1626, 1651, 1678, 2789, 540, 1789, 1540,
+  1847, 1482, 952, 2377, 1461, 1868, 2687, 642,
+  939, 2390, 2308, 1021, 2437, 892, 2388, 941,
+  733, 2596, 2337, 992, 268, 3061, 641, 2688,
+  1584, 1745, 2298, 1031, 2037, 1292, 3220, 109,
+  375, 2954, 2549, 780, 2090, 1239, 1645, 1684,
+  1063, 2266, 319, 3010, 2773, 556, 757, 2572,
+  2099, 1230, 561, 2768, 2466, 863, 2594, 735,
+  2804, 525, 1092, 2237, 403, 2926, 1026, 2303,
+  1143, 2186, 2150, 1179, 2775, 554, 886, 2443,
+  1722, 1607, 1212, 2117, 1874, 1455, 1029, 2300,
+  2110, 1219, 2935, 394, 885, 2444, 2154, 1175,
+]
+
+struct MlKemParams
+  k: Usize
+  eta1: Usize
+  eta2: Usize
+  du: Usize
+  dv: Usize
+  ek_len: Usize
+  dk_len: Usize
+  ct_len: Usize
+end
+
+struct MlKemKeypair
+  encaps_key: Array[U8]
+  decaps_key: Array[U8]
+  seed: StaticArray[U8, 64]
+end
+
+struct MlKemEncapsResult
+  ciphertext: Array[U8]
+  shared_secret: StaticArray[U8, 32]
+end
+
+@[nogc]
+def ml_kem_512_params() -> MlKemParams
+  MlKemParams { k: 2, eta1: 3, eta2: 2, du: 10, dv: 4, ek_len: 800, dk_len: 1632, ct_len: 768 }
+end
+
+@[nogc]
+def ml_kem_768_params() -> MlKemParams
+  MlKemParams { k: 3, eta1: 2, eta2: 2, du: 10, dv: 4, ek_len: 1184, dk_len: 2400, ct_len: 1088 }
+end
+
+@[nogc]
+def ml_kem_1024_params() -> MlKemParams
+  MlKemParams { k: 4, eta1: 2, eta2: 2, du: 11, dv: 5, ek_len: 1568, dk_len: 3168, ct_len: 1568 }
+end
+
+@[nogc]
+def cond_sub_q(a: I32) -> I32
+  v = a - ml_kem_q
+  mask = v >> 31
+  v + (ml_kem_q & mask)
+end
+
+@[nogc]
+def add_mod(a: I32, b: I32) -> I32
+  cond_sub_q(a + b)
+end
+
+@[nogc]
+def sub_mod(a: I32, b: I32) -> I32
+  v = a - b
+  mask = v >> 31
+  v + (ml_kem_q & mask)
+end
+
+@[nogc]
+def mul_mod(a: I32, b: I32) -> I32
+  prod = a.to_u64 * b.to_u64
+  quot = (prod * ml_kem_barrett_mul) >> 35
+  rem = (prod - quot * 3329.to_u64).to_i32
+  cond_sub_q(rem)
+end
+
+@[nogc]
+def compress_d(x: I32, d: Usize) -> I32
+  num = (x.to_u64 << d.to_u64) + 1664.to_u64
+  quot = (num * ml_kem_barrett_mul) >> 35
+  mask = (1.to_u64 << d.to_u64) - 1.to_u64
+  (quot & mask).to_i32
+end
+
+@[nogc]
+def decompress_d(y: I32, d: Usize) -> I32
+  num = y.to_u64 * 3329.to_u64 + (1.to_u64 << (d - 1).to_u64)
+  (num >> d.to_u64).to_i32
+end
+
+@[nogc]
+def poly_ntt(f: Ptr[I32]) -> Void
+  i: Usize = 1
+  len: Usize = 128
+  while len >= 2
+    start: Usize = 0
+    while start < 256
+      zeta = ml_kem_ntt_zetas[i]
+      i += 1
+      j = start
+      while j < start + len
+        t = mul_mod(zeta, f[j + len])
+        f[j + len] = sub_mod(f[j], t)
+        f[j] = add_mod(f[j], t)
+        j += 1
+      end
+      start += 2 * len
+    end
+    len = len / 2
+  end
+end
+
+@[nogc]
+def poly_inv_ntt(f: Ptr[I32]) -> Void
+  i: Usize = 127
+  len: Usize = 2
+  while len <= 128
+    start: Usize = 0
+    while start < 256
+      zeta = ml_kem_ntt_zetas[i]
+      if i > 0
+        i -= 1
+      end
+      j = start
+      while j < start + len
+        t = f[j]
+        f[j] = add_mod(t, f[j + len])
+        f[j + len] = mul_mod(zeta, sub_mod(f[j + len], t))
+        j += 1
+      end
+      start += 2 * len
+    end
+    len = len * 2
+  end
+  j: Usize = 0
+  while j < 256
+    f[j] = mul_mod(f[j], ml_kem_inv128)
+    j += 1
+  end
+end
+
+@[nogc]
+def poly_mul_ntt_acc(acc: Ptr[I32], a: Ptr[I32], b: Ptr[I32]) -> Void
+  i: Usize = 0
+  while i < 128
+    idx = 2 * i
+    a0 = a[idx]
+    a1 = a[idx + 1]
+    b0 = b[idx]
+    b1 = b[idx + 1]
+    gamma = ml_kem_base_gammas[i]
+    c0 = add_mod(mul_mod(a0, b0), mul_mod(mul_mod(a1, b1), gamma))
+    c1 = add_mod(mul_mod(a0, b1), mul_mod(a1, b0))
+    acc[idx] = add_mod(acc[idx], c0)
+    acc[idx + 1] = add_mod(acc[idx + 1], c1)
+    i += 1
+  end
+end
+
+@[nogc]
+def poly_add_inplace(dst: Ptr[I32], src: Ptr[I32]) -> Void
+  i: Usize = 0
+  while i < 256
+    dst[i] = add_mod(dst[i], src[i])
+    i += 1
+  end
+end
+
+@[nogc]
+def poly_sub(dst: Ptr[I32], a: Ptr[I32], b: Ptr[I32]) -> Void
+  i: Usize = 0
+  while i < 256
+    dst[i] = sub_mod(a[i], b[i])
+    i += 1
+  end
+end
+
+@[nogc]
+def sample_ntt(out: Ptr[I32], rho: Slice[U8], b1: U8, b2: U8) -> Void
+  seed = StaticArray[U8, 34].zero()
+  i: Usize = 0
+  while i < 32
+    seed[i] = rho[i]
+    i += 1
+  end
+  seed[32] = b1
+  seed[33] = b2
+
+  ks = sha3.new_shake128_state()
+  ks.update(seed.as_slice)
+  buf = StaticArray[U8, 3].zero()
+  j: Usize = 0
+  while j < 256
+    ks.squeeze(buf.as_slice)
+    d1 = buf[0].to_i32 + ((buf[1].to_i32 & 0x0F) << 8)
+    d2 = (buf[1].to_i32 >> 4) + (buf[2].to_i32 << 4)
+    if d1 < ml_kem_q
+      out[j] = d1
+      j += 1
+    end
+    if d2 < ml_kem_q and j < 256
+      out[j] = d2
+      j += 1
+    end
+  end
+end
+
+@[nogc]
+def sample_poly_cbd(out: Ptr[I32], sigma: Slice[U8], nonce: U8, eta: Usize) -> Void
+  in_buf = StaticArray[U8, 33].zero()
+  i: Usize = 0
+  while i < 32
+    in_buf[i] = sigma[i]
+    i += 1
+  end
+  in_buf[32] = nonce
+
+  prf_out = StaticArray[U8, 192].zero()
+  ks = sha3.new_shake256_state()
+  ks.update(in_buf.as_slice)
+  out_len = 64 * eta
+  ks.squeeze(prf_out.as_slice.slice(0, out_len))
+
+  coeff: Usize = 0
+  while coeff < 256
+    base_bit = 2 * eta * coeff
+    x: I32 = 0
+    y: I32 = 0
+    j: Usize = 0
+    while j < eta
+      bit_x = base_bit + j
+      bit_y = base_bit + eta + j
+      x += ((prf_out[bit_x / 8].to_i32 >> (bit_x % 8).to_i32) & 1)
+      y += ((prf_out[bit_y / 8].to_i32 >> (bit_y % 8).to_i32) & 1)
+      j += 1
+    end
+    out[coeff] = sub_mod(x, y)
+    coeff += 1
+  end
+end
+
+@[nogc]
+def byte_encode_poly(out: Slice[U8], f: Ptr[I32], d: Usize) -> Void
+  out_bytes = 32 * d
+  z: Usize = 0
+  while z < out_bytes
+    out[z] = 0
+    z += 1
+  end
+
+  i: Usize = 0
+  while i < 256
+    a = f[i].to_u32
+    j: Usize = 0
+    while j < d
+      bit = ((a >> j.to_u32) & 1).to_u8
+      pos = i * d + j
+      out[pos / 8] = out[pos / 8] | (bit << (pos % 8).to_u8)
+      j += 1
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def byte_decode_poly(out: Ptr[I32], src: Slice[U8], d: Usize, check_q: Bool) -> Bool
+  ok = true
+  i: Usize = 0
+  while i < 256
+    acc: I32 = 0
+    j: Usize = 0
+    while j < d
+      pos = i * d + j
+      bit = ((src[pos / 8].to_i32 >> (pos % 8).to_i32) & 1)
+      acc = acc | (bit << j.to_i32)
+      j += 1
+    end
+    if check_q and acc >= ml_kem_q
+      ok = false
+    end
+    out[i] = acc
+    i += 1
+  end
+  ok
+end
+
+@[nogc]
+def compress_and_encode_poly(out: Slice[U8], f: Ptr[I32], d: Usize) -> Void
+  tmp = StaticArray[I32, 256].zero()
+  i: Usize = 0
+  while i < 256
+    tmp[i] = compress_d(f[i], d)
+    i += 1
+  end
+  byte_encode_poly(out, &tmp[0], d)
+end
+
+@[nogc]
+def decode_and_decompress_poly(out: Ptr[I32], src: Slice[U8], d: Usize) -> Void
+  byte_decode_poly(out, src, d, false)
+  i: Usize = 0
+  while i < 256
+    out[i] = decompress_d(out[i], d)
+    i += 1
+  end
+end
+
+@[nogc]
+def kpke_keygen(params: MlKemParams, d: Slice[U8], ek_out: Slice[U8], dk_out: Slice[U8]) -> Void
+  g_in = StaticArray[U8, 33].zero()
+  i: Usize = 0
+  while i < 32
+    g_in[i] = d[i]
+    i += 1
+  end
+  g_in[32] = params.k.to_u8
+  g_out = sha3.sha3_512(g_in.as_slice)
+  rho = g_out.as_slice.slice(0, 32)
+  sigma = g_out.as_slice.slice(32, 64)
+
+  k = params.k
+  s_hat = StaticArray[I32, 1024].zero()
+  e_hat = StaticArray[I32, 1024].zero()
+  t_hat = StaticArray[I32, 1024].zero()
+  a_ij = StaticArray[I32, 256].zero()
+
+  nonce: U8 = 0
+  idx: Usize = 0
+  while idx < k
+    sample_poly_cbd(&s_hat[idx * 256], sigma, nonce, params.eta1)
+    poly_ntt(&s_hat[idx * 256])
+    nonce += 1
+    idx += 1
+  end
+  idx = 0
+  while idx < k
+    sample_poly_cbd(&e_hat[idx * 256], sigma, nonce, params.eta1)
+    poly_ntt(&e_hat[idx * 256])
+    nonce += 1
+    idx += 1
+  end
+
+  row: Usize = 0
+  while row < k
+    col: Usize = 0
+    while col < k
+      sample_ntt(&a_ij[0], rho, col.to_u8, row.to_u8)
+      poly_mul_ntt_acc(&t_hat[row * 256], &a_ij[0], &s_hat[col * 256])
+      col += 1
+    end
+    poly_add_inplace(&t_hat[row * 256], &e_hat[row * 256])
+    row += 1
+  end
+
+  idx = 0
+  while idx < k
+    off = idx * 384
+    byte_encode_poly(ek_out.slice(off, off + 384), &t_hat[idx * 256], 12)
+    byte_encode_poly(dk_out.slice(off, off + 384), &s_hat[idx * 256], 12)
+    idx += 1
+  end
+
+  ek_rho_off = 384 * k
+  i = 0
+  while i < 32
+    ek_out[ek_rho_off + i] = rho[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def kpke_encrypt(params: MlKemParams, ek: Slice[U8], m: Slice[U8], r: Slice[U8], ct_out: Slice[U8]) -> Bool
+  k = params.k
+  t_hat = StaticArray[I32, 1024].zero()
+  idx: Usize = 0
+  while idx < k
+    off = idx * 384
+    if !byte_decode_poly(&t_hat[idx * 256], ek.slice(off, off + 384), 12, true)
+      return false
+    end
+    idx += 1
+  end
+  rho = ek.slice(384 * k, 384 * k + 32)
+
+  y_hat = StaticArray[I32, 1024].zero()
+  e1 = StaticArray[I32, 1024].zero()
+  e2 = StaticArray[I32, 256].zero()
+  u = StaticArray[I32, 1024].zero()
+  v = StaticArray[I32, 256].zero()
+  mu = StaticArray[I32, 256].zero()
+  a_ij = StaticArray[I32, 256].zero()
+
+  nonce: U8 = 0
+  idx = 0
+  while idx < k
+    sample_poly_cbd(&y_hat[idx * 256], r, nonce, params.eta1)
+    poly_ntt(&y_hat[idx * 256])
+    nonce += 1
+    idx += 1
+  end
+  idx = 0
+  while idx < k
+    sample_poly_cbd(&e1[idx * 256], r, nonce, params.eta2)
+    nonce += 1
+    idx += 1
+  end
+  sample_poly_cbd(&e2[0], r, nonce, params.eta2)
+
+  # u = NTT^{-1}(A^T * y_hat) + e1
+  row: Usize = 0
+  while row < k
+    col: Usize = 0
+    while col < k
+      # A^T[row, col] = A[col, row] = SampleNTT(rho || row || col)
+      sample_ntt(&a_ij[0], rho, row.to_u8, col.to_u8)
+      poly_mul_ntt_acc(&u[row * 256], &a_ij[0], &y_hat[col * 256])
+      col += 1
+    end
+    poly_inv_ntt(&u[row * 256])
+    poly_add_inplace(&u[row * 256], &e1[row * 256])
+    row += 1
+  end
+
+  # v = NTT^{-1}(t_hat^T * y_hat) + e2 + Decompress_1(ByteDecode_1(m))
+  idx = 0
+  while idx < k
+    poly_mul_ntt_acc(&v[0], &t_hat[idx * 256], &y_hat[idx * 256])
+    idx += 1
+  end
+  poly_inv_ntt(&v[0])
+  poly_add_inplace(&v[0], &e2[0])
+  decode_and_decompress_poly(&mu[0], m, 1)
+  poly_add_inplace(&v[0], &mu[0])
+
+  u_stride = 32 * params.du
+  idx = 0
+  while idx < k
+    off = idx * u_stride
+    compress_and_encode_poly(ct_out.slice(off, off + u_stride), &u[idx * 256], params.du)
+    idx += 1
+  end
+  v_off = k * u_stride
+  v_len = 32 * params.dv
+  compress_and_encode_poly(ct_out.slice(v_off, v_off + v_len), &v[0], params.dv)
+  true
+end
+
+@[nogc]
+def kpke_decrypt(params: MlKemParams, dk_pke: Slice[U8], ct: Slice[U8], m_out: Slice[U8]) -> Void
+  k = params.k
+  u_stride = 32 * params.du
+  v_off = k * u_stride
+  v_len = 32 * params.dv
+
+  u_poly = StaticArray[I32, 256].zero()
+  s_poly = StaticArray[I32, 256].zero()
+  acc = StaticArray[I32, 256].zero()
+  v_poly = StaticArray[I32, 256].zero()
+  w = StaticArray[I32, 256].zero()
+
+  idx: Usize = 0
+  while idx < k
+    decode_and_decompress_poly(&u_poly[0], ct.slice(idx * u_stride, (idx + 1) * u_stride), params.du)
+    poly_ntt(&u_poly[0])
+    byte_decode_poly(&s_poly[0], dk_pke.slice(idx * 384, (idx + 1) * 384), 12, false)
+    poly_mul_ntt_acc(&acc[0], &s_poly[0], &u_poly[0])
+    idx += 1
+  end
+
+  poly_inv_ntt(&acc[0])
+  decode_and_decompress_poly(&v_poly[0], ct.slice(v_off, v_off + v_len), params.dv)
+  poly_sub(&w[0], &v_poly[0], &acc[0])
+  compress_and_encode_poly(m_out, &w[0], 1)
+end
+
+def slice_to_array(s: Slice[U8]) -> Array[U8]
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+  out
+end
+
+def ml_kem_keygen_from_seed(params: MlKemParams, d: Slice[U8], z: Slice[U8]) -> Result[MlKemKeypair, String]
+  if d.len != 32 or z.len != 32
+    return Result[MlKemKeypair, String].err("ML-KEM keygen requires 32-byte d and 32-byte z")
+  end
+
+  ek_buf = Heap.alloc_slice[U8](params.ek_len)
+  defer Heap.free_slice(ek_buf)
+  dk_buf = Heap.alloc_slice[U8](params.dk_len)
+  defer Heap.free_slice(dk_buf)
+
+  pke_dk_len = 384 * params.k
+  kpke_keygen(params, d, ek_buf, dk_buf.slice(0, pke_dk_len))
+
+  # dk = dk_pke || ek || H(ek) || z
+  h_ek = sha3.sha3_256(ek_buf)
+  i: Usize = 0
+  while i < params.ek_len
+    dk_buf[pke_dk_len + i] = ek_buf[i]
+    i += 1
+  end
+  h_off = pke_dk_len + params.ek_len
+  i = 0
+  while i < 32
+    dk_buf[h_off + i] = h_ek[i]
+    dk_buf[h_off + 32 + i] = z[i]
+    i += 1
+  end
+
+  seed64 = StaticArray[U8, 64].zero()
+  i = 0
+  while i < 32
+    seed64[i] = d[i]
+    seed64[32 + i] = z[i]
+    i += 1
+  end
+
+  Result[MlKemKeypair, String].ok(MlKemKeypair {
+    encaps_key: slice_to_array(ek_buf),
+    decaps_key: slice_to_array(dk_buf),
+    seed: seed64,
+  })
+end
+
+def ml_kem_keygen_impl(params: MlKemParams) -> Result[MlKemKeypair, String]
+  d = StaticArray[U8, 32].zero()
+  z = StaticArray[U8, 32].zero()
+  if !rand.fill_bytes(d.as_slice) or !rand.fill_bytes(z.as_slice)
+    return Result[MlKemKeypair, String].err("OS CSPRNG failed")
+  end
+  ml_kem_keygen_from_seed(params, d.as_slice, z.as_slice)
+end
+
+def ml_kem_encaps_deterministic(params: MlKemParams, ek: Slice[U8], m: Slice[U8]) -> Result[MlKemEncapsResult, String]
+  if ek.len != params.ek_len
+    return Result[MlKemEncapsResult, String].err("invalid ML-KEM encapsulation key length")
+  end
+  if m.len != 32
+    return Result[MlKemEncapsResult, String].err("ML-KEM encapsulation randomness m must be 32 bytes")
+  end
+
+  # Validate encapsulation key coefficients < q per FIPS 203 §7.2
+  check_poly = StaticArray[I32, 256].zero()
+  idx: Usize = 0
+  while idx < params.k
+    off = idx * 384
+    if !byte_decode_poly(&check_poly[0], ek.slice(off, off + 384), 12, true)
+      return Result[MlKemEncapsResult, String].err("invalid ML-KEM encapsulation key: non-canonical coefficient >= q")
+    end
+    idx += 1
+  end
+
+  h_ek = sha3.sha3_256(ek)
+  g_in = StaticArray[U8, 64].zero()
+  i: Usize = 0
+  while i < 32
+    g_in[i] = m[i]
+    g_in[32 + i] = h_ek[i]
+    i += 1
+  end
+  g_out = sha3.sha3_512(g_in.as_slice)
+  shared = StaticArray[U8, 32].zero()
+  i = 0
+  while i < 32
+    shared[i] = g_out[i]
+    i += 1
+  end
+
+  ct_buf = Heap.alloc_slice[U8](params.ct_len)
+  defer Heap.free_slice(ct_buf)
+  if !kpke_encrypt(params, ek, m, g_out.as_slice.slice(32, 64), ct_buf)
+    return Result[MlKemEncapsResult, String].err("ML-KEM encryption failed")
+  end
+
+  Result[MlKemEncapsResult, String].ok(MlKemEncapsResult {
+    ciphertext: slice_to_array(ct_buf),
+    shared_secret: shared,
+  })
+end
+
+def ml_kem_encaps_impl(params: MlKemParams, ek: Slice[U8]) -> Result[MlKemEncapsResult, String]
+  m = StaticArray[U8, 32].zero()
+  if !rand.fill_bytes(m.as_slice)
+    return Result[MlKemEncapsResult, String].err("OS CSPRNG failed")
+  end
+  ml_kem_encaps_deterministic(params, ek, m.as_slice)
+end
+
+def ml_kem_decaps_impl(params: MlKemParams, dk: Slice[U8], ct: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  if dk.len != params.dk_len
+    return Result[StaticArray[U8, 32], String].err("invalid ML-KEM decapsulation key length")
+  end
+  if ct.len != params.ct_len
+    return Result[StaticArray[U8, 32], String].err("invalid ML-KEM ciphertext length")
+  end
+
+  pke_dk_len = 384 * params.k
+  dk_pke = dk.slice(0, pke_dk_len)
+  ek_pke = dk.slice(pke_dk_len, pke_dk_len + params.ek_len)
+  h_off = pke_dk_len + params.ek_len
+  h_stored = dk.slice(h_off, h_off + 32)
+  z = dk.slice(h_off + 32, h_off + 64)
+
+  # FIPS 203 §7.3 hash check H(ek_pke) == h_stored
+  h_actual = sha3.sha3_256(ek_pke)
+  if !hmac.constant_time_eq(h_actual.as_slice, h_stored)
+    return Result[StaticArray[U8, 32], String].err("invalid ML-KEM decapsulation key: H(ek) mismatch")
+  end
+
+  m_prime = StaticArray[U8, 32].zero()
+  kpke_decrypt(params, dk_pke, ct, m_prime.as_slice)
+
+  g_in = StaticArray[U8, 64].zero()
+  i: Usize = 0
+  while i < 32
+    g_in[i] = m_prime[i]
+    g_in[32 + i] = h_stored[i]
+    i += 1
+  end
+  g_out = sha3.sha3_512(g_in.as_slice)
+  k_prime = g_out.as_slice.slice(0, 32)
+  r_prime = g_out.as_slice.slice(32, 64)
+
+  # Implicit rejection key K_bar = SHAKE256(z || c, 32)
+  ks = sha3.new_shake256_state()
+  ks.update(z)
+  ks.update(ct)
+  k_bar = StaticArray[U8, 32].zero()
+  ks.squeeze(k_bar.as_slice)
+
+  ct_prime = Heap.alloc_slice[U8](params.ct_len)
+  defer Heap.free_slice(ct_prime)
+  if !kpke_encrypt(params, ek_pke, m_prime.as_slice, r_prime, ct_prime)
+    return Result[StaticArray[U8, 32], String].err("invalid ML-KEM decapsulation key: embedded ek non-canonical")
+  end
+
+  # Constant-time equality mask: 0xFF if ct == ct_prime else 0x00
+  diff: U32 = 0
+  i = 0
+  while i < params.ct_len
+    diff = diff | (ct[i] ^ ct_prime[i]).to_u32
+    i += 1
+  end
+  # zero -> 0xFF, nonzero -> 0x00
+  is_zero = ((diff | (0.to_u32 - diff)) >> 31) ^ 1.to_u32
+  mask_eq = (0.to_u32 - is_zero).to_u8
+  mask_neq = ~mask_eq
+
+  out = StaticArray[U8, 32].zero()
+  i = 0
+  while i < 32
+    out[i] = (k_prime[i] & mask_eq) | (k_bar[i] & mask_neq)
+    i += 1
+  end
+
+  Result[StaticArray[U8, 32], String].ok(out)
+end
+
+# ---- Public Parameter-Set API ----
+
+def ml_kem_512_keygen() -> Result[MlKemKeypair, String]
+  ml_kem_keygen_impl(ml_kem_512_params())
+end
+
+def ml_kem_512_keygen_from_seed(d: Slice[U8], z: Slice[U8]) -> Result[MlKemKeypair, String]
+  ml_kem_keygen_from_seed(ml_kem_512_params(), d, z)
+end
+
+def ml_kem_512_encaps(ek: Slice[U8]) -> Result[MlKemEncapsResult, String]
+  ml_kem_encaps_impl(ml_kem_512_params(), ek)
+end
+
+def ml_kem_512_encaps_deterministic(ek: Slice[U8], m: Slice[U8]) -> Result[MlKemEncapsResult, String]
+  ml_kem_encaps_deterministic(ml_kem_512_params(), ek, m)
+end
+
+def ml_kem_512_decaps(dk: Slice[U8], ct: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  ml_kem_decaps_impl(ml_kem_512_params(), dk, ct)
+end
+
+def ml_kem_768_keygen() -> Result[MlKemKeypair, String]
+  ml_kem_keygen_impl(ml_kem_768_params())
+end
+
+def ml_kem_768_keygen_from_seed(d: Slice[U8], z: Slice[U8]) -> Result[MlKemKeypair, String]
+  ml_kem_keygen_from_seed(ml_kem_768_params(), d, z)
+end
+
+def ml_kem_768_encaps(ek: Slice[U8]) -> Result[MlKemEncapsResult, String]
+  ml_kem_encaps_impl(ml_kem_768_params(), ek)
+end
+
+def ml_kem_768_encaps_deterministic(ek: Slice[U8], m: Slice[U8]) -> Result[MlKemEncapsResult, String]
+  ml_kem_encaps_deterministic(ml_kem_768_params(), ek, m)
+end
+
+def ml_kem_768_decaps(dk: Slice[U8], ct: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  ml_kem_decaps_impl(ml_kem_768_params(), dk, ct)
+end
+
+def ml_kem_1024_keygen() -> Result[MlKemKeypair, String]
+  ml_kem_keygen_impl(ml_kem_1024_params())
+end
+
+def ml_kem_1024_keygen_from_seed(d: Slice[U8], z: Slice[U8]) -> Result[MlKemKeypair, String]
+  ml_kem_keygen_from_seed(ml_kem_1024_params(), d, z)
+end
+
+def ml_kem_1024_encaps(ek: Slice[U8]) -> Result[MlKemEncapsResult, String]
+  ml_kem_encaps_impl(ml_kem_1024_params(), ek)
+end
+
+def ml_kem_1024_encaps_deterministic(ek: Slice[U8], m: Slice[U8]) -> Result[MlKemEncapsResult, String]
+  ml_kem_encaps_deterministic(ml_kem_1024_params(), ek, m)
+end
+
+def ml_kem_1024_decaps(dk: Slice[U8], ct: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  ml_kem_decaps_impl(ml_kem_1024_params(), dk, ct)
+end

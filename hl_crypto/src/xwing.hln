@@ -1,0 +1,167 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H X-Wing Hybrid Post-Quantum KEM (ML-KEM-768 + X25519)
+# per IETF draft-connolly-cfrg-xwing-kem.
+
+import "std/rand" as rand
+import "std/result" as result
+import "sha3" as sha3
+import "x25519" as x25519
+import "ml_kem" as ml_kem
+
+const xwing_pk_len: Usize = 1216
+const xwing_sk_len: Usize = 32
+const xwing_ct_len: Usize = 1120
+const xwing_ss_len: Usize = 32
+
+const xwing_label: StaticArray[U8, 6] = [0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c]
+
+struct XWingKeypair
+  public_key: Array[U8]
+  secret_key: StaticArray[U8, 32]
+end
+
+struct XWingEncapsResult
+  ciphertext: Array[U8]
+  shared_secret: StaticArray[U8, 32]
+end
+
+def xwing_combiner(ss_m: Slice[U8], ss_x: Slice[U8], ct_x: Slice[U8], pk_x: Slice[U8]) -> StaticArray[U8, 32]
+  st = sha3.new_sha3_256_state()
+  st.update(ss_m)
+  st.update(ss_x)
+  st.update(ct_x)
+  st.update(pk_x)
+  lbl = xwing_label
+  st.update(lbl.as_slice)
+  out = StaticArray[U8, 32].zero()
+  st.squeeze(out.as_slice)
+  out
+end
+
+def xwing_keygen_from_seed(seed: Slice[U8]) -> Result[XWingKeypair, String]
+  if seed.len != xwing_sk_len
+    return Result[XWingKeypair, String].err("xwing: secret key seed must be 32 bytes")
+  end
+
+  st = sha3.new_shake256_state()
+  st.update(seed)
+  expanded = StaticArray[U8, 96].zero()
+  st.squeeze(expanded.as_slice)
+
+  d = expanded.as_slice.slice(0, 32)
+  z = expanded.as_slice.slice(32, 64)
+  sk_x = expanded.as_slice.slice(64, 96)
+
+  mk = ml_kem.ml_kem_768_keygen_from_seed(d, z)?
+  pk_x = x25519.x25519_public_key(sk_x)?
+
+  pk = Array[U8].new()
+  i: Usize = 0
+  while i < mk.encaps_key.len
+    pk.push(mk.encaps_key[i])
+    i += 1
+  end
+  i = 0
+  while i < 32
+    pk.push(pk_x[i])
+    i += 1
+  end
+
+  sk = StaticArray[U8, 32].zero()
+  i = 0
+  while i < 32
+    sk[i] = seed[i]
+    i += 1
+  end
+
+  Result[XWingKeypair, String].ok(XWingKeypair {
+    public_key: pk,
+    secret_key: sk,
+  })
+end
+
+def xwing_keygen() -> Result[XWingKeypair, String]
+  seed = StaticArray[U8, 32].zero()
+  if !rand.fill_bytes(seed.as_slice)
+    return Result[XWingKeypair, String].err("xwing: OS CSPRNG failed")
+  end
+  xwing_keygen_from_seed(seed.as_slice)
+end
+
+def xwing_encaps_deterministic(pk: Slice[U8], eseed: Slice[U8]) -> Result[XWingEncapsResult, String]
+  if pk.len != xwing_pk_len
+    return Result[XWingEncapsResult, String].err("xwing: public key must be 1216 bytes")
+  end
+  if eseed.len != 64
+    return Result[XWingEncapsResult, String].err("xwing: encapsulation seed must be 64 bytes")
+  end
+
+  ek_m = pk.slice(0, 1184)
+  pk_x = pk.slice(1184, 1216)
+  m = eseed.slice(0, 32)
+  ek_x = eseed.slice(32, 64)
+
+  ct_x = x25519.x25519_public_key(ek_x)?
+  ss_x = x25519.x25519(ek_x, pk_x)?
+  m_enc = ml_kem.ml_kem_768_encaps_deterministic(ek_m, m)?
+
+  ss_m = m_enc.shared_secret
+  ss = xwing_combiner(ss_m.as_slice, ss_x.as_slice, ct_x.as_slice, pk_x)
+
+  ct = Array[U8].new()
+  i: Usize = 0
+  while i < m_enc.ciphertext.len
+    ct.push(m_enc.ciphertext[i])
+    i += 1
+  end
+  i = 0
+  while i < 32
+    ct.push(ct_x[i])
+    i += 1
+  end
+
+  Result[XWingEncapsResult, String].ok(XWingEncapsResult {
+    ciphertext: ct,
+    shared_secret: ss,
+  })
+end
+
+def xwing_encaps(pk: Slice[U8]) -> Result[XWingEncapsResult, String]
+  eseed = StaticArray[U8, 64].zero()
+  if !rand.fill_bytes(eseed.as_slice)
+    return Result[XWingEncapsResult, String].err("xwing: OS CSPRNG failed")
+  end
+  xwing_encaps_deterministic(pk, eseed.as_slice)
+end
+
+def xwing_decaps(sk: Slice[U8], ct: Slice[U8]) -> Result[StaticArray[U8, 32], String]
+  if sk.len != xwing_sk_len
+    return Result[StaticArray[U8, 32], String].err("xwing: secret key must be 32 bytes")
+  end
+  if ct.len != xwing_ct_len
+    return Result[StaticArray[U8, 32], String].err("xwing: ciphertext must be 1120 bytes")
+  end
+
+  st = sha3.new_shake256_state()
+  st.update(sk)
+  expanded = StaticArray[U8, 96].zero()
+  st.squeeze(expanded.as_slice)
+
+  d = expanded.as_slice.slice(0, 32)
+  z = expanded.as_slice.slice(32, 64)
+  sk_x = expanded.as_slice.slice(64, 96)
+
+  mk = ml_kem.ml_kem_768_keygen_from_seed(d, z)?
+  pk_x = x25519.x25519_public_key(sk_x)?
+
+  ct_m = ct.slice(0, 1088)
+  ct_x = ct.slice(1088, 1120)
+
+  ss_m = ml_kem.ml_kem_768_decaps(mk.decaps_key.as_slice, ct_m)?
+  ss_x = x25519.x25519(sk_x, ct_x)?
+
+  ss = xwing_combiner(ss_m.as_slice, ss_x.as_slice, ct_x, pk_x.as_slice)
+  Result[StaticArray[U8, 32], String].ok(ss)
+end
