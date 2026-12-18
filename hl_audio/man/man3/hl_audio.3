@@ -10,7 +10,7 @@ hl_audio \- audio DSP, RIFF/WAVE, QOA, and FLAC codecs, effects, 3D spatial audi
 \fBimport "hllibs/hl_audio" as audio\fR
 .SH DESCRIPTION
 .B hl_audio
-provides audio sample conversions, RIFF/WAVE, QOA, and FLAC codecs, biquad/delay/reverb effects, 3D spatial audio helpers, a thread-safe ring buffer, a multi-voice software mixer, and dynamic OS playback sinks loaded at runtime via \fIstd/ffi\fR (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR).
+provides audio sample conversions, RIFF/WAVE, QOA, and FLAC codecs, biquad/delay/reverb effects, 3D spatial audio helpers, a thread-safe ring buffer, a multi-voice software mixer, and dynamic OS playback sinks loaded at runtime via \fIstd/ffi\fR (Apache-2.0 license, part of \fIhlangdev/hllibs\fR).
 .PP
 RIFF/WAVE decoding supports uncompressed PCM (8, 16, 24, and 32-bit), IEEE float (32 and 64-bit), and \fBWAVE_FORMAT_EXTENSIBLE\fR PCM/float subformats up to 32 channels and 768 kHz with strict chunk bounds checks; compressed WAV formats are rejected. QOA encoding and decoding support 1..8 channels with 4-tap LMS prediction and 20-sample slices. FLAC decoding supports \fBSTREAMINFO\fR, independent/left-side/right-side/mid-side stereo channels, \fBCONSTANT\fR/\fBVERBATIM\fR/\fBFIXED\fR(0..4)/\fBLPC\fR(1..32) subframes with Rice/Rice2 residuals, and CRC-8/CRC-16 validation.
 .PP
@@ -52,4 +52,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hl_gamepad (3),
 .BR hlpkg (1)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

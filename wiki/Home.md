@@ -1,6 +1,6 @@
 # hllibs Wiki
 
-`hllibs` is the official library collection for the [H programming language](https://github.com/buntatoes/h-lang), licensed under the Apache License, Version 2.0 (`hlgpu` is licensed under the BSD 3-Clause License).
+`hllibs` is the official library collection for the [H programming language](https://github.com/hlangdev/h-lang), licensed under the Apache License, Version 2.0 (`hlgpu` is licensed under the BSD 3-Clause License).
 
 The repository contains 31 packages covering windowing, GPU compute, 2D/3D graphics, immediate-mode GUI, terminal UIs, game engines, networking, web servers, zero-GC I/O and parsers, classical and post-quantum cryptography, compression, data formats, concurrency, CLI parsing, date/timezones, and tensor inference. Each package lives in its own subdirectory with an `h.toml`, `Makefile`, `README.md`, and test suite, and most ship a section-3 manual page under `man/man3/`.
 
@@ -65,8 +65,8 @@ The repository contains 31 packages covering windowing, GPU compute, 2D/3D graph
 
 ## Quick Links
 
-- Repository: [github.com/buntatoes/hllibs](https://github.com/buntatoes/hllibs)
-- Changelog: [CHANGELOG.md](https://github.com/buntatoes/hllibs/blob/main/CHANGELOG.md)
-- Contributing: [CONTRIBUTING.md](https://github.com/buntatoes/hllibs/blob/main/CONTRIBUTING.md)
-- H compiler and toolchain: [github.com/buntatoes/h-lang](https://github.com/buntatoes/h-lang)
+- Repository: [github.com/hlangdev/hllibs](https://github.com/hlangdev/hllibs)
+- Changelog: [CHANGELOG.md](https://github.com/hlangdev/hllibs/blob/main/CHANGELOG.md)
+- Contributing: [CONTRIBUTING.md](https://github.com/hlangdev/hllibs/blob/main/CONTRIBUTING.md)
+- H compiler and toolchain: [github.com/hlangdev/h-lang](https://github.com/hlangdev/h-lang)
 - Per-package manuals: `<pkg>/README.md` and `<pkg>/man/man3/<pkg>.3`

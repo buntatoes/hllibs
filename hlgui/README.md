@@ -1,6 +1,6 @@
 # hlgui
 
-An immediate-mode GUI toolkit written in [H](https://github.com/buntatoes/h-lang), part of [`buntatoes/hllibs`](https://github.com/buntatoes/hllibs) and licensed under the Apache License, Version 2.0 (`Apache-2.0`).
+An immediate-mode GUI toolkit written in [H](https://github.com/hlangdev/h-lang), part of [`hlangdev/hllibs`](https://github.com/hlangdev/hllibs) and licensed under the Apache License, Version 2.0 (`Apache-2.0`).
 
 `hlgui` builds on `hlwin`, `hlgraphics`, and `hlshaders` to provide a structured immediate-mode widget API over software 2D rendering and native desktop windows:
 
@@ -11,7 +11,7 @@ An immediate-mode GUI toolkit written in [H](https://github.com/buntatoes/h-lang
 
 ## How to Install
 
-Requires the [H toolchain](https://github.com/buntatoes/h-lang) (`hlc` and `hlpkg`, `v0.4.0+`) and a checkout of [`buntatoes/hllibs`](https://github.com/buntatoes/hllibs). `hlgui` depends on sibling packages `hlwin`, `hlgraphics`, and `hlshaders`.
+Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` and `hlpkg`, `v0.4.0+`) and a checkout of [`hlangdev/hllibs`](https://github.com/hlangdev/hllibs). `hlgui` depends on sibling packages `hlwin`, `hlgraphics`, and `hlshaders`.
 
 Declare `hlgui` in `h.toml`:
 

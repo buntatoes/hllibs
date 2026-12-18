@@ -10,7 +10,7 @@ hl_redis \- Redis RESP2/RESP3 wire codec and TCP/TLS client for H
 \fBimport "hllibs/hl_redis" as redis\fR
 .SH DESCRIPTION
 .B hl_redis
-implements a Redis RESP2 and RESP3 wire protocol encoder and incremental decoder together with a buffered TCP and client-TLS Redis client in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). The decoder enforces CRLF line endings, bulk and collection length caps, and a maximum container recursion depth of 64, returning \fBRespDecodeResult.incomplete\fR for partial frames and \fBErr\fR for malformed input. \fBRedisClient\fR wraps \fIstd/net\fR \fBTcpStream\fR or client-side \fIstd/tls\fR \fBTlsStream\fR (client TLS 1.2/1.3 only; no server-side TLS) and supports generic commands, typed helpers for strings, keys, hashes, lists, pub/sub, transactions, and single-write \fBRedisPipeline\fR batching.
+implements a Redis RESP2 and RESP3 wire protocol encoder and incremental decoder together with a buffered TCP and client-TLS Redis client in H (Apache-2.0 license, part of \fIhlangdev/hllibs\fR). The decoder enforces CRLF line endings, bulk and collection length caps, and a maximum container recursion depth of 64, returning \fBRespDecodeResult.incomplete\fR for partial frames and \fBErr\fR for malformed input. \fBRedisClient\fR wraps \fIstd/net\fR \fBTcpStream\fR or client-side \fIstd/tls\fR \fBTlsStream\fR (client TLS 1.2/1.3 only; no server-side TLS) and supports generic commands, typed helpers for strings, keys, hashes, lists, pub/sub, transactions, and single-write \fBRedisPipeline\fR batching.
 .SH MODULES
 .TP
 .B hl_redis
@@ -31,4 +31,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hlpkg (1),
 .BR h-lang (7)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

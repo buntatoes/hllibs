@@ -10,7 +10,7 @@ hl_ecs \- generational sparse-set Entity Component System for H
 .B import "hllibs/hl_ecs" as ecs
 .SH DESCRIPTION
 .B hl_ecs
-provides generational entity handles, generic sparse-set component storage with change-detection ticks, smallest-set-first multi-store queries with exclusion filters, deferred command buffers, a staged system scheduler, parent-child entity hierarchies, tags, and world resources written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR).
+provides generational entity handles, generic sparse-set component storage with change-detection ticks, smallest-set-first multi-store queries with exclusion filters, deferred command buffers, a staged system scheduler, parent-child entity hierarchies, tags, and world resources written in H (Apache-2.0 license, part of \fIhlangdev/hllibs\fR).
 .PP
 \fBEntity\fR encodes a 32-bit slot index and a 32-bit generation counter (with \fBgen == 0\fR reserved for null handles and \fB0xFFFFFFFF\fR reserved as the internal sparse sentinel). \fBStore[T]\fR maintains contiguous dense entity, value, and per-entity \fBadded_tick\fR/\fBchanged_tick\fR arrays with O(1) swap-remove and validates full generational handles on lookup and removal. Multi-store queries (\fBintersect2\fR, \fBintersect3\fR, \fBintersect4\fR, \fBquery2\fR, \fBquery3\fR, \fBquery4\fR, and \fB*_without\fR exclusion variants accepting any \fBEntityFilter\fR such as \fBStore[E]\fR or \fBTagSet\fR) scan the smallest sparse set first, and \fB*_into\fR variants write into caller slices such as \fBwith_arena\fR scratch allocations. \fBScheduler\fR runs systems across \fBSystemStage\fR stages (\fBstartup\fR, \fBpre_update\fR, \fBupdate\fR, \fBpost_update\fR, \fBrender\fR) or custom named stages and advances the world tick on \fBrun_frame\fR. \fBHierarchy\fR manages parent-child trees with cycle detection and recursive despawn.
 .SH MODULES
@@ -31,4 +31,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hllibs (3),
 .BR hlpkg (1)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

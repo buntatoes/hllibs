@@ -13,7 +13,7 @@ hl-zip, hlz \- lossless HLZ1, LZ4, and Zstandard compression library and CLI in 
 [\fI\-1..9|\-\-ultra\fR] [\fB\-\-format\fR \fIhlz|lz4|zstd\fR] [\fB\-T\fR \fIthreads\fR] [\fB\-d\fR|\fB\-t\fR|\fB\-l\fR|\fB\-\-bench\fR] \fIfile\fR
 .SH DESCRIPTION
 .B hl_zip
-provides a lossless compression library (\fIhl_zip\fR) and standalone CLI binary (\fBhlz\fR) written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It supports the parallel \fBHLZ1\fR container format as well as pure-H \fBLZ4\fR (block and frame formats with \fIxxh32\fR) and \fBZstandard\fR (RFC 8878 frames with \fIxxh64\fR content checksums).
+provides a lossless compression library (\fIhl_zip\fR) and standalone CLI binary (\fBhlz\fR) written in H (Apache-2.0 license, part of \fIhlangdev/hllibs\fR). It supports the parallel \fBHLZ1\fR container format as well as pure-H \fBLZ4\fR (block and frame formats with \fIxxh32\fR) and \fBZstandard\fR (RFC 8878 frames with \fIxxh64\fR content checksums).
 .PP
 On \fB\-d\fR, \fB\-t\fR, and \fB\-l\fR, \fBhlz\fR auto-detects \fBHLZ1\fR, \fBLZ4\fR (\fI0x184D2204\fR), and \fBZstd\fR (\fI0xFD2FB528\fR) magic headers, including streams starting with skippable frames (\fI0x184D2A50..0x184D2A5F\fR), unless \fB\-\-format\fR is explicitly specified.
 .SH LIMITS
@@ -55,4 +55,4 @@ hlpkg install hl_zip \-\-name hlz
 .BR hl-zbench (3),
 .BR hlpkg (1)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

@@ -17,7 +17,7 @@ Real-time GPU shaders, PBR materials, procedural ocean waves, raymarched fluids,
 
 ## How to Install
 
-Requires the [H toolchain](https://github.com/buntatoes/h-lang) (`hlc` and `hlpkg`, `v0.3.3+`) and a checkout of [`buntatoes/hllibs`](https://github.com/buntatoes/hllibs). No external C libraries are required at compile or link time.
+Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` and `hlpkg`, `v0.3.3+`) and a checkout of [`hlangdev/hllibs`](https://github.com/hlangdev/hllibs). No external C libraries are required at compile or link time.
 
 Add `hlshaders` under `[dependencies]` in `h.toml`:
 

@@ -32,12 +32,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "$HOME/.local" /tmp/h-release
-          if gh release download --repo buntatoes/h-lang --pattern "h-*-linux-x86_64.tar.gz" --dir /tmp/h-release; then
+          if gh release download --repo hlangdev/h-lang --pattern "h-*-linux-x86_64.tar.gz" --dir /tmp/h-release; then
             tar -xzf /tmp/h-release/h-*-linux-x86_64.tar.gz -C /tmp/h-release
             TOP_DIR="$(find /tmp/h-release -mindepth 1 -maxdepth 1 -type d | head -n 1)"
             cp -a "$TOP_DIR"/. "$HOME/.local/"
           else
-            git clone --depth 1 https://github.com/buntatoes/h-lang.git /tmp/h-lang
+            git clone --depth 1 https://github.com/hlangdev/h-lang.git /tmp/h-lang
             sudo apt-get install -y llvm-dev lld
             make -C /tmp/h-lang bootstrap
             (cd /tmp/h-lang && ./scripts/install.sh --prefix="$HOME/.local" --no-build)
@@ -83,7 +83,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           New-Item -ItemType Directory -Force -Path "$env:TEMP\h-release" | Out-Null
-          gh release download --repo buntatoes/h-lang --pattern "h-*-windows-x86_64.zip" --dir "$env:TEMP\h-release"
+          gh release download --repo hlangdev/h-lang --pattern "h-*-windows-x86_64.zip" --dir "$env:TEMP\h-release"
           $zip = Get-ChildItem "$env:TEMP\h-release\h-*-windows-x86_64.zip" | Select-Object -First 1
           Expand-Archive -Path $zip.FullName -DestinationPath "$env:TEMP\h-release\extracted" -Force
           $top = Get-ChildItem "$env:TEMP\h-release\extracted" -Directory | Select-Object -First 1

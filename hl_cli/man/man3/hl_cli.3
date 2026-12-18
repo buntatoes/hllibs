@@ -10,7 +10,7 @@ hl_cli \- declarative CLI argument, flag, option, and subcommand parser for H
 \fBimport "hllibs/hl_cli" as cli\fR
 .SH DESCRIPTION
 .B hl_cli
-provides a declarative command-line parser written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It supports boolean and counted flags (\fB\-v\fR, \fB\-vvv\fR, \fB\-\-verbose\fR, \fB\-\-flag=true|false\fR, and bundled short flags like \fB\-vh\fR), repeatable string, integer, float, and choice-validated options (\fB\-\-port 8080\fR, \fB\-\-port=8080\fR, \fB\-p 8080\fR, \fB\-p=8080\fR, \fB\-p8080\fR), long option aliases, hidden options, positional and rest-positional arguments, end-of-options \fB\-\-\fR, environment variable fallbacks, default values, required-argument validation, typo suggestions, nested subcommands, generated \fB\-\-help\fR and \fB\-\-version\fR text, and bash/zsh/fish shell completion scripts.
+provides a declarative command-line parser written in H (Apache-2.0 license, part of \fIhlangdev/hllibs\fR). It supports boolean and counted flags (\fB\-v\fR, \fB\-vvv\fR, \fB\-\-verbose\fR, \fB\-\-flag=true|false\fR, and bundled short flags like \fB\-vh\fR), repeatable string, integer, float, and choice-validated options (\fB\-\-port 8080\fR, \fB\-\-port=8080\fR, \fB\-p 8080\fR, \fB\-p=8080\fR, \fB\-p8080\fR), long option aliases, hidden options, positional and rest-positional arguments, end-of-options \fB\-\-\fR, environment variable fallbacks, default values, required-argument validation, typo suggestions, nested subcommands, generated \fB\-\-help\fR and \fB\-\-version\fR text, and bash/zsh/fish shell completion scripts.
 .SH MODULES
 .TP
 .B hl_cli
@@ -30,4 +30,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hlpkg (1),
 .BR h-lang (7)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

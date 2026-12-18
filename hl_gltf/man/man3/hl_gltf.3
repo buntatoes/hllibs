@@ -10,7 +10,7 @@ hl_gltf \- pure-H glTF 2.0 and GLB binary asset loader for H
 \fBimport "hllibs/hl_gltf" as gltf\fR
 .SH DESCRIPTION
 .B hl_gltf
-provides a pure-H glTF 2.0 and GLB (version 2) binary asset loader built on \fBstd/json\fR, \fBstd/base64\fR, \fBhl_linalg\fR, and \fBhl_image\fR (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR).
+provides a pure-H glTF 2.0 and GLB (version 2) binary asset loader built on \fBstd/json\fR, \fBstd/base64\fR, \fBhl_linalg\fR, and \fBhl_image\fR (Apache-2.0 license, part of \fIhlangdev/hllibs\fR).
 .PP
 It parses GLB containers (\fBparse_glb\fR, \fBglb_pack\fR) and glTF 2.0 JSON documents (\fBload_gltf_json\fR, \fBload_gltf_file\fR, \fBparse_gltf\fR, \fBload_glb\fR, \fBload_glb_file\fR), resolves base64 data URIs, GLB BIN chunks, and external files, decodes interleaved and normalized accessors into \fBhl_linalg\fR types, decodes embedded or external PNG/JPEG/BMP/QOI images via \fBhl_image\fR, and computes hierarchical node world transforms.
 .PP
@@ -35,4 +35,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hl_image (3),
 .BR hlpkg (1)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

@@ -10,7 +10,7 @@ hl_crypto \- cryptographic hashes, MACs, KDFs, AEADs, signatures, key exchange, 
 \fBimport "hllibs/hl_crypto" as crypto\fR
 .SH DESCRIPTION
 .B hl_crypto
-provides pure-H cryptographic primitives (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR): FIPS 180-4 SHA-384 and SHA-512, FIPS 202 SHA3-256, SHA3-512, SHAKE128, and SHAKE256, RFC 2104 / RFC 4231 HMAC-SHA256 and HMAC-SHA512, RFC 5869 HKDF-SHA256 and HKDF-SHA512, PBKDF2-HMAC-SHA256 and PBKDF2-HMAC-SHA512, RFC 9106 Argon2id password hashing, BLAKE3 256-bit hashing, keyed hashing, and key derivation, RFC 8439 ChaCha20-Poly1305 and HChaCha20 / XChaCha20-Poly1305 AEAD, NIST SP 800-38D AES-128-GCM and AES-256-GCM AEAD, RFC 7748 constant-time X25519 key exchange, RFC 8032 pure Ed25519 signatures, and OS CSPRNG helpers backed by \fIstd/rand\fR.
+provides pure-H cryptographic primitives (Apache-2.0 license, part of \fIhlangdev/hllibs\fR): FIPS 180-4 SHA-384 and SHA-512, FIPS 202 SHA3-256, SHA3-512, SHAKE128, and SHAKE256, RFC 2104 / RFC 4231 HMAC-SHA256 and HMAC-SHA512, RFC 5869 HKDF-SHA256 and HKDF-SHA512, PBKDF2-HMAC-SHA256 and PBKDF2-HMAC-SHA512, RFC 9106 Argon2id password hashing, BLAKE3 256-bit hashing, keyed hashing, and key derivation, RFC 8439 ChaCha20-Poly1305 and HChaCha20 / XChaCha20-Poly1305 AEAD, NIST SP 800-38D AES-128-GCM and AES-256-GCM AEAD, RFC 7748 constant-time X25519 key exchange, RFC 8032 pure Ed25519 signatures, and OS CSPRNG helpers backed by \fIstd/rand\fR.
 .SH MODULES
 .TP
 .B hl_crypto
@@ -63,4 +63,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hl_ws (3),
 .BR hlpkg (1)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

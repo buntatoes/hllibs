@@ -10,7 +10,7 @@ hl_sqlite \- dynamic SQLite3 database driver for H via std/ffi
 \fBimport "hllibs/hl_sqlite" as sqlite\fR
 .SH DESCRIPTION
 .B hl_sqlite
-provides a safe SQLite3 driver written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It loads the system SQLite shared library dynamically at runtime via \fIstd/ffi\fR (\fIlibsqlite3.so.0\fR or \fIlibsqlite3.so\fR on Linux, \fIlibsqlite3.dylib\fR on macOS, \fIsqlite3.dll\fR or \fIwinsqlite3.dll\fR on Windows) without requiring \fB\-lsqlite3\fR at link time. Prepared statement bind parameter indices are 1-based while result column indices are 0-based. Custom scalar callbacks registered via \fBregister_scalar_fn\fR must be \fB@[nogc]\fR and use \fBas_text_ptr\fR, \fBbytes_len\fR, \fBresult_text_bytes\fR, and \fBresult_error_cstr\fR instead of GC-allocating string helpers.
+provides a safe SQLite3 driver written in H (Apache-2.0 license, part of \fIhlangdev/hllibs\fR). It loads the system SQLite shared library dynamically at runtime via \fIstd/ffi\fR (\fIlibsqlite3.so.0\fR or \fIlibsqlite3.so\fR on Linux, \fIlibsqlite3.dylib\fR on macOS, \fIsqlite3.dll\fR or \fIwinsqlite3.dll\fR on Windows) without requiring \fB\-lsqlite3\fR at link time. Prepared statement bind parameter indices are 1-based while result column indices are 0-based. Custom scalar callbacks registered via \fBregister_scalar_fn\fR must be \fB@[nogc]\fR and use \fBas_text_ptr\fR, \fBbytes_len\fR, \fBresult_text_bytes\fR, and \fBresult_error_cstr\fR instead of GC-allocating string helpers.
 .SH MODULES
 .TP
 .B hl_sqlite
@@ -30,4 +30,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hlpkg (1),
 .BR h-lang (7)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

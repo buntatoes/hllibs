@@ -12,7 +12,7 @@ hlev \- cross-platform non-blocking I/O event loop for H and C11
 \fB#include "hlev.h"\fR
 .SH DESCRIPTION
 .B hlev
-is a cross-platform asynchronous I/O event loop written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It wraps Linux \fIepoll\fR, \fIeventfd\fR, and \fIclock_gettime(CLOCK_MONOTONIC)\fR timers alongside Windows IOCP wakeups, \fIWSAPoll\fR socket readiness, and \fIQueryPerformanceCounter\fR timers, exposing both an \fB@[nogc]\fR core and H closure API as well as a freestanding C11/C++ shared and static library ABI (\fIinclude/hlev.h\fR).
+is a cross-platform asynchronous I/O event loop written in H (Apache-2.0 license, part of \fIhlangdev/hllibs\fR). It wraps Linux \fIepoll\fR, \fIeventfd\fR, and \fIclock_gettime(CLOCK_MONOTONIC)\fR timers alongside Windows IOCP wakeups, \fIWSAPoll\fR socket readiness, and \fIQueryPerformanceCounter\fR timers, exposing both an \fB@[nogc]\fR core and H closure API as well as a freestanding C11/C++ shared and static library ABI (\fIinclude/hlev.h\fR).
 .PP
 Supported handle and socket kinds include timers, async wakeups, descriptor polling, idle/prepare/check hooks, and non-blocking IPv4 \fBTcpListener\fR, \fBTcpStream\fR, and \fBUdpSocket\fR primitives, executed with default, run-once, or no-wait loop modes.
 .SH MODULES
@@ -49,4 +49,4 @@ make shared static test\-c
 .BR hlc (1),
 .BR hlpkg (1)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

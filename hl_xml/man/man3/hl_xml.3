@@ -10,7 +10,7 @@ hl_xml \- streaming XML 1.0 tokenizer, DOM tree, entity codec, and serializer fo
 \fBimport "hllibs/hl_xml" as xml\fR
 .SH DESCRIPTION
 .B hl_xml
-implements a streaming XML 1.0 pull tokenizer, DOM tree, UTF-8 entity codec, and compact/pretty serializer in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It parses XML declarations, processing instructions, elements, attributes, text, CDATA sections, comments, and skips \fB<!DOCTYPE ...>\fR declarations while enforcing strict well-formedness rules with 1-based line and column diagnostics. Maximum element nesting depth is 512; external DTD entity resolution and namespace URI resolution are not performed.
+implements a streaming XML 1.0 pull tokenizer, DOM tree, UTF-8 entity codec, and compact/pretty serializer in H (Apache-2.0 license, part of \fIhlangdev/hllibs\fR). It parses XML declarations, processing instructions, elements, attributes, text, CDATA sections, comments, and skips \fB<!DOCTYPE ...>\fR declarations while enforcing strict well-formedness rules with 1-based line and column diagnostics. Maximum element nesting depth is 512; external DTD entity resolution and namespace URI resolution are not performed.
 .SH MODULES
 .TP
 .B hl_xml
@@ -30,4 +30,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hlpkg (1),
 .BR h-lang (7)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

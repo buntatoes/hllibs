@@ -13,7 +13,7 @@
 
 ### Project Links
 
-- [Repository](https://github.com/buntatoes/hllibs)
-- [CHANGELOG](https://github.com/buntatoes/hllibs/blob/main/CHANGELOG.md)
-- [CONTRIBUTING](https://github.com/buntatoes/hllibs/blob/main/CONTRIBUTING.md)
-- [H Programming Language](https://github.com/buntatoes/h-lang)
+- [Repository](https://github.com/hlangdev/hllibs)
+- [CHANGELOG](https://github.com/hlangdev/hllibs/blob/main/CHANGELOG.md)
+- [CONTRIBUTING](https://github.com/hlangdev/hllibs/blob/main/CONTRIBUTING.md)
+- [H Programming Language](https://github.com/hlangdev/h-lang)

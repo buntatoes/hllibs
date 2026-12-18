@@ -1,6 +1,6 @@
 # Networking and Web
 
-This guide covers the event loop, WebSocket, HTTP web framework, Redis client, SQLite3 driver, and zero-GC I/O/parser packages in [`buntatoes/hllibs`](https://github.com/buntatoes/hllibs).
+This guide covers the event loop, WebSocket, HTTP web framework, Redis client, SQLite3 driver, and zero-GC I/O/parser packages in [`hlangdev/hllibs`](https://github.com/hlangdev/hllibs).
 
 | Package | Purpose | Transport / Runtime Notes |
 | :--- | :--- | :--- |

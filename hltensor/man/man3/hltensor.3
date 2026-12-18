@@ -13,7 +13,7 @@ hltensor \- tensor compression, quantization, matrix kernels, and safetensors I/
 [\fIinspect|pack\-st|unpack\-st|eval\-st|bench\-model|generate|chat|bench\fR] ...
 .SH DESCRIPTION
 .B hltensor
-is an H library and CLI for lossless \fBBF16\fR/\fBFP16\fR/\fBFP32\fR byte-plane splitting and \fBHLT1\fR compression, block/super-block quantization (\fBQ8_0\fR, \fBQ4_0\fR, \fBQ8_K\fR, \fBQ4_K\fR, and repacked layouts), parallel GEMV/GEMM kernels via \fBQuantPool\fR (with runtime x86_64 AVX2/AVX-512 VNNI and ARM64 NEON dispatch), streaming \fI.safetensors\fR and \fBHLTS\fR shard I/O, BPE tokenization, and Transformer decoding (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR).
+is an H library and CLI for lossless \fBBF16\fR/\fBFP16\fR/\fBFP32\fR byte-plane splitting and \fBHLT1\fR compression, block/super-block quantization (\fBQ8_0\fR, \fBQ4_0\fR, \fBQ8_K\fR, \fBQ4_K\fR, and repacked layouts), parallel GEMV/GEMM kernels via \fBQuantPool\fR (with runtime x86_64 AVX2/AVX-512 VNNI and ARM64 NEON dispatch), streaming \fI.safetensors\fR and \fBHLTS\fR shard I/O, BPE tokenization, and Transformer decoding (Apache-2.0 license, part of \fIhlangdev/hllibs\fR).
 .SH MODULES
 .TP
 .B hltensor
@@ -48,4 +48,4 @@ hlpkg install hltensor \-\-name hltensor
 .BR hl-zbench (3),
 .BR hlpkg (1)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

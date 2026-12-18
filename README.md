@@ -2,12 +2,14 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Official library collection for the [H programming language](https://github.com/buntatoes/h-lang). It provides packages for desktop graphics, GPU compute, game simulation, networking, cryptography, compression, data formats, concurrency, and tensor inference.
+Official library collection for the [H](https://github.com/hlangdev/h-lang) programming language. Packages cover desktop windowing and graphics, GPU compute, game math and simulation, networking, cryptography, compression, serialization formats, concurrency, and tensor inference.
 
 > [!NOTE]
-> **Developer's Note:** AI was used throughout development of this project.
+> AI was used throughout development of this project.
 
 ## Quick Start
+
+Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` and `hlpkg`).
 
 Pin an individual package with `hlpkg`:
 
@@ -16,42 +18,52 @@ hlpkg pin hl_image
 hlpkg sync --locked
 ```
 
-Then import it in H:
+Import it in H:
 
 ```hln
 import "hl_image" as img
 ```
 
-You can also pin the entire collection (`hlpkg pin hllibs`) and import packages as `"hllibs/<pkg>"`, or point `h.toml` at a local checkout. See [Getting Started](wiki/Getting-Started.md) for setup details and submodule imports.
+You can also pin the full repository (`hlpkg pin hllibs`) and import packages as `"hllibs/<pkg>"`, or point `h.toml` at a local checkout:
+
+```toml
+[dependencies]
+hl_image = { github = "hlangdev/hllibs", subdir = "hl_image" }
+```
+
+See [Getting Started](wiki/Getting-Started.md) for manifest configuration and submodule imports.
 
 ## Packages
 
-Browse package guides and API summaries in the [wiki](wiki/Home.md):
+Package guides and API summaries are organized by area in the [wiki](wiki/Home.md) and indexed at [h-lang.dev/hllib](https://h-lang.dev/hllib/):
 
-- [Desktop and Graphics](wiki/Desktop-and-Graphics.md): `hlwin`, `hlgpu`, `hlgraphics`, `hlgui`, `hlshaders`, `hlflock`, `hl_image`, `hl_gltf`, `hl_tui`
-- [Game and Simulation](wiki/Game-and-Simulation.md): `hl_linalg`, `hl_physics`, `hl_ecs`, `hl_audio`, `hl_gamepad`
-- [Networking and Web](wiki/Networking-and-Web.md): `hlev`, `hl_web`, `hl_ws`, `hl_redis`, `hl_sqlite`, `hl_nogc_io`
-- [Data, Crypto, and Compression](wiki/Data-Crypto-and-Compression.md): `hl_crypto`, `hl_zip`, `hl_zbench`, `hl_wire`, `hl_yaml`, `hl_xml`, `hl_markdown`
-- [Concurrency, CLI, and AI](wiki/Concurrency-CLI-and-AI.md): `hl_pool`, `hl_cli`, `hl_datetime`, `hltensor`
+- **[Desktop and Graphics](wiki/Desktop-and-Graphics.md):** Windowing, software and Vulkan rendering, GPU compute, immediate-mode GUI, shaders, image codecs, glTF, and terminal UI.
+- **[Game and Simulation](wiki/Game-and-Simulation.md):** Linear algebra, 2D/3D physics, ECS, audio codecs and playback, and controller input.
+- **[Networking and Web](wiki/Networking-and-Web.md):** Async event loop, HTTP web framework, WebSockets, Redis client, SQLite bindings, and `@[nogc]` I/O.
+- **[Data, Crypto, and Compression](wiki/Data-Crypto-and-Compression.md):** Cryptographic primitives, compression codecs, binary wire formats, YAML, XML, and Markdown.
+- **[Concurrency, CLI, and AI](wiki/Concurrency-CLI-and-AI.md):** Thread pools and channels, CLI argument parsing, date/time handling, and quantized tensor inference.
 
-## Testing and Building
+Each package resides in its own top-level directory with `h.toml`, `Makefile`, `README.md`, `src/`, and `tests/`.
+
+## Building and Testing
 
 From the repository root:
 
 ```sh
-make test     # run every package test suite
-make test-c   # build libhlev and run hlev C11 smoke tests
-make clean    # remove build directories
+make test     # run package test suites
+make test-c   # build libhlev and run C11 smoke tests
+make clean    # remove build artifacts
 ```
 
-Several packages also ship CLI binaries and C ABI targets. See [Getting Started](wiki/Getting-Started.md) or each package's `README.md` and `man/man3/<pkg>.3` manual page for build and install targets.
+Some packages also provide CLI binaries, C ABI targets, and manual pages (`man/man3/<pkg>.3`). See [Getting Started](wiki/Getting-Started.md) or the individual package `README.md` for package-specific build targets.
 
 ## Documentation
 
-- [Wiki](wiki/Home.md): package guides and usage examples
-- [CHANGELOG.md](CHANGELOG.md): version history
-- [CONTRIBUTING.md](CONTRIBUTING.md): build, test, and contribution guidelines
-- [GitHub Releases](https://github.com/buntatoes/hllibs/releases): release archives
+- **[Wiki](wiki/Home.md):** Package guides and usage examples.
+- **[Library Catalog](https://h-lang.dev/hllib/):** Searchable API index on `h-lang.dev`.
+- **[CHANGELOG.md](CHANGELOG.md):** Release history.
+- **[CONTRIBUTING.md](CONTRIBUTING.md):** Build, test, and contribution guidelines.
+- **[GitHub Releases](https://github.com/hlangdev/hllibs/releases):** Release archives.
 
 ## License
 

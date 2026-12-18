@@ -1,12 +1,12 @@
 # hl_zbench (`hl-zbench`)
 
-Benchmark library and CLI tool in **H** for [`hl_zip`](../hl_zip) (`hlz`) and [`hltensor`](../hltensor), part of [`buntatoes/hllibs`](https://github.com/buntatoes/hllibs).
+Benchmark library and CLI tool in **H** for [`hl_zip`](../hl_zip) (`hlz`) and [`hltensor`](../hltensor), part of [`hlangdev/hllibs`](https://github.com/hlangdev/hllibs).
 
 `hl-zbench` provides deterministic compression and tensor corpus generators, adaptive multi-iteration timing with `memcmp` round-trip verification, quantization and matmul benchmarks (`FP32`, `Q8_0`, `Q8_K`, `Q8_K_REP`, `Q4_0`, `Q4_K`, `Q4_K_REP`), L3-cached and cold-DRAM sweeps, worker-thread scaling sweeps (`--scaling`), `.safetensors` checkpoint checks, and side-by-side external CLI comparisons (`--vs` against installed `zstd`, `lz4`, `gzip`, `bzip2`, and `xz`).
 
 ## How to Install
 
-Requires the [H toolchain](https://github.com/buntatoes/h-lang) (`hlc` and `hlpkg`, `v0.3.3+`) and a checkout of [`buntatoes/hllibs`](https://github.com/buntatoes/hllibs). Depends on sibling packages `hl_zip` and `hltensor`.
+Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` and `hlpkg`, `v0.3.3+`) and a checkout of [`hlangdev/hllibs`](https://github.com/hlangdev/hllibs). Depends on sibling packages `hl_zip` and `hltensor`.
 
 Add `hl_zbench` as a library dependency in `h.toml` or pin with `hlpkg`:
 

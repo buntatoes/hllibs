@@ -10,7 +10,7 @@ hl_ws \- RFC 6455 / RFC 7692 WebSocket framing, handshake, permessage-deflate, s
 \fBimport "hllibs/hl_ws" as ws\fR
 .SH DESCRIPTION
 .B hl_ws
-implements RFC 6455 WebSocket framing, \fB@[nogc]\fR header packing/unpacking and XOR masking, SHA-1 + Base64 \fISec\-WebSocket\-Accept\fR key derivation, HTTP/1.1 Upgrade handshake with subprotocol and RFC 7692 \fBpermessage\-deflate\fR negotiation (\fIstd/compress/flate\fR, \fBclient_no_context_takeover\fR / \fBserver_no_context_takeover\fR), streaming fragment send/receive, heartbeat/keepalive tracking, strict UTF-8 and close-code validation, and \fBWsConn\fR over \fIstd/net\fR \fBTcpStream\fR (\fBws://\fR) or client-side \fIstd/tls\fR \fBTlsStream\fR (\fBwss://\fR) (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). Default \fBmax_frame_size\fR and \fBmax_message_size\fR are 16 MiB, HTTP handshake headers are bounded to 64 KiB, control frame payloads are capped at 125 bytes, and fragmented frames can be reassembled or streamed frame-by-frame with automatic ping responses. Because \fIstd/tls\fR is client-only, server \fBaccept_conn*\fR wraps plain \fBTcpStream\fR.
+implements RFC 6455 WebSocket framing, \fB@[nogc]\fR header packing/unpacking and XOR masking, SHA-1 + Base64 \fISec\-WebSocket\-Accept\fR key derivation, HTTP/1.1 Upgrade handshake with subprotocol and RFC 7692 \fBpermessage\-deflate\fR negotiation (\fIstd/compress/flate\fR, \fBclient_no_context_takeover\fR / \fBserver_no_context_takeover\fR), streaming fragment send/receive, heartbeat/keepalive tracking, strict UTF-8 and close-code validation, and \fBWsConn\fR over \fIstd/net\fR \fBTcpStream\fR (\fBws://\fR) or client-side \fIstd/tls\fR \fBTlsStream\fR (\fBwss://\fR) (Apache-2.0 license, part of \fIhlangdev/hllibs\fR). Default \fBmax_frame_size\fR and \fBmax_message_size\fR are 16 MiB, HTTP handshake headers are bounded to 64 KiB, control frame payloads are capped at 125 bytes, and fragmented frames can be reassembled or streamed frame-by-frame with automatic ping responses. Because \fIstd/tls\fR is client-only, server \fBaccept_conn*\fR wraps plain \fBTcpStream\fR.
 .SH MODULES
 .TP
 .B hl_ws
@@ -31,4 +31,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hlpkg (1),
 .BR h-lang (7)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

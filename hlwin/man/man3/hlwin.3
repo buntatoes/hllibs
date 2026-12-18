@@ -10,7 +10,7 @@ hlwin \- Wayland, X11/XWayland, and Win32 windowing library for H
 \fBimport "hllibs/hlwin/window"\fR
 .SH DESCRIPTION
 .B hlwin
-provides a lightweight windowing and input library written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It implements an \fB@[nogc]\fR native Wayland client speaking the binary Wayland protocol directly over AF_UNIX (\fIwl_shm\fR double buffering, \fIxdg\-shell\fR, cursor shapes, fractional scaling, DRM syncobj detection, relative pointer lock, and \fIwl_data_device_manager\fR clipboard), a dynamically loaded X11 / XWayland backend (\fIlibX11.so.6\fR), and a dynamically loaded Win32 backend (\fIuser32.dll\fR / \fIgdi32.dll\fR via \fIstd/ffi\fR, returning unavailable on Linux).
+provides a lightweight windowing and input library written in H (Apache-2.0 license, part of \fIhlangdev/hllibs\fR). It implements an \fB@[nogc]\fR native Wayland client speaking the binary Wayland protocol directly over AF_UNIX (\fIwl_shm\fR double buffering, \fIxdg\-shell\fR, cursor shapes, fractional scaling, DRM syncobj detection, relative pointer lock, and \fIwl_data_device_manager\fR clipboard), a dynamically loaded X11 / XWayland backend (\fIlibX11.so.6\fR), and a dynamically loaded Win32 backend (\fIuser32.dll\fR / \fIgdi32.dll\fR via \fIstd/ffi\fR, returning unavailable on Linux).
 .SH MODULES
 .TP
 .B hlwin
@@ -48,4 +48,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hlgui (3),
 .BR hlpkg (1)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

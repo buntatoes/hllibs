@@ -1,6 +1,6 @@
 # Game and Simulation
 
-This guide covers the math, physics, ECS, audio, and controller input packages in [`buntatoes/hllibs`](https://github.com/buntatoes/hllibs).
+This guide covers the math, physics, ECS, audio, and controller input packages in [`hlangdev/hllibs`](https://github.com/hlangdev/hllibs).
 
 | Package | Purpose | Memory Model |
 | :--- | :--- | :--- |

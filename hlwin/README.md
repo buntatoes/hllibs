@@ -14,7 +14,7 @@ A lightweight windowing and input library written in H.
 
 ## How to Install
 
-Requires the [H toolchain](https://github.com/buntatoes/h-lang) (`hlc` and `hlpkg`, `v0.4.0+`) and a checkout of [`buntatoes/hllibs`](https://github.com/buntatoes/hllibs).
+Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` and `hlpkg`, `v0.4.0+`) and a checkout of [`hlangdev/hllibs`](https://github.com/hlangdev/hllibs).
 
 Add `hlwin` under `[dependencies]` in `h.toml`:
 

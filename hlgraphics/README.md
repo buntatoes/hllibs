@@ -14,7 +14,7 @@ A 2D rendering, typography, and GPU capability library written in H.
 
 ## How to Install
 
-Requires the [H toolchain](https://github.com/buntatoes/h-lang) (`hlc` and `hlpkg`, `v0.3.3+`) and a checkout of [`buntatoes/hllibs`](https://github.com/buntatoes/hllibs).
+Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` and `hlpkg`, `v0.3.3+`) and a checkout of [`hlangdev/hllibs`](https://github.com/hlangdev/hllibs).
 
 Add `hlgraphics` under `[dependencies]` in `h.toml`:
 

@@ -10,7 +10,7 @@ hl_image \- pure-H RGBA8 image container, transforms, filters, and PPM/QOI/PNG/B
 \fBimport "hllibs/hl_image" as img\fR
 .SH DESCRIPTION
 .B hl_image
-provides an RGBA8 \fBImage\fR container, geometric transforms, resampling, alpha blending and premultiplication, 3x3 convolution filters, and pure-H codecs for PPM, QOI, PNG, BMP, TGA, and Baseline JPEG (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). Image dimensions are capped at 268435456 pixels.
+provides an RGBA8 \fBImage\fR container, geometric transforms, resampling, alpha blending and premultiplication, 3x3 convolution filters, and pure-H codecs for PPM, QOI, PNG, BMP, TGA, and Baseline JPEG (Apache-2.0 license, part of \fIhlangdev/hllibs\fR). Image dimensions are capped at 268435456 pixels.
 .PP
 Supported image formats are binary \fBP6\fR PPM (8-bit or 16-bit maxval on decode, 8-bit on encode; ASCII \fBP3\fR is not supported), QOI (3- or 4-channel RGB/RGBA with end-marker validation), PNG built on \fIstd/compress/flate\fR, \fIstd/hash/crc32\fR, and \fIstd/hash/adler32\fR (color types 0, 2, 3, 4, and 6; bit depths 8 and 16 downsampled to RGBA8 on decode, 8-bit RGBA on encode; all 5 scanline filters; non-interlaced and Adam7 interlaced decode; per-chunk CRC-32 validation; 1/2/4-bit PNGs are not supported), uncompressed 24-bit BGR / 32-bit BGRA BMP (top-down and bottom-up, including 32-bit \fBBI_BITFIELDS\fR decode), Truevision TGA (uncompressed 24-bit BGR / 32-bit BGRA encode and decode plus RLE type 10 decode, top-left and bottom-left origins), and Baseline DCT (\fBSOF0\fR) JPEG (1-component grayscale and 3-component YCbCr with 4:4:4, 4:2:2, and 4:2:0 subsampling, DQT, DHT, DRI/RST restart intervals, and APP/COM marker skipping; progressive \fBSOF2\fR and arithmetic coding are not supported).
 .SH MODULES
@@ -53,4 +53,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hlgraphics (3),
 .BR hlpkg (1)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

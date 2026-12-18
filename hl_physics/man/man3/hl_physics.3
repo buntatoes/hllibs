@@ -10,7 +10,7 @@ hl_physics \- @[nogc] 2D/3D collision shapes, BVH, ray queries, and rigid-body p
 \fBimport "hllibs/hl_physics" as phys\fR
 .SH DESCRIPTION
 .B hl_physics
-provides \fB@[nogc]\fR 2D and 3D collision primitives, ray intersection queries, a flat index-based bounding volume hierarchy (\fBBvh\fR), and sequential-impulse rigid-body worlds (\fBPhysicsWorld2D\fR, \fBPhysicsWorld3D\fR) built on \fBhl_linalg\fR (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR).
+provides \fB@[nogc]\fR 2D and 3D collision primitives, ray intersection queries, a flat index-based bounding volume hierarchy (\fBBvh\fR), and sequential-impulse rigid-body worlds (\fBPhysicsWorld2D\fR, \fBPhysicsWorld3D\fR) built on \fBhl_linalg\fR (Apache-2.0 license, part of \fIhlangdev/hllibs\fR).
 .PP
 All overlap queries return a \fBContactManifold\fR whose \fBnormal\fR points from shape A toward shape B. \fBBvh\fR manages flat slice buffers via \fBHeap.alloc_slice\fR and requires calling \fBdestroy\fR for deterministic zero-leak cleanup, using a fixed 64-entry traversal stack. \fBPhysicsWorld2D\fR simulates circles and oriented rectangles (\fBObb2D\fR) with angular rotation, collision layers/masks, sensor overlap events, and body sleeping; \fBPhysicsWorld3D\fR simulates spheres, oriented boxes (\fBObb3D\fR with 4-point clipped face manifolds), and capsules with collision layers/masks, sensor events, body sleeping, distance/spring/hinge joints, and sphere/capsule sweeps using discrete steps without continuous collision detection.
 .SH MODULES
@@ -32,4 +32,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hl_linalg (3),
 .BR hlpkg (1)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

@@ -10,7 +10,7 @@ hl_gamepad \- normalized gamepad input, deadzones, Linux evdev, and Windows XInp
 \fBimport "hllibs/hl_gamepad" as gp\fR
 .SH DESCRIPTION
 .B hl_gamepad
-provides a normalized multi-slot controller input library written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It normalizes button masks, analog triggers, and dual thumbsticks with configurable radial and axial deadzones, decodes Linux \fBevdev\fR input events, dynamically probes Windows XInput DLLs via \fIstd/ffi\fR, and supports deterministic virtual packet injection for testing.
+provides a normalized multi-slot controller input library written in H (Apache-2.0 license, part of \fIhlangdev/hllibs\fR). It normalizes button masks, analog triggers, and dual thumbsticks with configurable radial and axial deadzones, decodes Linux \fBevdev\fR input events, dynamically probes Windows XInput DLLs via \fIstd/ffi\fR, and supports deterministic virtual packet injection for testing.
 .PP
 Hardware Y-axes (\fBABS_Y\fR/\fBABS_RY\fR and \fBsThumbLY\fR/\fBsThumbRY\fR) are normalized directly from each backend's axis range without implicit sign inversion. Linux force-feedback rumble re-opens the event device with \fBO_RDWR | O_NONBLOCK\fR and returns \fBResult.err\fR if device permissions forbid writes. On non-Windows hosts, XInput hardware probes return clean errors while 16-byte \fBXINPUT_STATE\fR and 4-byte \fBXINPUT_VIBRATION\fR codecs remain available cross-platform.
 .SH MODULES
@@ -41,4 +41,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hl_audio (3),
 .BR hlpkg (1)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

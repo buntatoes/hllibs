@@ -84,8 +84,8 @@ end
 
 ## Related Projects
 
-- [h-lang](https://github.com/buntatoes/h-lang): The H compiler and standard library.
-- [hllibs](https://github.com/buntatoes/hllibs): Collection of libraries for H.
+- [h-lang](https://github.com/hlangdev/h-lang): The H compiler and standard library.
+- [hllibs](https://github.com/hlangdev/hllibs): Collection of libraries for H.
 
 ## License
 

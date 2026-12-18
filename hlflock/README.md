@@ -1,6 +1,6 @@
 # hlflock
 
-100,000-bird neon murmuration demo written in [H](https://github.com/buntatoes/h-lang), part of [`buntatoes/hllibs`](https://github.com/buntatoes/hllibs) and licensed under the Apache License, Version 2.0 (`Apache-2.0`).
+100,000-bird neon murmuration demo written in [H](https://github.com/hlangdev/h-lang), part of [`hlangdev/hllibs`](https://github.com/hlangdev/hllibs) and licensed under the Apache License, Version 2.0 (`Apache-2.0`).
 
 `hlflock` combines a `@[nogc]` spatial-hash boids simulation across worker threads with dynamic RGB spectrum cycling and `hlwin` + `hlgraphics` Vulkan swapchain instanced triangle rendering.
 

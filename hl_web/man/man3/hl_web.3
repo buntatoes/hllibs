@@ -10,7 +10,7 @@ hl_web \- HTTP/1.1 web router, middleware, form/multipart parser, static file ha
 \fBimport "hllibs/hl_web" as web\fR
 .SH DESCRIPTION
 .B hl_web
-implements an HTTP/1.1 web framework and server utility library for H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It provides URL pattern routing with named path parameters (\fB:id\fR), wildcard suffixes (\fB*path\fR), nested route groups, and automatic 404 Not Found versus 405 Method Not Allowed (with \fBAllow\fR header) responses; request and response abstractions with query, \fBapplication/x-www-form-urlencoded\fR, and \fBmultipart/form-data\fR parsing; composable middleware chains with built-in CORS, request logging, and security-header middlewares; static directory serving with MIME type detection, \fBindex.html\fR fallback, and path-traversal / realpath containment checks; Server-Sent Events (SSE) formatting; and both in-memory request dispatch (\fBApp.handle_request\fR) and HTTP/1.1 keep-alive TCP serving over \fIstd/net\fR and \fIstd/http\fR. Because \fIstd/tls\fR is client-only, server listeners accept plain TCP HTTP/1.1 connections.
+implements an HTTP/1.1 web framework and server utility library for H (Apache-2.0 license, part of \fIhlangdev/hllibs\fR). It provides URL pattern routing with named path parameters (\fB:id\fR), wildcard suffixes (\fB*path\fR), nested route groups, and automatic 404 Not Found versus 405 Method Not Allowed (with \fBAllow\fR header) responses; request and response abstractions with query, \fBapplication/x-www-form-urlencoded\fR, and \fBmultipart/form-data\fR parsing; composable middleware chains with built-in CORS, request logging, and security-header middlewares; static directory serving with MIME type detection, \fBindex.html\fR fallback, and path-traversal / realpath containment checks; Server-Sent Events (SSE) formatting; and both in-memory request dispatch (\fBApp.handle_request\fR) and HTTP/1.1 keep-alive TCP serving over \fIstd/net\fR and \fIstd/http\fR. Because \fIstd/tls\fR is client-only, server listeners accept plain TCP HTTP/1.1 connections.
 .SH MODULES
 .TP
 .B hl_web
@@ -31,4 +31,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hlpkg (1),
 .BR h-lang (7)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

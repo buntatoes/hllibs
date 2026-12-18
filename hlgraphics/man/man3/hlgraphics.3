@@ -10,7 +10,7 @@ hlgraphics \- 2D rendering, typography, and GPU graphics library for H
 \fBimport "hllibs/hlgraphics/canvas"\fR
 .SH DESCRIPTION
 .B hlgraphics
-provides an \fB@[nogc]\fR ARGB8888 software canvas with SDF shapes, gradients, shadows, FreeType text rasterization (plus a built-in 8x8 fallback bitmap font), CPU Z-buffer and hardware-accelerated Vulkan 3D rendering, and dynamic Vulkan device/WSI capability probing across AMD, NVIDIA, Intel, Apple, and software (\fIllvmpipe\fR) drivers (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). Software canvas and CPU 3D rendering work standalone; optional font and GPU backends dynamically load \fIlibfreetype.so.6\fR and \fIlibvulkan.so.1\fR at runtime.
+provides an \fB@[nogc]\fR ARGB8888 software canvas with SDF shapes, gradients, shadows, FreeType text rasterization (plus a built-in 8x8 fallback bitmap font), CPU Z-buffer and hardware-accelerated Vulkan 3D rendering, and dynamic Vulkan device/WSI capability probing across AMD, NVIDIA, Intel, Apple, and software (\fIllvmpipe\fR) drivers (Apache-2.0 license, part of \fIhlangdev/hllibs\fR). Software canvas and CPU 3D rendering work standalone; optional font and GPU backends dynamically load \fIlibfreetype.so.6\fR and \fIlibvulkan.so.1\fR at runtime.
 .SH MODULES
 .TP
 .B hlgraphics
@@ -50,4 +50,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hlshaders (3),
 .BR hlpkg (1)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

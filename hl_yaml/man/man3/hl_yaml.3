@@ -10,7 +10,7 @@ hl_yaml \- YAML subset parser, typed value tree, and emitter for H
 \fBimport "hllibs/hl_yaml" as yaml\fR
 .SH DESCRIPTION
 .B hl_yaml
-implements a YAML parser, typed value model, path query engine, and emitter in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR). It supports block mappings and \fB\-\fR sequences, compact \fB\- key: val\fR lists, single-line and multiline flow collections (\fB[...]\fR and \fB{...}\fR), plain scalars (\fBnull\fR/\fB~\fR, \fBtrue\fR/\fBfalse\fR, decimal/hex/octal \fBI64\fR, \fBF64\fR, \fB.inf\fR, \fB\-.inf\fR, \fB.nan\fR), single- and double-quoted strings, literal (\fB|\fR) and folded (\fB>\fR) block scalars, document-scoped \fB&anchor\fR / \fB*alias\fR references, \fB<<:\fR merge keys, \fB#\fR comments, and single- or multi-document \fB\-\-\-\fR / \fB...\fR streams (\fBparse\fR and \fBparse_all\fR). Nesting depth is bounded to 256; explicit \fB!\fR tags are not supported.
+implements a YAML parser, typed value model, path query engine, and emitter in H (Apache-2.0 license, part of \fIhlangdev/hllibs\fR). It supports block mappings and \fB\-\fR sequences, compact \fB\- key: val\fR lists, single-line and multiline flow collections (\fB[...]\fR and \fB{...}\fR), plain scalars (\fBnull\fR/\fB~\fR, \fBtrue\fR/\fBfalse\fR, decimal/hex/octal \fBI64\fR, \fBF64\fR, \fB.inf\fR, \fB\-.inf\fR, \fB.nan\fR), single- and double-quoted strings, literal (\fB|\fR) and folded (\fB>\fR) block scalars, document-scoped \fB&anchor\fR / \fB*alias\fR references, \fB<<:\fR merge keys, \fB#\fR comments, and single- or multi-document \fB\-\-\-\fR / \fB...\fR streams (\fBparse\fR and \fBparse_all\fR). Nesting depth is bounded to 256; explicit \fB!\fR tags are not supported.
 .SH MODULES
 .TP
 .B hl_yaml
@@ -30,4 +30,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hlpkg (1),
 .BR h-lang (7)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

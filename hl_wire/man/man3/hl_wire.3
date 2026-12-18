@@ -10,7 +10,7 @@ hl_wire \- unified binary serialization for H (MessagePack, CBOR, Protobuf wire 
 \fBimport "hllibs/hl_wire" as wire\fR
 .SH DESCRIPTION
 .B hl_wire
-provides a unified dynamic value model and binary codecs written in H (Apache-2.0 license, part of \fIbuntatoes/hllibs\fR) for MessagePack, CBOR (RFC 8949), and the Protobuf binary wire format. Default nesting depth is bounded to 256 levels across all codecs (configurable per call).
+provides a unified dynamic value model and binary codecs written in H (Apache-2.0 license, part of \fIhlangdev/hllibs\fR) for MessagePack, CBOR (RFC 8949), and the Protobuf binary wire format. Default nesting depth is bounded to 256 levels across all codecs (configurable per call).
 .PP
 MessagePack supports all core scalar, binary, extension (\fBfixext\fR and \fBext\fR), string, array, and map formats, rejecting \fB0xC1\fR, invalid UTF-8 strings, truncated inputs, and trailing bytes in strict \fBdecode\fR mode. CBOR supports RFC 8949 major types 0..7, semantic tags, negative integers down to \-2^64, IEEE 754 \fBf16\fR/\fBf32\fR/\fBf64\fR, indefinite-length streams with \fB0xFF\fR breaks, and RFC 8949 Section 4.2.1 deterministic encoding via \fBcbor_encode_canonical\fR. Protobuf supports LEB128 varints (10-byte guard), ZigZag 32/64, wire types 0, 1, 2, and 5 (rejecting deprecated groups 3/4 and invalid types 6/7), packed repeated fields, and dynamic \fBPbMessage\fR round-trips that preserve unknown fields verbatim. \fB.proto\fR IDL parsing and code generation are not included.
 .SH MODULES
@@ -44,4 +44,4 @@ Or pin the full \fBhllibs\fR monorepo (\fBhlpkg pin hllibs\fR) and import \fB"hl
 .BR hl_yaml (3),
 .BR hlpkg (1)
 .SH BUGS
-Report bugs at https://github.com/buntatoes/hllibs/issues
+Report bugs at https://github.com/hlangdev/hllibs/issues

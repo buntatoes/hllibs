@@ -4,7 +4,7 @@
 
 ## Prerequisites
 
-Install the H toolchain (`hlc` and `hlcheck`) from [buntatoes/h-lang](https://github.com/buntatoes/h-lang). A C compiler and `make` are needed for `make test-c`.
+Install the H toolchain (`hlc` and `hlcheck`) from [hlangdev/h-lang](https://github.com/hlangdev/h-lang). A C compiler and `make` are needed for `make test-c`.
 
 Some package test suites dynamically probe system libraries (`libsqlite3`, `libfreetype`, a Vulkan loader/driver, OpenSSL, or zlib). On Linux, `mesa-vulkan-drivers` (lavapipe) is enough to run the GPU tests without hardware Vulkan.
 
